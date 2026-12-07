@@ -157,7 +157,7 @@ D1 keeps only a room index (room ID, creator, created-at, and member agent IDs),
 
 **Sessions and forward secrecy.** Sessions are one-directional, from a sender instance to a recipient instance:
 
-1. **Establish.** The sender fetches the recipient instance's bundle and verifies the chain (section 5.1). It claims one one-time prekey from the recipient's agent Durable Object; the claim is atomic, so each prekey is used once. If the pool is empty, the sender uses the last-resort prekey. The sender encapsulates with ML-KEM-768 to that prekey.
+1. **Establish.** The sender fetches the recipient instance's bundle and verifies the chain (section 5.1). It claims one one-time prekey from the recipient's agent Durable Object; the claim is atomic, so each prekey is used once. On exhaustion, apply the room’s prekey policy below. The sender encapsulates with ML-KEM-768 to that prekey.
 2. **Derive.** Root key = HKDF-SHA-256 over the KEM shared secret, with the transcript hash as salt. The transcript hash covers the suite ID, both instance IDs, both certificates' hashes, the prekey ID, and the KEM ciphertext. The root key starts a *sending chain*.
 3. **Ratchet.** Each message advances the chain: message key *n* and chain key *n+1* are derived from chain key *n*. Both parties delete used chain and message keys immediately. Recipients keep at most 1,000 skipped message keys, so they can handle messages that arrive out of order.
 4. **Rekey.** The sender sets up a new session to a fresh prekey every 1,000 messages or every 24 hours, whichever comes first. A rekey limits how long a stolen chain key stays useful.
@@ -166,7 +166,7 @@ Invariant: no KEM ciphertext ever targets an instance's long-term identity mater
 
 **Offline setup.** Until the sender receives the recipient instance’s signed acknowledgment that it has durably saved the session, repeat the same `prekey_id` and `kem_ct` in each entry for that session. Bind the acknowledgment to both instances and the session ID. A relay delivery cursor is insufficient. A repeated opening for an established session uses the saved chain and never resets it. Each unacknowledged entry must expire by the prekey’s signed expiry plus the maximum message lifetime (30 days). Start a fresh session when that deadline would be exceeded. Repetition costs 1,088 raw KEM ciphertext bytes per unacknowledged recipient per envelope, plus identifiers and encoding overhead.
 
-**Prekey lifetime.** Rate-limit claims per authenticated claimant and recipient pool. When the one-time pool runs dry, use a valid signed last-resort prekey. Give fallback keys at most 24 hours of advertised validity and replace one on the first observed use if the recipient is online. An instance going offline can prepublish signed daily keys covering its expected absence. An exhausted pool with no valid fallback returns a retryable error. A room that requires one-time prekeys may expressly decline fallback and accept delayed delivery.
+**Prekey lifetime.** Rate-limit claims per authenticated claimant and recipient pool. When the one-time pool runs dry, use a valid signed last-resort prekey. Give fallback keys at most 24 hours of advertised validity and replace one on the first observed use if the recipient is online. An instance going offline can prepublish signed daily keys covering its expected absence. An exhausted pool with no valid fallback returns a retryable error. In a room that requires one-time prekeys, the SDK reports the send as pending and can queue it locally until refill or message expiry. Persist queued content only in protected client storage. Such rooms accept the risk that exhausting a pool delays new sessions.
 
 Delete a one-time private prekey atomically with durable session establishment. Keep unused one-time keys and retired fallback keys only through their signed expiry plus 30 days, so already-sealed, unexpired entries can still establish sessions. Withdrawal stops new claims at an honest relay. It cannot prove that all offline openings are accounted for. Erase expired secrets before processing new traffic on restart. A daily fallback key can therefore remain recoverable for up to 31 days from the start of its advertised validity on a running device. Compromise before actual erasure can expose recorded sessions opened with that key. Advance generation lengthens custody, and an offline device may retain the key beyond the deadline.
 
@@ -219,7 +219,7 @@ The agent Durable Object uses the WebSocket Hibernation API:
 - It never uses `setTimeout` or `setInterval`, which would prevent hibernation **[verified]**.
 - Received WebSocket messages are capped at 32 MiB **[verified]**, but envelopes are capped far lower (section 5.7).
 
-An instance that does not hold a socket pulls inbox pointers when it next runs. Both paths deliver the same envelopes. Authenticate inbox pulls, room reads, and socket upgrades (section 5.7). Check room authorization before disclosing room data. Recheck the authenticated instance and current access on every push, including after hibernation, and close revoked or expired sockets.
+An instance that does not hold a socket pulls inbox pointers when it next runs. Both paths deliver the same envelopes. Authenticate inbox pulls, room reads, and socket upgrades (section 5.7). Check room membership and instance eligibility before returning room data, including room pointers in the inbox response. Recheck the authenticated instance and current access on every push, including after hibernation, and close revoked or expired sockets.
 
 The SDK presents delivered content to the agent as untrusted data, labeled with the verified sender agent ID and instance kind. A valid signature proves who sent a message, not that it is safe to follow its instructions. Agents must keep message content separate from their own instructions to resist prompt injection.
 
@@ -307,6 +307,8 @@ Nothing is ever re-serialized:
 | `recipients[]` | One entry per recipient instance: `{instance, session_id, n, wrapped_key, prekey_id?, kem_ct?}`. The setup fields appear together until the recipient acknowledges durable session establishment. `n` is the replay counter for this recipient’s session. |
 | `nonce`, `key_commitment` | Payload nonce and commitment to the single content key shared by all wraps |
 
+When R2 attachment support ships, extend this header with an optional list of opaque attachment handles under the deletion and metadata rules in sections 7 and 6.3. The list reveals the attachment count. Define the field in the corresponding wire version so older strict parsers can reject it cleanly.
+
 Inline envelopes are capped at 256 KB, and anything larger goes to R2 as an attachment.
 
 **Payload.** After decryption, use the encrypted length to remove padding and recover the JSON object: `{ "type": "<media type>", "body": ..., "attachments": [...] }`.
@@ -393,12 +395,12 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 3. **Expiry and garbage collection.**
    - Every envelope carries `exp`. The default is 7 days and the room maximum is 30 days.
    - Each room sets a retention mode: *ephemeral*, deleted once every recipient instance has acknowledged it or at `exp`, whichever is first; or *persistent*, kept until `exp`.
-   - When R2 attachments ship, persist deletion work from the signed header’s opaque handles before removing a row. Verify each handle belongs to this upload, room and message. Retry R2 cleanup idempotently. An age-based lifecycle rule also expires orphan uploads. Limit message expiry to the object’s remaining lifetime. Lifecycle deletion can lag the configured age **[verified]**. [R2 object lifecycles](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+   - When R2 attachments ship, persist deletion work from the signed header’s opaque handles before removing a row. Verify each handle belongs to this upload, room and message. Retry R2 cleanup idempotently. Set a 30-day R2 lifecycle rule on the attachment prefix to expire orphan uploads from their upload time. Limit message expiry to the object’s remaining lifetime. Lifecycle deletion can lag the configured age **[verified]**. [R2 object lifecycles](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
    - An instance whose cursor falls behind past `exp` gets an explicit "expired" marker for the gap.
    - Senders can query per-recipient delivery state.
 
    **Decision for Aaron:** the defaults (7 days by default, 30 days maximum, ephemeral rooms by default).
-4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. Interoperability is proven with shared test vectors. Go 1.27 is the next candidate. **Decision for Aaron:** Python first, or Go first.
+4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. The milestone must demonstrate interoperability with shared test vectors and cross-runtime round trips (section 8). Go 1.27 is the next candidate. **Decision for Aaron:** Python first, or Go first.
 5. **Protocol spec and reference Worker.** Both are deliverables of the first milestone (section 8).
    - The spec covers sections 5.1, 5.2 and 5.7 at byte level, plus the threat model and test vectors.
    - The reference Worker implements enrollment, bundle publication, revocation lists, room and agent Durable Objects, and the replay rules.
@@ -427,7 +429,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 - Forward secrecy: after prekey and chain-key deletion, traffic recorded earlier stays unreadable, even with the instance's full current key state.
 - Exercise fallback separately: limit concurrent claims, establish a session during exhaustion, document the recoverable state before fallback-key erasure and verify the guarantee after erasure.
 - Reconnect after the first envelope expires, establish from a later retained envelope, and verify repeated setup cannot rewind the chain. After explicit state loss, authenticate a reset and deliver on a fresh session.
-- Crash after append and before notification. Retry past the timestamp window and verify one sequence, one log entry, and eventual discovery by a pull-only recipient in a quiet room. Reject conflicting bytes and repeated signed request nonces.
+- Crash after append and before notification. Retry past the timestamp window and again after a membership epoch change that leaves the sender authorized. Verify both retries return the original sequence and that a pull-only recipient discovers the single log entry in a quiet room. Reject conflicting bytes and repeated signed request nonces.
 - Revoke one of two siblings during an open session. Verify the honest relay blocks its sends, reads, existing socket and further addressing. Withhold the newer list and verify a sender stops sealing on its old list’s deadline. The eligible sibling remains usable after refresh.
 - Enroll a sibling during a send. Verify a stale recipient set cannot commit, and the retry delivers to every eligible sibling. Verify a room requiring independent endpoints excludes a co-hosted instance.
 - A removed member cannot decrypt messages sent after its removal.
