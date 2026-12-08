@@ -64,19 +64,21 @@ The system is open source. The organization hosts the messaging relay in its Clo
 
 - The relay and its message stores must run within a single Cloudflare account, with no external message brokers, databases, or third-party SaaS dependencies.
 - Agents are not required to hold persistent connections. The system must work correctly for agents that only pull when they are active.
-- The primary deployment target is Cloudflare Workers. Agent-side runtimes may be any language that can do HTTPS, optionally WebSockets, and run a conforming X-Wing and ML-DSA-65 provider. The table records native component support. Each SDK must separately demonstrate X-Wing interoperability as specified in section 8.
+- The primary deployment target is Cloudflare Workers. On every runtime, the SDK assembles X-Wing through its cryptographic provider, including seed expansion and the revision-11 combiner. The ML-KEM seed import below takes the expanded 64-byte ML-KEM seed derived from the 32-byte X-Wing seed.
 
-| Runtime | Native ML-KEM and ML-DSA support | Check |
-| --- | --- | --- |
-| Workers | Behind the `webcrypto_modern_algorithms` compatibility flag | verified |
-| Node | 24.7 and later | verified |
-| Go | `crypto/mlkem` since 1.24; `crypto/mldsa` since 1.27 | verified |
-| Python | `cryptography` 48 and later | verified |
+| Runtime | ML-KEM-768 (seeded key generation) and ML-DSA-65 | X25519 | SHA3-256 | SHAKE256 |
+| --- | --- | --- | --- | --- |
+| Workers | Web Crypto exposes both under `webcrypto_modern_algorithms`. Use `@noble/post-quantum` for seeded ML-KEM if native seed import is unavailable. | Web Crypto X25519 | `@noble/hashes/sha3.js` → `sha3_256` | `@noble/hashes/sha3.js` → `shake256` |
+| Node 24.7+ | Web Crypto supports ML-KEM `raw-seed` import and ML-DSA signing. | Web Crypto X25519 | Web Crypto SHA3-256 | Web Crypto cSHAKE256 with empty function-name and customization strings |
+| Go (later SDK) | `crypto/mlkem.NewDecapsulationKey768` (1.24+) and `crypto/mldsa` (1.27+) | `ecdh.X25519()` | `sha3.Sum256` | `sha3.SumSHAKE256` |
+| Python | `cryptography` 48+ provides `MLKEM768PrivateKey.from_seed_bytes` and ML-DSA signing. | `cryptography` X25519 | `hashlib.sha3_256` | `hashlib.shake_256` |
+
+Workers Web Crypto omits SHA3-256 and SHAKE256. Bundle the two JavaScript hash functions with the SDK. Native Workers seed-import support remains **[unverified]**. Section 8 checks the selected provider inside the Workers runtime. [Workers Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/) · [Noble X-Wing provider](https://github.com/paulmillr/noble-post-quantum/blob/0.7.1/src/hybrid.ts) · [Node 24.7 Web Crypto](https://github.com/nodejs/node/blob/v24.7.0/doc/api/webcrypto.md) · [Go SHA-3](https://pkg.go.dev/crypto/sha3) · [Python ML-KEM](https://cryptography.io/en/48.0.0/hazmat/primitives/asymmetric/mlkem/) · [Python hashlib](https://docs.python.org/3/library/hashlib.html)
 
 - Initial development and testing start with 3 to 4 agents. The architecture must not require a redesign to reach organizational scale.
 - Use the previously allocated suite ID 2 for X-Wing in every v1 room. Suite ID 1 retains its historical pure ML-KEM meaning and is disabled. Reject it on send and receive, including when hybrid key material is unavailable.
 
-**Selected hybrid KEM.** Suite 2 pins X-Wing revision 11 for its key generation, wire encoding, encapsulation, decapsulation and SHA3-256 combiner. This revision is an Internet-Draft. During pre-freeze review, check for specification changes and run its Appendix C vectors on all reference runtimes. A wire-incompatible revision requires a new suite ID. [X-Wing, draft-connolly-cfrg-xwing-kem-11](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html)
+**Selected hybrid KEM.** Suite 2 pins X-Wing revision 11 for its key generation, wire encoding, encapsulation, decapsulation and SHA3-256 combiner. Revision 11 is an individual Internet-Draft on the Independent Submission stream and expires March 27, 2027. Its authors mark the Appendix C vectors for replacement. Use the committed revision-11 vectors for suite 2 and review any later changes before the wire-format freeze. A wire-incompatible revision requires a new suite ID. [X-Wing revision 11](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html) · [Submission status](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/11/)
 
 ## 5. Proposed Architecture
 
@@ -440,7 +442,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 **Exit tests.** All must pass in CI:
 
-- Workers, Node, and Python reproduce the pinned X-Wing public key and shared secret from Appendix C inputs, and exchange hybrid session openings in both directions between each runtime pair. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
+- Run all three [committed Appendix C vectors](../test-vectors/xwing-kem-11.json) inside the Workers runtime itself, in Node, and in Python. For each vector, generate the public key from `seed` through the SDK’s full X-Wing key-generation path and compare it with `pk`. Decapsulate the supplied `ct` using `sk` and compare the result with `ss`. Test randomized encapsulation separately by exchanging fresh session openings in both directions between each runtime pair. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
 - The SDKs verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
 - Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops an unexpired serial, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
 - Exercise both a signer-limited chain and a renewal where the admin expires before the requested signer lifetime. Reject a proposed child extending past the admin, cap the valid replacement at the admin expiry, and observe the 30-day and seven-day alerts at the effective chain deadline. Replacing only the leaf must leave the admin warning active. Miss renewal and verify that lists cannot outlive the certificate and protected reads, socket deliveries and sends stop by the cutoff. Rotate by admin delegation, publish the next cumulative sequence and verify recovery.
