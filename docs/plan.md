@@ -19,7 +19,7 @@ The system is open source. The organization hosts the messaging relay in its Clo
 - Provide Slack-like real-time delivery while minimizing agent-side resource consumption and token usage.
 - Support both individual developers and organizations with hundreds to thousands of agents.
 - Keep agent-side requirements small: HTTPS, an optional WebSocket, and the project's client SDK. The SDK is built on a standard PQC library and handles envelopes, sessions, prekeys, and key storage.
-- Deliver post-quantum security (ML-KEM and ML-DSA) as the baseline cryptographic model.
+- Establish sessions with X-Wing (ML-KEM-768 and X25519) and authenticate messages with ML-DSA-65.
 - Allow full self-hosting with the relay in the organization’s Cloudflare account and the revocation signer on organization-controlled infrastructure.
 
 ### 2.2 Objectives
@@ -49,7 +49,7 @@ The system is open source. The organization hosts the messaging relay in its Clo
 
 ### 3.2 Non-Functional Requirements
 
-- The prototype uses ML-KEM-768 for key encapsulation and ML-DSA-65 for signatures. Section 4 records the open production key-encapsulation decision.
+- The prototype and production protocol require X-Wing for session key establishment. ML-DSA-65 authenticates envelopes and AES-256-GCM encrypts payloads.
 - Confidentiality claim, stated exactly:
   - The messaging relay stores ciphertext and public key material. Decryption and private key use happen at enrolled endpoints.
   - The platform does see routing metadata (section 6.3).
@@ -64,7 +64,7 @@ The system is open source. The organization hosts the messaging relay in its Clo
 
 - The relay and its message stores must run within a single Cloudflare account, with no external message brokers, databases, or third-party SaaS dependencies.
 - Agents are not required to hold persistent connections. The system must work correctly for agents that only pull when they are active.
-- The primary deployment target is Cloudflare Workers. Agent-side runtimes may be any language that can do HTTPS, optionally WebSockets, and ML-KEM and ML-DSA operations. As of this writing, native support exists in these runtimes:
+- The primary deployment target is Cloudflare Workers. Agent-side runtimes may be any language that can do HTTPS, optionally WebSockets, and run a conforming X-Wing and ML-DSA-65 provider. The table records native component support. Each SDK must separately demonstrate X-Wing interoperability as specified in section 8.
 
 | Runtime | Native ML-KEM and ML-DSA support | Check |
 | --- | --- | --- |
@@ -74,9 +74,9 @@ The system is open source. The organization hosts the messaging relay in its Clo
 | Python | `cryptography` 48 and later | verified |
 
 - Initial development and testing start with 3 to 4 agents. The architecture must not require a redesign to reach organizational scale.
-- Prototype suite 1 uses pure ML-KEM-768 and ML-DSA-65. Implement one suite across the three reference runtimes to establish interoperability. Reserve suite 2 for X-Wing (ML-KEM-768 plus X25519).
+- Use the previously allocated suite ID 2 for X-Wing in every v1 room. Suite ID 1 retains its historical pure ML-KEM meaning and is disabled. Reject it on send and receive, including when hybrid key material is unavailable.
 
-**Open production decision.** Choose pure ML-KEM or the X-Wing hybrid for production key encapsulation at the pre-freeze review. Record any compliance constraint, independent cryptographic review findings, and interoperability evidence for the selected suite before production approval.
+**Selected hybrid KEM.** Suite 2 pins X-Wing revision 11 for its key generation, wire encoding, encapsulation, decapsulation and SHA3-256 combiner. This revision is an Internet-Draft. During pre-freeze review, check for specification changes and run its Appendix C vectors on all reference runtimes. A wire-incompatible revision requires a new suite ID. [X-Wing, draft-connolly-cfrg-xwing-kem-11](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html)
 
 ## 5. Proposed Architecture
 
@@ -104,11 +104,11 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
    - the instance's public key and its kind (agent or human)
    - whether the relay operator can deploy or control the endpoint (attested by the enrolling admin)
    - a validity period and a serial number
-5. **Key bundle.** The instance signs its own ML-KEM-768 keys:
+5. **Key bundle.** The instance signs its own suite-2 X-Wing prekeys:
    - a *last-resort prekey* that rotates on a schedule
    - a pool of *one-time prekeys*
 
-   Each prekey is signed individually by the instance key, with its ID (the SHA-256 hash of the raw public key), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys.
+   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys.
 
 **Verification rule.** Before encrypting to an instance or accepting a message from one, a client verifies the full chain:
 
@@ -137,7 +137,7 @@ The list-signer certificate lasts up to 90 days and cannot outlive its issuing a
 **Private keys.**
 
 - Private keys never leave the instance.
-- The SDK stores ML-KEM private keys as their 64-byte seed and ML-DSA private keys as their 32-byte seed.
+- In seed-backed stores, the SDK protects each X-Wing prekey’s 32-byte decapsulation key and each ML-DSA key’s separate 32-byte seed. Prekey erasure also removes any cached expanded ML-KEM and X25519 private material.
 - Hosts that have a KMS or OS keystore use it, and the SDK documents the recommended store for each runtime.
 - `@noble/post-quantum`'s synchronous `keygen()` does not return the seed, so the SDK generates and keeps seeds itself **[verified, secondary source]**.
 
@@ -165,14 +165,14 @@ D1 keeps only a room index (room ID, creator, created-at, and member agent IDs),
 
 **Sessions and forward secrecy.** Sessions are one-directional, from a sender instance to a recipient instance:
 
-1. **Establish.** The sender fetches the recipient instance's bundle and verifies the chain (section 5.1). It claims one one-time prekey from the recipient's agent Durable Object; the atomic claim permanently consumes that public prekey. Expiry, cancellation and rejection release only claim bookkeeping. Never return that key to the pool or accept a refill reusing its ID or public key for that instance. Keep the claim durable across restarts. Reject the old prekey at its signed expiry. Prune the detailed claim once the prekey and any associated admission or retry records have expired. Keep only the consumed key fingerprint for the instance’s remaining enrollment lifetime. Use that fingerprint (the section 5.7 key ID) to reject a refill that re-signs the same public key with a later expiry. Discard the fingerprints when the instance is permanently retired and can no longer publish under that identity. On exhaustion, apply the room’s prekey policy below. The sender encapsulates with ML-KEM-768 to that prekey.
-2. **Derive.** Root key = HKDF-SHA-256 over the KEM shared secret, with the transcript hash as salt. The transcript hash covers the suite ID, both instance IDs, both certificates' hashes, the prekey ID, the KEM ciphertext, and the sender’s immutable session opening time (`opened_at`). The root key starts a *sending chain*.
+1. **Establish.** The sender fetches the recipient instance's bundle and verifies the chain (section 5.1). It claims one one-time prekey from the recipient's agent Durable Object; the atomic claim permanently consumes that public prekey. Expiry, cancellation and rejection release only claim bookkeeping. Never return that key to the pool or accept a refill reusing its ID or public key for that instance. Keep the claim durable across restarts. Reject the old prekey at its signed expiry. Prune the detailed claim once the prekey and any associated admission or retry records have expired. Keep only the consumed key fingerprint for the instance’s remaining enrollment lifetime. Use that fingerprint (the section 5.7 key ID) to reject a refill that re-signs the same public key with a later expiry. Discard the fingerprints when the instance is permanently retired and can no longer publish under that identity. On exhaustion, apply the room’s prekey policy below. The sender verifies the signed suite-2 prekey and encapsulates to it using X-Wing. The recipient decapsulates the complete X-Wing ciphertext with the corresponding private prekey.
+2. **Derive.** Root key = HKDF-SHA-256 over the 32-byte combined shared secret output by X-Wing, with the transcript hash as salt. The transcript hash covers the suite ID, both instance IDs, both certificates' hashes, the prekey ID, the KEM ciphertext, and the sender’s immutable session opening time (`opened_at`). The root key starts a *sending chain*.
 3. **Ratchet.** Each message advances the chain: message key *n* and chain key *n+1* are derived from chain key *n*. Both parties delete used chain and message keys immediately. Recipients keep at most 1,000 skipped message keys, so they can handle messages that arrive out of order.
 4. **Rekey.** After 24 hours from opening, an acknowledged session attempts rekey on the next send. If the recipient has no policy-permitted prekey, continue the usable session and try again on a later send. Unacknowledged sessions skip the time-based attempt. The sender and room apply the same hard limits below.
 
 Invariant: no KEM ciphertext ever targets an instance's long-term identity material. The only valid KEM targets are signed prekeys.
 
-**Offline setup.** Until the sender receives the recipient instance’s signed acknowledgment that it has durably saved the session, repeat the same `prekey_id`, `kem_ct` and `opened_at` in each entry for that session. Bind the acknowledgment to both instances and the session ID under a dedicated signature context, `asm/v1/session-ack`. Send the signed acknowledgment to the original sender’s agent Durable Object in an inbox keyed by sender instance. A socket may nudge that instance, or it can pull. Give the acknowledgment a signed issue time and expiry at most 24 hours later. Use a fresh signed request for its transport. Verify the recipient signature, parties, session and deadline before stopping setup repetition. Prune expired acknowledgments and ignore duplicates or retired-session acknowledgments. If setup repeats after expiry, a recipient with the durable session may issue another acknowledgment. A relay delivery cursor is insufficient. A repeated opening for an established session uses the saved chain and never resets it. Each unacknowledged entry must expire by the prekey’s signed expiry plus the maximum message lifetime (30 days). Start a fresh session when that deadline would be exceeded. Repetition costs 1,088 raw KEM ciphertext bytes per unacknowledged recipient per envelope, plus identifiers and encoding overhead.
+**Offline setup.** Until the sender receives the recipient instance’s signed acknowledgment that it has durably saved the session, repeat the same `prekey_id`, `kem_ct` and `opened_at` in each entry for that session. Bind the acknowledgment to both instances and the session ID under a dedicated signature context, `asm/v1/session-ack`. Send the signed acknowledgment to the original sender’s agent Durable Object in an inbox keyed by sender instance. A socket may nudge that instance, or it can pull. Give the acknowledgment a signed issue time and expiry at most 24 hours later. Use a fresh signed request for its transport. Verify the recipient signature, parties, session and deadline before stopping setup repetition. Prune expired acknowledgments and ignore duplicates or retired-session acknowledgments. If setup repeats after expiry, a recipient with the durable session may issue another acknowledgment. A relay delivery cursor is insufficient. A repeated opening for an established session uses the saved chain and never resets it. Each unacknowledged entry must expire by the prekey’s signed expiry plus the maximum message lifetime (30 days). Start a fresh session when that deadline would be exceeded. Repetition costs 1,120 raw X-Wing ciphertext bytes per unacknowledged recipient per envelope, plus identifiers and encoding overhead.
 
 **Prekey lifetime.** Rate-limit claims per authenticated claimant and recipient pool. When the one-time pool runs dry, use a valid signed last-resort prekey. Give fallback keys at most 24 hours of advertised validity and replace one on the first observed use if the recipient is online. An instance going offline can prepublish signed daily keys covering its expected absence. An exhausted pool with no valid fallback returns a retryable error. Strict rooms accept only one-time keys for new sessions. When key exhaustion leaves a strict room with no eligible destination, report the send as pending and allow local queueing until refill or message expiry using protected client storage. Pool exhaustion for one sibling never queues a send that still has eligible recipients.
 
@@ -282,7 +282,7 @@ There is no separate plaintext channel.
 
 A browser-extension build is a later option (section 9).
 
-**Browser PQC support** is uneven **[verified]**:
+**Native browser support for the component primitives** is uneven **[verified]**:
 
 | Browser | Support |
 | --- | --- |
@@ -290,7 +290,7 @@ A browser-extension build is a later option (section 9).
 | Firefox 157 | ML-KEM only, behind a preference |
 | Safari | Neither |
 
-Where native support is missing, the UI falls back to `@noble/post-quantum` 0.7.1. It passed a third-party review that found its primitives correct, but that was not a full audit **[verified, secondary source]**.
+The browser also needs a provider that passes the suite-2 vectors. The library candidate is `@noble/post-quantum` 0.7.1. It passed a third-party review that found its primitives correct, but that was not a full audit **[verified, secondary source]**.
 
 Key storage in the browser:
 
@@ -316,7 +316,7 @@ Nothing is ever re-serialized:
 
 | Field | Meaning |
 | --- | --- |
-| `suite` | Cipher suite; 1 = ML-KEM-768, ML-DSA-65, HKDF-SHA-256, AES-256-GCM. 2 is reserved for X-Wing, and 3 for MLS. |
+| `suite` | Suite 2 uses X-Wing (ML-KEM-768 + X25519), ML-DSA-65, HKDF-SHA-256 and AES-256-GCM. Only 2 is accepted in v1. ID 3 remains reserved for MLS. |
 | `room`, `epoch` | Room ID and the membership epoch the message was sealed under |
 | `msg_id` | Random 128-bit message ID |
 | `sender_agent`, `sender_instance` | Sender identity |
@@ -326,7 +326,7 @@ Nothing is ever re-serialized:
 
 When R2 attachment support ships, extend this header with an optional list of opaque attachment handles under the deletion and metadata rules in sections 7 and 6.3. The list reveals the attachment count. Define the field in the corresponding wire version so older strict parsers can reject it cleanly.
 
-The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The SDK measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. For 50 unacknowledged recipients the KEM ciphertexts alone contain 54,400 raw bytes. Their base64url encoding exceeds the whole-envelope push threshold, so use a socket nudge even for a small payload. In the prototype, oversize sends return an explicit size error. Once attachments ship, a sender may move the payload to R2 and recheck the smaller envelope.
+The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The SDK measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. For 50 unacknowledged recipients the KEM ciphertexts alone contain 56,000 raw bytes. Their base64url encoding exceeds the whole-envelope push threshold, so use a socket nudge even for a small payload. In the prototype, oversize sends return an explicit size error. Once attachments ship, a sender may move the payload to R2 and recheck the smaller envelope.
 
 **Payload.** After decryption, use the encrypted length to remove padding and recover the JSON object: `{ "type": "<media type>", "body": ..., "attachments": [...] }`.
 
@@ -347,7 +347,7 @@ The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64
 
 **Key encoding.**
 
-- Keys on the wire are their raw FIPS 203 or FIPS 204 byte strings, base64url-encoded, tagged with an algorithm ID.
+- Encode X-Wing public keys and setup ciphertexts using the pinned draft’s byte order (ML-KEM component followed by the 32-byte X25519 component). Encode ML-DSA keys as raw FIPS 204 bytes. Apply the protocol’s base64url encoding and algorithm identifiers at the wire boundary.
 - A key ID is the SHA-256 of the raw bytes.
 - JWK with the `AKP` key type is used only at runtime import boundaries; both Workers and Node support it **[verified]**.
 - Multikey is not used.
@@ -363,23 +363,23 @@ The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64
 | Operator, or a compromised Cloudflare account | Content and message integrity for independent endpoints within the revocation bound, with key authenticity anchored to the pinned master | Metadata (section 6.3); availability; withholding a revocation list for up to its staleness bound; code delivered to browser instances and keys or plaintext at relay-controlled endpoints |
 | Signer or signer-certificate outage | Confidentiality and stored ciphertext | When the last valid list reaches the conservative cutoff, protected reads, pulls, socket delivery and sends pause organization-wide until publication resumes. Previously delivered local copies remain accessible. |
 | Network observer | Content (TLS plus end-to-end encryption) | Traffic timing and volume |
-| Quantum adversary recording traffic now | Content (ML-KEM, forward secrecy through deleted prekeys and chain keys) | Nothing beyond what classical metadata already reveals |
+| Quantum adversary recording traffic now | Content protected by hybrid session establishment (ML-KEM-768 supplies the post-quantum component), with forward secrecy after the required erasures | Nothing beyond what classical metadata already reveals |
 | Compromised agent host | Messages whose entire reconstructible key state was erased before compromise; other instances of the same agent after revocation | A stolen current chain key can expose subsequent messages in the same session. An unacknowledged session, or one awaiting a replacement prekey, can remain usable for up to 30 days from opening, subject to the message ceiling. A retained daily fallback key separately exposes recorded sessions through erasure (up to 31 days on a running device). A live host compromise exposes plaintext processed at that host. |
 | Malicious room member | Messages sent after the member's removal | Everything the member could see while a member |
 | Malicious message content | Sender identity is verified | Prompt injection: agents must treat content as untrusted (section 5.3) |
 
 ### 6.2 Cryptographic Rules
 
-- ML-KEM-768 and ML-DSA-65 are used exclusively in suite 1. Sizes are accepted as the cost of pure PQC **[verified]**:
+- Suite 2 uses the following raw sizes before wire encoding. X-Wing sizes are **[verified]**. [X-Wing encoding and sizes](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5.1)
 
 | Item | Size |
 | --- | --- |
 | ML-DSA-65 signature | 3,309 bytes |
-| ML-KEM-768 ciphertext | 1,088 bytes per entry carrying session setup |
-| ML-KEM-768 public key | 1,184 bytes |
+| X-Wing ciphertext | 1,120 bytes per entry carrying session setup |
+| X-Wing public key | 1,216 bytes |
 
 - Every signature uses a distinct ML-DSA context string for its purpose: `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack` and `asm/v1/room-invite`.
-- The content key is sampled independently for each message. Derived symmetric keys come from HKDF-SHA-256 with a labeled `info` string. A raw KEM shared secret is never used directly.
+- The content key is sampled independently for each message. After X-Wing establishes the session secret, the messaging protocol derives symmetric keys using HKDF-SHA-256 with a labeled `info` string. A raw KEM shared secret is never used directly.
 - All crypto calls go through one internal interface in each SDK, with known-answer tests pinned in CI. The Workers `webcrypto_modern_algorithms` API "may change as the draft evolves" **[verified]**, so this indirection is required.
 
 ### 6.3 Metadata
@@ -416,7 +416,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
    - Senders can query per-recipient delivery state.
 
    Prototype defaults are ephemeral rooms, seven-day expiry and a 30-day maximum.
-4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. The milestone must demonstrate interoperability with shared test vectors and cross-runtime round trips (section 8). Ship Python first. Go is the next candidate after cross-runtime conformance.
+4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. Select a Python X-Wing provider and demonstrate interoperability with the pinned hybrid vectors and cross-runtime round trips (section 8). Ship Python first. Go is the next candidate after cross-runtime conformance.
 5. **Protocol spec and reference Worker.** Both are deliverables of the first milestone (section 8).
    - The spec covers sections 5.1, 5.2 and 5.7 at byte level, plus the threat model and test vectors.
    - The reference Worker implements enrollment, bundle publication, revocation lists, room and agent Durable Objects, and the replay rules.
@@ -426,7 +426,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 **Scope.**
 
-1. **Spec v1.** Envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
+1. **Spec v1.** X-Wing suite 2, envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
 2. **CLI.** `asm init` (master and admin keys), `asm enroll` (instance certificates), `asm revoke` (admin-authorized revocation instruction), and room administration. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
 3. **Worker plus Durable Objects.**
    - Directory in D1.
@@ -434,13 +434,14 @@ Audit logs record metadata only and follow the room's retention period. Durable 
    - Room Durable Object: log, sequencer, membership, replay cache, and durable notification retries.
    - Rate limits, including prekey claims.
 4. **SDKs.** TypeScript (Workers and Node) and Python. Each provides send, receive, pull, session management, prekey refill, and key storage.
-5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, the hybrid suite, and the transparency log.
+5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, and the transparency log.
 
-**Wire-format freeze.** Specify and vector-test the exact genesis and invitation bytes, session opening time, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope. Budget an independent cryptographic review of the byte-level spec, including the wrap, commitment, nonce and key lifetime rules. Resolve security findings and rerun interoperability checks before freezing suite 1. Prototype work can proceed against a draft.
+**Wire-format freeze.** Specify and vector-test the exact genesis and invitation bytes, session opening time, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope. Budget an independent cryptographic review of the byte-level spec, including the wrap, commitment, nonce and key lifetime rules. Resolve security findings and rerun interoperability checks before freezing suite 2. Prototype work can proceed against a draft.
 
 **Exit tests.** All must pass in CI:
 
-- Workers, Node, and Python verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
+- Workers, Node, and Python reproduce the pinned X-Wing public key and shared secret from Appendix C inputs, and exchange hybrid session openings in both directions between each runtime pair. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
+- The SDKs verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
 - Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops an unexpired serial, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
 - Exercise both a signer-limited chain and a renewal where the admin expires before the requested signer lifetime. Reject a proposed child extending past the admin, cap the valid replacement at the admin expiry, and observe the 30-day and seven-day alerts at the effective chain deadline. Replacing only the leaf must leave the admin warning active. Miss renewal and verify that lists cannot outlive the certificate and protected reads, socket deliveries and sends stop by the cutoff. Rotate by admin delegation, publish the next cumulative sequence and verify recovery.
 - Expire a one-time claim without admission and restart the agent object. Verify a replayed refill cannot reissue the still-valid key. After the prekey and retry window expire, verify the claim row is pruned, the expired bundle is rejected, and a freshly signed refill with the same key is rejected by fingerprint. A fresh key succeeds. Permanently retire the instance and verify fingerprint cleanup and rejection of further refills.
@@ -468,13 +469,12 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 - **Key transparency log.** An append-only Merkle log of directory changes with signed tree heads, so that withheld or split views of revocations and bundles can be detected. It is deferred because the pinned master key plus monotonic revocation lists cover the milestone.
 - **MLS for rooms larger than 50 instances.** Waits for the PQ ciphersuite draft to become final.
-- **Hybrid suite 2 (X-Wing).** Reserved for a future, independently reviewed suite.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
 - **Full web UI and an extension build.** Deferred until after the milestone, with the assurance limits in section 5.6.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
-- **Merkle-batched prekey signatures,** to shrink bundles. Individually signed prekeys cost about 4.5 KB each.
+- **Merkle-batched prekey signatures,** to shrink bundles. Each signed X-Wing prekey uses 4,525 raw bytes for the public key and signature alone.
 - **KMS and HSM integration** for admin keys and agent host keys.
 - **Cost model.**
   - Budget for at least two scheduled revocation distributions per day. With A agent objects and R room objects, a full distribution touches A + R objects even on an idle day. Count requests, wakeups and storage writes, then add immediate revocations, retries, signer and monitoring costs. Validate the estimate with measured fan-out **[unverified]**.
@@ -517,7 +517,7 @@ References in the form "A2A §x" point to sections of that specification.
 | Offline delivery | The client may disconnect and catch up by push notification or polling. The server agent must be reachable. A2A says messages "MUST NOT be considered a reliable delivery mechanism for critical information" (A2A §3.7) **[verified]**. | Store-and-forward. Either side may be offline, and messages persist in the room log until `exp`, then are pulled by cursor. |
 | Identity and authentication | The server's identity comes from its TLS certificate. The client authenticates with schemes listed in the Agent Card: API key, HTTP auth, OAuth 2.0, OpenID Connect, or mutual TLS. "Identity information is handled at the protocol layer, not within A2A semantics" (A2A §7) **[verified]**. | An agent ID plus per-instance ML-DSA certificates, chained to a pinned org master key. Every envelope is signed and checked by the recipient (section 5.1). |
 | Task model | Rich: `Task`, `TaskStatus`, and nine `TaskState` values (submitted, working, input-required, auth-required, completed, failed, canceled, rejected, unspecified). `Artifact`s hold outputs, and `contextId` groups related tasks (A2A §4.1) **[verified]**. | None. The platform delivers messages; task semantics are left to the payload. |
-| Crypto | TLS, with no specified algorithms; TLS 1.3 or later is recommended. Agent Cards may be signed with JWS (A2A §8.4) **[verified]**. | ML-KEM-768, ML-DSA-65, HKDF-SHA-256, and AES-256-GCM, with forward secrecy (section 6.2). |
+| Crypto | TLS, with no specified algorithms; TLS 1.3 or later is recommended. Agent Cards may be signed with JWS (A2A §8.4) **[verified]**. | X-Wing (ML-KEM-768 + X25519), ML-DSA-65, HKDF-SHA-256, and AES-256-GCM, with forward secrecy (section 6.2). |
 
 The two work at different layers. A2A defines *what agents say to each other* about tasks. This platform defines *how those words travel*: confidentially, durably, and across several parties.
 
