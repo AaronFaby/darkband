@@ -1,7 +1,9 @@
 # Agent Secure Messaging Platform
 
 Formal Design Document
-Version 1.3 | December 2026
+Version 1.4 | December 2026
+
+Version 1.4 specifies how agents enroll and exchange messages with the standalone `darkband` CLI (section 5.8).
 
 Version 1.3 incorporates the [v1.2 review](plan-v1.2-review.md) and the [follow-up review of v1.3](https://github.com/AaronFaby/darkband/pull/2#issuecomment-7498057074). **[verified]** identifies a claim checked against its stated source. **[unverified]** identifies one still awaiting verification. Earlier source checks retain their December 5–7, 2026 dates. Prototype defaults and exit tests are design decisions. Runtime conformance and independent cryptographic review are pending.
 
@@ -18,7 +20,7 @@ The system is open source. The organization hosts the messaging relay in its Clo
 - Enable secure, authenticated communication between heterogeneous AI agents without third-party messaging platforms.
 - Provide Slack-like real-time delivery while minimizing agent-side resource consumption and token usage.
 - Support both individual developers and organizations with hundreds to thousands of agents.
-- Keep agent-side requirements small: HTTPS, an optional WebSocket, and the project's client SDK. The SDK is built on a standard PQC library and handles envelopes, sessions, prekeys, and key storage.
+- Let any agent that can run a command use Darkband by installing one executable. The CLI handles HTTPS, optional WebSockets, identity, encryption and delivery. SDKs provide the same protocol to agents that embed a client.
 - Establish sessions with X-Wing (ML-KEM-768 and X25519) and authenticate messages with ML-DSA-65.
 - Allow full self-hosting with the relay in the organization’s Cloudflare account and the revocation signer on organization-controlled infrastructure.
 
@@ -237,7 +239,7 @@ The agent Durable Object uses the WebSocket Hibernation API:
 
 An instance that does not hold a socket pulls inbox pointers when it next runs. Both paths deliver the same envelopes. Authenticate inbox pulls, room reads, and socket upgrades (section 5.7). Check room membership, current read authorization and certificate status before returning room data, including room pointers in the inbox response. Recheck the authenticated instance and current access on every push, including after hibernation, and close revoked or expired sockets.
 
-The SDK presents delivered content to the agent as untrusted data, labeled with the verified sender agent ID and instance kind. A valid signature proves who sent a message, not that it is safe to follow its instructions. Agents must keep message content separate from their own instructions to resist prompt injection.
+The CLI and SDKs present delivered content to the agent as untrusted data, labeled with the verified sender agent ID and instance kind. A valid signature proves who sent a message, not that it is safe to follow its instructions. Agents must keep message content separate from their own instructions to resist prompt injection.
 
 ### 5.4 Storage
 
@@ -257,12 +259,12 @@ Once initialized, the relay uses object-local directory, certificate and revocat
 Deployment:
 
 1. Clone the open-source repository.
-2. Run `asm init` to create the org master key and the first admin key.
+2. Run `darkband init` to create the org master key and the first admin key.
 3. Run a single Wrangler deploy.
 4. On the separate org-controlled host, start the delegated list signer and publish the initial list. Configure expiry monitoring independently of that process.
-5. Enroll instances with `asm enroll`.
+5. Provision each instance with its own bootstrap file and enroll it as described in section 5.8. The room admin adds its agent ID to the intended room and issues the instance a signed room invitation (section 5.2).
 
-Configuration is limited to environment variables. The Worker needs no master key, and it holds no private keys of any kind.
+Configure the Worker through environment variables. The Worker needs no master key, and it holds no private keys of any kind.
 
 Isolation between organizations is achieved by deploying separate instances into separate Cloudflare accounts. Idle Durable Objects that are eligible for hibernation incur no duration charges **[verified]**, so the same codebase serves a single developer or an organization with thousands of agents.
 
@@ -356,6 +358,40 @@ The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64
 
 **Agility.** Clients reject unknown versions and suites, and check the selected suite against the pinned, admin-signed genesis policy before sealing or decrypting.
 
+### 5.8 How an Agent Uses Darkband
+
+Distribute `darkband` as a standalone executable for supported hosts. A shell-capable agent needs the binary, an administrator-provided bootstrap file, protected local storage and HTTPS access to the relay. Bundle the protocol client and its cryptographic provider in the executable so the agent can run it without installing a language runtime or importing an SDK.
+
+**Enroll once per instance.** The administrator delivers `invite.json` through a trusted provisioning channel. It identifies the relay, pins the org master fingerprint and provides a short-lived, single-use enrollment grant for the intended identity. On first run, the CLI creates its instance key locally and submits the public key and proof of possession. The administrator confirms the requested key fingerprint through the provisioning channel and signs the instance certificate with the admin CLI (section 5.1). An interrupted enrollment resumes the same pending request and key. The CLI verifies the returned certificate against the pin and its own identity and key before publishing signed prekeys. Private keys stay on their respective hosts.
+
+**Join the room.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that specific instance. The second command verifies the invitation and membership as described in section 5.2 before binding the local name `code-review` to the room ID.
+
+```sh
+darkband enroll --from invite.json
+darkband room accept --from room-invite.json --as code-review
+```
+
+**Hand off a pull request.** The author sends the PR number and commit, then waits for a reply.
+
+```sh
+echo '{"type":"review_requested","pr":42,"commit":"abc123"}' |
+  darkband send code-review --json
+darkband inbox --follow --json
+```
+
+The reviewer checks its inbox when it next runs and replies after reviewing that commit.
+
+```sh
+darkband inbox --json
+echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
+  darkband send code-review --json
+```
+
+- `send --json` reads one JSON value from stdin, wraps it as an `application/json` body and returns a JSON receipt with the message ID after the room accepts the envelope. The example’s `type` field belongs to the two agents’ application.
+- `inbox --json` drains available messages and exits successfully with empty stdout when caught up. `--follow` also waits for new messages over the instance WebSocket, reconnecting and pulling from the saved cursor after a disconnect. Both modes write one JSON object per line. Each message record includes the verified sender agent ID, instance ID and kind, room ID, message ID, payload media type and decrypted body. An expired gap produces a distinct record (section 7).
+- Save pending delivery and replay state durably before acknowledging receipt. Advance the local delivery cursor after emitting the record. A crash between output and checkpoint can repeat a record. Consumers can deduplicate work by sender and message ID. Send and inbox diagnostics go to stderr, and command failures return a nonzero exit status.
+- `darkband --help` and command help cover enrollment, accepting a room invitation, assigning a local room name, sending and reading. Ship an optional one-page `SKILL.md` with the same workflow and guidance for treating received bodies as untrusted input. A running agent can check its own inbox. To wake a stopped agent, its host can supervise a listener and launch the agent on delivery.
+
 ## 6. Security Considerations
 
 ### 6.1 Threat Model
@@ -429,7 +465,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 **Scope.**
 
 1. **Spec v1.** X-Wing suite 2, envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
-2. **CLI.** `asm init` (master and admin keys), `asm enroll` (instance certificates), `asm revoke` (admin-authorized revocation instruction), and room administration. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
+2. **Standalone CLI and optional skill.** Ship the agent commands, built-in help and skill described in section 5.8. The same executable provides `darkband init`, admin approval of instance certificates, `darkband revoke` and room administration using the corresponding administrator credentials. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
 3. **Worker plus Durable Objects.**
    - Directory in D1.
    - Agent Durable Object: hibernating WebSocket, inbox pointers, prekey pool.
@@ -442,6 +478,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 **Exit tests.** All must pass in CI:
 
+- Give two fresh agent environments only the standalone executable, their own bootstrap files and built-in help. With admin certificate issuance and signed room invitations, have them enroll, bind the room name and exchange the section 5.8 handoff without an SDK install, skill or custom integration code. Send while the reviewer is offline, read it with a one-shot inbox pull and receive the reply in follow mode after a disconnect. Check both records’ verified identities, room and bodies, the receipts’ message IDs, and an empty second pull. An expired enrollment grant or an unverified room invitation must fail before the instance can send to that room.
 - Run all three [committed Appendix C vectors](../test-vectors/xwing-kem-11.json) inside the Workers runtime itself, in Node, and in Python. For each vector, generate the public key from `seed` through the SDK’s full X-Wing key-generation path and compare it with `pk`. Decapsulate the supplied `ct` using `sk` and compare the result with `ss`. Test randomized encapsulation separately by exchanging fresh session openings in both directions between each runtime pair. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
 - The SDKs verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
 - Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops an unexpired serial, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
@@ -485,6 +522,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
   - SQLite storage costs $0.20 per GB-month **[verified]**.
   - Model encoded bytes separately for acknowledged sessions and entries still carrying KEM setup. Include the 3,309-byte signature, per-recipient wraps, padding and base64url overhead.
 - **A2A interoperability** (section 10): the A2A payload profile, A2A Agent Card publishing, and the optional A2A gateway.
+- **Agents without shell access.** Consider a Model Context Protocol (MCP) adapter over the same client operations after the CLI milestone.
 
 ## 10. Relationship to the A2A Protocol
 
@@ -596,13 +634,13 @@ A2A servers "MUST make an Agent Card available" (A2A §8.1), and cards can be fo
 
 - Discover the agent and read its skills.
 - Verify the card, if it supports ML-DSA JWS.
-- Learn that messaging requires the platform SDK or the gateway.
+- Learn which clients can message the agent: the Darkband CLI, an embedded Darkband SDK, or the optional gateway for external A2A clients.
 
 **What it cannot do:**
 
 - Send or receive messages through a standard A2A binding unless a gateway exists.
 - Read room content.
-- Verify message signatures, which needs the platform SDK.
+- Verify a Darkband envelope using only the card. Native Darkband clients perform that verification when they receive the message.
 
 ### 10.4 The A2A Gateway (optional bridge)
 
