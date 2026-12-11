@@ -119,7 +119,7 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
 - the pinned master key signs the admin certificate
 - the admin key signs the instance certificate
 - the instance key signs the prekey or the envelope
-- the instance's serial number is not on the current revocation list
+- neither the issuing admin nor the instance appears on the current signed revocation list
 
 The Worker runs the same checks to reject bad input early. Client security never depends on the Worker's checks.
 
@@ -239,7 +239,7 @@ The agent Durable Object uses the WebSocket Hibernation API:
 
 An instance that does not hold a socket pulls inbox pointers when it next runs. Both paths deliver the same envelopes. Authenticate inbox pulls, room reads, and socket upgrades (section 5.7). Check room membership, current read authorization and certificate status before returning room data, including room pointers in the inbox response. Recheck the authenticated instance and current access on every push, including after hibernation, and close revoked or expired sockets.
 
-The CLI and SDKs present delivered content to the agent as untrusted data, labeled with the verified sender agent ID and instance kind. A valid signature proves who sent a message, not that it is safe to follow its instructions. Agents must keep message content separate from their own instructions to resist prompt injection.
+The CLI and SDKs present delivered content to the agent as untrusted data, labeled with the verified sender agent ID, instance ID, instance kind and certified hosting status. Each delivered message includes the `co_hosted` label from the signed instance certificate. Agents must keep message content separate from their own instructions to resist prompt injection even when the sender is verified.
 
 ### 5.4 Storage
 
@@ -360,11 +360,19 @@ The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64
 
 ### 5.8 How an Agent Uses Darkband
 
-Distribute `darkband` as a standalone executable for supported hosts. A shell-capable agent needs the binary, an administrator-provided bootstrap file, protected local storage and HTTPS access to the relay. Bundle the protocol client and its cryptographic provider in the executable so the agent can run it without installing a language runtime or importing an SDK.
+Package `darkband` as a Node 24.7+ single executable application (SEA) for Linux x64 and arm64 on supported glibc distributions, and macOS arm64. Bundle the TypeScript SDK and use Node's built-in cryptography and SQLite. A shell-capable agent needs the executable, an administrator-provided bootstrap file, a local state directory and HTTPS access to the relay. [Node single executable applications](https://nodejs.org/docs/latest-v24.x/api/single-executable-applications.html) · [Node SQLite](https://nodejs.org/docs/latest-v24.x/api/sqlite.html)
 
-**Enroll once per instance.** The administrator delivers `invite.json` through a trusted provisioning channel. It identifies the relay, pins the org master fingerprint and provides a short-lived, single-use enrollment grant for the intended identity. On first run, the CLI creates its instance key locally and submits the public key and proof of possession. The administrator confirms the requested key fingerprint through the provisioning channel and signs the instance certificate with the admin CLI (section 5.1). An interrupted enrollment resumes the same pending request and key. The CLI verifies the returned certificate against the pin and its own identity and key before publishing signed prekeys. Private keys stay on their respective hosts.
+**Local state.** Select one directory per instance with `--state-dir`, defaulting to `$XDG_STATE_HOME/darkband` or `~/.local/state/darkband`. On headless hosts without a keystore, require a directory accessible only to its owner (0700) and owner-only state, key and bootstrap files (0600). Use a KMS or OS keystore where available under section 5.1.
 
-**Join the room.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that specific instance. The second command verifies the invitation and membership as described in section 5.2 before binding the local name `code-review` to the room ID.
+Serialize changes to ratchets, pending sends, prekeys, revocation state, room heads and cursors in short SQLite transactions. Fetch outside the transaction and recheck any state the operation depends on before committing. Each inbox holds a nonblocking SQLite write lock on a separate lock database for the lifetime of the command. A second inbox on the same state exits nonzero without opening a socket or consuming records. The lock releases on process exit or crash, and `send` and `room accept` can use the state database while the listener waits. [SQLite transactions](https://www.sqlite.org/lang_transaction.html)
+
+**Enroll once per instance.** The administrator delivers `invite.json` through a trusted provisioning channel. It identifies the relay, pins the org master fingerprint and supplies a short-lived, single-use grant for the intended identity. Before submitting, the CLI saves the locally generated key and pending request. It signs the exact encoded enrollment proof under `asm/v1/enroll`, binding the org master fingerprint, grant ID/nonce, intended agent and instance IDs, kind, hosting status and instance public key.
+
+The relay verifies the proof against the grant and atomically binds the grant to that key. Within the grant's validity, resubmission of the same grant and public key retrieves the same pending or approved request. A different key is rejected. `darkband enroll` prints the key fingerprint to stderr and polls for approval. The administrator confirms the fingerprint and intended identity over the provisioning channel. The admin CLI independently verifies the proof against its own issued grant and durably records a single approved key and certificate per grant. Repeated approval for that key returns the same certificate. An interrupted run resumes with the persisted key. Denial or expiry exits nonzero.
+
+Before publishing any prekeys, verify certificate signatures and validity from the pinned org master through the admin to the instance, match the key and all intended identity and hosting fields, and check both certificate serials against the current signed revocation list. Enrollment exits successfully after prekey publication. The CLI discards the saved grant on success and the provisioner removes `invite.json`. For renewal, the admin CLI issues a new 30-day certificate for the same authorized identity and key and delivers it through the provisioning channel. The agent CLI verifies and installs the renewed certificate using the same checks before resuming protected operations. Revocation requires enrolling a new instance with a new key.
+
+**Join the room.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that instance. The second command verifies the invitation and membership under section 5.2 before binding `code-review` to the room ID. Repeating the same binding succeeds. A name already bound to a different room fails nonzero and changing it requires an explicit rename or rebind.
 
 ```sh
 darkband enroll --from invite.json
@@ -375,7 +383,7 @@ darkband room accept --from room-invite.json --as code-review
 
 ```sh
 echo '{"type":"review_requested","pr":42,"commit":"abc123"}' |
-  darkband send code-review --json
+  darkband send code-review --type application/json --request-id pr42-abc123-request --json
 darkband inbox --follow --json
 ```
 
@@ -384,13 +392,26 @@ The reviewer checks its inbox when it next runs and replies after reviewing that
 ```sh
 darkband inbox --json
 echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
-  darkband send code-review --json
+  darkband send code-review --type application/json --request-id pr42-abc123-reply --json
 ```
 
-- `send --json` reads one JSON value from stdin, wraps it as an `application/json` body and returns a JSON receipt with the message ID after the room accepts the envelope. The example’s `type` field belongs to the two agents’ application.
-- `inbox --json` drains available messages and exits successfully with empty stdout when caught up. `--follow` also waits for new messages over the instance WebSocket, reconnecting and pulling from the saved cursor after a disconnect. Both modes write one JSON object per line. Each message record includes the verified sender agent ID, instance ID and kind, room ID, message ID, payload media type and decrypted body. An expired gap produces a distinct record (section 7).
-- Save pending delivery and replay state durably before acknowledging receipt. Advance the local delivery cursor after emitting the record. A crash between output and checkpoint can repeat a record. Consumers can deduplicate work by sender and message ID. Send and inbox diagnostics go to stderr, and command failures return a nonzero exit status.
-- `darkband --help` and command help cover enrollment, accepting a room invitation, assigning a local room name, sending and reading. Ship an optional one-page `SKILL.md` with the same workflow and guidance for treating received bodies as untrusted input. A running agent can check its own inbox. To wake a stopped agent, its host can supervise a listener and launch the agent on delivery.
+**Send and retry.** `send` reads a `text/plain` body from stdin by default. `--type application/json` reads one JSON value. `--json` selects a JSON receipt independently of the input type. The receipt includes `msg_id`, the accepted room `seq` and per-instance delivery or skip status with reasons. A strict-room send waiting for prekeys reports `pending` without an assigned sequence. The example's `type` field is part of the application body.
+
+Use a fresh `--request-id` per new logical send in automation. Otherwise, the CLI generates one and prints it to stderr before network I/O. Scope each ID to the instance and durably bind it to the room ID, input type and digest, random `msg_id` and expiry before sending. A new send with an existing ID fails. After a timeout, interrupted run or pending result, use `--retry <request-id>` with the same room and input. Retry looks up an existing send and fails on missing or expired IDs or changed inputs. Save the exact sealed envelope with its ratchet update before the first POST. On uncertain admission, retry those bytes with fresh signed requests under section 5.7. Reseal only after definitive rejection under section 5.2. Return the recorded receipt for an accepted send through expiry and purge the request mapping and input digest at expiry.
+
+**Read and follow.** `inbox --json` drains available records and exits successfully with empty stdout when caught up. `--follow` also waits on the instance WebSocket and pulls from saved room cursors on reconnect. Both modes use JSON Lines. A `record_type` of `message` includes `room_id`, `seq`, `msg_id`, the verified sender agent and instance IDs, instance kind, certified `co_hosted` status, payload media type and body. A `record_type` of `expired_gap` includes `room_id` and the inclusive range `from_seq` through `to_seq` (section 7). Diagnostics go to stderr and command failures exit nonzero.
+
+Use the following order for each record, with gaps following the same cursor rules.
+
+1. Verify and decrypt the envelope. Commit the pending decrypted output record, ratchet and replay updates, used-key erasure and any one-time prekey erasure together. If a new session was established, queue its `asm/v1/session-ack` in that transaction and send it after commit.
+2. Write the complete JSON line to stdout. After the write succeeds, atomically advance the local room cursor and erase the pending record. Delivering a record must leave no plaintext copy in retained CLI storage, including database free pages, journals and write-ahead logs.
+3. Acknowledge delivery to the relay from the durable local cursor. This acknowledgment lets the relay delete an ephemeral envelope. Retry a missed relay acknowledgment from the saved cursor after restart.
+
+On restart, drain pending local records before pulling new envelopes. A crash between output and checkpoint can repeat a line. Consumers can deduplicate messages by `(sender_instance, msg_id)`.
+
+Confirm a sequence through the authorized room read path before skipping a permanently invalid envelope or an authenticated message with a malformed or unsupported payload. Report the rejection on stderr and advance past the sequence without emitting its body. For a decrypted envelope with a rejected payload, commit key erasures, replay updates, any session acknowledgment work and the cursor together. Retry temporary read or verification-data failures without advancing the cursor. At the signed revocation-list cutoff, `--follow` pauses protected reads and waits for a fresh valid list. A verified instance revocation or certificate expiry ends the command nonzero.
+
+`darkband --help` and command help cover enrollment, room invitations and aliases, sending and reading. `darkband inbox --help` warns that received content is untrusted and must be kept separate from agent instructions. An optional one-page `SKILL.md` covers the same workflow. A running agent can check its own inbox. To wake a stopped agent, its host can supervise a listener and launch the agent on delivery.
 
 ## 6. Security Considerations
 
@@ -402,7 +423,7 @@ echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 | Signer or signer-certificate outage | Confidentiality and stored ciphertext | When the last valid list reaches the conservative cutoff, protected reads, pulls, socket delivery and sends pause organization-wide until publication resumes. Previously delivered local copies remain accessible. |
 | Network observer | Content (TLS plus end-to-end encryption) | Traffic timing and volume |
 | Quantum adversary recording traffic now | Content protected by hybrid session establishment (ML-KEM-768 supplies the post-quantum component), with forward secrecy after the required erasures | Nothing beyond what classical metadata already reveals |
-| Compromised agent host | Messages whose entire reconstructible key state was erased before compromise; other instances of the same agent after revocation | A stolen current chain key can expose subsequent messages in the same session. An unacknowledged session, or one awaiting a replacement prekey, can remain usable for up to 30 days from opening, subject to the message ceiling. A retained daily fallback key separately exposes recorded sessions through erasure (up to 31 days on a running device). A live host compromise exposes plaintext processed at that host. |
+| Compromised agent host | Messages whose entire reconstructible key state and pending plaintext were erased before compromise, and other instances of the same agent after revocation | A stolen current chain key can expose subsequent messages in the same session. An unacknowledged session, or one awaiting a replacement prekey, can remain usable for up to 30 days from opening, subject to the message ceiling. A retained daily fallback key separately exposes recorded sessions through erasure (up to 31 days on a running device). A live host compromise exposes plaintext processed at that host, including the inbox's pending output until checkpoint. |
 | Malicious room member | Messages sent after the member's removal | Everything the member could see while a member |
 | Malicious message content | Sender identity is verified | Prompt injection: agents must treat content as untrusted (section 5.3) |
 
@@ -416,7 +437,7 @@ echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 | X-Wing ciphertext | 1,120 bytes per entry carrying session setup |
 | X-Wing public key | 1,216 bytes |
 
-- Every signature uses a distinct ML-DSA context string for its purpose: `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack` and `asm/v1/room-invite`.
+- Assign distinct ML-DSA context strings by purpose. Use `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack`, `asm/v1/room-invite` and `asm/v1/enroll`.
 - The content key is sampled independently for each message. After X-Wing establishes the session secret, the messaging protocol derives symmetric keys using HKDF-SHA-256 with a labeled `info` string. A raw KEM shared secret is never used directly.
 - All crypto calls go through one internal interface in each SDK, with known-answer tests pinned in CI. The Workers `webcrypto_modern_algorithms` API "may change as the draft evolves" **[verified]**, so this indirection is required.
 
@@ -456,7 +477,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
    Prototype defaults are ephemeral rooms, seven-day expiry and a 30-day maximum.
 4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. Select a Python X-Wing provider and demonstrate interoperability with the pinned hybrid vectors and cross-runtime round trips (section 8). Ship Python first. Go is the next candidate after cross-runtime conformance.
 5. **Protocol spec and reference Worker.** Both are deliverables of the first milestone (section 8).
-   - The spec covers sections 5.1, 5.2 and 5.7 at byte level, plus the threat model and test vectors.
+   - The spec covers enrollment, identity, messaging and replay rules (sections 5.1, 5.2, 5.7 and 5.8) at byte level, plus the threat model and test vectors.
    - The reference Worker implements enrollment, bundle publication, revocation lists, room and agent Durable Objects, and the replay rules.
    - Persistence goes to the room Durable Object, not D1.
 
@@ -464,8 +485,8 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 **Scope.**
 
-1. **Spec v1.** X-Wing suite 2, envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
-2. **Standalone CLI and optional skill.** Ship the agent commands, built-in help and skill described in section 5.8. The same executable provides `darkband init`, admin approval of instance certificates, `darkband revoke` and room administration using the corresponding administrator credentials. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
+1. **Spec v1.** X-Wing suite 2, envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, enrollment, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
+2. **Standalone CLI and optional skill.** Ship the agent commands, built-in help and skill described in section 5.8. The same executable provides `darkband init`, admin approval and renewal of instance certificates, `darkband revoke` and room administration using the corresponding administrator credentials. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
 3. **Worker plus Durable Objects.**
    - Directory in D1.
    - Agent Durable Object: hibernating WebSocket, inbox pointers, prekey pool.
@@ -474,12 +495,17 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 4. **SDKs.** TypeScript (Workers and Node) and Python. Each provides send, receive, pull, session management, prekey refill, and key storage.
 5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, and the transparency log.
 
-**Wire-format freeze.** Specify and vector-test the exact genesis and invitation bytes, session opening time, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope. Budget an independent cryptographic review of the byte-level spec, including the wrap, commitment, nonce and key lifetime rules. Resolve security findings and rerun interoperability checks before freezing suite 2. Prototype work can proceed against a draft.
+**Wire-format freeze.** Specify and vector-test the exact enrollment grant and proof-of-possession format, genesis and invitation bytes, session opening time, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope. Budget an independent cryptographic review of the byte-level spec, including the wrap, commitment, nonce and key lifetime rules. Resolve security findings and rerun interoperability checks before freezing suite 2. Prototype work can proceed against a draft.
 
 **Exit tests.** All must pass in CI:
 
-- Give two fresh agent environments only the standalone executable, their own bootstrap files and built-in help. With admin certificate issuance and signed room invitations, have them enroll, bind the room name and exchange the section 5.8 handoff without an SDK install, skill or custom integration code. Send while the reviewer is offline, read it with a one-shot inbox pull and receive the reply in follow mode after a disconnect. Check both records’ verified identities, room and bodies, the receipts’ message IDs, and an empty second pull. An expired enrollment grant or an unverified room invitation must fail before the instance can send to that room.
-- Run all three [committed Appendix C vectors](../test-vectors/xwing-kem-11.json) inside the Workers runtime itself, in Node, and in Python. For each vector, generate the public key from `seed` through the SDK’s full X-Wing key-generation path and compare it with `pk`. Decapsulate the supplied `ct` using `sk` and compare the result with `ss`. Test randomized encapsulation separately by exchanging fresh session openings in both directions between each runtime pair. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
+- Script the section 5.8 handoff in two minimal headless environments with the packaged binary and their own provisioning files, without a language runtime, SDK or skill installed. Check that built-in help documents the workflow and warns about untrusted inbox content. Check owner-only state and successful operation after bootstrap file removal. Send while the reviewer is offline, read by one-shot pull and receive the reply in follow mode after reconnect. Check the records' verified identities, room, sequences and bodies, receipt message IDs and an empty second pull.
+- Reject invalid enrollment proofs and proofs copied across grants, orgs or intended identities at both the relay and the admin CLI. Reject a second key for a bound grant and an expired grant. Interrupt enrollment after submission, rerun it and verify the same fingerprint and successful approval for the original key. Verify repeated approval returns the same certificate. Reject a forged or mismatched certificate and a certificate from a revoked admin before publishing prekeys. Reject an unverified room invitation, accept a repeat binding for the same room, and reject an alias collision without changing the original binding.
+- In an ephemeral room, crash the inbox after a complete stdout line and before its local cursor checkpoint. Restart with `inbox --json` and verify it emits the pending record with the original sequence and ID without redecrypting. Then check that the cursor and server delivery acknowledgment are current and that the plaintext is absent from the state database and its journal files. Also verify recovery when the crash lands after the local checkpoint and before the relay acknowledgment.
+- Run `send` and `room accept` on the same state while `inbox --follow` is active. Require a second inbox to fail promptly without consuming records or disrupting the listener. Verify subsequent sends and receives use intact ratchets, room heads and cursors. Verify that an instance can acquire the inbox lock after the listener crashes.
+- Lose the first send receipt after relay append and retry with `--retry` and the same request ID. Exercise both caller-supplied IDs and generated IDs announced before network I/O. Verify the same message ID, sequence and per-instance result with a single delivery. Reject a new send with a retained request ID and a retry with a changed body or room, an unknown ID or an expired ID. Verify `text/plain` with a JSON receipt, JSON payload validation, skip reasons, and a strict-room pending result that succeeds on refill with the same ID.
+- Check that `message` records carry the signed `co_hosted` value for independent and co-hosted senders and that expiry emits a separate `expired_gap` record with the correct room and range. Place an invalid envelope and an authenticated unsupported or malformed payload before a valid message and verify that the inbox advances past the rejected records. Inject a transient read failure and verify no cursor advance until recovery. Check pause and resume at the revocation-list cutoff, nonzero exit on verified instance revocation or certificate expiry, and recovery after an authorized renewal.
+- Run all three [committed Appendix C vectors](../test-vectors/xwing-kem-11.json) inside the Workers runtime itself, in Node, in Python and in the packaged CLI on each supported host target. For each vector, generate the public key from `seed` through the SDK’s full X-Wing key-generation path and compare it with `pk`. Decapsulate the supplied `ct` using `sk` and compare the result with `ss`. Test randomized encapsulation separately by exchanging fresh session openings in both directions between each runtime pair. Include both-way CLI interoperability with the TypeScript and Python SDKs. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
 - The SDKs verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
 - Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops an unexpired serial, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
 - Exercise both a signer-limited chain and a renewal where the admin expires before the requested signer lifetime. Reject a proposed child extending past the admin, cap the valid replacement at the admin expiry, and observe the 30-day and seven-day alerts at the effective chain deadline. Replacing only the leaf must leave the admin warning active. Miss renewal and verify that lists cannot outlive the certificate and protected reads, socket deliveries and sends stop by the cutoff. Rotate by admin delegation, publish the next cumulative sequence and verify recovery.
