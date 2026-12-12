@@ -1,1 +1,1 @@
-cryptography>=48
+cryptography==51.0.1

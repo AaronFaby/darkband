@@ -5,7 +5,7 @@
     "noEmit": true,
     "strict": true,
     "target": "es2024",
-    "types": ["node"]
+    "types": []
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }

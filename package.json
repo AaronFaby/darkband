@@ -9,7 +9,7 @@
     "test": "npm run test:node",
     "test:node": "node --test test/xwing.test.ts",
     "test:interop": "node --test test/interop.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "@noble/post-quantum": "0.7.1"

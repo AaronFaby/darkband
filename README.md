@@ -34,4 +34,6 @@ npm run test:interop
 
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks fresh key exchanges in both directions for each pair
-of runtimes. No Cloudflare account is required.
+of runtimes. It uses `python3` by default. Set `PYTHON` to the path of another
+interpreter with the project requirements installed. No Cloudflare account
+is required.

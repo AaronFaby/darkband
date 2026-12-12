@@ -2,6 +2,7 @@
 
 from hashlib import sha3_256, shake_256
 from secrets import token_bytes
+from typing import NamedTuple
 
 from cryptography.hazmat.primitives.asymmetric.mlkem import (
     MLKEM768PrivateKey,
@@ -12,6 +13,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PublicKey,
 )
 
+XWING_SUITE = 2
+
 _SEED_SIZE = 32
 _MLKEM_PUBLIC_KEY_SIZE = 1184
 _MLKEM_CIPHERTEXT_SIZE = 1088
@@ -19,9 +22,19 @@ _X25519_PUBLIC_KEY_SIZE = 32
 _XWING_LABEL = bytes.fromhex("5c2e2f2f5e5c")
 
 
+class XWingKeyPair(NamedTuple):
+    private_seed: bytes
+    public_key: bytes
+
+
+class XWingEncapsulation(NamedTuple):
+    shared_secret: bytes
+    ciphertext: bytes
+
+
 def _require_suite(suite: int) -> None:
-    if type(suite) is not int or suite != 2:
-        raise ValueError("Darkband requires X-Wing suite 2")
+    if type(suite) is not int or suite != XWING_SUITE:
+        raise ValueError(f"Darkband requires X-Wing suite {XWING_SUITE}")
 
 
 def _require_size(value: bytes, size: int, field: str) -> None:
@@ -49,7 +62,7 @@ def _combine(
     ).digest()
 
 
-def generate_keypair(suite: int, *, seed: bytes | None = None) -> tuple[bytes, bytes]:
+def generate_keypair(suite: int, *, seed: bytes | None = None) -> XWingKeyPair:
     """Return (private_seed, public_key), using a fresh private seed by default."""
     _require_suite(suite)
     if seed is None:
@@ -57,10 +70,11 @@ def generate_keypair(suite: int, *, seed: bytes | None = None) -> tuple[bytes, b
     mlkem_key, x25519_key = _expand_seed(seed)
     mlkem_public = mlkem_key.public_key().public_bytes_raw()
     x25519_public = x25519_key.public_key().public_bytes_raw()
-    return seed, mlkem_public + x25519_public
+    return XWingKeyPair(seed, mlkem_public + x25519_public)
 
 
-def encapsulate(suite: int, public_key: bytes) -> tuple[bytes, bytes]:
+# X25519 exchange rejects low-order points in both directions per Darkband policy.
+def encapsulate(suite: int, public_key: bytes) -> XWingEncapsulation:
     """Encapsulate to a verified prekey and return (shared_secret, ciphertext)."""
     _require_suite(suite)
     _require_size(public_key, _MLKEM_PUBLIC_KEY_SIZE + _X25519_PUBLIC_KEY_SIZE, "public key")
@@ -70,7 +84,7 @@ def encapsulate(suite: int, public_key: bytes) -> tuple[bytes, bytes]:
     ephemeral_public = ephemeral_key.public_key().public_bytes_raw()
     x25519_secret = ephemeral_key.exchange(X25519PublicKey.from_public_bytes(recipient_public))
     mlkem_secret, mlkem_ciphertext = mlkem_public.encapsulate()
-    return (
+    return XWingEncapsulation(
         _combine(mlkem_secret, x25519_secret, ephemeral_public, recipient_public),
         mlkem_ciphertext + ephemeral_public,
     )

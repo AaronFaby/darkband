@@ -11,6 +11,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build } from "esbuild";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
+import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
+
+const outputLengths = {
+  generate: { publicKey: 2432, secretKey: 64 },
+  encapsulate: { ciphertext: 2240, sharedSecret: 64 },
+  decapsulate: { sharedSecret: 64 },
+};
 
 function node(operation, input) {
   switch (operation) {
@@ -42,7 +49,7 @@ function node(operation, input) {
 function python(operation, input = {}) {
   const script = fileURLToPath(new URL("interop.py", import.meta.url));
   try {
-    return JSON.parse(execFileSync("python", [script, operation], {
+    return JSON.parse(execFileSync(process.env.PYTHON ?? "python3", [script, operation], {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -59,35 +66,75 @@ function python(operation, input = {}) {
   }
 }
 
+function run(adapter, operation, input) {
+  const result = adapter(operation, input);
+  for (const [field, length] of Object.entries(outputLengths[operation])) {
+    const value = result?.[field];
+    assert.ok(
+      typeof value === "string" && value.length === length && !/[^0-9a-f]/.test(value),
+      `${adapter.name} ${operation} returned invalid ${field} hex`,
+    );
+  }
+  return result;
+}
+
 for (const [sender, recipient] of [[node, python], [python, node]]) {
   test(`${sender.name} → ${recipient.name} X-Wing interoperability`, () => {
-    const { publicKey, secretKey } = recipient("generate");
-    const { ciphertext, sharedSecret } = sender("encapsulate", { publicKey });
-    const received = recipient("decapsulate", { ciphertext, secretKey });
+    const { publicKey, secretKey } = run(recipient, "generate");
+    const { ciphertext, sharedSecret } = run(sender, "encapsulate", { publicKey });
+    const received = run(recipient, "decapsulate", { ciphertext, secretKey });
     assert.ok(received.sharedSecret === sharedSecret, "Shared secret mismatch");
   });
 }
+
+test("Node and Python agree on ML-KEM implicit rejection", () => {
+  const { ct, sk, ss } = fixture.vectors[0];
+  const altered = Buffer.from(ct, "hex");
+  altered[0] ^= 1;
+  const input = { ciphertext: altered.toString("hex"), secretKey: sk };
+  const fromNode = run(node, "decapsulate", input);
+  const fromPython = run(python, "decapsulate", input);
+  assert.ok(fromNode.sharedSecret === fromPython.sharedSecret, "Implicit-rejection secret mismatch");
+  assert.ok(fromNode.sharedSecret !== ss, "Implicit rejection returned the original shared secret");
+});
 
 test("workerd X-Wing vectors and interoperability", async () => {
   const directory = await mkdtemp(join(tmpdir(), "xw-"));
   const socket = join(directory, "sock");
   const secretKeys = new Map();
   const runtimes = new Map([["node", node], ["python", python]]);
+  const calls = [];
   let hostError;
   try {
     await using server = createServer(async (request, response) => {
       try {
         const { runtime, operation, input } = JSON.parse(await text(request));
-        const run = runtimes.get(runtime);
-        if (operation === "generate") {
-          const { publicKey, secretKey } = run(operation);
-          secretKeys.set(runtime, secretKey);
-          response.end(JSON.stringify({ publicKey }));
-        } else {
-          response.end(JSON.stringify(run(operation, { ...input, secretKey: secretKeys.get(runtime) })));
+        const adapter = runtimes.get(runtime);
+        if (!adapter) throw new Error("Unknown interoperability host runtime");
+        let result;
+        switch (operation) {
+          case "generate": {
+            const { publicKey, secretKey } = run(adapter, operation);
+            secretKeys.set(runtime, secretKey);
+            result = { publicKey };
+            break;
+          }
+          case "encapsulate":
+            result = run(adapter, operation, { publicKey: input.publicKey });
+            break;
+          case "decapsulate": {
+            const secretKey = secretKeys.get(runtime);
+            if (!secretKey) throw new Error("Interoperability host decapsulation requires a generated key");
+            result = run(adapter, operation, { ciphertext: input.ciphertext, secretKey });
+            break;
+          }
+          default:
+            throw new Error("Unknown interoperability host operation");
         }
+        calls.push(`${runtime}:${operation}`);
+        response.end(JSON.stringify(result));
       } catch (error) {
-        hostError = error;
+        hostError ??= error;
         response.statusCode = 500;
         response.end();
       }
@@ -117,6 +164,11 @@ const config :Workerd.Config = (services = [
     for (const entrypoint of ["vectorsTest", "interopTest"]) {
       await promisify(execFile)(workerd, ["test", config, `xwing:${entrypoint}`], { timeout: 60_000 });
     }
+    if (hostError) throw hostError;
+    assert.deepEqual(calls, [
+      "node:encapsulate", "node:generate", "node:decapsulate",
+      "python:encapsulate", "python:generate", "python:decapsulate",
+    ]);
   } catch (error) {
     throw hostError ?? error;
   } finally {
