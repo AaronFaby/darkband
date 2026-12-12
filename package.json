@@ -1,0 +1,23 @@
+{
+  "name": "darkband",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.7.0"
+  },
+  "scripts": {
+    "test": "npm run test:node",
+    "test:node": "node --test test/xwing.test.ts",
+    "test:interop": "node --test test/interop.test.mjs",
+    "typecheck": "tsc && tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3",
+    "workerd": "1.20261210.1"
+  }
+}
