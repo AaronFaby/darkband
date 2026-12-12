@@ -49,7 +49,7 @@ function node(operation, input) {
 function python(operation, input = {}) {
   const script = fileURLToPath(new URL("interop.py", import.meta.url));
   try {
-    return JSON.parse(execFileSync(process.env.PYTHON ?? "python3", [script, operation], {
+    return JSON.parse(execFileSync(process.env.PYTHON || "python3", [script, operation], {
       encoding: "utf8",
       env: {
         ...process.env,
