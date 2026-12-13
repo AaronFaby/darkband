@@ -109,16 +109,14 @@ export class Room extends DurableObject {
   }
 
   #pruneExpired(now) {
-    this.ctx.storage.transactionSync(() => {
-      // Keep the key fingerprint and claim ID after dropping the signed record.
-      this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
-      this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
-      // Keep the last ACK per recipient and prevent another send while its claim is live.
-      this.sql.exec(`DELETE FROM messages WHERE acked = 1 AND expires <= ?
-        AND seq NOT IN (SELECT MAX(seq) FROM messages WHERE acked = 1 GROUP BY recipient)
-        AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
-          AND message_id = messages.msg_id AND expires > ?)`, now, now);
-    });
+    // Keep the key fingerprint and claim ID after dropping the signed record.
+    this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
+    this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
+    // Keep the last ACK per recipient and prevent another send while its claim is live.
+    this.sql.exec(`DELETE FROM messages WHERE acked = 1 AND expires <= ?
+      AND seq NOT IN (SELECT MAX(seq) FROM messages WHERE acked = 1 GROUP BY recipient)
+      AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
+        AND message_id = messages.msg_id AND expires > ?)`, now, now);
   }
 
   async request(path, origin, envelope) {
@@ -135,7 +133,6 @@ export class Room extends DurableObject {
         candidate = JSON.stringify({ body, signature });
       }
       const now = nowSeconds();
-      if (saved) this.#pruneExpired(now);
       let room;
       try {
         room = await verifyRoom(json(saved?.manifest ?? candidate), now);
@@ -158,6 +155,7 @@ export class Room extends DurableObject {
         const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, auth.nonce);
         require(!replay, 409, "replay");
         this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, auth.nonce, auth.ts + CLOCK_SKEW);
+        if (saved) this.#pruneExpired(current);
         return current;
       });
 

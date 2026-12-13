@@ -348,9 +348,6 @@ export class Receiver {
     if (outsideValidityWindow(message.ts, message.exp, message.openedAt, now)) {
       throw new EnvelopeError('Envelope is outside its validity window');
     }
-    if (message.ts - now > FUTURE_SKEW) {
-      throw new FutureEnvelopeError('Envelope timestamp is ahead of the local clock');
-    }
     const { room, epoch, sender, recipient } = this.#pair;
     if (message.epoch !== epoch || !equalBytes(message.room, room)
       || !equalBytes(message.senderAgent, sender.agentId) || !equalBytes(message.senderInstance, sender.instanceId)
@@ -381,6 +378,10 @@ export class Receiver {
     }
     const msgId = base64url(message.msgId);
     if (previous?.received.has(msgId)) throw new EnvelopeError('Replayed envelope');
+    if (previous && n < previous.next && !previous.skipped.has(n)) throw new EnvelopeError('Replayed envelope index');
+    if (message.ts - now > FUTURE_SKEW) {
+      throw new FutureEnvelopeError('Envelope timestamp is ahead of the local clock');
+    }
     const session = previous ?? await this.#start(message, recipientCredentials);
     return this.#decrypt(message, session, msgId, trustSequence);
   }
@@ -405,7 +406,7 @@ export class Receiver {
         if (i === n) wrapKey = keys.wrap;
         else staged.set(i, keys.wrap);
       }
-      if (!wrapKey) throw new EnvelopeError('Replayed envelope index');
+      if (!wrapKey) throw new Error('Missing receive wrap key');
       const wrapped = message.wrappedKey;
       contentKey = await crypt('decrypt', wrapKey, wrapped.subarray(0, 12), wrapped.subarray(12),
         wrapAAD(this.#pair, session.id, n, message.msgId));

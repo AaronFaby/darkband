@@ -113,8 +113,9 @@ the line can repeat.
 Deduplicate using the sender instance and message ID before acting on it.
 An `expired_gap` record identifies a message that expired before delivery.
 The inbox confirms permanent rejections with a second read before skipping
-the sequence. It reports invalid messages on stderr. If a timestamp is too
-far ahead of the local clock, the inbox leaves the message queued for retry.
+the sequence. It reports invalid messages on stderr. If a verified envelope
+has a timestamp too far ahead of the local clock, the inbox leaves the
+message queued for retry.
 
 ## Boundaries
 
@@ -134,9 +135,10 @@ far ahead of the local clock, the inbox leaves the message queued for retry.
   avoids persisting live ratchets in the first local transport.
   The [pairwise API](pairwise.md) also supports
   multiple messages per in-memory session.
-- The relay sees room, identity, timing and size metadata. Cleanup runs
-  when the room receives a request. Key fingerprints and claim IDs remain
-  for replay protection, along with the latest acknowledgment per recipient.
-  An idle room can retain expired data on disk until another request arrives.
+- The relay sees room, identity, timing and size metadata. It prunes expired
+  data when it authenticates a fresh request to an existing room. It keeps
+  key fingerprints, claim IDs and the latest acknowledgment per recipient
+  for replay protection. Idle rooms and rooms past the revocation cutoff
+  can retain expired data on disk. Discard the test directory when finished.
 - A machine administrator with access to both endpoint directories can read
   their secrets. The prototype has no production deployment or security audit.

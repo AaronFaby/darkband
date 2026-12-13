@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import {
-  decode, encode, issue, prove, relayOrigin, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
+  decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
 } from '../src/local.ts';
 import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
 
@@ -86,8 +86,7 @@ export function initialize(db: DatabaseSync, relay: string, output: string): voi
 }
 
 export function enroll(db: DatabaseSync, source: string, output: string): void {
-  const grant = readDocument<Grant>(source);
-  relayOrigin(grant.relay);
+  const grant = requireGrant(readDocument<unknown>(source));
   const enrollment = transaction(db, () => {
     if (metadata<Admin>(db, 'admin')) throw new Error('This is an administrator state directory');
     const saved = metadata<Enrollment>(db, 'enrollment');

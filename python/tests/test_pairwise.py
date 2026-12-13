@@ -278,6 +278,22 @@ class PairwiseTest(unittest.TestCase):
         self.assertEqual(self.receiver.open(valid, _NOW), "untouched skipped key")
         self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, exp), _NOW), "next")
 
+    def test_authenticated_invalid_payload_structures_are_rejected_and_consumed(self):
+        for fields, reason in (
+            ({"type": "application/json"}, "Invalid text payload"),
+            ({"extra": True}, "Invalid JSON fields"),
+            ({"attachments": ["unexpected"]}, "Invalid text payload"),
+        ):
+            with self.subTest(fields=fields):
+                payload = json.dumps({"type": "text/plain", "body": "text", "attachments": [], **fields}).encode()
+                plaintext = (len(payload).to_bytes(4, "big") + payload).ljust(1024, b"\x00")
+                with patch("darkband.pairwise._encode_body", return_value=plaintext):
+                    wire = self.sender.seal("text", _NOW, _NOW + 500)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.receiver.open(wire, _NOW)
+                with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+                    self.receiver.open(wire, _NOW)
+
     def test_concurrent_operations_keep_unique_indices_and_allow_one_open(self):
         with ThreadPoolExecutor(2) as threads:
             writes = [threads.submit(self.sender.seal, str(i), _NOW, _NOW + 500) for i in range(2)]

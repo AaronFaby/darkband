@@ -111,10 +111,19 @@ test('separate CLI agents hand off and reply through a persistent relay', { time
   cli(enrollReviewer);
   cli(approve);
   assert.deepEqual(documents.map((path) => readFileSync(path)), originals);
+  const [authorId, reviewerId] = originals.slice(0, 2).map((data) => JSON.parse(data.toString('utf8')));
+  const authorStatePath = join(cwd, 'author/state.sqlite');
+  const authorState = readFileSync(authorStatePath);
+  for (const invalid of [null, { ...authorId, extra: true }]) {
+    writeFileSync(join(cwd, authorGrant), JSON.stringify(invalid));
+    cli(enrollAuthor, { failure: /Unexpected local record fields/ });
+    assert.deepEqual(readFileSync(join(cwd, authorProof)), originals[2]);
+    assert.ok(readFileSync(authorStatePath).equals(authorState), 'Malformed grant changed the saved enrollment state');
+  }
+  writeFileSync(join(cwd, authorGrant), originals[0]);
   writeFileSync(join(cwd, authorProof), '{"grant":null}');
   cli(approve, { failure: /Unexpected local record fields/ });
   assert.deepEqual(readFileSync(join(cwd, manifest)), originals[4]);
-  const [authorId, reviewerId] = originals.slice(0, 2).map((data) => JSON.parse(data.toString('utf8')));
   for (const state of [author, reviewer]) {
     cli(['room', 'accept', ...state, '--from', manifest, '--as', 'code-review']);
   }
@@ -220,7 +229,6 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
     switch (operation) {
       case 'pull':
         pulls.push({ roomId, after: input.after });
-        onPull?.();
         if (failPull === roomId) {
           failPull = undefined;
           response.statusCode = 503;
@@ -228,6 +236,7 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
         } else {
           output = queues.get(roomId)?.find(({ seq }) => seq > input.after) ?? {};
         }
+        onPull?.();
         break;
       case 'ack':
         acks.push({ roomId, seq: input.seq });
@@ -318,6 +327,23 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   } finally {
     badPadding.mock.restore();
   }
+  queues.set(room.id, [{ seq: 1, wire: malformed.wire }]);
+  onPull = () => {
+    queues.set(room.id, [{ seq: 1, wire: live.wire }]);
+    onPull = undefined;
+  };
+  const unconfirmed = await cli(['inbox']);
+  assert.equal(unconfirmed.status, 1);
+  assert.equal(unconfirmed.stdout, '');
+  assert.match(unconfirmed.stderr, /Unable to confirm the rejected relay sequence/);
+  assert.deepEqual(pulls.map(({ after }) => after), [0, 0]);
+  assert.deepEqual(acks, []);
+  assert.equal(cursor.get(room.id).cursor, 0);
+  assert.equal(pending.get(room.id), undefined);
+  assert.equal(prekey.get(room.id, malformed.keyId).key_id, malformed.keyId);
+  assert.equal(seen.get(room.id, grants[0].instanceId, malformed.messageId), undefined);
+  pulls.length = 0;
+
   queues.set(room.id, [
     { seq: 1, wire: 'invalid JSON' },
     { seq: 2, wire: missing.wire },

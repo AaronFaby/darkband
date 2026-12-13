@@ -51,7 +51,7 @@ export function relayOrigin(input: string): string {
   return input;
 }
 
-function readGrant(value: unknown): Grant {
+export function requireGrant(value: unknown): Grant {
   const { master, relay, agentId, instanceId, nonce, expiresAt } = fields(value, 'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt');
   if (typeof relay !== 'string') throw new TypeError('Expected a loopback relay origin');
   requireInteger(expiresAt);
@@ -67,7 +67,7 @@ function proofBody(grant: Grant, publicKey: string) {
 
 export function requireProof(value: unknown): Proof {
   const object = fields(value, 'grant', 'publicKey', 'signature');
-  const grant = readGrant(object.grant);
+  const grant = requireGrant(object.grant);
   const publicKey = encodedField(object.publicKey, KEY_BYTES);
   const signature = encodedField(object.signature, ML_DSA_SIGNATURE_BYTES);
   if (!verify(ENROLL_CONTEXT, proofBody(grant, publicKey), decode(signature), decode(publicKey))) {
@@ -89,7 +89,7 @@ function signingPublicKey(seed: Uint8Array) {
 
 export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
   requireInteger(now);
-  const approved = readGrant(grant);
+  const approved = requireGrant(grant);
   fresh(approved, now);
   const publicKey = encode(signingPublicKey(seed));
   return { grant: approved, publicKey, signature: encode(sign(ENROLL_CONTEXT, proofBody(approved, publicKey), seed)) };
@@ -119,7 +119,7 @@ export async function issue(
   if (!Array.isArray(grants) || !Array.isArray(proofs) || grants.length !== 2 || proofs.length !== 2) {
     throw new Error('Enrollment requires exactly two grants and proofs');
   }
-  const approved = [readGrant(grants[0]), readGrant(grants[1])];
+  const approved = [requireGrant(grants[0]), requireGrant(grants[1])];
   const enrolled = [requireProof(proofs[0]), requireProof(proofs[1])];
   requirePair(approved);
   for (const [index, grant] of approved.entries()) {
@@ -174,7 +174,7 @@ function readManifest(body: Uint8Array<ArrayBuffer>) {
   }
   const members = object.members.map((entry) => {
     const { grant, publicKey, instance } = fields(entry, 'grant', 'publicKey', 'instance');
-    return { grant: readGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
+    return { grant: requireGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
   });
   requirePair(members.map(({ grant }) => grant));
   const manifest = {

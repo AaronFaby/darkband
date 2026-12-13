@@ -256,7 +256,7 @@ test("relay expires claims, delivers gaps and prunes expired receipts after newe
   }
 });
 
-test("relay rechecks the signed request's age before recording its nonce", async (t) => {
+test("relay rechecks nonce freshness and replay before pruning expired data", async (t) => {
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (specifier !== "cloudflare:workers") return next(specifier, context);
@@ -283,14 +283,31 @@ test("relay rechecks the signed request's age before recording its nonce", async
       },
     },
     transactionSync(callback) {
-      if (++transactions === 2) clock++;
+      if (++transactions === 1) clock++;
       return callback();
     },
   } });
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
-  assert.deepEqual(await room.request(path("pull"), origin, request), { status: 401, result: { error: "invalid_auth" } });
-  assert.equal(transactions, 2);
+  db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires) VALUES (1,'expired','record',?,?)")
+    .run(clock - 10, clock - 1);
+  const record = db.prepare("SELECT record FROM prekeys WHERE key_id = 'expired'");
+  const pull = (envelope) => room.request(path("pull"), origin, envelope);
+
+  assert.deepEqual(await pull({ ...request, body: '{"after":1}' }), { status: 401, result: { error: "invalid_auth" } });
+  assert.equal(transactions, 0);
+  assert.equal(record.get().record, "record");
+  assert.deepEqual(await pull(request), { status: 401, result: { error: "invalid_auth" } });
+  assert.equal(transactions, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM nonces").get().count, 0);
+  assert.equal(record.get().record, "record");
+
+  const fresh = await prepare(0, "pull", { after: 0 }, clock);
+  assert.deepEqual(await pull(fresh), { status: 200, result: {} });
+  assert.equal(transactions, 3);
+  assert.equal(record.get().record, "");
+  db.exec("UPDATE prekeys SET record = 'record' WHERE key_id = 'expired'");
+  assert.deepEqual(await pull(fresh), { status: 409, result: { error: "replay" } });
+  assert.equal(record.get().record, "record");
 });
 
 test("CLI refill retries a committed batch and replaces abandoned claims", { timeout: 30000 }, async () => {

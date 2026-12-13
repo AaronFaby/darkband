@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setupPairwise } from '../examples/handoff.ts';
 import { sign } from '../src/crypto/mldsa.ts';
-import { base64url, envelopeSignatureInput, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
+import { base64url, envelopeSignatureInput, parseEnvelope, uint32, utf8 } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, Sender, sessionId } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
@@ -91,11 +91,46 @@ test('pairwise envelopes reject malformed field names, encoding, times and size'
   await assert.rejects(receiver.open(alterHeader(wire, (h) => h.replace('"n":0', '"n":1000')), now), /message limit/);
   const encoded = JSON.parse(wire);
   await assert.rejects(receiver.open(JSON.stringify({ ...encoded, s: encoded.s + '=' }), now), /base64url/);
-  await assert.rejects(receiver.open(wire, now - 301), FutureEnvelopeError);
   await assert.rejects(receiver.open(wire, exp), EnvelopeError);
   const overlong = ' '.repeat(262144 - wire.length + 1) + wire;
   await assert.rejects(receiver.open(overlong, now), /wire size/);
-  assert.equal(await receiver.open(wire, now - 300), 'valid');
+  assert.equal(await receiver.open(wire, now), 'valid');
+});
+
+test('only authenticated future envelopes matching the session are eligible for retry', async () => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const wire = await sender.seal('valid', now, now + 1800);
+  const early = now - 301;
+  const signature = parseEnvelope(wire).signature;
+  signature[0] ^= 1;
+  const forged = JSON.stringify({ ...JSON.parse(wire), s: base64url(signature) });
+  await assert.rejects(receiver.open(forged, early),
+    (error: Error) => error instanceof EnvelopeError && error.message === 'Invalid envelope signature');
+
+  const mismatched = alterHeader(wire, (original) => {
+    const header = JSON.parse(original);
+    const id = Buffer.from(header.recipients[0].session_id, 'base64url');
+    id[0] ^= 1;
+    header.recipients[0].session_id = base64url(id);
+    return JSON.stringify(header);
+  });
+  await assert.rejects(receiver.open(resign(mismatched, forward.signingSeed), early),
+    (error: Error) => error instanceof EnvelopeError && error.message === 'Envelope does not match the pairwise session');
+  await assert.rejects(receiver.open(wire, early), FutureEnvelopeError);
+  assert.equal(await receiver.open(wire, early + 1), 'valid');
+  await assert.rejects(receiver.open(wire, early),
+    (error: Error) => error instanceof EnvelopeError && error.message === 'Replayed envelope');
+  const reusedIndex = alterHeader(wire, (original) => {
+    const header = JSON.parse(original);
+    const id = Buffer.from(header.msg_id, 'base64url');
+    id[0] ^= 1;
+    header.msg_id = base64url(id);
+    return JSON.stringify(header);
+  });
+  await assert.rejects(receiver.open(resign(reusedIndex, forward.signingSeed), early),
+    (error: Error) => error instanceof EnvelopeError && error.message === 'Replayed envelope index');
 });
 
 test('pairwise treats a signed low-order KEM ciphertext as a permanent rejection', async () => {
@@ -209,4 +244,32 @@ test('authenticated malformed payloads consume their keys only under unchanged t
   }
   assert.equal(await receiver.open(valid, now), 'untouched skipped key');
   assert.equal(await receiver.open(await sender.seal('next', now, exp), now), 'next');
+});
+
+test('authenticated invalid payload structures are rejected and consumed', async (t) => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+  for (const [fields, reason] of [
+    [{ type: 'application/json' }, 'Invalid text payload'],
+    [{ extra: true }, 'Unexpected JSON fields'],
+    [{ attachments: ['unexpected'] }, 'Invalid text payload'],
+  ] as const) {
+    const payload = utf8.encode(JSON.stringify({ type: 'text/plain', body: 'text', attachments: [], ...fields }));
+    const malformed = t.mock.method(crypto.subtle, 'encrypt', (...args: Parameters<typeof encrypt>) => {
+      const [, , data] = args;
+      if (data instanceof Uint8Array && data.length >= 1024) {
+        data.fill(0);
+        data.set(uint32(payload.length));
+        data.set(payload, 4);
+      }
+      return encrypt(...args);
+    });
+    const wire = await sender.seal('text', now, now + 1800);
+    malformed.mock.restore();
+    await assert.rejects(receiver.open(wire, now),
+      (error: Error) => error instanceof PayloadError && error.cause instanceof Error && error.cause.message === reason);
+    await assert.rejects(receiver.open(wire, now), { message: 'Replayed envelope' });
+  }
 });
