@@ -8,8 +8,10 @@ import { base64url, decodeField, MAX_RECIPIENTS, requireInteger, utf8 } from './
 export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
 export type Proof = { grant: Grant; publicKey: string; signature: string };
 export type Manifest = { body: string; signature: string };
+export type Retention = 'ephemeral' | 'persistent';
 export type Room = {
-  id: string; strict: boolean; fallbackDays: number; relay: string; cutoff: number; trust: Trust; peers: Peer[]; keys: Uint8Array[];
+  id: string; strict: boolean; fallbackDays: number; retention: Retention; relay: string; cutoff: number;
+  trust: Trust; peers: Peer[]; keys: Uint8Array[];
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
@@ -22,7 +24,7 @@ const ENROLL_CONTEXT = 'asm/v1/enroll';
 const ROOM_CONTEXT = 'asm/v1/membership';
 const REQUEST_CONTEXT = 'asm/v1/request';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack', 'session-ack', 'session-reset', 'events']);
+const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack', 'status', 'session-ack', 'session-reset', 'events']);
 
 export function encode(bytes: Uint8Array): string {
   requireBytes(bytes, undefined, 'Bytes to encode');
@@ -122,20 +124,26 @@ function randomId() {
   return crypto.getRandomValues(new Uint8Array(ID_BYTES));
 }
 
-function roomPolicy(fallbackDays: unknown) {
+export function requireRetention(value: unknown = 'ephemeral'): Retention {
+  if (value !== 'ephemeral' && value !== 'persistent') throw new TypeError('Invalid room retention policy');
+  return value;
+}
+
+function roomPolicy(fallbackDays: unknown, retention: Retention) {
   requireInteger(fallbackDays);
   if (fallbackDays > MAX_FALLBACK_DAYS) throw new RangeError('Invalid fallback prekey policy duration');
-  return fallbackDays === 0 ? { strict: true } : { strict: false, fallbackDays };
+  const fallback = fallbackDays === 0 ? { strict: true } : { strict: false, fallbackDays };
+  return { ...fallback, ...(retention === 'persistent' ? { retention } : {}) };
 }
 
 export async function issue(
   masterSeed: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention,
 ): Promise<Manifest> {
   requireBytes(masterSeed, ML_DSA_SEED_BYTES, 'Master seed');
   const master = new Uint8Array(masterSeed);
   try {
-    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, (publicKey, grant) => {
+    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, (publicKey, grant) => {
       if (grant.master !== encode(signingPublicKey(master))) {
         throw new Error('Enrollment grant does not match the issuing master');
       }
@@ -149,19 +157,20 @@ export async function issue(
 
 export async function issueWithAdmin(
   adminRecord: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention,
 ): Promise<Manifest> {
   requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
   const adminCert = new Uint8Array(adminRecord);
-  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, () => adminCert);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, () => adminCert);
 }
 
 async function issueRoom(
   adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number, fallbackDays: number,
+  retention: Retention | undefined,
   issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
 ): Promise<Manifest> {
   requireInteger(now);
-  const policy = roomPolicy(fallbackDays);
+  const policy = roomPolicy(fallbackDays, requireRetention(retention));
   if (!Array.isArray(grants) || !Array.isArray(proofs)
     || grants.length < 2 || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
     throw new Error('Enrollment requires two to four matching grants and proofs');
@@ -224,9 +233,11 @@ export function readRoomManifest(manifest: Manifest) {
   const signature = decode(encodedField(input.signature, ML_DSA_SIGNATURE_BYTES));
   const parsed = JSON.parse(decoder.decode(body));
   const fallback = parsed?.strict === false;
+  const hasRetention = Object.hasOwn(parsed ?? {}, 'retention');
   const object = fields(parsed, 'epoch', 'strict', 'admin', 'signer', 'list', 'members',
-    ...(fallback ? ['fallbackDays'] : []));
-  const policy = roomPolicy(fallback ? object.fallbackDays : 0);
+    ...(fallback ? ['fallbackDays'] : []), ...(hasRetention ? ['retention'] : []));
+  if (hasRetention && object.retention !== 'persistent') throw new Error('Invalid room retention policy');
+  const policy = roomPolicy(fallback ? object.fallbackDays : 0, hasRetention ? 'persistent' : 'ephemeral');
   if (object.strict !== policy.strict) throw new Error('Invalid strict room policy');
   if (object.epoch !== 1 || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
     throw new Error('Expected an epoch 1 room with two to four members');
@@ -271,7 +282,10 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
     }
     return certified.publicKey;
   }));
-  return { id: await digest(body), strict: data.strict, fallbackDays: data.fallbackDays ?? 0, relay, cutoff, trust, peers, keys };
+  return {
+    id: await digest(body), strict: data.strict, fallbackDays: data.fallbackDays ?? 0, retention: data.retention ?? 'ephemeral',
+    relay, cutoff, trust, peers, keys,
+  };
 }
 
 function requestRoom(path: string) {

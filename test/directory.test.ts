@@ -173,10 +173,13 @@ test('directory refresh restores legacy revocations and retains them until a slo
 });
 
 test('revocation is cumulative across overlapping renewals, stale lists and signer rotation', async () => {
-  const initial = await fixture;
+  const manifest = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now, 0, 'persistent');
+  const initial = await createDirectory(manifest, authority, now);
   const renewal = await reviseDirectory(initial, authority, 'renew', 0, now + 1);
+  assert.equal((await verifyDirectory(renewal, masterHash, now + 1, initial)).retention, 'persistent');
   const revocation = await reviseDirectory(renewal, authority, 'revoke', 0, now + 2);
   const room = await verifyDirectory(revocation, masterHash, now + 2, initial);
+  assert.equal(room.retention, 'persistent');
   assert.equal(room.trust.revocations!.revokedSerials.length, 2);
   assert.deepEqual(room.trust.revocations!.deniedInstanceIds.map(encode), [grants[0].instanceId]);
   const { chain, agentId, instanceId } = room.peers[0];
@@ -186,6 +189,7 @@ test('revocation is cumulative across overlapping renewals, stale lists and sign
   const cutoff = now + 91 * day;
   const rotated = await reviseDirectory(revocation, authority, 'refresh', undefined, cutoff);
   const rotatedRoom = await verifyDirectory(rotated, masterHash, cutoff, revocation);
+  assert.equal(rotatedRoom.retention, 'persistent');
   assert.equal(rotatedRoom.trust.revocations!.revokedSerials.length, 0);
   assert.deepEqual(rotatedRoom.trust.revocations!.deniedInstanceIds.map(encode), [grants[0].instanceId]);
   await assert.rejects(reviseDirectory(rotated, authority, 'renew', 0, cutoff), /denied instance/);

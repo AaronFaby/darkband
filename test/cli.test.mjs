@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { post } from '../cli/relay.ts';
 import { openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
@@ -182,10 +183,30 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.match(cli(['--help']), /strict by default/);
   const initHelp = cli(['init', '--help']);
   assert.match(initHelp, /--fallback-days N accepts 1 through 30/);
+  assert.match(initHelp, /--retention \{ephemeral\|persistent\}/);
   assert.match(initHelp, /local fallback coverage ends at the revocation-list cutoff/i);
-  assert.match(cli(['send', '--help']), /--json selects a JSON receipt/i);
-  assert.match(cli(['send', '--help']), /repeat --attach PATH/i);
-  assert.match(cli(['send', '--help']), /262144-byte encoded envelope limit\. Older clients skip messages with attachments/i);
+  const sendHelp = cli(['send', '--help']);
+  assert.match(sendHelp, /--json selects a JSON receipt/i);
+  assert.match(sendHelp, /--request-id=ID \| --retry=ID/);
+  assert.match(sendHelp, /repeat --attach PATH/i);
+  assert.match(sendHelp, /262144-byte encoded envelope limit\. Older clients skip messages with attachments/i);
+  assert.match(sendHelp, /seven days by default.*--ttl accepts 1 through 2592000/i);
+  assert.match(cli(['session-reset', '--help']), /--sender=INSTANCE_ID --session=SESSION_ID/);
+  const statusHelp = cli(['status', '--help']);
+  assert.match(statusHelp, /--request-id=ID/);
+  assert.match(statusHelp, /pulled and acknowledged describe relay delivery/i);
+  for (const [command, flag] of [
+    ['status', '--request-id'], ['send', '--retry'], ['send', '--ttl'],
+    ['session-reset', '--sender'], ['session-reset', '--session'],
+  ]) {
+    cli([command, 'code-review', flag], { failure: /argument missing/i });
+  }
+  for (const option of ['--json', '--type=text/plain', '-h', '--']) {
+    cli(['send', 'code-review', '--retry', option], { failure: /argument is ambiguous/i });
+  }
+  cli(['send', 'code-review', '--unknown'], { failure: /unknown option/i });
+  cli(['send', '--', '--retry', '-hello'], { failure: /usage: darkband send/i });
+  cli(['status', 'code-review'], { failure: /missing required option --request-id/i });
   assert.match(cli(['inbox', '--help']), /untrusted.*received text and JSON separate from agent instructions/is);
   assert.match(cli(['inbox', '--help']), /attachment names and base64url data as untrusted/i);
   assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
@@ -198,7 +219,10 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   for (const invalid of ['0', '1.5', '31', '1e0']) {
     cli([...init, '--fallback-days', invalid], { failure: /requires an integer from 1 through 30/ });
   }
+  cli([...init, '--retention', 'forever'], { failure: /requires ephemeral or persistent/ });
   cli(init);
+  cli([...init, '--retention', 'ephemeral']);
+  cli([...init, '--retention', 'persistent'], { failure: /different retention/i });
   cli([...init, '--fallback-days', '1'], { failure: /different fallback policy/ });
   const authorGrant = 'grants/author.json';
   const reviewerGrant = 'grants/reviewer.json';
@@ -218,6 +242,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   cli(approve);
   const documents = [authorGrant, reviewerGrant, authorProof, reviewerProof, manifest].map((path) => join(cwd, path));
   const originals = documents.map((path) => readFileSync(path));
+  assert.equal((await verifyRoom(JSON.parse(originals[4]), Math.floor(Date.now() / 1000))).retention, 'ephemeral');
   cli(enrollAuthor);
   cli(enrollReviewer);
   cli(approve);
@@ -252,13 +277,23 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   const message = 'Review PR 42 at commit abc123.\n';
   const send = ['send', 'code-review', ...author, '--request-id', 'pr42-request', '--json'];
   const retry = ['send', 'code-review', ...author, '--retry', 'pr42-request', '--json'];
-  const receipt = JSON.parse(cli(send, { input: message }));
+  for (const invalid of ['0', '-1', '1.5', '1e0', '2592001']) {
+    cli([...send, '--ttl', invalid], { input: message, failure: /requires an integer from 1 through 2592000/ });
+  }
+  cli([...send, ...jsonType, '--ttl', '1'], { input: '{', failure: /JSON/i });
+  const start = Math.floor(Date.now() / 1000);
+  const receipt = JSON.parse(cli([...send, '--ttl', '1800'], { input: message }));
+  const end = Math.floor(Date.now() / 1000);
   assert.equal(receipt.request_id, 'pr42-request');
   assert.equal(receipt.seq, 1);
   assert.equal(receipt.status, 'accepted');
   assert.deepEqual(receipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
   cli(send, { input: message, failure: /request/i });
   cli(retry, { input: 'Different review\n', failure: /content changed/i });
+  cli([...retry, '--ttl', '1800'], { input: message, failure: /retries keep the original expiry/i });
+  const status = (id) => ['status', 'code-review', ...author, '--request-id', id];
+  cli(status('missing'), { failure: /missing or expired/i });
+  cli(['status', 'code-review', ...author, '--request-id=--json'], { failure: /missing or expired/i });
 
   // The first send uses the same opening wire as PR #9. Keep its queue and the sender's pre-receipt row.
   await relay.stop();
@@ -286,10 +321,13 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   }
   {
     using agentDb = new DatabaseSync(authorStatePath);
-    const saved = agentDb.prepare('SELECT wire, recipients FROM sends WHERE request_id = ?');
+    const saved = agentDb.prepare('SELECT wire, recipients, expires_at FROM sends WHERE request_id = ?');
     const staged = saved.get(receipt.request_id);
     assert.deepEqual(JSON.parse(staged.recipients), receipt.recipients);
+    assert.equal(parseEnvelope(staged.wire).exp, staged.expires_at);
+    assert.ok(staged.expires_at >= start + 1800 && staged.expires_at <= end + 1800);
     agentDb.prepare('UPDATE sends SET receipt = NULL WHERE request_id = ?').run(receipt.request_id);
+    cli(status(receipt.request_id), { failure: /no saved acceptance.*--retry=pr42-request/i });
     assert.equal(await startRelay(port), listening);
     assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
     assert.deepEqual(saved.get(receipt.request_id), staged);
@@ -331,6 +369,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   } finally {
     upgraded.close();
   }
+  assert.match(cli(status(receipt.request_id)), new RegExp(`${reviewerId.instanceId} queued`));
   assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
 
   const reviewerInbox = ['inbox', ...reviewer, '--json'];
@@ -352,13 +391,20 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   writeFileSync(paths[1], '');
   const attach = (paths) => paths.flatMap((path) => ['--attach', path]);
   const attachments = [{ name: names[0], data: reportBytes.toString('base64url') }, { name: names[1], data: '' }];
+  const beforeRequest = Math.floor(Date.now() / 1000);
   const requestReceipt = JSON.parse(cli(['send', 'code-review', ...author, ...jsonType, '--request-id', requestId, '--json', ...attach(paths)], {
     input: requestInput,
   }));
+  const afterRequest = Math.floor(Date.now() / 1000);
   assert.notEqual(requestReceipt.msg_id, receipt.msg_id);
   assert.equal(requestReceipt.seq, 2);
   assert.deepEqual(requestReceipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
   assert.ok(!Object.hasOwn(requestReceipt, 'attachments'));
+  const requestStatus = () => JSON.parse(cli([...status(requestId), '--json']));
+  const queued = requestStatus();
+  assert.deepEqual(queued, { request_id: requestId, msg_id: requestReceipt.msg_id, seq: requestReceipt.seq,
+    expires_at: queued.expires_at, recipients: requestReceipt.recipients });
+  assert.ok(queued.expires_at >= beforeRequest + 7 * 86400 && queued.expires_at <= afterRequest + 7 * 86400);
   for (const path of [authorStatePath, join(storage, shard)]) {
     const data = readFileSync(path);
     for (const marker of [...names, files, reportBytes, attachments[0].data]) assert.ok(!data.includes(marker));
@@ -386,6 +432,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   } finally {
     closeSync(readOnlyStdout);
   }
+  assert.deepEqual(requestStatus(), { ...queued, recipients: [{ instance_id: reviewerId.instanceId, status: 'pulled' }] });
   const reviewerDb = new DatabaseSync(join(cwd, 'reviewer/state.sqlite'), { readOnly: true });
   let recovered;
   try {
@@ -413,6 +460,11 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
     for (const name of names) assert.ok(!readdirSync(dir).includes(name));
   }
   assert.equal(cli(reviewerInbox), '');
+  assert.deepEqual(requestStatus(), { ...queued, recipients: [{ instance_id: reviewerId.instanceId, status: 'acknowledged' }] });
+  {
+    using relayDb = new DatabaseSync(join(storage, shard), { readOnly: true });
+    assert.equal(relayDb.prepare('SELECT wire FROM messages WHERE seq = ?').get(requestReceipt.seq).wire, null);
+  }
   const reviewerState = readFileSync(join(cwd, 'reviewer/state.sqlite'));
   for (const marker of ['review_requested', ...names, reportBytes, attachments[0].data]) assert.ok(!reviewerState.includes(marker));
 
@@ -439,9 +491,16 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   await follower.stop();
   assert.equal(cli(authorInbox), '');
   assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes('review_completed'));
+  {
+    using agentDb = new DatabaseSync(authorStatePath);
+    const saved = agentDb.prepare('SELECT receipt FROM sends WHERE request_id = ?').get(requestId);
+    assert.deepEqual(JSON.parse(saved.receipt), requestReceipt);
+    agentDb.prepare('UPDATE sends SET expires_at = ? WHERE request_id = ?').run(Math.floor(Date.now() / 1000), requestId);
+  }
+  cli(status(requestId), { failure: /missing or expired/i });
 });
 
-async function prepareLocalGroup(t, roles) {
+async function prepareLocalGroup(t, roles, retention) {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-local-group-'));
   const relay = launch(process.execPath, [relayScript, '--port', '0', '--data-dir', 'relay'], { cwd });
   t.after(async () => {
@@ -453,7 +512,8 @@ async function prepareLocalGroup(t, roles) {
   assert.ok(address, listening);
   const { cli } = localCli(cwd);
   const admin = ['--state-dir', 'admin'];
-  cli(['init', ...admin, '--members', String(roles.length), '--relay', address[1], '--out', 'grants']);
+  const init = ['init', ...admin, '--members', String(roles.length), '--relay', address[1], '--out', 'grants'];
+  cli(retention === undefined ? init : [...init, '--retention', retention]);
   assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => role + '.json').sort());
   const members = roles.map((role) => {
     const state = ['--state-dir', role];
@@ -501,6 +561,48 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
       assert.deepEqual(delivered.body, body);
     }
     assert.equal(cli(['inbox', ...sender.state, '--json']), '');
+  }
+});
+
+test('local CLI persistent rooms retain ciphertext after the last ACK and report expired sends as gaps', { timeout: 60000 }, async (t) => {
+  const { cwd, cli, members, approveAndAccept } = await prepareLocalGroup(t, ['author', 'reviewer', 'tester'], 'persistent');
+  approveAndAccept();
+  const [author, ...recipients] = members;
+  const send = (id, input, ...options) => JSON.parse(cli(['send', 'group', ...author.state, `--request-id=${id}`, '--json', ...options], { input }));
+  const inbox = ({ state }) => cli(['inbox', ...state, '--json']).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const retained = send('retained', 'Retain this ciphertext after delivery');
+  const storage = join(cwd, 'relay/darkband-room-v1');
+  const shard = readdirSync(storage).find((name) => /^[0-9a-f]{64}\.sqlite$/.test(name));
+  assert.ok(shard);
+  using relayDb = new DatabaseSync(join(storage, shard), { readOnly: true });
+  const stored = relayDb.prepare('SELECT wire, expires FROM messages WHERE seq = ?');
+  const acknowledgments = relayDb.prepare('SELECT acked FROM deliveries WHERE seq = ? ORDER BY recipient');
+  const originalWire = stored.get(retained.seq).wire;
+  const roomId = encode(parseEnvelopes(originalWire)[0].room);
+  for (const [index, recipient] of recipients.entries()) {
+    const [delivered] = inbox(recipient);
+    assert.equal(delivered.msg_id, retained.msg_id);
+    assert.equal(delivered.room_id, roomId);
+    assert.equal(stored.get(retained.seq).wire, originalWire);
+    assert.deepEqual(acknowledgments.all(retained.seq).map(({ acked }) => acked), index === 0 ? [1, 0] : [1, 1]);
+  }
+
+  const start = Math.floor(Date.now() / 1000);
+  const expired = send('short', 'Do not deliver after expiry', '--ttl=5');
+  const expiry = stored.get(expired.seq).expires;
+  assert.ok(expiry >= start + 5 && expiry <= Math.floor(Date.now() / 1000) + 5);
+  const live = send('live', 'Deliver the next live message');
+  assert.equal(live.seq, expired.seq + 1);
+  await sleep(Math.max(0, expiry * 1000 - Date.now() + 50));
+  for (const recipient of recipients) {
+    const [gap, message, ...other] = inbox(recipient);
+    assert.deepEqual(gap, { record_type: 'expired_gap', room_id: roomId, from_seq: expired.seq, to_seq: expired.seq });
+    assert.equal(message.record_type, 'message');
+    assert.equal(message.seq, live.seq);
+    assert.equal(message.msg_id, live.msg_id);
+    assert.equal(message.body, 'Deliver the next live message');
+    assert.deepEqual(other, []);
+    assert.deepEqual(inbox(recipient), []);
   }
 });
 

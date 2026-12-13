@@ -13,7 +13,7 @@ const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
-const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|pull|ack|session-ack|session-reset)$/;
+const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
@@ -588,7 +588,6 @@ export class Room extends DurableObject {
       require(!directory || now < room.cutoff, 403, "stale_directory");
       const caller = await verified(() => verifyRequest(path, body, auth, room, now), 401, "invalid_auth");
       const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
-      const lookup = operation === "send" && !Object.hasOwn(input ?? {}, "wire");
       const eligibility = operation === "claim" || operation.startsWith("session-")
         ? await this.#recipientAccess(room, caller, now) : undefined;
 
@@ -610,13 +609,16 @@ export class Room extends DurableObject {
           result = this.claim(input, room, caller, auth.ts, eligibility, checkAccess);
           break;
         case "send":
-          if (lookup) {
+        case "status":
+          if (operation === "status" || !Object.hasOwn(input ?? {}, "wire")) {
             const { id, digest } = fields(input, ["id", "digest"]);
             decodeInput(id, 16);
             decodeInput(digest, 32);
             const current = nowSeconds();
             checkAccess(current);
-            result = this.receipt(caller, id, digest, current) ?? {};
+            result = operation === "status"
+              ? this.#deliveryStatus(caller, id, digest, current, room)
+              : this.receipt(caller, id, digest, current) ?? {};
             break;
           }
           result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, hosted, checkAccess);
@@ -625,7 +627,7 @@ export class Room extends DurableObject {
           result = this.pull(fields(input, ["after"]).after, caller, checkAccess);
           break;
         case "ack":
-          result = this.ack(fields(input, ["seq"]).seq, caller, checkAccess);
+          result = this.ack(fields(input, ["seq"]).seq, caller, checkAccess, room.retention);
           break;
         case "session-ack":
         case "session-reset":
@@ -879,13 +881,30 @@ export class Room extends DurableObject {
     }
   }
 
-  receipt(caller, id, digest, now) {
+  #message(caller, id, digest, now) {
     const saved = this.first("SELECT seq,digest,expires,recipients FROM messages LEFT JOIN send_results USING (seq) " +
       "WHERE sender = ? AND msg_id = ?", caller, id);
     if (!saved) return;
     require(saved.expires > now, 409, "expired_message");
     require(saved.digest === digest, 409, "message_conflict");
+    return saved;
+  }
+
+  receipt(caller, id, digest, now) {
+    const saved = this.#message(caller, id, digest, now);
+    if (!saved) return;
     return { seq: saved.seq, msg_id: id, ...(saved.recipients === null ? {} : { recipients: json(saved.recipients) }) };
+  }
+
+  #deliveryStatus(caller, id, digest, now, room) {
+    const saved = this.#message(caller, id, digest, now);
+    require(saved, 404, "unknown_message");
+    const recipients = this.sql.exec("SELECT recipient,delivered,acked FROM deliveries WHERE seq = ? ORDER BY recipient", saved.seq)
+      .toArray().map(({ recipient, delivered, acked }) => ({
+        instance_id: encode(room.peers[recipient].instanceId),
+        status: acked ? "acknowledged" : delivered ? "pulled" : "queued",
+      }));
+    return { seq: saved.seq, msg_id: id, expires_at: saved.expires, recipients };
   }
 
   async send(wire, room, caller, now, hosted, checkAccess) {
@@ -1035,15 +1054,17 @@ export class Room extends DurableObject {
     });
   }
 
-  ack(seq, caller, checkAccess) {
+  ack(seq, caller, checkAccess, retention) {
     require(Number.isSafeInteger(seq) && seq > 0, 400, "invalid_cursor");
     return this.ctx.storage.transactionSync(() => {
       checkAccess(nowSeconds());
       const delivery = this.first("SELECT delivered FROM deliveries WHERE seq = ? AND recipient = ?", seq, caller);
       require(delivery?.delivered === 1, 404, "unknown_delivery");
       this.sql.exec("UPDATE deliveries SET acked = 1 WHERE seq = ? AND recipient = ?", seq, caller);
-      this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = ? AND acked = 0)",
-        seq, seq);
+      if (retention !== "persistent") {
+        this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = ? AND acked = 0)",
+          seq, seq);
+      }
       return { ok: true };
     });
   }

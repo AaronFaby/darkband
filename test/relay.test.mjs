@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
@@ -60,14 +61,14 @@ async function start(dataDir, port = 0) {
   }
 }
 
-async function enrolled(relay, peerCount = 2, fallbackDays = 0) {
+async function enrolled(relay, peerCount = 2, fallbackDays = 0, retention) {
   const [master, admin, revoker, ...peers] = Array.from({ length: 3 + peerCount }, () => generateSigningKeyPair());
   const at = now() - 30;
   const grants = peers.map(() => ({
     master: encode(master.publicKey), relay, agentId: id(), instanceId: id(), nonce: id(), expiresAt: at + 500,
   }));
   const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, at));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, at, fallbackDays);
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, at, fallbackDays, retention);
   const room = await verifyRoom(manifest, now());
   const path = (operation) => `/v1/${room.id}/${operation}`;
   async function prepare(caller, operation, input, timestamp = now(), seed = peers[caller].privateSeed) {
@@ -384,7 +385,7 @@ test("relay delivers to available group peers and checks omissions at append", {
     await rm(directory, { recursive: true, force: true });
   });
   server = await start(directory);
-  const { manifest, room, peers, call, prekey, pairFor } = await enrolled(server.relay, 3);
+  const { manifest, room, peers, call, prekey, pairFor, prepare, post } = await enrolled(server.relay, 3);
   const [one, two] = room.peers.slice(1).map(({ instanceId }) => encode(instanceId));
   const firstExpiry = now() + 6;
   const firstKey = await prekey(1, "one-time", firstExpiry);
@@ -408,6 +409,12 @@ test("relay delivers to available group peers and checks omissions at append", {
     { instance: one, status: "queued" }, { instance: two, status: "skipped", reason: "no_prekey" },
   ] }];
   assert.deepEqual(await call(0, "send", { wire: opening.wire }), partial);
+  const signedStatus = await prepare(0, "status", { id: first, digest: createHash("sha256").update(opening.wire).digest("base64url") });
+  assert.deepEqual(await post("status", signedStatus), [200, {
+    seq: 1, msg_id: first, expires_at: parseEnvelopes(opening.wire)[0].exp,
+    recipients: [{ instance_id: one, status: "queued" }],
+  }]);
+  assert.deepEqual(await post("status", signedStatus), [409, { error: "replay" }]);
   assert.deepEqual(await call(2, "pull", { after: 0 }), [200, {}]);
   const [state] = opening.states;
   const hint = { instance: one, session_id: state.sessionId, next: state.next };
@@ -695,6 +702,68 @@ function workerCall(worker, origin, { path, prepare }) {
     const { status, result } = await worker.request(path(operation), origin, await prepare(caller, operation, input, timestamp));
     return [status, result];
   };
+}
+
+for (const retention of [undefined, "persistent"]) {
+  test(`relay reports live sender status and applies ${retention ?? "default ephemeral"} retention`, async (t) => {
+    let clock = now();
+    t.mock.method(Date, "now", () => clock * 1000);
+    const origin = "http://127.0.0.1:8787";
+    const fixture = await enrolled(origin, 3, 0, retention);
+    const { manifest, room, peers, prekey, pairFor } = fixture;
+    const { db, room: worker } = await sqliteRoom(t);
+    const call = workerCall(worker, origin, fixture);
+    const instances = room.peers.slice(1).map(({ instanceId }) => encode(instanceId));
+    const messageId = id();
+    const expires_at = clock + 60;
+    const keys = await Promise.all([prekey(1), prekey(2)]);
+    for (const [i, key] of keys.entries()) {
+      assert.deepEqual(await call(i + 1, "publish", { manifest, records: [key.record] }), [200, { ok: true, available: 1 }]);
+    }
+    assert.deepEqual(await call(0, "claim", { id: messageId, sessions: [] }), [200, {
+      records: instances.map((instance, i) => ({ instance, record: keys[i].record })),
+    }]);
+    const targets = keys.map(({ record }, i) => ({ pair: pairFor(0, record, i + 1), acknowledged: false }));
+    const { wire } = await sealSessions(room.trust, targets.reverse(), peers[0].privateSeed, "retention", clock, expires_at,
+      decode(messageId));
+    const lookup = { id: messageId, digest: createHash("sha256").update(wire).digest("base64url") };
+    const receipt = [200, { seq: 1, msg_id: messageId, recipients: instances.map((instance) => ({ instance, status: "queued" })) }];
+    assert.deepEqual(await call(0, "send", { wire }), receipt);
+    const status = async (...states) => {
+      assert.deepEqual(await call(0, "status", lookup), [200, {
+        seq: 1, msg_id: messageId, expires_at,
+        recipients: instances.map((instance_id, i) => ({ instance_id, status: states[i] })),
+      }]);
+    };
+    const wrongDigest = { ...lookup, digest: encode(new Uint8Array(32)) };
+    const unknown = [404, { error: "unknown_message" }];
+    assert.deepEqual(await call(0, "status", { ...lookup, id: id() }), unknown);
+    assert.deepEqual(await call(1, "status", lookup), unknown);
+    assert.deepEqual(await call(2, "status", wrongDigest), unknown);
+    assert.deepEqual(await call(0, "status", wrongDigest), [409, { error: "message_conflict" }]);
+    await status("queued", "queued");
+    assert.deepEqual(await call(1, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);
+    const stored = db.prepare("SELECT wire FROM messages WHERE seq = 1");
+    assert.equal(stored.get().wire, wire);
+    assert.deepEqual(await call(2, "pull", { after: 0 }), [200, { seq: 1, wire }]);
+    await status("queued", "pulled");
+    assert.deepEqual(await call(2, "ack", { seq: 1 }), [200, { ok: true }]);
+    await status("queued", "acknowledged");
+    assert.equal(stored.get().wire, wire);
+    assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: 1, wire }]);
+    assert.deepEqual(await call(1, "ack", { seq: 1 }), [200, { ok: true }]);
+    await status("acknowledged", "acknowledged");
+    assert.equal(stored.get().wire, retention === "persistent" ? wire : null);
+    assert.deepEqual(await call(2, "pull", { after: 0 }), [200, {}]);
+    assert.deepEqual(await call(0, "send", lookup), receipt);
+    assert.deepEqual(await call(0, "send", { wire }), receipt);
+
+    clock = expires_at;
+    assert.deepEqual(await call(0, "status", lookup), [409, { error: "expired_message" }]);
+    assert.deepEqual(await call(0, "send", lookup), [409, { error: "expired_message" }]);
+    assert.equal(stored.get().wire, null);
+    assert.deepEqual(await call(1, "pull", { after: 0 }), [200, {}]);
+  });
 }
 
 test("relay rechecks nonce freshness and replay before pruning expired data", async (t) => {

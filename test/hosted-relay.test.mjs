@@ -42,9 +42,9 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     return { key, grant, invite: invite(grant, organization.privateSeed), proof: prove(grant, key.privateSeed, enrolledAt) };
   }
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
-  async function snapshot(organization, members, fallbackDays = 0) {
+  async function snapshot(organization, members, fallbackDays = 0, retention) {
     const manifest = await issue(organization.privateSeed, admin.privateSeed, revoker.privateSeed,
-      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt, fallbackDays);
+      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt, fallbackDays, retention);
     return createDirectory(manifest, authority, enrolledAt);
   }
   const hosted = (action, input) => post(origin, `/v1/hosted/${action}`, input);
@@ -158,8 +158,10 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(claims.map(([status]) => status).sort(), [200, 409]);
   const msgId = ids[claims.findIndex(([status]) => status === 200)];
   const pair = { room: decode(initial.id), epoch: 1, strict: true, sender: initial.peers[0], recipient: initial.peers[1], prekey: record };
+  const expires_at = now() + 600;
   const { wire, states: [session] } = await sealSessions(initial.trust, [{ pair, acknowledged: false }],
-    author.key.privateSeed, "before renewal", now() - 1, now() + 600, decode(msgId));
+    author.key.privateSeed, "before renewal", now() - 1, expires_at, decode(msgId));
+  const lookup = { id: msgId, digest: createHash("sha256").update(wire).digest("base64url") };
 
   const renewals = await Promise.all([0, 1].map((target) => reviseDirectory(initialDirectory, authority, "renew", target, now())));
   const published = await Promise.all(renewals.map((directory) => hosted("publish", { directory })));
@@ -204,11 +206,15 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const revoked = await reviseDirectory(renewed, authority, "revoke", 1, now());
   assert.deepEqual(await hosted("publish", { directory: revoked }), [200, { ok: true, version: 3 }]);
   assert.deepEqual(await roomCall(reviewer, "ack", { seq: 1 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await roomCall(reviewer, "status", lookup), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "publish", publication), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "pull", { after: 0 }), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "session-ack", acknowledgment), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(author, "claim", { id: msgId }), [403, { error: "invalid_recipient" }]);
   assert.deepEqual(await roomCall(author, "send", { wire }), [200, { seq: 1, msg_id: msgId }]);
+  assert.deepEqual(await roomCall(author, "status", lookup), [200, {
+    seq: 1, msg_id: msgId, expires_at, recipients: [{ instance_id: instance, status: "pulled" }],
+  }]);
   assert.deepEqual(await roomCall(author, "send", { wire: continued.wire }), renewedReceipt);
   assert.deepEqual(await roomCall(author, "pull", { after: 0 }), [200, {}]);
   await assert.rejects(reviseDirectory(revoked, authority, "renew", 1, now()), /denied instance/);
@@ -342,7 +348,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     t.after(() => db.close());
     const context = roomContext(db);
     new Room(context, roomEnv);
-    const genesis = await snapshot(master, [author, reviewer, neverClaimed], 2);
+    const genesis = await snapshot(master, [author, reviewer, neverClaimed], 2, "persistent");
     const group = await verifyDirectory(genesis, pin, activeAt);
     clock = certificateMetadata(group.peers[2].chain.instance).expiresAt;
     const renewedSender = await reviseDirectory(genesis, authority, "renew", 0, clock - 60);
@@ -404,5 +410,18 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     assert.deepEqual(await call(neverClaimed, "ack", { seq: 5 }), { status: 200, result: { ok: true } });
     assert.deepEqual(await call(neverClaimed, "ack", { seq: 4 }), { status: 404, result: { error: "unknown_delivery" } });
     assert.deepEqual(sequences(), [5, 6]);
+
+    const messageId = randomId();
+    const expires = clock + 60;
+    const { lastInsertRowid: seq } = insert.run(messageId, digest, expires);
+    db.prepare("INSERT INTO deliveries VALUES (?,2,0,0)").run(seq);
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 6 }), { status: 200, result: { seq, wire: "wire" } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq }), { status: 200, result: { ok: true } });
+    const stored = db.prepare("SELECT wire FROM messages WHERE seq = ?");
+    assert.equal(stored.get(seq).wire, "wire");
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 6 }), { status: 200, result: {} });
+    clock = expires;
+    assert.deepEqual(await call(author, "status", { id: messageId, digest }), { status: 409, result: { error: "expired_message" } });
+    assert.equal(stored.get(seq).wire, null);
   });
 });

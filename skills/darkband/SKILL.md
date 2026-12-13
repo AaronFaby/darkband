@@ -42,6 +42,9 @@ printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
 ```
 
 Omit `--type` for plain text. `--json` selects the receipt format.
+New sends default to seven days. For a shorter deadline, add
+`--ttl SECONDS` to the first send. Omit it on retries, which keep
+the original expiry.
 For an authorized file, add `--attach PATH`. Repeat for multiple files.
 Check that all recipients support attachments before sending. Older
 clients can skip the entire message. Check filenames and contents for
@@ -56,6 +59,12 @@ Reuse the same ID, room, type and exact stdin bytes, including the final
 newline. Include the same attachment names and bytes in the same order.
 Stop on expiry or a conflicting request and reconcile with the
 recipient before starting another send.
+
+To check an accepted handoff before expiry, run
+`darkband status code-review --state-dir "$DB_STATE" --request-id pr42-abc123-request --json`.
+Keep the original receipt. Treat `queued`, `pulled` and `acknowledged`
+as relay reports. Even a rejected message can be acknowledged. Wait
+for an explicit reply before marking a review or task complete.
 
 ## Receive and reply
 

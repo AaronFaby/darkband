@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import {
-  decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
+  decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, requireRetention, verifyRoom,
+  type Grant, type Manifest, type Proof, type Retention, type Room,
 } from '../src/local.ts';
 import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
 import type { HostedEnrollment } from './hosted-agent.ts';
@@ -14,6 +15,7 @@ interface Admin {
   revokerSeed: string;
   grants: Grant[];
   fallbackDays?: number;
+  retention?: Retention;
 }
 
 interface Approval {
@@ -61,7 +63,7 @@ function sameManifest(a: Manifest, b: Manifest): boolean {
   return a.body === b.body && a.signature === b.signature;
 }
 
-function newAdmin(relay: string, members: number, fallbackDays?: number): Admin {
+function newAdmin(relay: string, members: number, fallbackDays: number | undefined, retention: Retention): Admin {
   const master = generateSigningKeyPair();
   const admin = randomBytes(ML_DSA_SEED_BYTES);
   const revoker = randomBytes(ML_DSA_SEED_BYTES);
@@ -74,6 +76,7 @@ function newAdmin(relay: string, members: number, fallbackDays?: number): Admin 
       masterSeed: encode(master.privateSeed), adminSeed: encode(admin), revokerSeed: encode(revoker),
       grants: Array.from({ length: members }, makeGrant),
       ...(fallbackDays === undefined ? {} : { fallbackDays }),
+      ...(retention === 'persistent' ? { retention } : {}),
     };
   } finally {
     master.privateSeed.fill(0);
@@ -82,8 +85,11 @@ function newAdmin(relay: string, members: number, fallbackDays?: number): Admin 
   }
 }
 
-export function initialize(db: DatabaseSync, relay: string, output: string, members?: number, fallbackDays?: number): void {
+export function initialize(
+  db: DatabaseSync, relay: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
+): void {
   const origin = relayOrigin(relay);
+  const policy = requireRetention(retention);
   if (!origin.startsWith('http://127.0.0.1:')) throw new Error('Use init --remote with an HTTPS relay');
   const admin = transaction(db, () => {
     if (metadata(db, 'hosted:admin') || metadata(db, 'hosted:enrollment')) throw new Error('This is a hosted state directory');
@@ -93,9 +99,10 @@ export function initialize(db: DatabaseSync, relay: string, output: string, memb
       if (saved.grants[0].relay !== origin) throw new Error('This state directory already has a different relay');
       if (members !== undefined && saved.grants.length !== members) throw new Error('This room already has a different member count');
       if (fallbackDays !== undefined && saved.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
+      if (retention !== undefined && (saved.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
       return saved;
     }
-    const created = newAdmin(origin, members ?? 2, fallbackDays);
+    const created = newAdmin(origin, members ?? 2, fallbackDays, policy);
     storeMetadata(db, 'admin', created);
     return created;
   });
@@ -147,7 +154,7 @@ export async function approve(db: DatabaseSync, sources: (string | undefined)[],
   } else {
     const seeds = [admin.masterSeed, admin.adminSeed, admin.revokerSeed].map((seed) => decode(seed, ML_DSA_SEED_BYTES));
     try {
-      const issued = await issue(seeds[0], seeds[1], seeds[2], admin.grants, proofs, nowSeconds(), admin.fallbackDays);
+      const issued = await issue(seeds[0], seeds[1], seeds[2], admin.grants, proofs, nowSeconds(), admin.fallbackDays, admin.retention);
       manifest = transaction(db, () => {
         const concurrent = metadata<Approval>(db, 'approval');
         if (concurrent) return checked(concurrent);

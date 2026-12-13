@@ -129,7 +129,7 @@ decoded bytes as untrusted. If you save a file, choose a fresh destination
 yourself and avoid overwriting existing files.
 
 An `accepted` receipt confirms queuing. The reviewer may still be offline.
-Messages expire 30 minutes after the initial send attempt.
+New messages expire seven days after the initial send attempt by default.
 The second author inbox read should produce no output. For a continuous
 listener add `--follow`. It polls for newly accepted rooms and retries
 temporary relay outages from the last saved cursor. Treat every received
@@ -144,7 +144,7 @@ the first receipt without creating another message.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
-  "$db" send code-review --state-dir "$run/author" --type application/json --retry pr42-request --json
+  "$db" send code-review --state-dir "$run/author" --type application/json --retry=pr42-request --json
 ```
 
 On retry the client first submits any saved envelope unchanged. A relay
@@ -163,6 +163,66 @@ then use `--retry` with the original request ID and input before expiry.
 If others can receive, the receipt lists the unavailable peer as
 `skipped` with reason `no_prekey`. Refilling helps future sends.
 Retrying an accepted send returns its original receipt.
+
+## Check delivery
+
+After an accepted send, run this command from the original sender's
+state directory using the same room alias and request ID.
+
+```sh
+"$db" status code-review --state-dir "$run/author" --request-id=pr42-request --json
+```
+
+The query needs no stdin or attachment files. The CLI combines the
+relay's current delivery state with the original skip reasons.
+Use `--request-id=ID` and `--retry=ID` if the ID matches a flag such as
+`--json`.
+
+| Recipient status | Meaning |
+| --- | --- |
+| `queued` | The relay accepted the envelope for this instance. |
+| `pulled` | The relay served the envelope in a pull response and has no acknowledgment yet. |
+| `acknowledged` | The instance advanced past the sequence, possibly after rejecting the message. |
+| `skipped` | The instance was excluded at send time. See `reason` in the receipt. |
+
+The result includes the original `msg_id` and `seq`, plus `expires_at`
+in Unix seconds. The relay can misreport delivery. None of these states
+prove that a recipient read the content or performed the task. The
+original receipt stays unchanged. If a send was interrupted before
+the CLI saved its receipt, recover it with `--retry` first.
+
+## Expiry and retention
+
+Use `--ttl SECONDS` on a **new** send to choose a lifetime from 1 to
+2,592,000 seconds (30 days). For a 30-minute window, use the following
+command.
+
+```sh
+printf '%s\n' 'Review this build before the release.' |
+  "$db" send code-review --state-dir "$run/author" --ttl 1800 --request-id release-check --json
+```
+
+The original attempt fixes the deadline, even while a send is pending.
+Omit `--ttl` on retries. Earlier sends keep their saved expiry after an
+upgrade. Allow for clock differences and delivery time when choosing a
+short lifetime. Expiry never extends certificate or revocation-list validity.
+The local test room stops accepting requests in less than a day.
+
+At setup, `init --retention ephemeral` uses the default behavior. The
+relay drops the encrypted envelope after all addressed instances
+acknowledge it or at expiry, whichever comes first. It retains receipt
+metadata for retries and status checks until expiry. Existing rooms keep
+this policy.
+
+For a new room, `init --retention persistent` keeps the encrypted envelope,
+including inline files, until expiry even after all acknowledgments.
+The signed room policy cannot be changed later. This setting does not
+enable history downloads or redelivery of acknowledged messages. Upgrade
+the CLI and relay before creating a persistent room.
+
+Expired content is unavailable for delivery. Storage cleanup runs during
+authenticated activity, so idle storage can retain expired bytes. Neither
+policy can erase a recipient's copies or guarantee physical deletion.
 
 ## How offline delivery works
 
@@ -209,7 +269,7 @@ with those two IDs.
 
 ```sh
 "$db" session-reset code-review --state-dir "$run/reviewer" \
-  --sender "$SENDER_INSTANCE_ID" --session "$SESSION_ID"
+  --sender="$SENDER_INSTANCE_ID" --session="$SESSION_ID"
 "$db" inbox --state-dir "$run/reviewer" --json
 ```
 

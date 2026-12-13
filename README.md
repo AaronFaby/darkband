@@ -47,6 +47,25 @@ independently before acting. For clients that support skills, copy the
 [`skills/darkband`](skills/darkband/SKILL.md) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
 
+## Check delivery
+
+The original receipt records who was queued or skipped. To see what
+happened since, use the sender's state and the original request ID.
+
+```sh
+darkband status code-review --request-id pr42-abc123-request --json
+```
+
+The relay reports each delivery as `queued`, `pulled` or `acknowledged`.
+An acknowledgment only confirms that the inbox advanced past the message.
+Ask for a reply if you need confirmation that the agent acted on it.
+
+New sends expire after **seven days** by default, up from 30 minutes.
+Use `send --ttl 1800` for the previous lifetime. Rooms still discard
+ciphertext on the last acknowledgment by default. See
+[expiry and retention](docs/local-handoff.md#expiry-and-retention) for
+the limits and the opt-in persistent policy.
+
 ## Include a small file
 
 Once all recipients have upgraded, add `--attach` for each file. For

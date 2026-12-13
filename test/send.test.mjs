@@ -10,10 +10,10 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
-import { sendMessage } from '../cli/send.ts';
+import { sendMessage, sendStatus } from '../cli/send.ts';
 import { openState, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
-import { CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { CLOCK_SKEW, Trust } from '../src/crypto/identity.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
@@ -152,7 +152,7 @@ test('a relay ahead of the recipient can refuse an expiring fallback without blo
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
   const [author, reviewer] = await fixture(t, { publishReviewer: false });
   const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
-  const sendWithType = (flag, id, type, body) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json'], body);
+  const sendWithType = (flag, id, type, body, ...options) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json', ...options], body);
   const privateMarker = 'private-input-marker';
   for (const [type, body, error] of [
     ['application/json', '', /JSON/i],
@@ -181,18 +181,20 @@ test('send preflights padded wire size and retries after recipient inbox refills
     assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
     assert.equal((await pool()).available, 0);
   }
-  const request = 'pending-send';
+  const request = '-hello';
   const body = ['Send after the recipient refills its pool.', true];
   const input = JSON.stringify(body) + '\n';
-  const pending = await sendWithType('--request-id', request, 'application/json', input);
+  const startedAt = nowSeconds();
+  const pending = await sendWithType('--request-id', request, 'application/json', input, '--ttl', '600');
   assert.equal(pending.code, 1);
-  assert.match(pending.stderr, /--retry pending-send/);
-  const { message_id: messageId, digest, wire: savedWire, receipt } = author.db.prepare(
-    'SELECT message_id, digest, wire, receipt FROM sends WHERE request_id = ?',
+  assert.match(pending.stderr, /--retry=-hello/);
+  const { message_id: messageId, digest, wire: savedWire, receipt, expires_at: expiry } = author.db.prepare(
+    'SELECT message_id, digest, wire, receipt, expires_at FROM sends WHERE request_id = ?',
   ).get(request);
   assert.equal(digest, createHash('sha256').update('application/json\0').update(input).digest('hex'));
   assert.equal(savedWire, null);
   assert.equal(receipt, null);
+  assert.ok(expiry >= startedAt + 600 && expiry <= nowSeconds() + 600);
   assert.deepEqual(JSON.parse(pending.stdout), { status: 'pending', request_id: request, msg_id: messageId });
   assert.equal((await pool()).available, 0);
 
@@ -201,6 +203,10 @@ test('send preflights padded wire size and retries after recipient inbox refills
   const retried = JSON.parse(successful(await sendWithType('--retry', request, 'application/json', input)));
   assert.equal(retried.status, 'accepted');
   assert.equal(retried.msg_id, messageId);
+  assert.equal(savedEntries(author, request)[0].exp, expiry);
+  const status = JSON.parse(successful(await cli(author.state, ['status', alias, '--request-id', request, '--json'])));
+  assert.equal(status.request_id, request);
+  assert.equal(status.msg_id, messageId);
   const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
   assert.equal(delivered.msg_id, messageId);
   assert.equal(delivered.type, 'application/json');
@@ -397,9 +403,21 @@ test('offline sends keep one ratchet across CLI restarts and recover from receiv
   const lost = await cli(reviewer.state, ['inbox']);
   assert.equal(successful(lost), '');
   assert.match(lost.stderr, /Session state missing/);
-  const reset = ['session-reset', alias, '--sender', author.context.enrollment.proof.grant.instanceId, '--session', sessionId];
-  successful(await cli(reviewer.state, reset));
-  successful(await cli(reviewer.state, reset));
+  const sender = author.context.enrollment.proof.grant.instanceId;
+  const reset = (id, from = sender) => ['session-reset', alias, '--sender', from, '--session', id];
+  const absentSender = encode(Buffer.alloc(16, 0xfb));
+  assert.match(absentSender, /^-/);
+  const unknown = await cli(reviewer.state, reset(sessionId, absentSender));
+  assert.equal(unknown.code, 1);
+  assert.equal(unknown.stdout, '');
+  assert.match(unknown.stderr, /session sender is not an eligible room peer/i);
+  const absentSessionBytes = Buffer.alloc(32);
+  absentSessionBytes.writeUInt16BE(0xfbe0);
+  const absentSession = encode(absentSessionBytes);
+  assert.match(absentSession, /^--/);
+  successful(await cli(reviewer.state, reset(absentSession)));
+  successful(await cli(reviewer.state, reset(sessionId)));
+  successful(await cli(reviewer.state, reset(sessionId)));
   await submit('rekeyed');
   const rekeyed = stored('rekeyed');
   assert.equal(rekeyed.n, 0);
@@ -417,13 +435,51 @@ test('a group send skips an empty pool and includes the peer after refill', { ti
     { instance_id: instance(tester), status: 'skipped', reason: 'no_prekey' },
   ]);
   assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).msg_id, first.msg_id);
+  const partialStatus = JSON.parse(successful(await cli(author.state, ['status', alias, '--request-id', 'partial', '--json'])));
+  assert.deepEqual(partialStatus.recipients, [
+    { instance_id: instance(reviewer), status: 'acknowledged' },
+    first.recipients[1],
+  ]);
   assert.equal(successful(await cli(tester.state, ['inbox'])), '');
   const second = JSON.parse(successful(await send(author, '--request-id', 'full', 'Both peers are available')));
-  const { wire } = author.db.prepare("SELECT wire FROM sends WHERE request_id = 'full'").get();
+  const { wire, expires_at } = author.db.prepare("SELECT wire, expires_at FROM sends WHERE request_id = 'full'").get();
   assert.deepEqual(parseEnvelopes(wire).map(({ n, hasSetup }) => [n, hasSetup]), [[1, false], [0, true]]);
   for (const agent of [reviewer, tester]) {
     assert.equal(JSON.parse(successful(await cli(agent.state, ['inbox']))).msg_id, second.msg_id);
   }
+
+  const recipients = second.recipients.map(({ instance_id }) => ({ instance_id, status: 'acknowledged' }));
+  const validStatus = { seq: second.seq, msg_id: second.msg_id, expires_at, recipients };
+  let forged;
+  let changeSavedSend = () => {};
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, init) => {
+    if (!url.endsWith('/status')) return realFetch(url, init);
+    assert.deepEqual(JSON.parse(JSON.parse(init.body).body), {
+      id: second.msg_id, digest: createHash('sha256').update(wire).digest('base64url'),
+    });
+    changeSavedSend();
+    return Promise.resolve(Response.json(forged));
+  });
+  const readStatus = () => sendStatus(author.db, author.context.enrollment, alias, 'full', true);
+  for (const response of [
+    { ...validStatus, seq: second.seq + 1 },
+    { ...validStatus, msg_id: first.msg_id },
+    { ...validStatus, expires_at: expires_at + 1 },
+    { ...validStatus, recipients: recipients.slice(0, 1) },
+    { ...validStatus, recipients: recipients.toReversed() },
+    { ...validStatus, recipients: [{ ...recipients[0], status: 'read' }, recipients[1]] },
+  ]) {
+    forged = response;
+    await assert.rejects(readStatus(), /invalid relay status response/i);
+  }
+  forged = validStatus;
+  const changeExpiry = author.db.prepare("UPDATE sends SET expires_at = ? WHERE request_id = 'full'");
+  changeSavedSend = () => changeExpiry.run(expires_at + 1);
+  await assert.rejects(readStatus(), /saved send changed/i);
+  changeExpiry.run(expires_at);
+  changeSavedSend = () => changeExpiry.run(nowSeconds());
+  await assert.rejects(readStatus(), /send expired/i);
 });
 
 test('a new CLI process recovers the staged wire after the relay reply is lost', { timeout: 30000 }, async (t) => {
@@ -727,5 +783,113 @@ for (const remaining of [true, false]) {
     const expected = [...previous, [previous.at(-1)[1], context.room.cutoff]];
     assert.deepEqual(windows.map(({ fallback_from, expires_at, published }) => [fallback_from, expires_at, published]),
       expected.map(([start, end]) => [start, end, 1]));
+  });
+}
+
+test('a staged retry expiring during recipient authorization never posts to the relay', async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const body = 'Saved retry body';
+  const id = 'expires-before-post';
+  let clock = nowSeconds();
+  const expiry = clock + 60;
+  saveRequest(author, id, body, expiry);
+  await loseSend(t, author, id, body, () => {}, true);
+  const saved = author.db.prepare('SELECT wire, receipt FROM sends WHERE request_id = ?');
+  const original = saved.get(id);
+  assert.ok(original.wire);
+  t.mock.method(Date, 'now', () => clock * 1000);
+  const verify = Trust.prototype.verify;
+  let reviewerChecks = 0;
+  t.mock.method(Trust.prototype, 'verify', async function (...args) {
+    const credential = await verify.apply(this, args);
+    // The recipient is checked at room load and again before submitting the wire.
+    if (encode(args[2]) === reviewer.context.enrollment.proof.grant.instanceId && ++reviewerChecks === 2) clock = expiry;
+    return credential;
+  });
+  const fetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('No relay request expected'); });
+  t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from(body); });
+  await assert.rejects(sendMessage(author.db, author.context.enrollment, alias, undefined, id, true), { message: 'Send expired' });
+  assert.equal(clock, expiry);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(saved.get(id), original);
+});
+
+test('a pending claim that reaches message expiry returns an expiry error', async (t) => {
+  const [author] = await fixture(t, { publishReviewer: false });
+  let clock = nowSeconds();
+  const ttl = 60;
+  const expiry = clock + ttl;
+  t.mock.method(Date, 'now', () => clock * 1000);
+  t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Expire during claim'); });
+  const output = t.mock.method(console, 'log', () => {});
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.ok(url.endsWith('/claim'));
+    assert.equal(JSON.parse(JSON.parse(init.body).body).exp, expiry);
+    clock = expiry;
+    return Response.json({ error: 'pending' }, { status: 409 });
+  });
+  const id = 'expires-during-claim';
+  await assert.rejects(sendMessage(author.db, author.context.enrollment, alias, id, undefined, true, 'text/plain', [], ttl),
+    { message: 'Send expired' });
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(output.mock.callCount(), 0);
+  assert.deepEqual({ ...author.db.prepare('SELECT wire, receipt FROM sends WHERE request_id = ?').get(id) }, { wire: null, receipt: null });
+});
+
+test('relay acceptance received at expiry still persists and prints the receipt', async (t) => {
+  const [author, reviewer] = await fixture(t);
+  let clock = nowSeconds();
+  const ttl = 60;
+  const expiry = clock + ttl;
+  t.mock.method(Date, 'now', () => clock * 1000);
+  t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Accepted before expiry'); });
+  const output = t.mock.method(console, 'log', () => {});
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const response = await originalFetch(url, init);
+    if (url.endsWith('/send')) {
+      assert.equal(response.status, 200);
+      clock = expiry;
+    }
+    return response;
+  });
+  const id = 'accepted-at-expiry';
+  assert.equal(await sendMessage(author.db, author.context.enrollment, alias, id, undefined, true, 'text/plain', [], ttl), true);
+  assert.equal(clock, expiry);
+  const saved = author.db.prepare('SELECT receipt, message_id, expires_at FROM sends WHERE request_id = ?').get(id);
+  assert.equal(saved.expires_at, expiry);
+  assert.equal(output.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(saved.receipt), {
+    request_id: id, msg_id: saved.message_id, seq: 1, status: 'accepted',
+    recipients: [{ instance_id: reviewer.context.enrollment.proof.grant.instanceId, status: 'queued' }],
+  });
+  assert.deepEqual(output.mock.calls[0].arguments, [saved.receipt]);
+});
+
+for (const [operation, status, code, diagnostic] of [
+  ['send', 409, 'expired_message', /^Send expired$/],
+  ['claim', 400, 'invalid_message_expiry', /invalid_message_expiry.*Check the message expiry and system clock/],
+  ['send', 400, 'invalid_envelope_time_or_setup', /invalid_envelope_time_or_setup.*Check the message expiry and system clock/],
+]) {
+  test(`send reports relay ${code} from ${operation}`, async (t) => {
+    const [author] = await fixture(t);
+    const now = nowSeconds();
+    t.mock.method(Date, 'now', () => now * 1000);
+    t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Relay rejects expiry'); });
+    const output = t.mock.method(console, 'log', () => {});
+    const originalFetch = globalThis.fetch;
+    const operations = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const action = new URL(url).pathname.split('/').at(-1);
+      operations.push(action);
+      if (action === operation) return Response.json({ error: code }, { status });
+      return originalFetch(url, init);
+    });
+    await assert.rejects(sendMessage(author.db, author.context.enrollment, alias, code, undefined, true), { message: diagnostic });
+    assert.deepEqual(operations, operation === 'claim' ? ['claim'] : ['claim', 'send']);
+    const saved = author.db.prepare('SELECT wire, receipt FROM sends WHERE request_id = ?').get(code);
+    assert.equal(saved.receipt, null);
+    assert.equal(Boolean(saved.wire), operation === 'send');
+    assert.equal(output.mock.callCount(), 0);
   });
 }

@@ -182,7 +182,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
   const bundle = workerBundle && readFileSync(workerBundle, 'utf8');
   const initArgs = [...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'];
-  const init = launch(initArgs);
+  const init = launch([...initArgs, '--retention', 'persistent']);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
   assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
@@ -194,6 +194,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const masterSecret = JSON.parse(readFileSync(join(cwd, 'admin/master.json'))).masterSeed;
   unlinkSync(join(cwd, 'admin/master.json'));
   await cli(initArgs);
+  await cli([...initArgs, '--retention', 'ephemeral'], { failure: /different retention policy/i });
   assert.deepEqual(readFileSync(authorInviteFile), original);
   async function startRelay() {
     if (bundle) return startWorkerd(harness, bundle, pin);
@@ -239,13 +240,21 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   unlinkSync(reviewerInviteFile);
   const initial = meta('admin', 'hosted:admin-directory');
   assert.equal(directoryVersion(initial), 1);
+  assert.equal((await verifyDirectory(initial, pin, seconds())).retention, 'persistent');
   const authorState = meta('author', 'hosted:enrollment');
   const reviewerState = meta('reviewer', 'hosted:enrollment');
   for (const state of [authorState, reviewerState]) assert.ok(!Object.hasOwn(state, 'invite'));
   const firstBody = 'Queued before both certificates changed';
-  const firstReceipt = JSON.parse(await cli(send(author, 'before-renewal'), { input: firstBody }));
+  const beforeSend = seconds();
+  const firstReceipt = JSON.parse(await cli([...send(author, 'before-renewal'), '--ttl', '2592000'], { input: firstBody }));
+  const afterSend = seconds();
   assert.equal(firstReceipt.seq, 1);
   assert.equal(firstReceipt.recipients[0].instance_id, reviewerInvite.grant.instanceId);
+  const readStatus = async () => JSON.parse(await cli([...author, 'status', 'review', '--request-id', 'before-renewal', '--json']));
+  const queued = await readStatus();
+  assert.deepEqual(queued, { request_id: 'before-renewal', msg_id: firstReceipt.msg_id, seq: firstReceipt.seq,
+    expires_at: queued.expires_at, recipients: firstReceipt.recipients });
+  assert.ok(queued.expires_at >= beforeSend + 2592000 && queued.expires_at <= afterSend + 2592000);
 
   await relay.stop();
   const renewAuthor = [...admin, 'renew', 'author', '--out', 'author-renewal.json'];
@@ -263,12 +272,16 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   await cli(install(author, firstPackagePath));
   await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-renewal.json']);
   await cli(install(reviewer, 'reviewer-renewal.json'));
+  const installed = meta('reviewer', 'hosted:accepted-directory');
+  assert.equal(directoryVersion(installed), 3);
+  assert.equal((await verifyDirectory(installed, pin, seconds(), initial)).retention, 'persistent');
   const first = JSON.parse(await cli(inbox(reviewer)));
   assert.equal(first.body, firstBody);
   assert.equal(first.msg_id, firstReceipt.msg_id);
   assert.equal(first.sender_instance, authorInvite.grant.instanceId);
   assert.equal(first.co_hosted, false);
   assert.equal(await cli(inbox(reviewer)), '');
+  assert.deepEqual(await readStatus(), { ...queued, recipients: [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }] });
   const reply = 'Reply after installing the renewed chains';
   await cli(send(reviewer, 'reply'), { input: reply });
   assert.equal(JSON.parse(await cli(inbox(author))).body, reply);
