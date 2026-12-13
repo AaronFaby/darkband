@@ -25,6 +25,7 @@ const INSTANCE = 2;
 const REVOCATION_SIGNER = 3;
 const DAY = 86400;
 export const CLOCK_SKEW = 300;
+export const MAX_HISTORICAL_AGE = 60 * DAY;
 const ID_BYTES = 16;
 const CERT_CONTEXT = 'asm/v1/cert';
 const LIST_CONTEXT = 'asm/v1/revocation';
@@ -286,8 +287,8 @@ function requireCurrentCertificate(cert: Certificate, now: number) {
 }
 
 export class CertificateValidityError extends Error {
-  constructor() {
-    super('Certificate is outside its validity interval');
+  constructor(message = 'Certificate is outside its validity interval') {
+    super(message);
   }
 }
 export class RevokedCertificateError extends Error {}
@@ -372,7 +373,7 @@ export class Trust {
       }
       for (const [serial, expiresAt] of current.serials) {
         const nextExpiry = next.serials.get(serial);
-        if (nextExpiry === undefined ? now - CLOCK_SKEW < expiresAt : nextExpiry !== expiresAt) {
+        if (nextExpiry === undefined ? now - MAX_HISTORICAL_AGE - CLOCK_SKEW < expiresAt : nextExpiry !== expiresAt) {
           throw new Error('Revocation list dropped or changed a revoked serial');
         }
       }
@@ -407,6 +408,9 @@ export class Trust {
     requireFreshList(current.issuedAt, current.nextUpdate, now);
     if (current.instances.has(idKey(instanceId)) || current.serials.has(idKey(adminSerial)) || current.serials.has(idKey(serial))) {
       throw new RevokedCertificateError('Revoked instance or certificate');
+    }
+    if (now - signedAt > MAX_HISTORICAL_AGE) {
+      throw new CertificateValidityError('Certificate time is outside the historical verification window');
     }
     return { publicKey, certHash, kind, coHosted, validFrom, expiresAt };
   }

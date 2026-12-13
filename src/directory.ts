@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
-  CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, CertificateValidityError, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
+  CERTIFICATE_BYTES, CLOCK_SKEW, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner,
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
@@ -273,7 +273,7 @@ export async function reviseDirectory(
   const room = await verifyDirectory(previous, masterHash, priorTime);
   const { deniedInstanceIds, revokedSerials } = room.trust.revocations!;
   // A peer at the earliest accepted list time still applies its own revocation grace period.
-  const retainAfter = now - 2 * CLOCK_SKEW;
+  const retainAfter = now - MAX_HISTORICAL_AGE - 2 * CLOCK_SKEW;
   const revoked = new Map(revokedSerials.filter(({ expiresAt }) => retainAfter < expiresAt)
     .map((entry) => [encode(entry.serial), entry]));
   const denied = new Set(deniedInstanceIds.map(encode));
@@ -303,10 +303,12 @@ export async function reviseDirectory(
         used.add(encode(serial));
       } else {
         denied.add(id);
-        for (const record of body.certificates[target]) {
-          const { serial, expiresAt } = certificateMetadata(decode(record));
-          if (retainAfter < expiresAt) revoked.set(encode(serial), { serial, expiresAt });
-        }
+      }
+    }
+    for (const [index, history] of verified.get(room)!.history.entries()) {
+      if (!denied.has(encode(room.peers[index].instanceId))) continue;
+      for (const { serial, expiresAt } of history.values()) {
+        if (retainAfter < expiresAt) revoked.set(encode(serial), { serial, expiresAt });
       }
     }
     if (now + DAY > signerMeta.expiresAt && signerMeta.expiresAt < adminMeta.expiresAt) {
@@ -427,7 +429,9 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
       try {
         await room.trust.verifyHistorical(historicalChain, agentId, instanceId, now, at);
       } catch (error) {
-        if (error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
+        if (error instanceof RevokedCertificateError || error instanceof CertificateValidityError) {
+          throw new EnvelopeError(error.message, { cause: error });
+        }
         throw error;
       }
       return historicalChain;

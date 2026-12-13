@@ -12,7 +12,10 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair, sign, verify
-from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, _decode_body, _encode_body, seal_room
+from darkband.pairwise import (
+    EnvelopeError, FutureEnvelopeError, Pair, Payload, PayloadError, Peer, Receiver, Sender,
+    _decode_body, _encode_body, seal_room,
+)
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
 
@@ -47,10 +50,10 @@ class PairwiseTest(unittest.TestCase):
             serial=b"r" * 16, valid_from=1, expires_at=10000,
         )
 
-        def enroll(agent_id, instance_id, key, serial):
+        def enroll(agent_id, instance_id, key, serial, valid_from=1):
             cert = sign_instance(
                 self.admin_cert, admin.private_seed, public_key=key.public_key, serial=serial,
-                valid_from=1, expires_at=10000, agent_id=agent_id, instance_id=instance_id,
+                valid_from=valid_from, expires_at=10000, agent_id=agent_id, instance_id=instance_id,
                 kind="agent", co_hosted=False,
             )
             return Peer(agent_id, instance_id, Chain(self.admin_cert, cert))
@@ -155,7 +158,7 @@ class PairwiseTest(unittest.TestCase):
         altered = ciphertext[:-1] + bytes([ciphertext[-1] ^ 1])
         with self.assertRaisesRegex(ValueError, "signature"):
             self.receiver.open(json.dumps({**outer, "c": _b64(altered)}), _NOW)
-        with self.assertRaisesRegex(ValueError, "authentication"):
+        with self.assertRaisesRegex(EnvelopeError, "authentication"):
             self.receiver.open(self._resign(outer, header, altered), _NOW)
         changed_commitment = json.dumps({**json.loads(header), "key_commitment": _b64(bytes(32))}).encode()
         with self.assertRaisesRegex(ValueError, "commitment"):
@@ -214,7 +217,7 @@ class PairwiseTest(unittest.TestCase):
         exp = _NOW + 500
         first = self.sender.seal("skipped", _NOW, exp)
         second = self.sender.seal(Payload("application/json", {"durable": True}), _NOW, exp)
-        with self.assertRaisesRegex(ValueError, "open_payload"):
+        with self.assertRaisesRegex(PayloadError, "open_payload"):
             self.receiver.open(second, _NOW)
         saved = json.loads(json.dumps(self.receiver.snapshot()))
         with self.assertRaisesRegex(ValueError, "does not match the pair"):
@@ -245,6 +248,45 @@ class PairwiseTest(unittest.TestCase):
             Receiver(self.trust, pair, self.kem.private_seed).open(wire, _NOW)
         self.assertEqual(receiver.open(wire, _NOW), "setup-free")
 
+    def test_message_time_and_opening_time_use_separate_certificate_sources(self):
+        first = self.sender.seal("before renewal", _NOW, _NOW + 5)
+        second = self.sender.seal("after renewal", _NOW + 2, _NOW + 500)
+        old = self.pair.sender
+        renewed = self._enroll(old.agent_id, old.instance_id, self.send_key, b"4" * 16, _NOW + 1)
+        renewed = renewed._replace(historical_chains=(old.chain,))
+        pair = self.pair._replace(sender=renewed)
+        receiver = Receiver(self.trust, pair, self.kem.private_seed)
+        with self.assertRaisesRegex(ValueError, "validity interval"):
+            receiver.open(first, _NOW + 2)
+        with self.assertRaisesRegex(EnvelopeError, "expiry"):
+            receiver.open(first, _NOW + 5)
+        self.assertEqual(receiver.open(second, _NOW + 2), "after renewal")
+
+        with_history = pair._replace(sender=renewed._replace(message_chain=old.chain))
+        receiver = Receiver(self.trust, with_history, self.kem.private_seed)
+        self.assertEqual(receiver.open(first, _NOW + 2), "before renewal")
+
+    def test_damaged_local_setup_is_not_a_permanent_envelope_error(self):
+        wire = self.sender.seal("first", _NOW, _NOW + 500)
+        alternate_seed = generate_keypair(XWING_SUITE).private_seed
+        with self.assertRaisesRegex(ValueError, "private seed") as caught:
+            Receiver(self.trust, self.pair, alternate_seed).open(wire, _NOW)
+        self.assertIs(type(caught.exception), ValueError)
+
+        self.receiver.open(wire, _NOW)
+        saved = self.receiver.snapshot()
+        following = self.sender.seal("second", _NOW, _NOW + 500)
+        for overrides, message in (
+            ({"senderKeyHash": _b64(bytes(32))}, "current peer keys"),
+            ({"prekeyExpiry": saved["prekeyExpiry"] + 1}, "saved session prekey"),
+        ):
+            damaged = Receiver(self.trust, self.pair, {**saved, **overrides})
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message) as caught:
+                damaged.open(following, _NOW)
+            self.assertIs(type(caught.exception), ValueError)
+        restored = Receiver(self.trust, self.pair, saved)
+        self.assertEqual(restored.open(following, _NOW), "second")
+
     def test_accepts_other_json_field_order_and_exact_wire_limit(self):
         def reordered(data):
             return json.dumps(dict(reversed(data.items())), ensure_ascii=False)
@@ -260,22 +302,17 @@ class PairwiseTest(unittest.TestCase):
         self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, _NOW + 500), _NOW), "next")
 
     def test_pinned_identities_and_prekey_policy(self):
-        wire = self.sender.seal("payload", _NOW, _NOW + 500)
         with self.assertRaisesRegex(ValueError, "Signing seed"):
             Sender(self.trust, self.pair, self.receive_key.private_seed).seal("x", _NOW, _NOW + 500)
         wrong_role = self.pair._replace(sender=self.pair.sender._replace(chain=self.pair.recipient.chain))
         with self.assertRaises(ValueError):
             Sender(self.trust, wrong_role, self.send_key.private_seed).seal("x", _NOW, _NOW + 500)
-        wrong_seed = generate_keypair(XWING_SUITE).private_seed
-        with self.assertRaisesRegex(ValueError, "private seed"):
-            Receiver(self.trust, self.pair, wrong_seed).open(wire, _NOW)
-
         strict_fallback = self.pair._replace(prekey=self._sign_prekey("fallback"))
         with self.assertRaisesRegex(ValueError, "one-time"):
             Sender(self.trust, strict_fallback, self.send_key.private_seed).seal("x", _NOW, _NOW + 500)
         fallback = strict_fallback._replace(strict=False)
         allowed = Sender(self.trust, fallback, self.send_key.private_seed).seal("x", _NOW, _NOW + 500)
-        with self.assertRaisesRegex(ValueError, "one-time"):
+        with self.assertRaisesRegex(EnvelopeError, "one-time"):
             Receiver(self.trust, strict_fallback, self.kem.private_seed).open(allowed, _NOW)
         self.assertEqual(Receiver(self.trust, fallback, self.kem.private_seed).open(allowed, _NOW), "x")
 
@@ -298,6 +335,12 @@ class PairwiseTest(unittest.TestCase):
 
     def test_delayed_setup_and_expiry_bound(self):
         wire = self.sender.seal("delayed", _NOW, _NOW + 500)
+        later_prekey = sign_prekey(
+            self.kem.public_key, "one-time", _NOW + 1, _PREKEY_EXPIRY, self.receive_key.private_seed,
+        )
+        with self.assertRaisesRegex(EnvelopeError, "validity interval"):
+            Receiver(self.trust, self.pair._replace(prekey=later_prekey), self.kem.private_seed).open(wire, _NOW)
+
         later = _PREKEY_EXPIRY + 1
         bound = _PREKEY_EXPIRY + _MAX_AGE
         with self.assertRaisesRegex(ValueError, "expiry"):
@@ -309,11 +352,26 @@ class PairwiseTest(unittest.TestCase):
     def test_future_skew_expiry_and_duplicate_message_id(self):
         self.sender.seal("start", _NOW, _NOW + 500)
         init = self.sender.seal("future", _NOW + 301, _NOW + 500)
-        with self.assertRaisesRegex(ValueError, "timestamp"):
+        outer = json.loads(init)
+        signature = bytearray(_raw(outer["s"]))
+        signature[0] ^= 1
+        forged = json.dumps({**outer, "s": _b64(signature)})
+        with self.assertRaisesRegex(EnvelopeError, "signature"):
+            self.receiver.open(forged, _NOW)
+
+        header = json.loads(_raw(outer["h"]))
+        header["recipients"][0]["session_id"] = _b64(bytes(32))
+        mismatched = self._resign(outer, json.dumps(header).encode(), _raw(outer["c"]))
+        with self.assertRaisesRegex(EnvelopeError, "transcript"):
+            self.receiver.open(mismatched, _NOW)
+        with self.assertRaisesRegex(FutureEnvelopeError, "timestamp"):
             self.receiver.open(init, _NOW)
-        with self.assertRaisesRegex(ValueError, "expiry"):
+        self.assertIsNone(self.receiver.snapshot())
+        with self.assertRaisesRegex(EnvelopeError, "expiry"):
             self.receiver.open(init, _NOW + 500)
         self.assertEqual(self.receiver.open(init, _NOW + 1), "future")
+        with self.assertRaisesRegex(EnvelopeError, "Replay"):
+            self.receiver.open(init, _NOW)
         msg_id = _raw(json.loads(_raw(json.loads(init)["h"]))["msg_id"])
 
         def reuse_id(size):
@@ -321,7 +379,7 @@ class PairwiseTest(unittest.TestCase):
 
         with patch("darkband.pairwise.token_bytes", side_effect=reuse_id):
             replay = self.sender.seal("reused ID", _NOW + 301, _NOW + 500)
-        with self.assertRaisesRegex(ValueError, "Replay"):
+        with self.assertRaisesRegex(EnvelopeError, "Replay"):
             self.receiver.open(replay, _NOW + 1)
 
     def test_revocation_list_update_during_processing_does_not_advance_state(self):

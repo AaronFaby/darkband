@@ -44,6 +44,12 @@ private and protect against rollback. They contain secret keys.
 The hosted directory verifies the original certificates at opening
 and valid certificates for the same identities at send time. Renewal
 preserves the session. A message can arrive after the prekey expires.
+When a message predates a peer's current certificate, SDK callers must
+supply the certificate valid at send time in `messageChain` (TypeScript)
+or `message_chain` (Python). The receiver uses `historicalChains`
+(`historical_chains` in Python) and the TypeScript shorthand
+`historicalChain` only to resolve the original session setup.
+
 Messages live at most 30 days from sending. Entries carrying setup must
 also expire no later than 30 days after the prekey expires. The receiver
 rejects expired messages and send times more than five minutes ahead of
@@ -168,6 +174,15 @@ the key. Failed authentication leaves the chain untouched. The sender
 verifies the acknowledgment before omitting setup for that recipient.
 Repeated setup never rewinds an existing session.
 
+In Python, catch `PayloadError` before its parent `EnvelopeError` and
+save the advanced receiver snapshot. Other `EnvelopeError` instances
+indicate permanent envelope rejection. Retry a `FutureEnvelopeError`
+when the local clock reaches the allowed window. Other `ValueError`
+exceptions can indicate a problem with local state or trust data.
+Keep the delivery pending while resolving those errors. Direct calls to
+`verify_prekey` raise `PrekeyValidityError` for a correctly signed prekey
+outside its validity interval.
+
 Each receiving snapshot can hold up to 999 skipped keys. The CLI
 prunes sending state 30 days after opening and receiving state after
 60 days to allow for late delivery. Cleanup runs during client activity.
@@ -179,6 +194,15 @@ sender and recipient instance IDs (16 bytes each), session ID (32 bytes),
 issue time and expiry (8 bytes each) in that order. They use separate
 contexts `asm/v1/session-ack` and `asm/v1/session-reset`. Each statement
 lasts at most 24 hours and travels in an authenticated request.
+
+After losing receiver state, a Python recipient can sign a reset with
+`darkband.pairwise.make_control("reset", body, signing_seed)`. Supply
+`room`, `sender`, `recipient` and `session_id` as unpadded base64url
+strings and `iat` and `exp` as Unix seconds. Send the result in an
+authenticated `session-reset` request. A verifier calls
+`verify_control("reset", statement, recipient_public_key, now)` and
+checks the room, both parties and session ID against its own state.
+A reset retires the session for future sends. It cannot recover lost keys.
 
 The relay requires index zero and an opening time equal to the send
 time for a new session. A receiver can still start at a later index

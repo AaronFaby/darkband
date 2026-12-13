@@ -16,13 +16,16 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .identity import Chain, Trust, VerifiedInstance
 from .mldsa import MLDSA_SIGNATURE_SIZE, generate_signing_keypair, sign, verify
-from .prekey import verify_prekey
+from .prekey import PrekeyValidityError, verify_prekey
 from .xwing import XWING_SUITE, decapsulate, encapsulate, generate_keypair
 
 _CONTEXT = "asm/v1/envelope"
 _ACK_CONTEXT = "asm/v1/session-ack"
+_CONTROL_FIELDS = ("room", "sender", "recipient", "session_id", "iat", "exp")
+_CONTROL_MAX_LIFETIME = 86400
 _MAX_INTEGER = 2**53 - 1
 _MAX_AGE = 30 * 86400
+_CLOCK_SKEW = 300
 _MAX_MESSAGES = 1000
 _MAX_WIRE = 262144
 _BLOCK = 1024
@@ -37,7 +40,15 @@ class Payload(NamedTuple):
     body: JSONValue
 
 
-class PayloadError(ValueError):
+class EnvelopeError(ValueError):
+    """A permanent rejection of an incoming envelope."""
+
+
+class FutureEnvelopeError(ValueError):
+    """An authenticated envelope arrived ahead of the local clock."""
+
+
+class PayloadError(EnvelopeError):
     """The receiver already consumed this authenticated envelope's keys."""
 
 
@@ -168,7 +179,7 @@ def _opening_certificate(trust: Trust, peer: Peer, current: VerifiedInstance, ce
             original = trust.verify_historical(chain, peer.agent_id, peer.instance_id, now, at)
             if _same_peer(current, original):
                 return original
-    raise ValueError("Session transcript or certificate mismatch")
+    raise EnvelopeError("Session transcript or certificate mismatch")
 
 
 def _prekey(pair: Pair, public_key: bytes, opened_at: int):
@@ -178,15 +189,13 @@ def _prekey(pair: Pair, public_key: bytes, opened_at: int):
     return prekey
 
 
-def _check_times(
-    ts: int, exp: int, now: int, session: _Session, repeat_setup: bool,
-) -> None:
-    opened_at = session.opening.opened_at
-    if not opened_at <= ts < opened_at + _MAX_AGE:
-        raise ValueError("Message falls outside the session lifetime")
-    if (
-        ts > now + 300 or exp <= max(ts, now) or exp - ts > _MAX_AGE
-        or (repeat_setup and exp > session.prekey_expiry + _MAX_AGE)
+def _outside_validity_window(ts: int, exp: int, now: int, opened_at: int) -> bool:
+    return not opened_at <= ts < opened_at + _MAX_AGE or exp <= max(ts, now) or exp - ts > _MAX_AGE
+
+
+def _check_times(now: int, exp: int, session: _Session, repeat_setup: bool) -> None:
+    if _outside_validity_window(now, exp, now, session.opening.opened_at) or (
+        repeat_setup and exp > session.prekey_expiry + _MAX_AGE
     ):
         raise ValueError("Invalid message timestamp or expiry")
 
@@ -502,7 +511,7 @@ def seal_sessions(
             session, index, chain = _restore(pair, saved)
             _uint(index, "message index", _MAX_MESSAGES - 1)
             _validate_restored(pair, session, sender, recipient)
-        _check_times(now, expires_at, now, session, not acknowledged)
+        _check_times(now, expires_at, session, not acknowledged)
         wrap_key, next_chain = _ratchet(chain)
         recipients.append(_wrap_recipient(pair, session, index, message_id, content_key, wrap_key, acknowledged))
         states.append(_snapshot(pair, session, index + 1, next_chain if index + 1 < _MAX_MESSAGES else None))
@@ -518,7 +527,7 @@ def seal_sessions(
 def _ack_fields(pair: Pair, session: _Session, iat: int, exp: int) -> dict:
     _uint(iat, "acknowledgment issue time")
     _uint(exp, "acknowledgment expiry")
-    if iat < session.opening.opened_at - 300 or not iat < exp <= iat + 86400:
+    if iat < session.opening.opened_at - _CLOCK_SKEW or not iat < exp <= iat + _CONTROL_MAX_LIFETIME:
         raise ValueError("Invalid acknowledgment expiry")
     return {
         "room": _b64(pair.room), "sender": _b64(pair.sender.instance_id), "recipient": _b64(pair.recipient.instance_id),
@@ -526,11 +535,47 @@ def _ack_fields(pair: Pair, session: _Session, iat: int, exp: int) -> dict:
     }
 
 
-def _ack_bytes(pair: Pair, session: _Session, iat: int, exp: int) -> bytes:
+def _control_bytes(body: dict) -> bytes:
+    iat = _uint(body["iat"], "session control issue time")
+    exp = _uint(body["exp"], "session control expiry")
+    sender, recipient = _decode(body["sender"], 16), _decode(body["recipient"], 16)
+    if sender == recipient or not iat < exp <= iat + _CONTROL_MAX_LIFETIME:
+        raise ValueError("Invalid session control")
     return (
-        pair.room + pair.sender.instance_id + pair.recipient.instance_id + session.session_id
+        _decode(body["room"], 32) + sender + recipient + _decode(body["session_id"], 32)
         + iat.to_bytes(8, "big") + exp.to_bytes(8, "big")
     )
+
+
+def make_control(kind: Literal["ack", "reset"], body: dict, signing_seed: bytes) -> dict:
+    """Sign a session control with the original recipient's seed, without ratchet state."""
+    if type(body) is not dict or not all(field in body for field in _CONTROL_FIELDS):
+        raise ValueError("Invalid session control fields")
+    unsigned = {field: body[field] for field in _CONTROL_FIELDS}
+    signature = sign(f"asm/v1/session-{kind}", _control_bytes(unsigned), signing_seed)
+    return {**unsigned, "sig": _b64(signature)}
+
+
+def _read_control(statement: object, now: int) -> tuple[bytes, bytes]:
+    if type(statement) is not dict or statement.keys() != {*_CONTROL_FIELDS, "sig"}:
+        raise ValueError("Invalid session control fields")
+    _uint(now, "current time")
+    message = _control_bytes(statement)
+    if statement["iat"] > now + _CLOCK_SKEW or statement["exp"] <= now:
+        raise ValueError("Invalid session control validity")
+    return message, _decode(statement["sig"], MLDSA_SIGNATURE_SIZE)
+
+
+def verify_control(kind: Literal["ack", "reset"], statement: object, public_key: bytes, now: int) -> bool:
+    """Check format, time window, and signature using the original recipient's trusted key.
+
+    The caller matches the signed room, parties, and session to its expected values.
+    """
+    try:
+        message, signature = _read_control(statement, now)
+        return verify(f"asm/v1/session-{kind}", message, signature, public_key)
+    except ValueError:
+        return False
 
 
 class Sender:
@@ -576,17 +621,17 @@ class Sender:
                 iat, exp = statement.get("iat"), statement.get("exp")
                 bound = _ack_fields(pair, session, iat, exp)
                 if (
-                    statement.keys() != {*bound, "sig"} or any(statement[key] != value for key, value in bound.items())
-                    or iat > now + 300 or exp <= now or now - session.opening.opened_at >= _MAX_AGE
+                    any(statement.get(key) != value for key, value in bound.items())
+                    or now - session.opening.opened_at >= _MAX_AGE
                 ):
                     return False
-                signature = _decode(statement["sig"], MLDSA_SIGNATURE_SIZE)
+                message, signature = _read_control(statement, now)
             except ValueError:
                 return False
             sequence = self._trust.sequence
             sender, recipient = _certificates(self._trust, pair, now)
             _check_pins(session, sender, recipient)
-            if not verify(_ACK_CONTEXT, _ack_bytes(pair, session, iat, exp), signature, recipient.public_key):
+            if not verify(_ACK_CONTEXT, message, signature, recipient.public_key):
                 return False
             if self._trust.sequence != sequence:
                 raise ValueError("Revocation list changed during acknowledgment")
@@ -614,7 +659,7 @@ class Sender:
             session, chain_key = _start_sender(pair, sender_cert, recipient_cert, now)
         elif self._restored:
             _validate_restored(pair, session, sender_cert, recipient_cert)
-        _check_times(now, expires_at, now, session, not self._acknowledged)
+        _check_times(now, expires_at, session, not self._acknowledged)
 
         wrap_key, next_chain = _ratchet(chain_key)
         content_key, message_id = token_bytes(32), token_bytes(16)
@@ -688,17 +733,17 @@ class Receiver:
             pair, session = self._pair, self._session
             if session is None:
                 raise ValueError("Acknowledgment requires an established session")
-            exp = now + 86400 if expires_at is None else expires_at
+            exp = now + _CONTROL_MAX_LIFETIME if expires_at is None else expires_at
             fields = _ack_fields(pair, session, now, exp)
             sequence = self._trust.sequence
             sender, recipient = _certificates(self._trust, pair, now)
             _check_pins(session, sender, recipient)
             if generate_signing_keypair(signing_seed).public_key != recipient.public_key:
                 raise ValueError("Signing seed does not match the recipient certificate")
-            signature = sign(_ACK_CONTEXT, _ack_bytes(pair, session, now, exp), signing_seed)
+            control = make_control("ack", fields, signing_seed)
             if sequence != self._trust.sequence:
                 raise ValueError("Revocation list changed during acknowledgment")
-            return {**fields, "sig": _b64(signature)}
+            return control
 
     def open(self, wire: str, now: int) -> str:
         """Open a text payload, consuming the keys for any authenticated payload."""
@@ -714,81 +759,103 @@ class Receiver:
 
     def _open(self, wire: str, now: int) -> Payload:
         _uint(now, "current time")
-        if type(wire) is not str or len(wire) > _MAX_WIRE or len(wire.encode("utf-8")) > _MAX_WIRE:
-            raise ValueError("Invalid envelope or wire size")
-        outer = _json_fields(wire, {"v", "h", "c", "s"})
-        if _uint(outer["v"], "version") != 1:
-            raise ValueError("Unsupported envelope version")
-        header_bytes = _decode(outer["h"])
-        ciphertext = _decode(outer["c"])
-        signature = _decode(outer["s"], MLDSA_SIGNATURE_SIZE)
-        if len(ciphertext) < _BLOCK + 16 or (len(ciphertext) - 16) % _BLOCK:
-            raise ValueError("Invalid ciphertext length")
-        header = _json_fields(header_bytes, {
-            "suite", "room", "epoch", "msg_id", "sender_agent", "sender_instance",
-            "ts", "exp", "recipients", "nonce", "key_commitment",
-        })
         pair = self._pair
-        if (
-            _uint(header["suite"], "suite") != XWING_SUITE
-            or _decode(header["room"], 32) != pair.room
-            or _uint(header["epoch"], "epoch") != pair.epoch
-            or _decode(header["sender_agent"], 16) != pair.sender.agent_id
-            or _decode(header["sender_instance"], 16) != pair.sender.instance_id
-        ):
-            raise ValueError("Envelope is for a different pair, room, epoch, or suite")
-        ts, exp = _uint(header["ts"], "send time"), _uint(header["exp"], "expiry")
-        entry = _read_recipient(header, pair, ts)
+        try:
+            if type(wire) is not str or len(wire) > _MAX_WIRE or len(wire.encode("utf-8")) > _MAX_WIRE:
+                raise ValueError("Invalid envelope or wire size")
+            outer = _json_fields(wire, {"v", "h", "c", "s"})
+            if _uint(outer["v"], "version") != 1:
+                raise ValueError("Unsupported envelope version")
+            header_bytes = _decode(outer["h"])
+            ciphertext = _decode(outer["c"])
+            signature = _decode(outer["s"], MLDSA_SIGNATURE_SIZE)
+            if len(ciphertext) < _BLOCK + 16 or (len(ciphertext) - 16) % _BLOCK:
+                raise ValueError("Invalid ciphertext length")
+            header = _json_fields(header_bytes, {
+                "suite", "room", "epoch", "msg_id", "sender_agent", "sender_instance",
+                "ts", "exp", "recipients", "nonce", "key_commitment",
+            })
+            if (
+                _uint(header["suite"], "suite") != XWING_SUITE
+                or _decode(header["room"], 32) != pair.room
+                or _uint(header["epoch"], "epoch") != pair.epoch
+                or _decode(header["sender_agent"], 16) != pair.sender.agent_id
+                or _decode(header["sender_instance"], 16) != pair.sender.instance_id
+            ):
+                raise ValueError("Envelope is for a different pair, room, epoch, or suite")
+            ts, exp = _uint(header["ts"], "send time"), _uint(header["exp"], "expiry")
+            entry = _read_recipient(header, pair, ts)
+            msg_id = _decode(header["msg_id"], 16)
+            nonce = _decode(header["nonce"], 12)
+            commitment = _decode(header["key_commitment"], 32)
+        except ValueError as exc:
+            raise EnvelopeError(str(exc)) from exc
         index = entry["n"]
-        msg_id = _decode(header["msg_id"], 16)
-        nonce = _decode(header["nonce"], 12)
-        commitment = _decode(header["key_commitment"], 32)
         wrapped = entry["wrapped_key"]
         opening = _Opening(entry["opened_at"], entry["prekey_id"], entry["kem_ct"]) if "opened_at" in entry else None
         sid = entry["session_id"]
+        session, chain_key = self._session, self._chain_key
+        if session is None and opening is None:
+            raise EnvelopeError("Envelope requires an established pairwise session")
+        if _outside_validity_window(ts, exp, now, opening.opened_at if opening else ts):
+            raise EnvelopeError("Invalid message timestamp or expiry")
         trust_sequence = self._trust.sequence
         sender_cert, recipient_cert = _certificates(self._trust, pair, now)
         for peer, current in ((pair.sender, sender_cert), (pair.recipient, recipient_cert)):
             if peer.message_chain is not None or not current.valid_from <= ts < current.expires_at:
                 signed = self._trust.verify_historical(peer.message_chain or peer.chain, peer.agent_id, peer.instance_id, now, ts)
                 if not _same_peer(current, signed):
-                    raise ValueError("Envelope certificate changed the peer identity")
+                    raise EnvelopeError("Envelope certificate changed the peer identity")
         if not verify(
             _CONTEXT, _signature_input(header_bytes, ciphertext), signature, sender_cert.public_key
         ):
-            raise ValueError("Invalid envelope signature")
-        if msg_id in self._seen_ids or (index < self._index and index not in self._skipped):
-            raise ValueError("Replayed envelope")
+            raise EnvelopeError("Invalid envelope signature")
 
-        session, chain_key = self._session, self._chain_key
         if session is None:
-            if opening is None:
-                raise ValueError("Envelope requires an established pairwise session")
             original_sender = _opening_certificate(
                 self._trust, pair.sender, sender_cert, entry["sender_cert_hash"], opening.opened_at, now,
             )
             original_recipient = _opening_certificate(
                 self._trust, pair.recipient, recipient_cert, entry["recipient_cert_hash"], opening.opened_at, now,
             )
-            prekey = _prekey(pair, original_recipient.public_key, opening.opened_at)
-            if prekey.key_id != opening.prekey_id or prekey.public_key != self._prekey_public:
-                raise ValueError("Prekey ID or private seed mismatch")
+            try:
+                prekey = verify_prekey(pair.prekey, original_recipient.public_key, opening.opened_at)
+            except PrekeyValidityError as exc:
+                raise EnvelopeError(str(exc)) from exc
+            if pair.strict and prekey.kind != "one-time":
+                raise EnvelopeError("Strict rooms require a one-time prekey")
+            if prekey.key_id != opening.prekey_id:
+                raise EnvelopeError("Envelope targets a different prekey")
+            if prekey.public_key != self._prekey_public:
+                raise ValueError("Prekey does not match the private seed")
             session = _new_session(pair, opening, prekey.expires_at, original_sender, original_recipient)
             if session.session_id != sid:
-                raise ValueError("Session transcript or certificate mismatch")
+                raise EnvelopeError("Session transcript or certificate mismatch")
         else:
-            if session.session_id != sid or (opening is not None and (
-                session.opening != opening or session.sender_cert_hash != entry["sender_cert_hash"]
-                or session.recipient_cert_hash != entry["recipient_cert_hash"]
-            )):
-                raise ValueError("Session setup changed")
             if self._restored:
                 _validate_restored(pair, session, sender_cert, recipient_cert)
             else:
                 _check_pins(session, sender_cert, recipient_cert)
-        _check_times(ts, exp, now, session, opening is not None)
+            if session.session_id != sid or (opening is not None and (
+                session.opening != opening or session.sender_cert_hash != entry["sender_cert_hash"]
+                or session.recipient_cert_hash != entry["recipient_cert_hash"]
+            )):
+                raise EnvelopeError("Session setup changed")
+            if opening is None and _outside_validity_window(ts, exp, now, session.opening.opened_at):
+                raise EnvelopeError("Message falls outside the session lifetime")
+        if msg_id in self._seen_ids or (index < self._index and index not in self._skipped):
+            raise EnvelopeError("Replayed envelope")
+        if opening is not None and exp > session.prekey_expiry + _MAX_AGE:
+            raise EnvelopeError("Envelope exceeds its prekey expiry bound")
+        if ts - now > _CLOCK_SKEW:
+            raise FutureEnvelopeError("Envelope timestamp is ahead of the local clock")
         if self._session is None:
-            chain_key = _chain_key(decapsulate(XWING_SUITE, opening.kem_ct, self._prekey_seed), sid)
+            # Parsing and the public-key comparison validated the sizes and local seed above.
+            try:
+                secret = decapsulate(XWING_SUITE, opening.kem_ct, self._prekey_seed)
+            except ValueError as exc:
+                raise EnvelopeError("Invalid KEM ciphertext") from exc
+            chain_key = _chain_key(secret, sid)
 
         skipped = {}
         if index < self._index:
@@ -801,10 +868,10 @@ class Receiver:
             aad = _wrap_aad(sid, index, msg_id, pair)
             content_key = AESGCM(wrap_key).decrypt(wrapped[:12], wrapped[12:], aad)
             if not hmac.compare_digest(_commitment(content_key), commitment):
-                raise ValueError("Invalid content key commitment")
+                raise EnvelopeError("Invalid content key commitment")
             plaintext = AESGCM(content_key).decrypt(nonce, ciphertext, header_bytes)
         except InvalidTag as exc:
-            raise ValueError("Envelope authentication failed") from exc
+            raise EnvelopeError("Envelope authentication failed") from exc
         if self._trust.sequence != trust_sequence:
             raise ValueError("Revocation list changed during opening")
         payload: Payload | ValueError

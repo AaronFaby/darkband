@@ -15,6 +15,10 @@ _KIND_BY_CODE = {1: "one-time", 2: "fallback"}
 _CODE_BY_KIND = {kind: code for code, kind in _KIND_BY_CODE.items()}
 
 
+class PrekeyValidityError(ValueError):
+    """The verified prekey is outside its validity interval."""
+
+
 class VerifiedPrekey(NamedTuple):
     public_key: bytes
     key_id: bytes
@@ -67,12 +71,12 @@ def verify_prekey(record: bytes, signer_public_key: bytes, now: int) -> Verified
     if kind is None:
         raise ValueError("Unknown prekey kind")
     _require_interval(kind, valid_from, expires_at)
-    if not valid_from <= now < expires_at:
-        raise ValueError("Prekey is outside its validity interval")
-    if key_id != sha256(public_key).digest():
-        raise ValueError("Prekey ID does not match its public key")
     if not verify(_CONTEXT, body, signature, signer_public_key):
         raise ValueError("Invalid prekey signature")
+    if key_id != sha256(public_key).digest():
+        raise ValueError("Prekey ID does not match its public key")
+    if not valid_from <= now < expires_at:
+        raise PrekeyValidityError("Prekey is outside its validity interval")
     return VerifiedPrekey(public_key, key_id, kind, valid_from, expires_at)
 
 

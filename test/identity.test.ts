@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from '../src/crypto/identity.ts';
+import { CertificateValidityError, RevokedCertificateError, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SIGNATURE_BYTES, sign } from '../src/crypto/mldsa.ts';
 
 const start = 1_700_000_000;
@@ -108,7 +108,7 @@ test('revocation freshness and canonical encoding are checked before installatio
   await trust.verify(chain, agentId, instanceId, now);
 });
 
-test('revision changes preserve permanent denials and unexpired serials across signer rotation', async () => {
+test('revision changes preserve permanent denials and recent serials across signer rotation', async () => {
   const { chain, signerCert, list } = await fixture;
   const trust = new Trust(master.publicKey);
   await trust.update(chain.admin, signerCert, list, now);
@@ -123,7 +123,7 @@ test('revision changes preserve permanent denials and unexpired serials across s
   await assert.rejects(trust.update(chain.admin, signerCert, dropSerial, now + 309), /revoked serial/);
   const changeExpiry = await makeList({ sequence: 43, revokedSerials: [{ serial: id(99), expiresAt: now + 11 }] });
   await assert.rejects(trust.update(chain.admin, signerCert, changeExpiry, now), /revoked serial/);
-  await trust.update(chain.admin, signerCert, dropSerial, now + 310);
+  await trust.update(chain.admin, signerCert, await makeList({ sequence: 43 }), now + 310);
 
   const newAdmin = await signAdmin(master.privateSeed, { ...adminFields, serial: id(20) });
   const newSigner = generateSigningKeyPair(seed(9));
@@ -131,13 +131,48 @@ test('revision changes preserve permanent denials and unexpired serials across s
     ...signerFields, serial: id(21), publicKey: newSigner.publicKey,
   });
   const rotated = await signRevocations(newSignerCert, newSigner.privateSeed, {
-    ...snapshotFields, sequence: 44, revokedSerials: [adminFields, signerFields],
+    ...snapshotFields, sequence: 44, revokedSerials: [...snapshotFields.revokedSerials, adminFields, signerFields],
   });
   await trust.update(newAdmin, newSignerCert, rotated, now + 310);
   await assert.rejects(trust.verify(chain, agentId, instanceId, now + 310), /Revoked/);
   const revokedPublisher = await makeList({ sequence: 45, revokedSerials: [adminFields, signerFields] });
   await assert.rejects(trust.update(chain.admin, signerCert, revokedPublisher, now + 310), /Revoked list signer chain/);
   await assert.rejects(trust.update(chain.admin, signerCert, dropSerial, now + 310), /rollback/);
+});
+
+test('historical verification retains serial denials through the lookback window and clock skew', async () => {
+  const { chain, signerCert } = await fixture;
+  const trust = new Trust(master.publicKey);
+  const expiresAt = start + day;
+  const signedAt = expiresAt - 1;
+  const fields = { ...instanceFields, serial: id(56), expiresAt };
+  const revoked = { ...chain, instance: await signInstance(chain.admin, admin.privateSeed, fields) };
+  const makeList = (sequence: number, issuedAt: number, revokedSerials: { serial: Uint8Array; expiresAt: number }[]) =>
+    signRevocations(signerCert, signer.privateSeed, {
+      sequence, issuedAt, nextUpdate: issuedAt + 3600, deniedInstanceIds: [], revokedSerials,
+    });
+
+  await trust.update(chain.admin, signerCert, await makeList(42, now, [fields]), now);
+  const oldPruneTime = expiresAt + 600;
+  await assert.rejects(trust.update(chain.admin, signerCert, await makeList(43, oldPruneTime, []), oldPruneTime), /revoked serial/);
+
+  const lastSupportedTime = signedAt + 60 * day;
+  const retained = await makeList(43, lastSupportedTime, [fields]);
+  const restarted = new Trust(master.publicKey);
+  for (const verifier of [trust, restarted]) {
+    await verifier.update(chain.admin, signerCert, retained, lastSupportedTime);
+    await assert.rejects(verifier.verifyHistorical(revoked, agentId, instanceId, lastSupportedTime, signedAt), RevokedCertificateError);
+    await verifier.verifyHistorical(chain, agentId, instanceId, lastSupportedTime, signedAt);
+    await assert.rejects(verifier.verifyHistorical(chain, agentId, instanceId, lastSupportedTime + 1, signedAt), CertificateValidityError);
+  }
+
+  const pruneTime = expiresAt + 60 * day + 300;
+  const pruned = await makeList(44, pruneTime, []);
+  await assert.rejects(trust.update(chain.admin, signerCert, pruned, pruneTime - 1), /revoked serial/);
+  for (const verifier of [trust, new Trust(master.publicKey)]) {
+    await verifier.update(chain.admin, signerCert, pruned, pruneTime);
+    await assert.rejects(verifier.verifyHistorical(revoked, agentId, instanceId, pruneTime, signedAt), CertificateValidityError);
+  }
 });
 
 test('verification denies listed serials and keeps the instance ID denied on renewal', async () => {
