@@ -154,8 +154,37 @@ test("relay authenticates and preserves claims, queues and receipts across resta
     assert.deepEqual(await call(0, "send", { wire: wire + " " }), [409, { error: "message_conflict" }]);
 
     await server.stop();
+    const storage = join(directory, "darkband-room-v1");
+    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+    const persisted = new DatabaseSync(join(storage, shard));
+    try {
+      // Recreate the pair-only tables as they existed before multi-agent rooms.
+      persisted.exec(`
+        CREATE TABLE messages_v1 (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL, recipient INTEGER NOT NULL,
+          msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
+          delivered INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0, UNIQUE (sender, msg_id)
+        );
+        INSERT INTO messages_v1 SELECT seq,sender,recipient,msg_id,digest,expires,wire,delivered,acked
+          FROM messages JOIN deliveries USING (seq);
+        DROP TABLE deliveries;
+        DROP TABLE messages;
+        ALTER TABLE messages_v1 RENAME TO messages;
+        CREATE TABLE prekeys_v1 (
+          owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
+          valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
+          PRIMARY KEY (owner, key_id), UNIQUE (claimant, message_id)
+        );
+        INSERT INTO prekeys_v1 SELECT * FROM prekeys;
+        DROP TABLE prekeys;
+        ALTER TABLE prekeys_v1 RENAME TO prekeys;
+      `);
+    } finally {
+      persisted.close();
+    }
     server = await start(directory, port);
     assert.deepEqual(await call(0, "send", { wire }), receipt);
+    assert.deepEqual(await call(0, "claim", { id: messageId }), [200, { record: recipientKey.record }]);
     assert.deepEqual(await call(0, "pull", { after: 0 }), [200, {}]);
     assert.deepEqual(await call(1, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);
     const delivery = await call(1, "pull", { after: 0 });

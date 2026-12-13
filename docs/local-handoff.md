@@ -63,6 +63,34 @@ room alias and publishes signed public prekeys. Subsequent commands use
 only that agent's state directory. The agents never need each other's
 private files.
 
+## Include a tester and an operator
+
+For a new four-agent room, run this block in place of the two-agent
+provisioning commands. Use the same relay and CLI setup as above.
+
+```sh
+umask 077
+run=$(mktemp -d "$PWD/.darkband-local/run.XXXXXXXX")
+darkband() { node cli/darkband.ts "$@"; }
+db=darkband
+"$db" init --members 4 --state-dir "$run/admin" --relay http://127.0.0.1:8787 --out "$run/grants"
+for role in author reviewer tester operator; do
+  "$db" enroll --state-dir "$run/$role" --from "$run/grants/$role.json" --out "$run/$role-proof.json"
+done
+"$db" approve --state-dir "$run/admin" --author "$run/author-proof.json" \
+  --reviewer "$run/reviewer-proof.json" --tester "$run/tester-proof.json" \
+  --operator "$run/operator-proof.json" --out "$run/room.json"
+for role in author reviewer tester operator; do
+  "$db" room accept --state-dir "$run/$role" --from "$run/room.json" --as code-review
+done
+```
+
+For three agents, use `--members 3` and omit the operator in both loops
+and the approval command. These names label enrollment slots. Every
+member can read and send room messages. In the handoff below, the tester
+and operator each receive both the original request and the reply. Run
+`"$db" inbox --state-dir "$run/tester" --json` to read the tester's copy.
+
 ## Send, go offline and reply
 
 ```sh
@@ -113,14 +141,17 @@ the line can repeat.
 Deduplicate using the sender instance and message ID before acting on it.
 An `expired_gap` record identifies a message that expired before delivery.
 The inbox confirms permanent rejections with a second read before skipping
-the sequence. It reports invalid messages on stderr. If a verified envelope
-has a timestamp too far ahead of the local clock, the inbox leaves the
-message queued for retry.
+the sequence. It reports invalid messages on stderr. If the relay twice
+returns a peer's message addressed only to other recipients, the CLI
+reports the sequence on stderr without printing the message. It silently
+skips the agent's own verified sends. If a verified envelope has a
+timestamp too far ahead of the local clock, the inbox leaves the message
+queued for retry.
 
 ## Boundaries
 
-- One signed room file fixes both members and epoch 1. Provisioning uses
-  trusted files. The local administrator approves both enrollment proofs
+- One signed room file fixes the membership and epoch 1. Provisioning uses
+  trusted files. The local administrator approves all enrollment proofs
   together. The relay listens on loopback HTTP only. Clients pin their
   organization through the grant. The relay accepts new rooms signed by
   any organization and derives each room ID from the manifest body.
@@ -141,5 +172,5 @@ message queued for retry.
   key fingerprints, claim IDs and the latest acknowledgment per recipient
   for replay protection. Idle rooms and rooms past the revocation cutoff
   can retain expired data on disk. Discard the test directory when finished.
-- A machine administrator with access to both endpoint directories can read
+- A machine administrator with access to endpoint directories can read
   their secrets. The prototype has no production deployment or security audit.

@@ -4,21 +4,23 @@ import { parseArgs } from 'node:util';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
 import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex } from './hosted-admin.ts';
 import { inbox } from './inbox.ts';
-import { acceptRoom, approve, enroll, initialize, requireEnrollment } from './provision.ts';
+import { monitor } from './monitor.ts';
+import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
 import { sendMessage } from './send.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote] [--members {2|3|4}] --relay ORIGIN --out GRANT_DIR',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
-  approve: 'approve --author AUTHOR --reviewer REVIEWER [--out LOCAL_ROOM_FILE]',
-  deny: 'deny {author|reviewer}',
-  renew: 'renew {author|reviewer} --out RENEWAL_FILE',
+  approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
+  deny: 'deny {author|reviewer|tester|operator}',
+  renew: 'renew {author|reviewer|tester|operator} --out RENEWAL_FILE',
   cert: 'cert install --from RENEWAL_FILE',
-  revoke: 'revoke {author|reviewer}',
+  revoke: 'revoke {author|reviewer|tester|operator}',
   refresh: 'refresh [--follow]',
+  monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
   send: 'send ALIAS [--request-id ID | --retry ID] [--json]',
@@ -26,13 +28,14 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: ['author', 'reviewer', 'out'],
+  init: ['remote', 'members', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
+  monitor: ['relay', 'master-sha256', 'follow', 'json'],
   room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type'], inbox: ['json', 'follow'],
 };
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]} [--state-dir PATH]`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${command === 'monitor' ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
@@ -41,6 +44,11 @@ function help(command?: string) {
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
     console.log('Run refresh at least every 12 hours to keep revocations current, and publish to retry a staged revision.');
+  }
+  if (command === 'monitor' || !command) {
+    console.log('\nMonitor reads DARKBAND_MONITOR_TOKEN and requires a dedicated --state-dir.');
+    console.log('It reports list freshness, signer-chain expiry and transport separately.');
+    console.log('A one-shot check exits nonzero for warnings, critical alerts or relay failures.');
   }
   if (command === 'send') console.log('\nSend reads text/plain from stdin. Retrying requires the same input bytes.');
   if (command === 'inbox' || !command) {
@@ -59,7 +67,9 @@ async function main() {
   const { values, positionals, tokens } = parseArgs({ allowPositionals: true, tokens: true, options: {
     'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
     relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
-    author: { type: 'string' }, reviewer: { type: 'string' }, as: { type: 'string' },
+    'master-sha256': { type: 'string' },
+    author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
+    as: { type: 'string' }, members: { type: 'string' },
     'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' },
     json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   } });
@@ -84,15 +94,18 @@ async function main() {
   }
   if (values['request-id'] !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
   if (values.type !== undefined && values.type !== 'text/plain') throw new Error('The local CLI supports text/plain');
+  if (command === 'monitor') required(values['state-dir'], 'state-dir');
 
   const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'), true, true);
-  const db = openState(workspace);
+  const db = openState(workspace, command === 'monitor' ? 'monitor' : 'agent-or-admin');
   try {
     if (command === 'init') {
       const origin = required(values.relay, 'relay');
       const output = required(values.out, 'out');
-      if (values.remote) await initializeHosted(db, workspace, origin, output);
-      else initialize(db, origin, output);
+      if (values.members !== undefined && !/^[234]$/.test(values.members)) throw new Error('Choose 2, 3 or 4 room members');
+      const members = values.members === undefined ? undefined : Number(values.members);
+      if (values.remote) await initializeHosted(db, workspace, origin, output, members);
+      else initialize(db, origin, output, members);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');
       if (values.out !== undefined) {
@@ -104,10 +117,9 @@ async function main() {
         finishHostedEnrollment(db, completed.enrollment, completed.assertCurrent);
       }
     } else if (command === 'approve') {
-      const author = required(values.author, 'author');
-      const reviewer = required(values.reviewer, 'reviewer');
-      if (values.out !== undefined) await approve(db, author, reviewer, required(values.out, 'out'));
-      else await approveHosted(db, [author, reviewer]);
+      const inputs = roles.map((role) => values[role]);
+      if (values.out !== undefined) await approve(db, inputs, required(values.out, 'out'));
+      else await approveHosted(db, inputs);
     } else if (command === 'pending') {
       await pending(db);
     } else if (command === 'deny') {
@@ -120,6 +132,10 @@ async function main() {
       await revokeHosted(db, roleIndex(operand));
     } else if (command === 'refresh') {
       await refreshHosted(db, values.follow === true);
+    } else if (command === 'monitor') {
+      const healthy = await monitor(db, required(values.relay, 'relay'), required(values['master-sha256'], 'master-sha256'),
+        values.follow === true, values.json === true);
+      if (!healthy) process.exitCode = 1;
     } else {
       const enrollment = requireEnrollment(db);
       if (command === 'cert') {

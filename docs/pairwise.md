@@ -85,6 +85,22 @@ and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
    state, record the message ID and erase the used keys even if payload
    validation rejects the plaintext without returning its body.
 
+## Room messages in the CLI
+
+TypeScript's `sealRoom` and Python's `seal_room` take one strict pair per recipient.
+Each pair has the same room ID, epoch 1 and sender. Each recipient supplies
+a distinct signed one-time prekey. The sender performs steps 1–3 for each
+pair at index zero. In step 4 the content key, message ID and payload nonce
+are shared across the message. Each wrap uses its own session and nonce.
+Step 5 signs a single envelope containing every wrap and one encrypted
+payload. Changing another recipient's entry invalidates the signature.
+
+The relay checks the complete recipient set before accepting the message.
+Each receiver selects its own entry by instance ID. The hosted
+client checks the sender's and its own current authorization and resolves
+both certificate hashes at the signed opening time. A later revocation
+of a different recipient leaves this delivery readable.
+
 ## Test vector
 
 The [two-message vector](../test-vectors/pairwise-v1.json) uses epoch 1

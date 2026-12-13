@@ -1,6 +1,6 @@
 import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
-import { Receiver, Sender } from "../src/crypto/pairwise.ts";
+import { Receiver, sealRoom, Sender } from "../src/crypto/pairwise.ts";
 
 export const pairwiseMessages = ["Review café notes 🌌\n", "Build review: passed."];
 const now = 1;
@@ -29,7 +29,7 @@ async function restore(context) {
   return { trust, pair };
 }
 
-export async function sealPairwise(recipient) {
+async function transferContexts(recipients) {
   const master = generateSigningKeyPair();
   const admin = generateSigningKeyPair();
   const revoker = generateSigningKeyPair();
@@ -50,16 +50,34 @@ export async function sealPairwise(recipient) {
     return { agentId: hex(agentId), instanceId: hex(instanceId), certificate: hex(certificate) };
   }
 
-  const context = {
+  const shared = {
     masterPublicKey: hex(master.publicKey), admin: hex(adminCert), listSigner: hex(listSigner), list: hex(list),
     room: hex(random(32)), sender: await enroll(sender.publicKey),
-    recipient: await enroll(raw(recipient.signerPublicKey)), prekey: recipient.record,
   };
+  const contexts = await Promise.all(recipients.map(async (recipient) => ({
+    ...shared, recipient: await enroll(raw(recipient.signerPublicKey)), prekey: recipient.record,
+  })));
+  return { contexts, signingSeed: sender.privateSeed };
+}
+
+export async function sealPairwise(recipient) {
+  const { contexts: [context], signingSeed } = await transferContexts([recipient]);
   const { trust, pair } = await restore(context);
-  const endpoint = new Sender(trust, pair, sender.privateSeed);
+  const endpoint = new Sender(trust, pair, signingSeed);
   const wires = [];
   for (const message of pairwiseMessages) wires.push(await endpoint.seal(message, now, 901));
   return { context, wires };
+}
+
+export async function prepareRoom(recipients) {
+  const { contexts, signingSeed } = await transferContexts(recipients);
+  return { contexts, signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[0] };
+}
+
+export async function sealRoomTransfer({ contexts, signingSeed, messageId, message }) {
+  const restored = await Promise.all(contexts.map(restore));
+  const wire = await sealRoom(restored[0].trust, restored.map(({ pair }) => pair), raw(signingSeed), message, now, 901, raw(messageId));
+  return { wire };
 }
 
 export async function openPairwise({ context, wires }, seed) {

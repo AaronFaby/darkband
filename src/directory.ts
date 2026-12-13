@@ -1,12 +1,12 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
-  CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
+  CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, CertificateValidityError, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner,
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { EnvelopeError } from './crypto/pairwise.ts';
-import { decodeField, parseEnvelope, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
-import { decode, encode, fields, readRoomManifest, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
+import { decodeField, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
+import { decode, encode, fields, MAX_ROOM_MEMBERS, readRoomManifest, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
 
 export type Directory = { manifest: Manifest; body: string; signature: string };
 export type Authority = { adminSeed: string; revokerSeed: string };
@@ -16,7 +16,7 @@ const DAY = 86400;
 // shortcut: retain all 80 certificates below the relay's 1 MiB limit until signed history can be compacted.
 const MAX_CERTIFICATES = 80;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-type Body = { room: string; version: number; signer: string; list: string; certificates: [string[], string[]] };
+type Body = { room: string; version: number; signer: string; list: string; certificates: string[][] };
 type HistoricalCertificate = ReturnType<typeof certificateMetadata> & { record: Uint8Array<ArrayBuffer> };
 const verified = new WeakMap<Room, { body: string; version: number; history: Map<string, HistoricalCertificate>[] }>();
 
@@ -34,17 +34,21 @@ function directoryBody(directory: Directory): Body {
   decodeField(signer, CERTIFICATE_BYTES);
   decodeField(list);
   requireInteger(version);
-  if (version < 1 || !Array.isArray(certificates) || certificates.length !== 2
+  if (version < 1 || !Array.isArray(certificates) || certificates.length < 2 || certificates.length > MAX_ROOM_MEMBERS
     || certificates.some((member) => !Array.isArray(member) || member.length < 1)) {
     throw new Error('Invalid directory revision or membership history');
   }
-  if (certificates[0].length + certificates[1].length > MAX_CERTIFICATES) {
+  if (certificateCount(certificates) > MAX_CERTIFICATES) {
     throw new Error('Directory certificate history exceeds 80 records');
   }
   for (const history of certificates) for (const record of history) decodeField(record, CERTIFICATE_BYTES);
   const data = { room, version, signer, list, certificates } as Body;
   if (!equalBytes(bytes, utf8.encode(JSON.stringify(data)))) throw new Error('Noncanonical directory');
   return data;
+}
+
+function certificateCount(certificates: string[][]): number {
+  return certificates.reduce((total, history) => total + history.length, 0);
 }
 
 export function directoryVersion(directory: Directory): number {
@@ -55,15 +59,18 @@ export function directoryMembers(directory: Directory) {
   return readRoomManifest(directory.manifest).data.members.map(({ grant, publicKey }) => ({ grant, publicKey }));
 }
 
-export function directoryCertificate(directory: Directory, target: 0 | 1): string {
-  return directoryBody(directory).certificates[target].at(-1)!;
+export function directoryCertificate(directory: Directory, target: number): string {
+  const { certificates } = directoryBody(directory);
+  if (!Number.isInteger(target) || target < 0 || target >= certificates.length) throw new TypeError('Invalid directory member');
+  return certificates[target].at(-1)!;
 }
 
 export function directoryDeadlines(directory: Directory) {
   const { signer, list } = directoryBody(directory);
   const { data: genesis } = readRoomManifest(directory.manifest);
   const { issuedAt, nextUpdate } = revocationInterval(decode(list));
-  return { issuedAt, list: nextUpdate, signer: certificateMetadata(decode(signer)).expiresAt,
+  const signerMeta = certificateMetadata(decode(signer));
+  return { issuedAt, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
     admin: certificateMetadata(decode(genesis.admin)).expiresAt };
 }
 
@@ -87,19 +94,20 @@ function serialOrder(first: Uint8Array, second: Uint8Array) {
 
 function requireAppendOnly(next: Body, previous: Body) {
   if (next.version < previous.version) throw new Error('Directory revision rollback');
+  if (next.certificates.length !== previous.certificates.length) throw new Error('Directory changed the room membership');
   for (const [i, history] of previous.certificates.entries()) {
     if (history.some((record, position) => next.certificates[i][position] !== record)) {
       throw new Error('Directory certificate history rollback or conflict');
     }
   }
-  const added = next.certificates.flat().length - previous.certificates.flat().length;
+  const added = certificateCount(next.certificates) - certificateCount(previous.certificates);
   if (added > next.version - previous.version) throw new Error('Too many certificate changes for the directory revision');
 }
 
 function snapshotGenesis(room: Room, genesis: ReturnType<typeof readRoomManifest>['data']): Body {
   return {
     room: room.id, version: 1, signer: genesis.signer, list: genesis.list,
-    certificates: [[genesis.members[0].instance], [genesis.members[1].instance]],
+    certificates: genesis.members.map(({ instance }) => [instance]),
   };
 }
 
@@ -243,18 +251,19 @@ function nextSerial(previous: Uint8Array, used: Set<string>) {
 }
 
 export async function reviseDirectory(
-  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh', target: 0 | 1 | undefined, now: number,
+  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh', target: number | undefined, now: number,
 ): Promise<Directory> {
   requireInteger(now);
   previous = copyDirectory(previous);
   authority = { ...authority };
+  const body = directoryBody(previous);
   if ((action === 'refresh' && target !== undefined)
-    || ((action === 'renew' || action === 'revoke') && target !== 0 && target !== 1)
+    || ((action === 'renew' || action === 'revoke') && (target === undefined
+      || !Number.isInteger(target) || target < 0 || target >= body.certificates.length))
     || (action !== 'renew' && action !== 'revoke' && action !== 'refresh')) {
     throw new TypeError('Invalid directory revision action or member');
   }
-  const body = directoryBody(previous);
-  if (action === 'renew' && body.certificates[0].length + body.certificates[1].length === MAX_CERTIFICATES) {
+  if (action === 'renew' && certificateCount(body.certificates) === MAX_CERTIFICATES) {
     throw new Error('Directory certificate history is full');
   }
   const { data: genesis } = readRoomManifest(previous.manifest);
@@ -325,39 +334,94 @@ export async function reviseDirectory(
   }
 }
 
-export async function deliveryRoom(directory: Directory, room: Room, wire: string, now: number): Promise<Room> {
+export class NoEligibleRecipientsError extends Error {
+  constructor() {
+    super('Room has no eligible recipients');
+  }
+}
+
+export async function recipientEligibility(room: Room, sender: number, now: number) {
+  const from = room.peers[sender];
+  if (!Number.isInteger(sender) || !from) throw new TypeError('Invalid room sender');
+  const sequence = room.trust.sequence;
+  await room.trust.verify(from.chain, from.agentId, from.instanceId, now);
+  const eligible: number[] = [];
+  const skipped: {
+    index: number; reason: 'revoked' | 'expired'; error: RevokedCertificateError | CertificateValidityError;
+  }[] = [];
+  for (const [index, { chain, agentId, instanceId }] of room.peers.entries()) {
+    if (index === sender) continue;
+    try {
+      await room.trust.verify(chain, agentId, instanceId, now);
+      eligible.push(index);
+    } catch (error) {
+      if (error instanceof RevokedCertificateError) {
+        skipped.push({ index, reason: 'revoked', error });
+      } else if (error instanceof CertificateValidityError) {
+        const denied = room.trust.revocations?.deniedInstanceIds.some((id) => equalBytes(id, instanceId));
+        skipped.push(denied
+          ? { index, reason: 'revoked', error: new RevokedCertificateError('Revoked instance or certificate') }
+          : { index, reason: 'expired', error });
+      } else throw error;
+    }
+  }
+  if (room.trust.sequence !== sequence) throw new Error('Trust changed during recipient selection');
+  return { eligible, skipped };
+}
+
+export async function eligibleRecipients(room: Room, sender: number, now: number): Promise<number[]> {
+  const { eligible, skipped } = await recipientEligibility(room, sender, now);
+  if (!eligible.length) {
+    if (room.peers.length === 2) throw skipped[0].error;
+    throw new NoEligibleRecipientsError();
+  }
+  return eligible;
+}
+
+export async function deliveryRoom(directory: Directory, room: Room, wire: string, now: number, recipientIndex?: number): Promise<Room> {
   const snapshot = verified.get(room);
   if (!snapshot || snapshot.body !== directory.body || snapshot.version !== room.trust.sequence) {
     throw new Error('Delivery requires the verified directory snapshot');
   }
-  let envelope: ReturnType<typeof parseEnvelope>;
+  let envelopes: Envelope[];
   try {
-    envelope = parseEnvelope(wire);
+    envelopes = parseEnvelopes(wire);
   } catch (error) {
     throw new EnvelopeError('Invalid delivery envelope', { cause: error });
   }
-  const sender = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, envelope.senderInstance));
-  if (encode(envelope.room) !== room.id || sender === -1 || !equalBytes(room.peers[sender].agentId, envelope.senderAgent)
-    || !equalBytes(room.peers[1 - sender].instanceId, envelope.recipientInstance)) {
+  const { room: roomId, epoch, senderInstance, senderAgent, senderCertHash, openedAt, ts } = envelopes[0];
+  const sender = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, senderInstance));
+  if (encode(roomId) !== room.id || epoch !== 1 || sender === -1 || !equalBytes(room.peers[sender].agentId, senderAgent)) {
     throw new EnvelopeError('Envelope does not match the room peers');
   }
-  const recipient = room.peers[1 - sender];
+  const recipients = envelopes.map(({ recipientInstance, recipientCertHash }) => {
+    const index = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, recipientInstance));
+    if (index < 0 || index === sender) throw new EnvelopeError('Envelope does not match the room peers');
+    return { index, hash: recipientCertHash };
+  });
+  const selected = recipientIndex === undefined ? recipients : recipients.filter(({ index }) => index === recipientIndex);
+  if (!selected.length) throw new EnvelopeError('Envelope does not match the room peers');
+
   const sequence = room.trust.sequence;
-  await room.trust.verify(recipient.chain, recipient.agentId, recipient.instanceId, now);
-  if (room.trust.revocations!.deniedInstanceIds.some((id) => equalBytes(id, envelope.senderInstance))) {
+  await Promise.all(selected.map(({ index }) => {
+    const { chain, agentId, instanceId } = room.peers[index];
+    return room.trust.verify(chain, agentId, instanceId, now);
+  }));
+  if (room.trust.revocations!.deniedInstanceIds.some((id) => equalBytes(id, senderInstance))) {
     throw new EnvelopeError('Revoked sender instance');
   }
-  const peers = await Promise.all(room.peers.map(async (peer, i) => {
+  const peers = room.peers.slice();
+  await Promise.all([{ index: sender, hash: senderCertHash }, ...selected].map(async ({ index, hash }) => {
+    const peer = room.peers[index];
     try {
-      const hash = i === sender ? envelope.senderCertHash : envelope.recipientCertHash;
-      const historical = snapshot.history[i].get(encode(hash));
-      if (!historical || envelope.openedAt < historical.validFrom || envelope.ts < envelope.openedAt || envelope.ts >= historical.expiresAt) {
+      const historical = snapshot.history[index].get(encode(hash));
+      if (!historical || openedAt < historical.validFrom || ts < openedAt || ts >= historical.expiresAt) {
         throw new EnvelopeError('Envelope time or certificate hash does not match the room certificate history');
       }
-      if (i === sender) await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
+      if (index === sender) await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
       const historicalChain = { admin: peer.chain.admin, instance: historical.record };
-      await room.trust.verifyHistorical(historicalChain, peer.agentId, peer.instanceId, now, envelope.ts);
-      return { ...peer, historicalChain };
+      await room.trust.verifyHistorical(historicalChain, peer.agentId, peer.instanceId, now, ts);
+      peers[index] = { ...peer, historicalChain };
     } catch (error) {
       if (error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
       throw error;

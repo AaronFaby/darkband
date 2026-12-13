@@ -17,10 +17,11 @@ export { RelayResponseError, RelayUnavailableError } from './http.ts';
 type Operation = 'publish' | 'claim' | 'send' | 'pull' | 'ack';
 type RecordFields = Record<string, unknown>;
 export type PreparedRoom = {
-  room: Room; manifest: Manifest; enrollment: Enrollment; own: 0 | 1;
+  room: Room; manifest: Manifest; enrollment: Enrollment; own: number;
   directory?: Directory; assertCurrent?: () => void; refreshedAt: number;
 };
 export type Prekey = { key_id: string; record: string; seed: Uint8Array };
+export type RoomEvents = { readonly connected: boolean; wait(timeout: number): Promise<void>; close(): void };
 const poolSize = 8;
 const maximumAge = 30 * 86400;
 
@@ -36,7 +37,7 @@ export function requireOperational(context: PreparedRoom): void {
 function prepare(room: Room, manifest: Manifest, enrollment: Enrollment,
   details?: Pick<PreparedRoom, 'directory' | 'assertCurrent'>): PreparedRoom {
   const own = room.peers.findIndex((peer) => encode(peer.instanceId) === enrollment.proof.grant.instanceId);
-  if (own !== 0 && own !== 1) throw new Error('Enrollment does not identify a member of this room');
+  if (own === -1) throw new Error('Enrollment does not identify a member of this room');
   return { room, manifest, enrollment, own, refreshedAt: nowSeconds(), ...details };
 }
 
@@ -53,19 +54,17 @@ export async function resolveRoom(db: DatabaseSync, row: PinnedRoom, enrollment:
   return prepare(room, manifest, enrollment);
 }
 
-export function pairFor(context: PreparedRoom, sender: number, record: Uint8Array): Pair {
+export function pairFor(context: PreparedRoom, sender: number, recipient: number, record: Uint8Array): Pair {
   const { room } = context;
   return {
     room: decode(room.id, 32), epoch: 1, strict: true,
-    sender: room.peers[sender], recipient: room.peers[1 - sender], prekey: record,
+    sender: room.peers[sender], recipient: room.peers[recipient], prekey: record,
   };
 }
 
-export async function post(context: PreparedRoom, operation: Operation, input: object): Promise<RecordFields | undefined> {
-  const { room, enrollment } = context;
+export async function signRoomRequest(context: PreparedRoom, path: string, body: string) {
   requireOperational(context);
-  const path = `/v1/${room.id}/${operation}`;
-  const body = JSON.stringify(input);
+  const { enrollment } = context;
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   let auth: Awaited<ReturnType<typeof authenticate>>;
   try {
@@ -74,6 +73,14 @@ export async function post(context: PreparedRoom, operation: Operation, input: o
     seed.fill(0);
   }
   requireOperational(context);
+  return auth;
+}
+
+export async function post(context: PreparedRoom, operation: Operation, input: object): Promise<RecordFields | undefined> {
+  const { room } = context;
+  const path = `/v1/${room.id}/${operation}`;
+  const body = JSON.stringify(input);
+  const auth = await signRoomRequest(context, path, body);
   try {
     const output = await request(relayOrigin(room.relay), path, { auth, body });
     requireOperational(context);
@@ -87,6 +94,75 @@ export async function post(context: PreparedRoom, operation: Operation, input: o
     }
     throw error;
   }
+}
+
+export async function subscribeRoom(context: PreparedRoom): Promise<RoomEvents | undefined> {
+  const path = `/v1/${context.room.id}/events`;
+  const auth = await signRoomRequest(context, path, '');
+  const url = new URL(path, relayOrigin(context.room.relay));
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const protocol = 'darkband.v1';
+  const socket = new WebSocket(url, [protocol, Buffer.from(JSON.stringify(auth)).toString('base64url')]);
+  let closed = false;
+  let dirty = false;
+  let notify: (() => void) | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let waitingForPong = false;
+  const wake = () => {
+    dirty = true;
+    notify?.();
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    socket.close();
+    wake();
+  };
+  socket.addEventListener('message', ({ data }) => {
+    if (data === 'wake') wake();
+    if (data === 'pong') waitingForPong = false;
+  });
+  socket.addEventListener('close', close);
+  socket.addEventListener('error', close);
+  const opened = await new Promise<boolean>((resolve) => {
+    const finish = (success: boolean) => {
+      clearTimeout(timer);
+      resolve(success);
+    };
+    const timer = setTimeout(() => finish(false), 1500);
+    socket.addEventListener('open', () => finish(socket.protocol === protocol), { once: true });
+    socket.addEventListener('close', () => finish(false), { once: true });
+    socket.addEventListener('error', () => finish(false), { once: true });
+  });
+  if (!opened || closed) {
+    close();
+    return;
+  }
+  heartbeat = setInterval(() => {
+    if (socket.readyState !== WebSocket.OPEN || waitingForPong) close();
+    else {
+      waitingForPong = true;
+      socket.send('ping');
+    }
+  }, 30000);
+  return {
+    get connected() { return !closed && socket.readyState === WebSocket.OPEN; },
+    async wait(timeout: number) {
+      if (!closed && !dirty) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, timeout);
+          notify = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      notify = undefined;
+      dirty = false;
+    },
+    close,
+  };
 }
 
 export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ack', input: object): Promise<void> {

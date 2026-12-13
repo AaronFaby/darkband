@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
   unlinkSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,11 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { certificateMetadata, CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
+import { sign } from '../src/crypto/mldsa.ts';
+import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory } from '../src/directory.ts';
+import { decode, encode } from '../src/local.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -116,7 +120,7 @@ async function workspace(t, { binary, tls = false } = {}) {
   return { cwd, port, origin, tlsOptions, track, launch, cli, query, meta };
 }
 
-async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, now) {
+async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, { now, monitorToken } = {}) {
   const state = join(cwd, 'relay', pin);
   mkdirSync(state, { recursive: true });
   const clock = now === undefined ? '' : `Date.now = () => ${now * 1000};\n`;
@@ -125,6 +129,7 @@ async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, now) 
   const socket = tlsOptions
     ? 'https = (options = (), tlsOptions = (keypair = (privateKey = embed "loopback.key", certificateChain = embed "loopback.crt")))'
     : 'http = ()';
+  const monitorBinding = monitorToken ? `, (name = "DARKBAND_MONITOR_TOKEN", text = "${monitorToken}")` : '';
   writeFileSync(config, `
 using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
@@ -135,7 +140,7 @@ const config :Workerd.Config = (
       modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
       compatibilityDate = "2026-12-10",
       bindings = [(name = "ROOMS", durableObjectNamespace = "Room"),
-        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")],
+        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")${monitorBinding}],
       durableObjectNamespaces = [(className = "Room", uniqueKey = "hosted-cli-test", enableSql = true)],
       durableObjectStorage = (localDisk = "state"),
     )),
@@ -159,6 +164,16 @@ async function eventually(check, message) {
 const binary = process.env.DARKBAND_BIN;
 const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
 const transport = workerBundle ? ' over HTTPS against the built Worker' : '';
+
+async function buildLoopbackWorker() {
+  const { outputFiles: [{ text }] } = await build({
+    entryPoints: [fileURLToPath(new URL('../relay/worker.mjs', import.meta.url))],
+    external: ['cloudflare:workers'], define: { DARKBAND_LOOPBACK_RELAY: 'true' },
+    bundle: true, format: 'esm', write: false,
+  });
+  return text;
+}
+
 test('hosted CLI resumes enrollment, delivers across renewal, and denies serialized revocations' + transport, { timeout: 70000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
@@ -315,12 +330,7 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
 }, async (t) => {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli, meta } = harness;
-  const { outputFiles: [{ text: bundle }] } = await build({
-    entryPoints: [fileURLToPath(new URL('../relay/worker.mjs', import.meta.url))],
-    external: ['cloudflare:workers'],
-    define: { DARKBAND_LOOPBACK_RELAY: 'true' },
-    bundle: true, format: 'esm', write: false,
-  });
+  const bundle = await buildLoopbackWorker();
   const clock = join(cwd, 'clock');
   let now;
   function updateFile(path, value) {
@@ -343,14 +353,14 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   const enrollment = (state, grant) => [...state, 'enroll', '--from', grant, '--as', 'review'];
   const deniedAdmin = ['--state-dir', 'denied-admin'];
   const denyPin = await init(deniedAdmin, 'deny-grants');
-  let relay = await startWorkerd(harness, bundle, denyPin, now);
+  let relay = await startWorkerd(harness, bundle, denyPin, { now });
   await run([...deniedAdmin, 'deny', 'reviewer']);
   await run(enrollment(['--state-dir', 'denied'], 'deny-grants/reviewer.json'), { failure: /enrollment_denied/ });
   await relay.stop();
 
   const pin = await init(admin, 'grants');
   unlinkSync(join(cwd, 'admin/master.json'));
-  const restart = () => startWorkerd(harness, bundle, pin, now);
+  const restart = () => startWorkerd(harness, bundle, pin, { now });
   relay = await restart();
   const enrollmentCommands = [enrollment(author, 'grants/author.json'), enrollment(reviewer, 'grants/reviewer.json')];
   const agents = enrollmentCommands.map((args) => start(args));
@@ -364,7 +374,7 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await relay.stop();
   const grantExpiresAt = JSON.parse(readFileSync(join(cwd, 'grants/author.json'))).grant.expiresAt;
   setTime(grantExpiresAt - 60);
-  relay = await startWorkerd(harness, bundle, pin, grantExpiresAt);
+  relay = await startWorkerd(harness, bundle, pin, { now: grantExpiresAt });
   const resumed = enrollmentCommands.map((args) => start(args, { DARKBAND_TEST_WATCH_RELAY: '1' }));
   for (const { status, stderr } of await Promise.all(resumed.map((agent) => agent.done))) {
     assert.equal(status, 0, stderr);
@@ -450,4 +460,192 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await run(inbox(author));
   await run(send(reviewer, 'rotated-signer'), { input: 'Delivered after signer rotation' });
   assert.equal(JSON.parse(await run(inbox(author))).body, 'Delivered after signer rotation');
+});
+
+test('hosted three-member CLI delivers to each role and monitors a live and offline relay' + transport, { timeout: 40000 }, async (t) => {
+  const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
+  const { cwd, origin, launch, cli, meta } = harness;
+  const roles = ['author', 'reviewer', 'tester'];
+  const states = roles.map((role) => ['--state-dir', role]);
+  const init = launch([...admin, 'init', '--remote', '--members', '3', '--relay', origin, '--out', 'grants']);
+  const [, pin] = await init.match('stderr', masterPin);
+  assert.equal((await init.done).status, 0);
+  const instances = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))).grant.instanceId);
+  assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => `${role}.json`));
+  const monitorToken = 'a5'.repeat(32);
+  const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
+  const relay = await startWorkerd(harness, bundle, pin, { monitorToken });
+  const enrollments = states.map((state, index) => launch([...state, 'enroll', '--from', `grants/${roles[index]}.json`, '--as', 'review']));
+  const fingerprints = await Promise.all(enrollments.map(async (child) => (await child.match('stderr', fingerprint))[1]));
+  await eventually(async () => {
+    const entries = JSON.parse(await cli([...admin, 'pending']));
+    assert.deepEqual(entries.map(({ role }) => role), roles);
+    return entries.every(({ fingerprint }, index) => fingerprint === fingerprints[index]);
+  }, 'Enrollment proofs did not arrive');
+  const approve = [...admin, 'approve', ...roles.flatMap((role, index) => [`--${role}`, fingerprints[index]])];
+  await cli([...approve, '--operator', '0'.repeat(64)], { failure: /--operator is not configured/ });
+  await cli(approve);
+  for (const { status, stderr } of await Promise.all(enrollments.map(({ done }) => done))) assert.equal(status, 0, stderr);
+  await cli([...admin, 'revoke', 'operator'], { failure: /operator role is not configured/ });
+
+  for (const index of [0, 2]) {
+    const body = `Message from ${roles[index]}`;
+    const receipt = JSON.parse(await cli(send(states[index], roles[index]), { input: body }));
+    const recipients = instances.filter((_, peer) => peer !== index);
+    assert.deepEqual(receipt.recipients, recipients.map((instance_id) => ({ instance_id, status: 'queued' })));
+    for (const [peer, state] of states.entries()) {
+      const output = await cli(inbox(state));
+      if (peer === index) assert.equal(output, '');
+      else {
+        const record = JSON.parse(output);
+        assert.equal(record.body, body);
+        assert.equal(record.sender_instance, instances[index]);
+        assert.equal(record.msg_id, receipt.msg_id);
+      }
+    }
+  }
+
+  const monitor = ['monitor', '--relay', origin, '--master-sha256', pin];
+  const state = ['--state-dir', 'monitor'];
+  const options = { env: { DARKBAND_MONITOR_TOKEN: monitorToken } };
+  await cli(monitor, { ...options, failure: /Missing required option --state-dir/ });
+  await cli([...monitor, ...author], { ...options, failure: /dedicated state directory/ });
+  const initial = meta('admin', 'hosted:admin-directory');
+  const { issuedAt, list, signer } = directoryDeadlines(initial);
+  const signals = {
+    transport: { record_type: 'monitor_transport', status: 'ok' },
+    list: { record_type: 'revocation_list', status: 'ok', issued_at: issuedAt, next_update: list, cutoff_at: list - CLOCK_SKEW },
+    chain: { record_type: 'signer_chain', status: 'ok', certificate: 'signer', expires_at: signer },
+  };
+  assert.equal(await cli([...monitor, ...state], options), [
+    'monitor_transport ok',
+    `revocation_list ok issued_at=${issuedAt} next_update=${list} cutoff_at=${list - CLOCK_SKEW}`,
+    `signer_chain ok certificate=signer expires_at=${signer}`,
+    '',
+  ].join('\n'));
+  const jsonSignals = (stdout) => stdout.trimEnd().split('\n').map((line) => JSON.parse(line));
+  const monitorJson = [...monitor, ...state, '--json'];
+  assert.deepEqual(jsonSignals(await cli(monitorJson, options)), Object.values(signals));
+
+  // Publish a signed short interval so the packaged CLI sees a warning on the real clock.
+  const { adminSeed, revokerSeed } = meta('admin', 'hosted:admin');
+  const directory = JSON.parse(Buffer.from(initial.body, 'base64url'));
+  const issued = seconds();
+  const deadline = issued + 3600;
+  directory.version++;
+  directory.list = encode(await signRevocations(decode(directory.signer), decode(revokerSeed), {
+    sequence: directory.version, issuedAt: issued, nextUpdate: deadline, deniedInstanceIds: [], revokedSerials: [],
+  }));
+  const bytes = Buffer.from(JSON.stringify(directory));
+  const warning = { ...initial, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, decode(adminSeed))) };
+  const db = new DatabaseSync(join(cwd, 'admin/state.sqlite'));
+  try { db.prepare("UPDATE metadata SET value = ? WHERE name = 'hosted:admin-directory'").run(JSON.stringify(warning)); }
+  finally { db.close(); }
+  await cli([...admin, 'publish']);
+  const live = await launch(monitorJson, options).done;
+  assert.equal(live.status, 1, live.stderr);
+  const listWarning = { ...signals.list, status: 'warning', issued_at: issued, next_update: deadline, cutoff_at: deadline - CLOCK_SKEW };
+  assert.deepEqual(jsonSignals(live.stdout), [signals.transport, listWarning, signals.chain]);
+
+  await relay.stop();
+  const offline = await launch(monitorJson, options).done;
+  assert.equal(offline.status, 1, offline.stderr);
+  assert.deepEqual(jsonSignals(offline.stdout), [{ ...signals.transport, status: 'unavailable' }, listWarning, signals.chain]);
+});
+
+test('hosted four-member CLI fans out, follows wakes and skips revoked members' + transport, { timeout: 90000 }, async (t) => {
+  const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
+  const { cwd, origin, launch, cli, query } = harness;
+  const roles = ['author', 'reviewer', 'tester', 'operator'];
+  const states = roles.map((role) => ['--state-dir', role]);
+  const clock = binary ? undefined : join(cwd, 'clock');
+  if (clock) writeFileSync(clock, String(seconds()));
+  const init = launch([...admin, 'init', '--remote', '--members', '4', '--relay', origin, '--out', 'grants'], { clock });
+  const [, pin] = await init.match('stderr', masterPin);
+  assert.equal((await init.done).status, 0);
+  const invites = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))));
+  const instances = invites.map(({ grant }) => grant.instanceId);
+  const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
+  const startRelay = () => startWorkerd(harness, bundle, pin);
+  let relay = await startRelay();
+  const enrollments = states.map((state, index) =>
+    launch([...state, 'enroll', '--from', `grants/${roles[index]}.json`, '--as', 'review'], { clock }));
+  const fingerprints = await Promise.all(enrollments.map(async (child) => (await child.match('stderr', fingerprint))[1]));
+  await eventually(async () => {
+    const entries = JSON.parse(await cli([...admin, 'pending'], { clock }));
+    assert.deepEqual(entries.map(({ role }) => role), roles);
+    return entries.every(({ fingerprint }, index) => fingerprint === fingerprints[index]);
+  }, 'Enrollment proofs did not arrive');
+  const approvals = roles.flatMap((role, index) => [`--${role}`, fingerprints[index]]);
+  await cli([...admin, 'approve', ...approvals.slice(0, -2)], { clock, failure: /Missing required option --operator/ });
+  await cli([...admin, 'approve', ...approvals], { clock });
+  for (const { status, stderr } of await Promise.all(enrollments.map(({ done }) => done))) assert.equal(status, 0, stderr);
+
+  const oversized = await launch(send(author, 'too-large-for-room'), {
+    input: 'x'.repeat(184 * 1024), clock, env: { DARKBAND_TEST_WATCH_RELAY: '1' },
+  }).done;
+  assert.equal(oversized.status, 1, oversized.stderr);
+  assert.match(oversized.stderr, /wire size limit/);
+  assert.doesNotMatch(oversized.stderr, /\/claim HTTP/);
+
+  const follow = launch([...inbox(reviewer), '--follow'], { clock, env: { DARKBAND_TEST_WATCH_RELAY: '1' } });
+  if (clock) await follow.match('stderr', /WebSocket connected 1\n[\s\S]*\/pull HTTP 200/);
+  const receipt = JSON.parse(await cli(send(author, 'hello-room'), { input: 'One ciphertext for three peers', clock }));
+  assert.deepEqual(receipt.recipients, instances.slice(1).map((instance_id) => ({ instance_id, status: 'queued' })));
+  const sent = (id) => query('author', 'SELECT wire,receipt FROM sends WHERE request_id = ?', id);
+  const wraps = parseEnvelopes(sent('hello-room').wire);
+  assert.deepEqual(wraps.map((wrap) => Buffer.from(wrap.recipientInstance).toString('base64url')), instances.slice(1));
+  if (clock) await follow.match('stderr', /WebSocket wake 1\n/);
+  const [live] = await follow.match('stdout', /\{[^\n]+"body":"One ciphertext for three peers"\}/);
+  const otherRecipients = await Promise.all(states.slice(2).map(async (state) => JSON.parse(await cli(inbox(state), { clock }))));
+  for (const record of [JSON.parse(live), ...otherRecipients]) {
+    assert.equal(record.body, 'One ciphertext for three peers');
+    assert.equal(record.msg_id, receipt.msg_id);
+    assert.equal(record.seq, receipt.seq);
+  }
+  await eventually(() => query('reviewer', 'SELECT cursor FROM rooms').cursor === receipt.seq, 'Follower cursor did not advance');
+  const retry = (id) => [...author, 'send', 'review', '--retry', id, '--json'];
+  const body = 'A recoverable four-member send';
+  if (clock) {
+    for (const phase of ['before', 'after']) {
+      await cli(send(author, phase), { input: body, clock, env: { DARKBAND_TEST_DROP_SEND: phase }, failure: /Test interrupted send/ });
+      assert.equal(sent(phase).receipt, null);
+      assert.equal(parseEnvelopes(sent(phase).wire).length, 3);
+    }
+  }
+
+  await cli([...admin, 'revoke', 'operator'], { clock });
+  await cli(inbox(states[3]), { clock, failure: /revoked/i });
+  await relay.stop('SIGKILL');
+  relay = await startRelay();
+  if (clock) await follow.match('stderr', /WebSocket connected 2\n[\s\S]*\/pull HTTP 200/);
+
+  let afterRevocation;
+  if (clock) {
+    for (const phase of ['after', 'before']) {
+      const prior = sent(phase).wire;
+      const hash = createHash('sha256').update(prior).digest('base64url');
+      const retried = JSON.parse(await cli(retry(phase), { input: body, clock, env: { DARKBAND_TEST_FORBID_WIRE: hash } }));
+      const excluded = retried.recipients.find(({ instance_id }) => instance_id === instances[3]);
+      if (phase === 'after') {
+        assert.deepEqual(excluded, { instance_id: instances[3], status: 'queued' });
+        assert.equal(sent(phase).wire, prior);
+      } else {
+        assert.equal(parseEnvelopes(sent(phase).wire).length, 2);
+        afterRevocation = retried;
+      }
+    }
+  } else {
+    afterRevocation = JSON.parse(await cli(send(author, 'after-revocation'), { input: body }));
+  }
+  assert.deepEqual(afterRevocation.recipients, [
+    ...instances.slice(1, 3).map((instance_id) => ({ instance_id, status: 'queued' })),
+    { instance_id: instances[3], status: 'skipped', reason: 'revoked' },
+  ]);
+  if (clock) await follow.match('stderr', /WebSocket connected 2\n[\s\S]*?\/pull HTTP 200\n[\s\S]*WebSocket wake 2\n[\s\S]*\/pull HTTP 200/);
+  await follow.match('stdout', new RegExp(`"msg_id":"${afterRevocation.msg_id}"`));
+  const caughtUp = (await cli(inbox(states[2]), { clock })).trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(caughtUp.at(-1).seq, afterRevocation.seq);
+  assert.equal(caughtUp.length, clock ? 2 : 1);
+  assert.equal(await cli(inbox(states[2]), { clock }), '');
 });

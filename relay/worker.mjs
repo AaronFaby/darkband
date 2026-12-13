@@ -1,10 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
-import { envelopeSignatureInput, MAX_WIRE_BYTES, parseEnvelope, utf8 } from "../src/crypto/pairwise-wire.ts";
+import { envelopeSignatureInput, MAX_WIRE_BYTES, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, verifyDirectory } from "../src/directory.ts";
+import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 
@@ -12,7 +12,10 @@ const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|pull|ack)$/;
-const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny)$/;
+const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
+const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
+const EVENTS_PROTOCOL = "darkband.v1";
+const decoder = new TextDecoder("utf-8", { fatal: true });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 class HttpError extends Error {
@@ -40,8 +43,8 @@ async function verified(check, status, code) {
   }
 }
 
-function masterPin(value) {
-  return typeof value === "string" && value.length === 64 && /^[0-9a-f]+$/.test(value) ? value : undefined;
+function hexSecret(value) {
+  return typeof value === "string" && value.length === 64 && !/[^0-9a-f]/.test(value) ? value : undefined;
 }
 
 function fields(value, names) {
@@ -108,7 +111,8 @@ export class Room extends DurableObject {
 
   constructor(ctx, env) {
     super(ctx, env);
-    this.pin = masterPin(env?.DARKBAND_MASTER_SHA256);
+    this.pin = hexSecret(env?.DARKBAND_MASTER_SHA256);
+    if (this.pin && ctx.setWebSocketAutoResponse) ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.sql = ctx.storage.sql;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest TEXT NOT NULL);
@@ -116,21 +120,6 @@ export class Room extends DurableObject {
         caller INTEGER NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (caller, nonce)
       );
       CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces (expires);
-      CREATE TABLE IF NOT EXISTS prekeys (
-        owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
-        valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
-        PRIMARY KEY (owner, key_id), UNIQUE (claimant, message_id)
-      );
-      CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
-      CREATE TABLE IF NOT EXISTS messages (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL, recipient INTEGER NOT NULL,
-        msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
-        delivered INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0,
-        UNIQUE (sender, msg_id)
-      );
-      CREATE INDEX IF NOT EXISTS recipient_seq ON messages (recipient, seq) WHERE acked = 0;
-      CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS acked_expiry ON messages (expires) WHERE acked = 1;
       CREATE TABLE IF NOT EXISTS directory (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL,
         origin TEXT NOT NULL, snapshot TEXT NOT NULL
@@ -139,6 +128,43 @@ export class Room extends DurableObject {
         nonce TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, grant_json TEXT NOT NULL,
         proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0
       );
+    `);
+    const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
+        owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
+        valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
+        PRIMARY KEY (owner, key_id)
+      );`;
+    const messages = `CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL,
+        msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
+        UNIQUE (sender, msg_id)
+      );`;
+    const deliveries = `CREATE TABLE IF NOT EXISTS deliveries (
+        seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE, recipient INTEGER NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (seq, recipient)
+      );`;
+    // Existing pairs keep their receipt sequence, outstanding claims and per-recipient delivery state.
+    if (this.sql.exec("PRAGMA table_info(messages)").toArray().some(({ name }) => name === "recipient")) {
+      ctx.storage.transactionSync(() => this.sql.exec(`
+        ALTER TABLE prekeys RENAME TO prekeys_v1;
+        ALTER TABLE messages RENAME TO messages_v1;
+        ${prekeys}
+        ${messages}
+        ${deliveries}
+        INSERT INTO prekeys SELECT * FROM prekeys_v1;
+        INSERT INTO messages (seq,sender,msg_id,digest,expires,wire)
+          SELECT seq,sender,msg_id,digest,expires,wire FROM messages_v1;
+        INSERT INTO deliveries SELECT seq,recipient,delivered,acked FROM messages_v1;
+        DROP TABLE prekeys_v1;
+        DROP TABLE messages_v1;
+      `));
+    }
+    this.sql.exec(`${prekeys}${messages}${deliveries}
+      CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
+      CREATE UNIQUE INDEX IF NOT EXISTS prekey_claim ON prekeys (claimant, message_id, owner) WHERE claimant IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS recipient_seq ON deliveries (recipient, seq) WHERE acked = 0;
+      CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
     `);
   }
 
@@ -161,6 +187,113 @@ export class Room extends DurableObject {
     this.#checkRevision(version);
     this.#verifiedRoom = { version, directory, room };
     return this.#verifiedRoom;
+  }
+
+  #requestAccess(room, caller, auth, now, revision) {
+    const { expiresAt } = certificateMetadata(room.peers[caller].chain.instance);
+    return (current) => {
+      if (revision) this.#checkRevision(revision.version);
+      require(current >= now && current < room.cutoff, 403, "stale_directory");
+      require(Math.abs(auth.ts - current) <= CLOCK_SKEW && current < expiresAt, 401, "invalid_auth");
+    };
+  }
+
+  #refreshSockets(room, wake = []) {
+    const now = nowSeconds();
+    let deadline = Infinity;
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      const { caller, serial } = socket.deserializeAttachment() ?? {};
+      const peer = room?.peers[caller];
+      const cert = peer && certificateMetadata(peer.chain.instance);
+      const revocations = room?.trust.revocations;
+      const cutoff = cert && Math.min(room.cutoff, cert.expiresAt);
+      try {
+        if (!cert || now < cert.validFrom || now >= cutoff || serial !== encode(cert.serial) ||
+          revocations.deniedInstanceIds.some((id) => encode(id) === encode(peer.instanceId)) ||
+          revocations.revokedSerials.some((revoked) => encode(revoked.serial) === serial)) {
+          socket.close(1008, "access changed");
+        } else {
+          deadline = Math.min(deadline, cutoff);
+          if (wake.includes(caller)) socket.send("wake");
+        }
+      } catch {
+        // A disconnected subscriber can recover through signed pull after reconnecting.
+      }
+    }
+    return deadline;
+  }
+
+  async fetch(request) {
+    try {
+      const url = new URL(request.url);
+      const route = eventRoutes.exec(url.pathname);
+      require(this.pin && request.method === "GET" && route && !url.search, 404, "not_found");
+      require(request.headers.get("Upgrade")?.toLowerCase() === "websocket", 426, "upgrade_required");
+      const [protocol, encodedAuth, extra] = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((value) => value.trim()) ?? [];
+      require(protocol === EVENTS_PROTOCOL && encodedAuth && encodedAuth.length <= 8192 && extra === undefined, 401, "invalid_auth");
+      const auth = await verified(() => JSON.parse(decoder.decode(decode(encodedAuth))), 401, "invalid_auth");
+      const revision = this.#directory();
+      require(revision, 404, "unknown_room");
+      require(revision.origin === url.origin, 403, "invalid_origin");
+      const now = nowSeconds();
+      const { room } = await this.#roomForDirectory(revision.version, now);
+      require(now < room.cutoff, 403, "stale_directory");
+      require(room.id === route[1], 403, "invalid_room");
+      const caller = await verified(() => verifyRequest(url.pathname, "", auth, room, now), 401, "invalid_auth");
+      const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
+      this.ctx.storage.transactionSync(() => {
+        const current = nowSeconds();
+        checkAccess(current);
+        this.#acceptNonce(caller, auth, current, 409);
+      });
+      const { serial } = certificateMetadata(room.peers[caller].chain.instance);
+      const { 0: client, 1: server } = new WebSocketPair();
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ caller, serial: encode(serial) });
+      const deadline = this.#refreshSockets(room);
+      if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
+      return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": EVENTS_PROTOCOL } });
+    } catch (error) {
+      const { status, result } = failure(error, "events");
+      return Response.json(result, { status, headers: { "cache-control": "no-store" } });
+    }
+  }
+
+  webSocketMessage(socket) {
+    socket.close(1008, "unexpected message");
+  }
+
+  webSocketClose(socket) {
+    if (socket.readyState !== WebSocket.CLOSED) socket.close();
+  }
+
+  async alarm() {
+    if (!this.ctx.getWebSockets().length) return;
+    const revision = this.#directory();
+    let room;
+    try {
+      if (revision) ({ room } = await this.#roomForDirectory(revision.version, nowSeconds()));
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 403 && error.status !== 409) throw error;
+    }
+    if (this.#directory()?.version !== revision?.version) return;
+    const deadline = this.#refreshSockets(room);
+    if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
+  }
+
+  async #recipientAccess(room, caller, now) {
+    const recipients = await verified(() => eligibleRecipients(room, caller, now), 403, "invalid_recipient");
+    let nextChange = Infinity;
+    for (const [index, { chain }] of room.peers.entries()) {
+      if (index === caller) continue;
+      const { validFrom, expiresAt } = certificateMetadata(chain.instance);
+      if (recipients.includes(index)) nextChange = Math.min(nextChange, expiresAt);
+      else if (validFrom > now) nextChange = Math.min(nextChange, validFrom);
+    }
+    const group = room.peers.length > 2;
+    return { recipients, check: (current) => require(current < nextChange,
+      group ? 409 : 403, group ? "recipients_changed" : "invalid_recipient") };
   }
 
   #enrollment(grant) {
@@ -186,11 +319,11 @@ export class Room extends DurableObject {
   }
 
   async #invites(invites, origin) {
-    require(Array.isArray(invites) && invites.length === 2, 400, "invalid_invites");
+    require(Array.isArray(invites) && invites.length >= 2 && invites.length <= 4, 400, "invalid_invites");
     const grants = await Promise.all(invites.map((invite) => this.#invite(invite, origin)));
-    const [left, right] = grants;
-    require(left.master === right.master && left.agentId !== right.agentId && left.instanceId !== right.instanceId &&
-      left.nonce !== right.nonce, 400, "invalid_invites");
+    require(grants.every(({ master }) => master === grants[0].master) &&
+      ["agentId", "instanceId", "nonce"].every((field) => new Set(grants.map((grant) => grant[field])).size === grants.length),
+    400, "invalid_invites");
     return grants;
   }
 
@@ -243,6 +376,13 @@ export class Room extends DurableObject {
       return { ok: true, version };
     });
     this.#verifiedRoom = { version, directory, room };
+    if (this.ctx.getWebSockets?.().length) {
+      await this.ctx.storage.sync();
+      if (this.#directory().version === version) {
+        const deadline = this.#refreshSockets(room, room.peers.map((_, index) => index));
+        if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
+      }
+    }
     return result;
   }
 
@@ -291,7 +431,7 @@ export class Room extends DurableObject {
       const signed = await verifyHostedRequest(operation, body, auth, certificate.publicKey, now);
       return { certificate, signed };
     }, 401, "invalid_auth");
-    if (denying) require(target === 0 || target === 1, 400, "invalid_target");
+    if (denying) require(Number.isInteger(target) && target >= 0 && target < grants.length, 400, "invalid_target");
     return this.ctx.storage.transactionSync(() => {
       const committedAt = nowSeconds();
       require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
@@ -326,6 +466,14 @@ export class Room extends DurableObject {
         case "publish":
           result = await this.#publishDirectory(input, origin);
           break;
+        case "monitor": {
+          fields(input, []);
+          const directory = this.#directory();
+          require(directory, 404, "unknown_room");
+          require(directory.origin === origin, 403, "invalid_origin");
+          result = { directory: json(directory.snapshot) };
+          break;
+        }
         default:
           throw new HttpError(404, "not_found");
       }
@@ -336,15 +484,19 @@ export class Room extends DurableObject {
     }
   }
 
-  #pruneExpired(now) {
+  #pruneExpired(now, room) {
     // Keep the key fingerprint and claim ID after dropping the signed record.
     this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
     this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
-    // Keep the last ACK per recipient and prevent another send while its claim is live.
-    this.sql.exec(`DELETE FROM messages WHERE acked = 1 AND expires <= ?
-      AND seq NOT IN (SELECT MAX(seq) FROM messages WHERE acked = 1 GROUP BY recipient)
+    const denied = new Set(room.trust.revocations.deniedInstanceIds.map(encode));
+    const gapRecipients = room.peers.flatMap(({ instanceId }, index) => denied.has(encode(instanceId)) ? [] : [index]);
+    // A denied instance will never pull its gap. Keep the last ACKs and guard live claims.
+    this.sql.exec(`DELETE FROM messages WHERE expires <= ?
+      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0
+        AND recipient IN (${gapRecipients.map(() => "?").join(", ")}))
+      AND seq NOT IN (SELECT MAX(seq) FROM deliveries WHERE acked = 1 GROUP BY recipient)
       AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)`, now, now);
+        AND message_id = messages.msg_id AND expires > ?)`, now, ...gapRecipients, now);
   }
 
   async request(path, origin, envelope) {
@@ -370,27 +522,17 @@ export class Room extends DurableObject {
       require(room.id === roomId && new URL(room.relay).origin === origin, saved ? 403 : 400, "invalid_room");
       require(!directory || now < room.cutoff, 403, "stale_directory");
       const caller = await verified(() => verifyRequest(path, body, auth, room, now), 401, "invalid_auth");
-      require(caller === 0 || caller === 1, 401, "invalid_auth");
-
-      let checkAccess;
-      if (revision) {
-        const own = certificateMetadata(room.peers[caller].chain.instance);
-        const { chain, agentId, instanceId } = room.peers[1 - caller];
-        const peer = operation === "claim" || operation === "send"
-          ? await verified(() => room.trust.verify(chain, agentId, instanceId, now), 403, "invalid_recipient") : undefined;
-        checkAccess = (current) => {
-          this.#checkRevision(revision.version);
-          require(current >= now && current < room.cutoff, 403, "stale_directory");
-          require(Math.abs(auth.ts - current) <= CLOCK_SKEW && current < own.expiresAt, 401, "invalid_auth");
-          require(!peer || current < peer.expiresAt, 403, "invalid_recipient");
-        };
-      }
+      const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
+      const lookup = operation === "send" && !Object.hasOwn(input ?? {}, "wire");
+      const pairSend = room.peers.length === 2 && operation === "send" && !lookup;
+      const eligibility = operation === "claim" || pairSend ? await this.#recipientAccess(room, caller, now) : undefined;
 
       const authenticatedAt = this.ctx.storage.transactionSync(() => {
         const current = nowSeconds();
-        checkAccess?.(current);
+        checkAccess(current);
+        eligibility?.check(current);
         this.#acceptNonce(caller, auth, current, 409);
-        if (saved) this.#pruneExpired(current);
+        if (saved) this.#pruneExpired(current, room);
         return current;
       });
 
@@ -400,13 +542,22 @@ export class Room extends DurableObject {
           result = await this.publish(input.records, candidate, room, caller, checkAccess);
           break;
         case "claim":
-          result = this.claim(fields(input, ["id"]).id, caller, nowSeconds(), checkAccess);
+          result = this.claim(fields(input, ["id"]).id, room, caller, eligibility, checkAccess);
           break;
         case "send":
-          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, directory, checkAccess);
+          if (lookup) {
+            const { id, digest } = fields(input, ["id", "digest"]);
+            decodeInput(id, 16);
+            decodeInput(digest, 32);
+            const current = nowSeconds();
+            checkAccess(current);
+            result = this.receipt(caller, id, digest, current) ?? {};
+            break;
+          }
+          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, hosted, eligibility, checkAccess);
           break;
         case "pull":
-          result = this.pull(fields(input, ["after"]).after, caller, nowSeconds(), checkAccess);
+          result = this.pull(fields(input, ["after"]).after, caller, checkAccess);
           break;
         case "ack":
           result = this.ack(fields(input, ["seq"]).seq, caller, checkAccess);
@@ -435,7 +586,7 @@ export class Room extends DurableObject {
     }
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
-      checkAccess?.(now);
+      checkAccess(now);
       const saved = this.first("SELECT manifest FROM room WHERE singleton = 1");
       require(!saved || saved.manifest === manifest, 409, "manifest_conflict");
       if (!saved) this.sql.exec("INSERT INTO room VALUES (1, ?)", manifest);
@@ -461,24 +612,33 @@ export class Room extends DurableObject {
     });
   }
 
-  claim(id, caller, now, checkAccess) {
+  claim(id, room, caller, { recipients, check }, checkAccess) {
     decodeInput(id, 16);
     return this.ctx.storage.transactionSync(() => {
-      checkAccess?.(nowSeconds());
-      const claimed = this.first("SELECT record,expires FROM prekeys WHERE claimant = ? AND message_id = ?", caller, id);
-      if (claimed) {
-        require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
-        return { record: claimed.record };
-      }
-      const next = this.first(
-        "SELECT key_id,record FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
+      const now = nowSeconds();
+      checkAccess(now);
+      check(now);
+      const records = recipients.map((recipient) => {
+        const claimed = this.first("SELECT record,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
+          caller, id, recipient);
+        if (claimed) {
+          require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
+          return claimed.record;
+        }
+        const next = this.first(
+          "SELECT key_id,record FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
           "AND record <> '' ORDER BY expires,key_id LIMIT 1",
-        1 - caller, now, now,
-      );
-      require(next, 409, "pending");
-      this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
-        caller, id, 1 - caller, next.key_id);
-      return { record: next.record };
+          recipient, now, now,
+        );
+        require(next, 409, "pending");
+        this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
+          caller, id, recipient, next.key_id);
+        return next.record;
+      });
+      if (room.peers.length === 2) return { record: records[0] };
+      return { records: recipients.map((recipient, index) => ({
+        instance: encode(room.peers[recipient].instanceId), record: records[index],
+      })) };
     });
   }
 
@@ -490,84 +650,105 @@ export class Room extends DurableObject {
     return { seq: saved.seq, msg_id: id };
   }
 
-  async send(wire, room, caller, now, directory, checkAccess) {
+  async send(wire, room, caller, now, hosted, eligibility, checkAccess) {
     require(typeof wire === "string", 400, "invalid_request");
     const wireBytes = utf8.encode(wire);
     require(wireBytes.length <= MAX_WIRE_BYTES, 413, "wire_too_large");
-    let envelope;
+    let envelopes;
     try {
-      envelope = parseEnvelope(wire);
+      envelopes = parseEnvelopes(wire);
     } catch {
       throw new HttpError(400, "invalid_envelope");
     }
-    const id = encode(envelope.msgId);
+    const { msgId, ts, exp, epoch, senderAgent, senderInstance, room: wireRoom, headerBytes, ciphertext, signature } = envelopes[0];
+    const id = encode(msgId);
     const digest = await hash(wireBytes);
-    checkAccess?.(nowSeconds());
-    const previous = this.receipt(caller, id, digest, now);
+    const receivedAt = nowSeconds();
+    checkAccess(receivedAt);
+    eligibility?.check(receivedAt);
+    const previous = this.receipt(caller, id, digest, receivedAt);
     if (previous) return previous;
 
-    const recipient = 1 - caller;
+    const group = room.peers.length > 2;
+    const { recipients, check } = eligibility ?? await this.#recipientAccess(room, caller, now);
     const from = room.peers[caller];
-    const to = room.peers[recipient];
-    const { ts, exp, openedAt, n, epoch } = envelope;
-    require(epoch === 1 && n === 0 && ts === openedAt && ts <= now + CLOCK_SKEW &&
+    require(epoch === 1 && envelopes.every(({ n, openedAt }) => n === 0 && ts === openedAt) && ts <= now + CLOCK_SKEW &&
       exp > now && exp > ts && exp - ts <= MAX_MESSAGE_AGE, 400, "invalid_envelope_time_or_setup");
-    require(encode(envelope.room) === room.id && encode(envelope.senderAgent) === encode(from.agentId) &&
-      encode(envelope.senderInstance) === encode(from.instanceId) &&
-      encode(envelope.recipientInstance) === encode(to.instanceId), 403, "invalid_envelope_parties");
-    require(verify("asm/v1/envelope", envelopeSignatureInput(envelope.headerBytes, envelope.ciphertext),
-      envelope.signature, room.keys[caller]), 400, "invalid_envelope_signature");
-    if (directory) {
-      await verified(() => deliveryRoom(directory, room, wire, now), 400, "invalid_envelope_certificates");
-    } else {
-      const credentials = await Promise.all([from, to].map(
-        (peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now),
-      ));
-      require(credentials.every(({ validFrom, expiresAt }) => openedAt >= validFrom && ts < expiresAt) &&
-        encode(envelope.senderCertHash) === encode(credentials[0].certHash) &&
-        encode(envelope.recipientCertHash) === encode(credentials[1].certHash), 400, "invalid_envelope_certificates");
+    require(encode(wireRoom) === room.id && encode(senderAgent) === encode(from.agentId) &&
+      encode(senderInstance) === encode(from.instanceId), 403, "invalid_envelope_parties");
+    const addressed = new Map(envelopes.map((envelope) => [encode(envelope.recipientInstance), envelope]));
+    require(envelopes.length === recipients.length && recipients.every((index) => addressed.has(encode(room.peers[index].instanceId))),
+      group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
+    require(verify("asm/v1/envelope", envelopeSignatureInput(headerBytes, ciphertext), signature, room.keys[caller]),
+      400, "invalid_envelope_signature");
+    if (hosted) await verified(() => deliveryRoom(hosted.directory, room, wire, now), 400, "invalid_envelope_certificates");
+    for (const recipient of recipients) {
+      const to = room.peers[recipient];
+      const envelope = addressed.get(encode(to.instanceId));
+      if (!hosted) {
+        const credentials = await Promise.all([from, to].map(
+          (peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now),
+        ));
+        require(credentials.every(({ validFrom, expiresAt }) => ts >= validFrom && ts < expiresAt) &&
+          encode(envelope.senderCertHash) === encode(credentials[0].certHash) &&
+          encode(envelope.recipientCertHash) === encode(credentials[1].certHash), 400, "invalid_envelope_certificates");
+      }
+      const derived = await sessionId({ sender: from, recipient: to }, envelope.senderCertHash,
+        envelope.recipientCertHash, envelope.prekeyId, envelope.kemCiphertext, ts);
+      require(encode(derived) === encode(envelope.sessionId), 400, "invalid_session_id");
     }
-    const derived = await sessionId({ sender: from, recipient: to }, envelope.senderCertHash,
-      envelope.recipientCertHash, envelope.prekeyId, envelope.kemCiphertext, openedAt);
-    require(encode(derived) === encode(envelope.sessionId), 400, "invalid_session_id");
-
-    return this.ctx.storage.transactionSync(() => {
+    let isNew = false;
+    const receipt = this.ctx.storage.transactionSync(() => {
       const acceptedAt = nowSeconds();
-      checkAccess?.(acceptedAt);
+      checkAccess(acceptedAt);
+      eligibility?.check(acceptedAt);
       const replay = this.receipt(caller, id, digest, acceptedAt);
       if (replay) return replay;
+      check(acceptedAt);
       // Only advertise a stale wire after ruling out both prior and later commits of it.
       require(ts >= acceptedAt - CLOCK_SKEW, 400, "stale_envelope_timestamp");
       require(ts <= acceptedAt + CLOCK_SKEW, 400, "invalid_envelope_time_or_setup");
-      const key = this.first(
-        "SELECT valid_from,expires,record <> '' AS live FROM prekeys " +
-          "WHERE claimant = ? AND message_id = ? AND owner = ? AND key_id = ?",
-        caller, id, recipient, encode(envelope.prekeyId),
-      );
-      require(key && openedAt >= key.valid_from && openedAt < key.expires &&
-        exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
-      require(key.live && key.expires > acceptedAt, 409, "expired_claim");
+      for (const recipient of recipients) {
+        const envelope = addressed.get(encode(room.peers[recipient].instanceId));
+        const key = this.first(
+          "SELECT valid_from,expires,record <> '' AS live FROM prekeys " +
+            "WHERE claimant = ? AND message_id = ? AND owner = ? AND key_id = ?",
+          caller, id, recipient, encode(envelope.prekeyId),
+        );
+        require(key && ts >= key.valid_from && ts < key.expires &&
+          exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
+        require(key.live && key.expires > acceptedAt, 409, "expired_claim");
+      }
       require(exp > acceptedAt, 409, "expired_message");
       const { seq } = this.sql.exec(
-        "INSERT INTO messages (sender,recipient,msg_id,digest,expires,wire) VALUES (?,?,?,?,?,?) RETURNING seq",
-        caller, recipient, id, digest, exp, wire,
+        "INSERT INTO messages (sender,msg_id,digest,expires,wire) VALUES (?,?,?,?,?) RETURNING seq",
+        caller, id, digest, exp, wire,
       ).one();
+      for (const recipient of recipients) this.sql.exec("INSERT INTO deliveries (seq,recipient) VALUES (?,?)", seq, recipient);
+      isNew = true;
       return { seq, msg_id: id };
     });
+    if (isNew && hosted && this.ctx.getWebSockets?.().length) {
+      await this.ctx.storage.sync();
+      if (this.#directory().version === hosted.version) this.#refreshSockets(room, recipients);
+    }
+    return receipt;
   }
 
-  pull(after, caller, now, checkAccess) {
+  pull(after, caller, checkAccess) {
     require(Number.isSafeInteger(after) && after >= 0, 400, "invalid_cursor");
     return this.ctx.storage.transactionSync(() => {
-      checkAccess?.(nowSeconds());
+      const now = nowSeconds();
+      checkAccess(now);
       const next = this.first(
-        "SELECT seq,wire,expires FROM messages WHERE recipient = ? AND seq > ? AND acked = 0 ORDER BY seq LIMIT 1",
+        "SELECT seq,wire,expires FROM deliveries JOIN messages USING (seq) " +
+          "WHERE recipient = ? AND seq > ? AND acked = 0 ORDER BY seq LIMIT 1",
         caller, after,
       );
       if (!next) return {};
       const expired = next.wire === null || next.expires <= now;
-      this.sql.exec("UPDATE messages SET delivered = 1, wire = CASE WHEN ? THEN NULL ELSE wire END WHERE seq = ?",
-        Number(expired), next.seq);
+      this.sql.exec("UPDATE deliveries SET delivered = 1 WHERE seq = ? AND recipient = ?", next.seq, caller);
+      if (expired) this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ?", next.seq);
       return expired ? { seq: next.seq, expired: true } : { seq: next.seq, wire: next.wire };
     });
   }
@@ -575,10 +756,12 @@ export class Room extends DurableObject {
   ack(seq, caller, checkAccess) {
     require(Number.isSafeInteger(seq) && seq > 0, 400, "invalid_cursor");
     return this.ctx.storage.transactionSync(() => {
-      checkAccess?.(nowSeconds());
-      const delivery = this.first("SELECT delivered FROM messages WHERE seq = ? AND recipient = ?", seq, caller);
+      checkAccess(nowSeconds());
+      const delivery = this.first("SELECT delivered FROM deliveries WHERE seq = ? AND recipient = ?", seq, caller);
       require(delivery?.delivered === 1, 404, "unknown_delivery");
-      this.sql.exec("UPDATE messages SET wire = NULL, acked = 1 WHERE seq = ?", seq);
+      this.sql.exec("UPDATE deliveries SET acked = 1 WHERE seq = ? AND recipient = ?", seq, caller);
+      this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = ? AND acked = 0)",
+        seq, seq);
       return { ok: true };
     });
   }
@@ -588,7 +771,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = request.url.slice(request.url.indexOf("/", request.url.indexOf("://") + 3));
-    const pin = masterPin(env.DARKBAND_MASTER_SHA256);
+    const pin = hexSecret(env.DARKBAND_MASTER_SHA256);
     const loopback = typeof DARKBAND_LOOPBACK_RELAY !== "undefined" && DARKBAND_LOOPBACK_RELAY &&
       url.protocol === "http:" && url.hostname === "127.0.0.1";
     const headers = { "cache-control": "no-store" };
@@ -596,10 +779,20 @@ export default {
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
       if (request.method === "GET" && path === "/health") return Response.json({ ok: true }, { headers });
+      const events = pin && eventRoutes.exec(path);
+      if (events && request.method === "GET") {
+        decodeInput(events[1], 32);
+        return await env.ROOMS.getByName(`hosted:${pin}`).fetch(request);
+      }
       const route = routes.exec(path);
       const hosted = pin && hostedRoutes.exec(path);
       require(request.method === "POST" && (route || hosted), 404, "not_found");
       if (route) decodeInput(route[1], 32);
+      if (hosted?.[1] === "monitor") {
+        const secret = hexSecret(env.DARKBAND_MONITOR_TOKEN);
+        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.get("Authorization") ?? "")?.[1];
+        require(secret && token && crypto.subtle.timingSafeEqual(utf8.encode(secret), utf8.encode(token)), 401, "invalid_auth");
+      }
       const envelope = await readRequest(request);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted

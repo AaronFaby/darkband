@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { envelopeSignatureInput, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
+import { envelopeSignatureInput, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver } from '../src/crypto/pairwise.ts';
 import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { verify } from '../src/crypto/mldsa.ts';
@@ -10,7 +10,8 @@ import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { deliveryRoom } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { expectOK, pairFor, positiveSequence, post, refill, RelayUnavailableError, requireOperational, resolveRoom, type Prekey, type PreparedRoom } from './relay.ts';
+import { expectOK, pairFor, positiveSequence, post, refill, RelayUnavailableError, requireOperational, resolveRoom,
+  subscribeRoom, type Prekey, type PreparedRoom, type RoomEvents } from './relay.ts';
 import { lockInbox, transaction } from './state.ts';
 
 type Delivery = { seq: number; wire: string } | { seq: number; expired: true };
@@ -53,8 +54,9 @@ async function flush(db: DatabaseSync, context: PreparedRoom, row: PinnedRoom, r
     const record = JSON.parse(pending.line) as { record_type: string; sender_instance?: string };
     if (record.record_type === 'message') {
       for (let canRefresh = true; ; canRefresh = false) {
-        const sender = context.room.peers[1 - context.own];
-        if (record.sender_instance !== encode(sender.instanceId)) throw new Error('Pending sender does not match the hosted room');
+        const sender = context.room.peers.find((peer, index) =>
+          index !== context.own && record.sender_instance === encode(peer.instanceId));
+        if (!sender) throw new Error('Pending sender does not match the hosted room');
         const now = nowSeconds();
         requireOperational(context);
         try {
@@ -105,7 +107,7 @@ function consume(db: DatabaseSync, roomId: string, key: Consumed): void {
 }
 
 async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: number, delivery: { seq: number; wire: string },
-  consumed?: Consumed, silent = false): Promise<void> {
+  consumed?: Consumed, diagnostic: 'invalid' | 'unaddressed' | 'silent' = 'invalid'): Promise<void> {
   const confirmed = await pull(context, after);
   if (confirmed?.seq !== delivery.seq || !('wire' in confirmed) || confirmed.wire !== delivery.wire) {
     throw new Error('Unable to confirm the rejected relay sequence');
@@ -116,7 +118,8 @@ async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: num
     if (consumed) consume(db, roomId, consumed);
     advance(db, roomId, after, delivery.seq);
   });
-  if (!silent) console.error('Skipped invalid message at sequence ' + delivery.seq);
+  if (diagnostic === 'invalid') console.error('Skipped invalid message at sequence ' + delivery.seq);
+  if (diagnostic === 'unaddressed') console.error('Relay delivered an unaddressed message at sequence ' + delivery.seq);
   await expectOK(context, 'ack', { seq: delivery.seq });
 }
 
@@ -140,26 +143,28 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const now = nowSeconds();
   const peers = context.directory ? undefined
     : await Promise.all(room.peers.map((peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now)));
-  let parsed: ReturnType<typeof parseEnvelope>;
+  let envelopes: ReturnType<typeof parseEnvelopes>;
   try {
-    parsed = parseEnvelope(delivery.wire);
+    envelopes = parseEnvelopes(delivery.wire);
   } catch (error) {
     if (!(error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError)) throw error;
     await skipConfirmed(db, context, after, delivery);
     return;
   }
-  const senderIndex = room.peers.findIndex((peer) => encode(peer.instanceId) === encode(parsed.senderInstance)
-    && encode(peer.agentId) === encode(parsed.senderAgent));
-  if (senderIndex < 0 || encode(parsed.room) !== room.id || parsed.epoch !== 1 || parsed.n !== 0 || parsed.ts !== parsed.openedAt
-    || (peers && encode(parsed.senderCertHash) !== encode(peers[senderIndex].certHash))
-    || !verify('asm/v1/envelope', envelopeSignatureInput(parsed.headerBytes, parsed.ciphertext), parsed.signature,
+  const [header] = envelopes;
+  const senderIndex = room.peers.findIndex((peer) => encode(peer.instanceId) === encode(header.senderInstance)
+    && encode(peer.agentId) === encode(header.senderAgent));
+  if (senderIndex < 0 || encode(header.room) !== room.id || header.epoch !== 1 || header.n !== 0 || header.ts !== header.openedAt
+    || (peers && encode(header.senderCertHash) !== encode(peers[senderIndex].certHash))
+    || !verify('asm/v1/envelope', envelopeSignatureInput(header.headerBytes, header.ciphertext), header.signature,
       room.keys[senderIndex])) {
     await skipConfirmed(db, context, after, delivery);
     return;
   }
 
-  if (encode(parsed.recipientInstance) !== context.enrollment.proof.grant.instanceId) {
-    await skipConfirmed(db, context, after, delivery, undefined, true);
+  const parsed = envelopes.find(({ recipientInstance }) => encode(recipientInstance) === context.enrollment.proof.grant.instanceId);
+  if (!parsed) {
+    await skipConfirmed(db, context, after, delivery, undefined, senderIndex === context.own ? 'silent' : 'unaddressed');
     return;
   }
   const senderId = encode(parsed.senderInstance);
@@ -167,7 +172,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const messageId = encode(parsed.msgId);
   const seen = db.prepare('SELECT 1 FROM seen WHERE room_id = ? AND sender_id = ? AND message_id = ?')
     .get(room.id, senderId, messageId);
-  if (seen || senderIndex !== 1 - context.own) {
+  if (seen || senderIndex === context.own) {
     await skipConfirmed(db, context, after, delivery);
     return;
   }
@@ -183,7 +188,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     let verifiedRoom = room;
     if (context.directory) {
       try {
-        verifiedRoom = await deliveryRoom(context.directory, room, delivery.wire, now);
+        verifiedRoom = await deliveryRoom(context.directory, room, delivery.wire, now, context.own);
       } catch (error) {
         if (!(error instanceof EnvelopeError || error instanceof CertificateValidityError)) throw error;
         requireOperational(context);
@@ -202,7 +207,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     if (encode(verified.keyId) !== keyId || encode(verified.publicKey) !== encode(local.publicKey)) {
       throw new Error('Stored prekey does not match its signed record');
     }
-    receiver = new Receiver(room.trust, pairFor({ ...context, room: verifiedRoom }, senderIndex, record), prekey.seed);
+    receiver = new Receiver(room.trust, pairFor({ ...context, room: verifiedRoom }, senderIndex, context.own, record), prekey.seed);
   } finally {
     prekey.seed.fill(0);
   }
@@ -226,16 +231,20 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
 
 export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean): Promise<void> {
   const lock = lockInbox(workspace);
+  let events: RoomEvents | undefined;
   try {
     const listRooms = db.prepare('SELECT * FROM rooms ORDER BY id');
     const resumed = new Set<string>();
     const lastRefill = new Map<string, number>();
     for (;;) {
       const rooms = listRooms.all() as unknown as PinnedRoom[];
+      let recheckAt = 0;
       if (!follow && rooms.length === 0) throw new Error('Accept a room before reading the inbox');
       for (const room of rooms) {
         try {
           let context = await resolveRoom(db, room, enrollment);
+          // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
+          if (follow && context.directory && !events) events = await subscribeRoom(context);
           context = await flush(db, context, room, !resumed.has(room.id));
           resumed.add(room.id);
           let handled = false;
@@ -258,16 +267,29 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
             await refill(db, context);
             lastRefill.set(room.id, nowSeconds());
           }
+          if (events?.connected) {
+            const { expiresAt } = certificateMetadata(context.room.peers[context.own].chain.instance);
+            recheckAt = Math.min(expiresAt, context.room.cutoff, context.refreshedAt + 3600);
+          }
         } catch (error) {
           const retry = error instanceof RelayUnavailableError || (enrollment.hosted && error instanceof RevocationListFreshnessError);
           if (!follow || !(retry || error instanceof FutureEnvelopeError)) throw error;
+          events?.close();
+          events = undefined;
           if (retry) resumed.delete(room.id);
         }
       }
       if (!follow) break;
+      if (events?.connected && recheckAt > 0) {
+        await events.wait(Math.max(0, recheckAt - nowSeconds()) * 1000);
+        if (events.connected) continue;
+      }
+      events?.close();
+      events = undefined;
       await sleep(enrollment.hosted ? 5000 : 1000);
     }
   } finally {
+    events?.close();
     lock.close();
   }
 }

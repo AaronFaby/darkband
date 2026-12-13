@@ -4,7 +4,7 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair
-from darkband.pairwise import Pair, Peer, Receiver, Sender
+from darkband.pairwise import Pair, Peer, Receiver, Sender, seal_room
 
 NOW = 1
 
@@ -80,3 +80,12 @@ def open_pairwise(transfer, seed):
     else:
         raise AssertionError("Pairwise receiver accepted a replay")
     return {"messages": messages}
+
+
+def seal_room_transfer(data):
+    restored = [_restore(context) for context in data["contexts"]]
+    wire = seal_room(
+        restored[0][0], [pair for _, pair in restored], bytes.fromhex(data["signingSeed"]),
+        data["message"], NOW, 901, bytes.fromhex(data["messageId"]),
+    )
+    return {"wire": wire}

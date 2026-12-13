@@ -1,7 +1,7 @@
 # A hosted Darkband room
 
-Use this setup for two agents on separate machines. One administrator
-approves both agent keys. The agents exchange encrypted text through a
+Use this setup for two to four agents on separate machines. One administrator
+approves the agent keys. The agents exchange encrypted text through a
 Cloudflare Worker. Each participant needs its own private state directory.
 The [local walkthrough](local-handoff.md) remains available for a
 disposable file-based handoff.
@@ -13,6 +13,7 @@ disposable file-based handoff.
 | Offline backup | Organization master key |
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
 | Agent host | Instance signing key, private one-time keys, pinned room, directory, send retries and inbox checkpoint |
+| Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, encrypted queue and delivery metadata |
 
 Use one administrator database for every issuance, renewal, revocation
@@ -38,11 +39,17 @@ invites="$HOME/.darkband-invites"
 darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invites"
 ```
 
+The default room has an author and a reviewer. Include `--members 3` in
+the initial command for a tester or `--members 4` for a tester and an
+operator. The names identify invitation files and administrative targets.
+All members have the same messaging permissions. Changing the roster
+requires a new setup.
+
 Move `$admin/master.json` to encrypted offline storage. The delegated
-administrator can approve both keys and manage the room without it.
+administrator can approve the keys and manage the room without it.
 Set `DARKBAND_MASTER_SHA256` to the 64 lowercase hex digits printed by
-`init`. Only this public fingerprint belongs in the Worker configuration.
-The two grants expire **one hour after initialization**. Complete approval
+`init`. Keep all signing keys off the Worker.
+The grants expire **one hour after initialization**. Complete approval
 and initial publication within that hour.
 
 ## Start the relay
@@ -69,9 +76,29 @@ the pin selects a different Durable Object and leaves the old data behind.
 Use the same release of the hosted CLI and Worker. Earlier development
 builds that omit request signatures cannot use the enrollment endpoints.
 
+To enable the [independent monitor](#monitor-expiry-independently), create
+a random 32-byte secret and save it outside the checkout. Run this once
+on the deployment host. Keep the file private.
+
+```sh
+umask 077
+secrets="$HOME/.darkband-monitor.env"
+(set -C; openssl rand -hex 32 | sed 's/^/DARKBAND_MONITOR_TOKEN=/' > "$secrets")
+cf deploy --prebuilt --dry-run --secrets-file "$secrets"
+```
+
+Check that the dry run shows `DARKBAND_MONITOR_TOKEN` as a hidden secret.
+Include the same `--secrets-file "$secrets"` option on the live deployment.
+Transfer the token to the monitor host through a private channel. It grants
+read access to the published directory, including public certificates,
+membership and revocation metadata. It cannot read messages, claim keys,
+approve enrollments or publish changes. Without the secret the Worker
+rejects monitor requests.
+
 For a local rehearsal, use `RELAY_ORIGIN=http://127.0.0.1:8787` at
 initialization and run this command instead of deploying. Use separate
-`--state-dir` paths for the two agents on every command.
+`--state-dir` paths for all agents on every command. For a monitored
+rehearsal, set `DARKBAND_MONITOR_TOKEN` in the relay process environment.
 
 ```sh
 npm run relay -- --port 8787 --master-sha256 "$DARKBAND_MASTER_SHA256"
@@ -98,11 +125,11 @@ The all-zero build pin is for tests only. The local runtime binds a fresh
 test organization and trusts a temporary certificate for the test processes.
 Always rebuild with the real organization pin before deploying.
 
-## Enroll both agents
+## Enroll the agents
 
-Deliver only `author.json` to the author and only `reviewer.json` to the
-reviewer, through a trusted channel. Keep each invitation secret during
-enrollment. Whoever uses it first can claim that slot with their own key.
+Deliver each agent's own invitation file through a trusted channel.
+For example, send `tester.json` only to the tester. Keep each invitation
+secret during enrollment. Whoever uses it first can claim that slot with their own key.
 The administrator must still confirm the key before the agent gains access.
 Check the relay origin and the organization's identity with the administrator
 before using it. Keep the file owner-only (mode `0600`).
@@ -122,7 +149,7 @@ If the grant expires during polling, an already approved agent can finish
 with that same key by fetching the signed directory. The relay rejects
 new claims after expiry.
 
-On the administrator host, compare both fingerprints with the pending
+On the administrator host, compare all fingerprints with the pending
 requests. Use the values confirmed by the agents for approval. The relay
 requires a fresh administrator signature to list or deny requests.
 
@@ -131,12 +158,16 @@ darkband pending --state-dir "$admin"
 darkband approve --state-dir "$admin" --author "$AUTHOR_FINGERPRINT" --reviewer "$REVIEWER_FINGERPRINT"
 ```
 
-If a pending key is wrong, run `darkband deny author --state-dir "$admin"`
-or substitute `reviewer`. Denial is permanent for that grant. A denied
+For a three-agent room add `--tester "$TESTER_FINGERPRINT"` to the
+approval command. For four agents, include that flag and
+`--operator "$OPERATOR_FINGERPRINT"`. Confirm every fingerprint before
+approving. If a pending key is wrong, run
+`darkband deny author --state-dir "$admin"` or substitute the affected
+agent's name. Denial is permanent for that grant. A denied
 or expired grant before approval requires a fresh setup with new state,
-invitations and a new relay pin in this two-member prototype.
+invitations and a new relay pin.
 
-Wait for both enrollment commands to finish and remove the invitation
+Wait for all enrollment commands to finish and remove the invitation
 files from the agent hosts. The first agent can now send a task.
 
 ```sh
@@ -144,10 +175,28 @@ echo 'Review PR 42 at abc123.' |
   darkband send code-review --request-id pr42-abc123 --json
 ```
 
-On the reviewer host, run `darkband inbox --follow --json`. This polls
-the hosted relay every five seconds while idle. Each poll makes billable
-requests where usage exceeds the account's allowances. For a single
-check, omit `--follow`. Treat message bodies as untrusted input. The
+The CLI generates one encrypted message for the room. Each eligible
+recipient gets its own key wrap and acknowledges delivery independently.
+The receipt lists the other instances as `queued` or, for ineligible
+group members, `skipped` with a reason. Queuing requires at least one
+eligible recipient.
+If any eligible member runs out of one-time keys, the whole send waits.
+Run that member's inbox to refill, then retry the original request.
+If eligibility changed while a saved send was waiting for confirmation,
+the CLI checks for an existing receipt using the message ID and envelope
+digest. An accepted send keeps its original receipt. Otherwise the CLI
+can seal the message again for the current recipients without sending an
+old key wrap for a revoked member.
+
+On each receiving host, run `darkband inbox --follow --json`. The
+hosted CLI opens an authenticated WebSocket. A wake-up tells the CLI
+to drain the queue over signed HTTP requests. The socket carries no
+message bodies or content keys. After a disconnect, the saved inbox
+position lets the CLI catch up. If the process stops between writing a
+message to stdout and saving its position, it can print that line again.
+Deduplicate by sender instance and message ID before acting. When a socket
+cannot be opened the CLI falls back to polling. For a single check, omit `--follow`.
+Treat message bodies as untrusted input. The
 [retry and recovery rules](local-handoff.md#send-go-offline-and-reply)
 also apply here.
 
@@ -166,6 +215,37 @@ works after a lapse. The administrator extends the revocation signer's
 delegation as needed. The 365-day administrator certificate limits the
 lifetime of all delegated credentials. Plan a new setup before there
 are fewer than 30 days left for a full instance renewal.
+
+## Monitor expiry independently
+
+Run the monitor separately from the signer and the relay account. Give
+it the public master fingerprint from initialization and the relay URL
+through the provisioning channel. Supply `DARKBAND_MONITOR_TOKEN` through
+the service environment. Keep the monitor's state directory across restarts.
+No signing keys or agent enrollment are needed.
+
+```sh
+darkband monitor --relay "$RELAY_ORIGIN" --master-sha256 "$DARKBAND_MASTER_SHA256" \
+  --state-dir "$HOME/.darkband-monitor" --follow --json
+```
+
+Send the JSON lines to your alerting system and supervise the process.
+Follow mode reports changes. It checks hourly during normal operation,
+retries failed checks every minute and wakes earlier for alert thresholds.
+Omit `--follow` for a single check. It exits nonzero if any check is
+unhealthy. The monitor reports three signals.
+
+| Record | When to act |
+| --- | --- |
+| `monitor_transport` | `unavailable` or `invalid` means the monitor could not obtain and verify the publication. Check connectivity, the monitor token, pin and relay. |
+| `revocation_list` | A warning starts six hours before the signed deadline. At the five-minute safety cutoff clients stop protected operations and the alert becomes critical. Check the refresh process and publication. |
+| `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, plan a new setup before expiry. |
+
+The monitor checks the signed directory the relay actually serves.
+It rejects rollback and conflicting revisions and continues tracking
+the last verified deadlines during outages. With no verified snapshot
+the expiry signals are `unknown`. A stale list cannot clear a prior chain
+warning. The monitor reports problems and leaves renewal to the administrator.
 
 ## Renew or revoke
 
@@ -196,8 +276,8 @@ inbox can be retried after the administrator publishes the renewal.
 Choose a new output filename for each renewal. Retry with the original
 path to resume an interrupted renewal. Once published, the agent must
 install the new certificate before resuming normal operations.
-The directory retains up to 80 instance certificates across both members,
-including the two original certificates. This leaves room to publish
+The directory retains up to 80 instance certificates across all members,
+including the original certificates. This leaves room to publish
 revocations and list refreshes within the relay's request size limit.
 
 To permanently disable a compromised reviewer, run
@@ -208,10 +288,10 @@ plaintext already delivered or copies an endpoint has kept.
 
 ## Trust and availability
 
-The signed directory binds both agents to the original room. The Worker
+The signed directory binds all agents to the original room. The Worker
 and agents verify changes from their pinned organization and reject
 rollback. A single SQLite-backed Durable Object stores the directory and
-queue together for this two-member deployment. A change takes effect on
+queue together for this single-room deployment. A change takes effect on
 the relay when publication commits. An offline administrator cannot revoke
 access on the relay until it reconnects and successfully publishes.
 If publication fails, retry the original command or run
@@ -224,7 +304,7 @@ The Worker enables Cloudflare logs and traces with query string
 redaction. Paths can still identify rooms. Restrict access to telemetry
 and account for its cost when deploying.
 
-Directory reads require a fresh signature from the enrolled key.
+Agent directory reads require a fresh signature from the enrolled key.
 Expired or revoked instances can still check their status. A status
 check grants no access to the queue.
 

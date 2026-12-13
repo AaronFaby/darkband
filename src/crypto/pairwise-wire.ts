@@ -1,10 +1,11 @@
 import { concatBytes } from '@noble/post-quantum/utils.js';
 
 export const MAX_WIRE_BYTES = 262144;
+export const MAX_RECIPIENTS = 3;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
-// With the fixed base64url header and signature fields, 186 blocks fit and 187 never do.
-const MAX_PADDED_PAYLOAD_BYTES = 186 * PADDING_BLOCK;
+// The header and signature leave 186 padded blocks, minus two per additional fixed-size wrap.
+const PAIR_PADDED_BLOCKS = 186;
 
 export const utf8 = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -89,7 +90,7 @@ export function requireWireSize(wire: unknown): asserts wire is string {
   }
 }
 
-export function parseEnvelope(wire: string) {
+export function parseEnvelopes(wire: string) {
   requireWireSize(wire);
   const envelope = exactFields(readJSON(wire), ['v', 'h', 'c', 's']);
   if (envelope.v !== 1) throw new TypeError('Unsupported envelope version');
@@ -104,50 +105,81 @@ export function parseEnvelope(wire: string) {
     'recipients', 'nonce', 'key_commitment',
   ]);
   if (header.suite !== 2) throw new TypeError('Unsupported envelope suite');
-  if (!Array.isArray(header.recipients) || header.recipients.length !== 1) {
-    throw new TypeError('Pairwise envelope requires one recipient');
+  if (!Array.isArray(header.recipients) || header.recipients.length < 1 || header.recipients.length > MAX_RECIPIENTS) {
+    throw new TypeError('Envelope requires one to three recipients');
   }
-  const recipient = exactFields(header.recipients[0], [
-    'instance', 'session_id', 'n', 'wrapped_key', 'prekey_id', 'kem_ct', 'opened_at',
-    'sender_cert_hash', 'recipient_cert_hash',
-  ]);
   const { epoch, ts, exp } = header;
-  const { n, opened_at: openedAt } = recipient;
   requireInteger(epoch);
   requireInteger(ts);
   requireInteger(exp);
-  requireInteger(n);
-  requireInteger(openedAt);
-  return {
-    headerBytes, ciphertext, signature, epoch, ts, exp, n, openedAt,
+  const common = {
+    headerBytes, ciphertext, signature, epoch, ts, exp,
     room: decodeField(header.room, 32),
     msgId: decodeField(header.msg_id, 16),
     senderAgent: decodeField(header.sender_agent, 16),
     senderInstance: decodeField(header.sender_instance, 16),
-    recipientInstance: decodeField(recipient.instance, 16),
-    sessionId: decodeField(recipient.session_id, 32),
-    wrappedKey: decodeField(recipient.wrapped_key, 60),
-    prekeyId: decodeField(recipient.prekey_id, 32),
-    kemCiphertext: decodeField(recipient.kem_ct, 1120),
-    senderCertHash: decodeField(recipient.sender_cert_hash, 32),
-    recipientCertHash: decodeField(recipient.recipient_cert_hash, 32),
     nonce: decodeField(header.nonce, 12),
     commitment: decodeField(header.key_commitment, 32),
   };
+  const recipients = header.recipients.map((value) => {
+    const recipient = exactFields(value, [
+      'instance', 'session_id', 'n', 'wrapped_key', 'prekey_id', 'kem_ct', 'opened_at',
+      'sender_cert_hash', 'recipient_cert_hash',
+    ]);
+    const { n, opened_at: openedAt } = recipient;
+    requireInteger(n);
+    requireInteger(openedAt);
+    return {
+      ...common, n, openedAt,
+      recipientInstance: decodeField(recipient.instance, 16),
+      sessionId: decodeField(recipient.session_id, 32),
+      wrappedKey: decodeField(recipient.wrapped_key, 60),
+      prekeyId: decodeField(recipient.prekey_id, 32),
+      kemCiphertext: decodeField(recipient.kem_ct, 1120),
+      senderCertHash: decodeField(recipient.sender_cert_hash, 32),
+      recipientCertHash: decodeField(recipient.recipient_cert_hash, 32),
+    };
+  });
+  if (recipients.length > 1) {
+    const instances = recipients.map(({ recipientInstance }) => base64url(recipientInstance));
+    if (instances.includes(base64url(common.senderInstance)) || new Set(instances).size !== recipients.length
+      || new Set(recipients.map(({ prekeyId }) => base64url(prekeyId))).size !== recipients.length) {
+      throw new TypeError('Room envelope requires distinct recipients and prekeys');
+    }
+    const senderHash = base64url(recipients[0].senderCertHash);
+    if (epoch !== 1 || recipients.some(({ n, openedAt, senderCertHash }) => n !== 0 || openedAt !== ts
+      || base64url(senderCertHash) !== senderHash)) {
+      throw new TypeError('Room envelope requires epoch 1, one-shot sessions and one sender certificate');
+    }
+  }
+  return recipients;
+}
+
+export type Envelope = ReturnType<typeof parseEnvelopes>[number];
+
+export function parseEnvelope(wire: string): Envelope {
+  const entries = parseEnvelopes(wire);
+  if (entries.length !== 1) throw new TypeError('Pairwise envelope requires one recipient');
+  return entries[0];
 }
 
 function paddedLength(jsonLength: number): number {
   return Math.ceil((4 + jsonLength) / PADDING_BLOCK) * PADDING_BLOCK;
 }
 
-export function encodePlaintext(body: string) {
+export function encodePlaintext(body: string, recipientCount = 1) {
+  if (!Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > MAX_RECIPIENTS) {
+    throw new RangeError('Invalid envelope recipient count');
+  }
   if (typeof body !== 'string' || !body.isWellFormed() || body.length > MAX_WIRE_BYTES) {
     throw new RangeError('Invalid text payload');
   }
   const json = utf8.encode(JSON.stringify({ type: 'text/plain', body, attachments: [] }));
   try {
     const size = paddedLength(json.length);
-    if (size > MAX_PADDED_PAYLOAD_BYTES) throw new RangeError('Text payload exceeds the wire size limit');
+    if (size > (PAIR_PADDED_BLOCKS - 2 * (recipientCount - 1)) * PADDING_BLOCK) {
+      throw new RangeError('Text payload exceeds the wire size limit');
+    }
     const plaintext = new Uint8Array(size);
     plaintext.set(uint32(json.length));
     plaintext.set(json, 4);

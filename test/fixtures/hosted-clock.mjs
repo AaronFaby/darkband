@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 Date.now = () => Number(readFileSync(process.env.DARKBAND_TEST_CLOCK, 'utf8')) * 1000;
@@ -8,6 +9,11 @@ const watch = process.env.DARKBAND_TEST_WATCH_RELAY === '1';
 const fetchRelay = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const path = new URL(url).pathname;
+  const send = path.endsWith('/send') && JSON.parse(JSON.parse(init.body).body);
+  if (send?.wire && createHash('sha256').update(send.wire).digest('base64url') === process.env.DARKBAND_TEST_FORBID_WIRE) {
+    throw new Error('Test refused a wire addressed to a revoked member');
+  }
+  if (send?.wire && process.env.DARKBAND_TEST_DROP_SEND === 'before') throw new Error('Test interrupted send');
   if (publishGate && path === '/v1/hosted/publish') {
     const gate = publishGate;
     publishGate = undefined;
@@ -16,6 +22,27 @@ globalThis.fetch = async (url, init) => {
     return Response.json({ error: 'stale_directory' }, { status });
   }
   const response = await fetchRelay(url, init);
+  if (send?.wire && response.ok && process.env.DARKBAND_TEST_DROP_SEND === 'after') {
+    await response.body.cancel();
+    throw new Error('Test interrupted send');
+  }
   if (watch) console.error(`${path} HTTP ${response.status}`);
   return response;
 };
+
+if (watch) {
+  let opened = 0;
+  globalThis.WebSocket = class extends WebSocket {
+    constructor(url, protocols) {
+      super(url, protocols);
+      let connection;
+      this.addEventListener('open', () => {
+        connection = ++opened;
+        console.error(`WebSocket connected ${connection}`);
+      });
+      this.addEventListener('message', ({ data }) => {
+        if (data === 'wake') console.error(`WebSocket wake ${connection}`);
+      });
+    }
+  };
+}

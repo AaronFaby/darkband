@@ -492,14 +492,19 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 The [in-memory example](../examples/handoff.ts) exercises the
 [identity records](identity.md) and [pairwise message format](pairwise.md).
 The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
-durable endpoint state and a loopback relay with one SQLite-backed Durable
-Object per two-member room. The [hosted walkthrough](hosted-relay.md)
-adds remote enrollment, certificate renewal and revocation for one fixed
-pair per deployment. The Worker stores the signed directory and message
-queue in the same Durable Object so it can check the current revision at
-commit time. Multi-room distribution through D1, WebSockets and an
-independent expiry monitor remain planned. The exit tests below apply
-to the complete milestone.
+durable endpoint state and a loopback relay. The CLI supports two to four
+agents with one instance each in a fixed, signed epoch-one room. Each
+message has one ciphertext, a key wrap per eligible recipient, one room
+sequence number and separate delivery acknowledgments.
+
+The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
+certificate renewal and revocation, authenticated WebSocket wake-ups and
+an independent expiry monitor. Each deployment serves one room. Its
+SQLite-backed Durable Object stores the signed directory and queue
+together, checks the revision at commit time and hosts the sockets.
+Dynamic membership, multiple rooms per organization, D1 distribution and
+separate agent objects remain planned. The exit tests below apply to the
+complete milestone.
 
 **Scope.**
 

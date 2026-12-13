@@ -112,7 +112,7 @@ function openDatabase(file: string) {
   return new DatabaseSync(file);
 }
 
-export function openState(workspace: string): DatabaseSync {
+export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' = 'agent-or-admin'): DatabaseSync {
   const db = openDatabase(join(workspace, 'state.sqlite'));
   try {
     db.exec(`
@@ -127,7 +127,7 @@ export function openState(workspace: string): DatabaseSync {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS sends (
         request_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
-        expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT
+        expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT, recipients TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS prekeys (
         room_id TEXT NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL, seed BLOB NOT NULL,
@@ -142,6 +142,20 @@ export function openState(workspace: string): DatabaseSync {
         room_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL
       ) STRICT;
     `);
+    transaction(db, () => {
+      const current = metadata<string>(db, 'state:role');
+      if ((current !== undefined && current !== role) || (role === 'monitor'
+        && db.prepare("SELECT 1 FROM metadata WHERE name NOT IN ('state:role', 'monitor:identity', 'monitor:directory') LIMIT 1").get())) {
+        throw new Error('Monitor requires a dedicated state directory');
+      }
+      if (current === undefined) storeMetadata(db, 'state:role', role);
+    });
+    const hasRecipients = () => db.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'recipients');
+    if (!hasRecipients()) {
+      transaction(db, () => {
+        if (!hasRecipients()) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
+      });
+    }
     return db;
   } catch (error) {
     db.close();

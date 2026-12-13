@@ -5,19 +5,24 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stdin } from 'node:process';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { pairFor, post, refill } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
+import { sendMessage } from '../cli/send.ts';
 import { directory, openState, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
-import { MAX_WIRE_BYTES, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
+import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -152,10 +157,10 @@ test('retries replace a stale wire once, recover a receipt, and stop on an expir
     const msg = randomId();
     const claim = await post(author.context, 'claim', { id: msg });
     if (prekey) assert.equal(claim.record, prekey);
-    const pair = pairFor(author.context, 0, decode(claim.record));
+    const pair = pairFor(author.context, 0, 1, decode(claim.record));
     const wire = await new Sender(author.context.room.trust, pair, author.seed).seal(body, timestamp, expiresAt, decode(msg));
     const digest = createHash('sha256').update('text/plain\0').update(body).digest('hex');
-    author.db.prepare('INSERT INTO sends VALUES (?, ?, ?, ?, ?, ?, NULL)')
+    author.db.prepare('INSERT INTO sends (request_id,room_id,digest,message_id,expires_at,wire) VALUES (?, ?, ?, ?, ?, ?)')
       .run(request, author.context.room.id, digest, msg, expiresAt, wire);
     return { msg, wire };
   }
@@ -201,3 +206,121 @@ test('retries replace a stale wire once, recover a receipt, and stop on an expir
   assert.deepEqual(await publish([]), pool);
   assert.deepEqual(await post(reviewer.context, 'pull', { after: 2 }), {});
 });
+
+for (const [scenario, operation] of [
+  ['refreshes recipient trust when revocation lands before claim', 'claim'],
+  ['refreshes recipient trust when revocation lands before send', 'send'],
+  ['recovers a prior receipt after a directory conflict', 'directory_conflict'],
+  ['rejects an invalid claim without sealing', 'invalid_claim'],
+]) {
+  test(`hosted send ${scenario}`, { timeout: 30000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'darkband-send-race-'));
+    const [master, admin, revoker, ...peers] = Array.from({ length: 6 }, () => generateSigningKeyPair());
+    const masterHash = createHash('sha256').update(master.publicKey).digest('hex');
+    let server;
+    let db;
+    t.after(async () => {
+      try { await server?.stop(); }
+      finally {
+        db?.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+    server = await startHosted(root, masterHash);
+    const { origin } = server;
+    const now = nowSeconds();
+    const grants = peers.map(() => ({
+      master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
+      expiresAt: now + 3600,
+    }));
+    const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, now));
+    const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now);
+    const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+    const initial = await createDirectory(manifest, authority, now);
+    const room = await verifyDirectory(initial, masterHash, now);
+    const revoked = await reviseDirectory(initial, authority, 'revoke', 2, now);
+    const enrollments = proofs.map((proof, own) => ({
+      hosted: true, proof, seed: encode(peers[own].privateSeed), alias, masterHash, installed: directoryCertificate(initial, own),
+    }));
+    for (const [index, grant] of grants.entries()) {
+      const body = JSON.stringify({ invite: invite(grant, master.privateSeed), proof: proofs[index] });
+      const auth = await signHostedRequest('enroll', body, peers[index].privateSeed, now);
+      assert.deepEqual(await hostedPost(origin, '/v1/hosted/enroll', { auth, body }), [200, { status: 'pending' }]);
+    }
+    const publish = (directory) => hostedPost(origin, '/v1/hosted/publish', { directory });
+    assert.deepEqual(await publish(initial), [200, { ok: true, version: 1 }]);
+    for (const own of [1, 2]) {
+      const { publicKey } = generateKeyPair(XWING_SUITE);
+      const record = encode(await signPrekey(publicKey, 'one-time', now, now + 3600, peers[own].privateSeed));
+      const context = { room, manifest, enrollment: enrollments[own], own };
+      assert.deepEqual(await post(context, 'publish', { manifest, records: [record] }), { ok: true, available: 1 });
+    }
+
+    db = openState(root);
+    const [enrollment] = enrollments;
+    storeMetadata(db, 'hosted:enrollment', enrollment);
+    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
+    const outputs = [];
+    t.mock.method(console, 'log', (line) => outputs.push(JSON.parse(line)));
+    t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Handoff after revocation'); });
+    const originalFetch = globalThis.fetch;
+    const steps = [];
+    let revised = false;
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const action = url.split('/').at(-1);
+      if (action === 'publish') return originalFetch(url, init);
+      if (action === operation && !revised) {
+        assert.deepEqual(await publish(revoked), [200, { ok: true, version: 2 }]);
+        revised = true;
+      }
+      let reply = await originalFetch(url, init);
+      const input = JSON.parse(JSON.parse(init.body).body);
+      const wireRecipients = input.wire && parseEnvelopes(input.wire).map(({ recipientInstance }) => encode(recipientInstance));
+      if (action === 'send' && operation === 'directory_conflict' && !revised) {
+        assert.equal(reply.status, 200);
+        assert.equal((await reply.json()).seq, 1);
+        assert.deepEqual(await publish(revoked), [200, { ok: true, version: 2 }]);
+        revised = true;
+        reply = Response.json({ error: 'directory_changed' }, { status: 409 });
+      }
+      if (action === 'claim' && operation === 'invalid_claim') {
+        assert.equal(reply.status, 200);
+        const { records } = await reply.json();
+        reply = Response.json({ records: records.reverse() });
+      }
+      steps.push([action, reply.status, wireRecipients]);
+      if (action === 'send' && reply.status === 409 && operation === 'send') {
+        assert.deepEqual(await reply.clone().json(), { error: 'recipients_changed' });
+      }
+      return reply;
+    });
+    if (operation === 'invalid_claim') {
+      await assert.rejects(sendMessage(db, enrollment, alias, 'race', undefined, true), /Invalid claimed prekey recipient/);
+      assert.deepEqual(steps, [['directory', 200, undefined], ['claim', 200, undefined]]);
+      assert.equal(db.prepare('SELECT wire FROM sends').get().wire, null);
+      assert.deepEqual(outputs, []);
+      return;
+    }
+
+    assert.equal(await sendMessage(db, enrollment, alias, 'race', undefined, true), true);
+    const reviewer = grants[1].instanceId;
+    const tester = grants[2].instanceId;
+    const alreadyAccepted = operation === 'directory_conflict';
+    assert.deepEqual(steps, [
+      ['directory', 200, undefined], ['claim', 200, undefined],
+      ...(operation === 'claim' ? [] : [['send', 409, [reviewer, tester]]]),
+      ['directory', 200, undefined],
+      ...(alreadyAccepted ? [['send', 200, undefined]] : [['claim', 200, undefined], ['send', 200, [reviewer]]]),
+    ]);
+    const { message_id: messageId, wire } = db.prepare('SELECT message_id, wire FROM sends').get();
+    assert.deepEqual(outputs, [{
+      request_id: 'race', msg_id: messageId, seq: 1, status: 'accepted',
+      recipients: [
+        { instance_id: reviewer, status: 'queued' },
+        alreadyAccepted ? { instance_id: tester, status: 'queued' } : { instance_id: tester, status: 'skipped', reason: 'revoked' },
+      ],
+    }]);
+    assert.deepEqual(parseEnvelopes(wire).map(({ recipientInstance }) => encode(recipientInstance)),
+      alreadyAccepted ? [reviewer, tester] : [reviewer]);
+  });
+}
