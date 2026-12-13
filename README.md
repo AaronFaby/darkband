@@ -63,11 +63,13 @@ clients check both agents against a pinned organization key and a fresh
 certificates, use a new wrapping key for each message and authenticate the
 header and padded text. A receiver can open messages out of order.
 
-The [pairwise API](docs/pairwise.md) keeps its ratchets in memory and relies
-on the caller for room membership. The CLI verifies membership against
-the signed room file or hosted directory. It encrypts each message once
-and wraps the content key separately for each eligible recipient using a
-fresh session. The protocol still needs independent review.
+The CLI verifies membership against the signed room file or hosted
+directory. It encrypts each message once and wraps the content key
+separately for each eligible recipient. Each direction has its own
+[pairwise session](docs/pairwise.md) that survives process restarts.
+Until a recipient confirms it saved the session, each message includes
+the setup needed to open it, even if earlier messages expire.
+The protocol still needs independent review.
 
 ## Key exchange
 

@@ -289,10 +289,16 @@ class Trust:
             self._current = candidate
 
     def verify(self, chain: Chain, expected_agent_id: bytes, expected_instance_id: bytes, now: int) -> VerifiedInstance:
+        return self.verify_historical(chain, expected_agent_id, expected_instance_id, now, now)
+
+    def verify_historical(
+        self, chain: Chain, expected_agent_id: bytes, expected_instance_id: bytes, now: int, signed_at: int,
+    ) -> VerifiedInstance:
+        _require_u53(now)
         _require_bytes(expected_agent_id, "expected agent ID", _ID_SIZE)
         _require_bytes(expected_instance_id, "expected instance ID", _ID_SIZE)
         admin_record, instance_record = chain
-        admin, child = self._verify_chain(admin_record, instance_record, _INSTANCE, now)
+        admin, child = self._verify_chain(admin_record, instance_record, _INSTANCE, signed_at)
         if child.agent_id != expected_agent_id or child.instance_id != expected_instance_id:
             raise ValueError("Certificate does not match expected identity")
         cert_hash = sha256(instance_record).digest()

@@ -2,9 +2,9 @@ import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { encapsulatePrekey, signPrekey } from "../src/crypto/prekey.ts";
 import { XWING_SUITE, generateKeyPair } from "../src/crypto/xwing.ts";
 
-export async function generateSignedPrekey() {
+export async function generateSignedPrekey(signingSeed) {
   const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
-  const { privateSeed, publicKey: signerPublicKey } = generateSigningKeyPair();
+  const { privateSeed, publicKey: signerPublicKey } = generateSigningKeyPair(signingSeed);
   const record = await signPrekey(publicKey, "one-time", 0, 2, privateSeed);
   return { record, signerPublicKey, secretKey };
 }

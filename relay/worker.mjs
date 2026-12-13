@@ -1,17 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
-import { envelopeSignatureInput, MAX_WIRE_BYTES, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
+import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
+import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 
 const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
 const MAX_MESSAGE_AGE = 30 * 86400;
-const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|pull|ack)$/;
+const SESSION_REKEY_AGE = 86400;
+const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|pull|ack|session-ack|session-reset)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
@@ -128,6 +130,30 @@ export class Room extends DurableObject {
         nonce TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, grant_json TEXT NOT NULL,
         proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS sessions (
+        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, session_id TEXT NOT NULL,
+        opened INTEGER NOT NULL, prekey_expiry INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0,
+        ack_iat INTEGER, ack_exp INTEGER, ack TEXT,
+        PRIMARY KEY (sender, recipient)
+      );
+      CREATE TABLE IF NOT EXISTS session_indices (
+        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, n INTEGER NOT NULL,
+        PRIMARY KEY (sender, recipient, n),
+        FOREIGN KEY (sender, recipient) REFERENCES sessions(sender, recipient) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS send_plans (
+        sender INTEGER NOT NULL, message_id TEXT NOT NULL, expires INTEGER NOT NULL,
+        openings TEXT NOT NULL, PRIMARY KEY (sender, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS send_plan_expiry ON send_plans (expires);
+      CREATE TABLE IF NOT EXISTS claim_rates (
+        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY (sender, recipient)
+      );
+      CREATE TABLE IF NOT EXISTS reset_rates (
+        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, accepted INTEGER NOT NULL,
+        PRIMARY KEY (sender, recipient)
+      );
     `);
     const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
         owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
@@ -161,7 +187,11 @@ export class Room extends DurableObject {
       `));
     }
     this.sql.exec(`${prekeys}${messages}${deliveries}
+      CREATE TABLE IF NOT EXISTS send_results (
+        seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE, recipients TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
+      CREATE INDEX IF NOT EXISTS prekey_claim_expiry ON prekeys (expires) WHERE claimant IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS prekey_claim ON prekeys (claimant, message_id, owner) WHERE claimant IS NOT NULL;
       CREATE INDEX IF NOT EXISTS recipient_seq ON deliveries (recipient, seq) WHERE acked = 0;
       CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
@@ -362,6 +392,7 @@ export class Room extends DurableObject {
       require(committedAt >= now && committedAt < room.cutoff, 403, "stale_directory");
       if (current) {
         this.sql.exec("UPDATE directory SET version = ?, snapshot = ? WHERE singleton = 1", version, snapshot);
+        this.#pruneExpired(committedAt, room);
       } else {
         for (const { grant, publicKey } of members) {
           requireFreshInvite(grant, committedAt);
@@ -485,11 +516,24 @@ export class Room extends DurableObject {
   }
 
   #pruneExpired(now, room) {
-    // Keep the key fingerprint and claim ID after dropping the signed record.
+    // Keep the fingerprint after the longest message that could depend on this claim expires.
     this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
+    this.sql.exec("UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE expires <= ? AND claimant IS NOT NULL",
+      now - MAX_MESSAGE_AGE);
+    this.sql.exec("UPDATE sessions SET ack = NULL WHERE ack_exp <= ? AND ack IS NOT NULL", now);
+    this.sql.exec("DELETE FROM sessions WHERE opened <= ?", now - MAX_MESSAGE_AGE - CLOCK_SKEW);
+    this.sql.exec("DELETE FROM send_plans WHERE expires <= ?", now);
     this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
     const denied = new Set(room.trust.revocations.deniedInstanceIds.map(encode));
-    const gapRecipients = room.peers.flatMap(({ instanceId }, index) => denied.has(encode(instanceId)) ? [] : [index]);
+    const gapRecipients = [];
+    for (const [index, { instanceId }] of room.peers.entries()) {
+      if (denied.has(encode(instanceId))) {
+        this.sql.exec("DELETE FROM prekeys WHERE owner = ? AND (claimant IS NULL OR expires <= ?)", index, now);
+        this.sql.exec("DELETE FROM sessions WHERE sender = ? OR recipient = ?", index, index);
+      } else {
+        gapRecipients.push(index);
+      }
+    }
     // A denied instance will never pull its gap. Keep the last ACKs and guard live claims.
     this.sql.exec(`DELETE FROM messages WHERE expires <= ?
       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0
@@ -524,8 +568,8 @@ export class Room extends DurableObject {
       const caller = await verified(() => verifyRequest(path, body, auth, room, now), 401, "invalid_auth");
       const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
       const lookup = operation === "send" && !Object.hasOwn(input ?? {}, "wire");
-      const pairSend = room.peers.length === 2 && operation === "send" && !lookup;
-      const eligibility = operation === "claim" || pairSend ? await this.#recipientAccess(room, caller, now) : undefined;
+      const eligibility = operation === "claim" || operation.startsWith("session-")
+        ? await this.#recipientAccess(room, caller, now) : undefined;
 
       const authenticatedAt = this.ctx.storage.transactionSync(() => {
         const current = nowSeconds();
@@ -542,7 +586,7 @@ export class Room extends DurableObject {
           result = await this.publish(input.records, candidate, room, caller, checkAccess);
           break;
         case "claim":
-          result = this.claim(fields(input, ["id"]).id, room, caller, eligibility, checkAccess);
+          result = this.claim(input, room, caller, auth.ts, eligibility, checkAccess);
           break;
         case "send":
           if (lookup) {
@@ -554,13 +598,18 @@ export class Room extends DurableObject {
             result = this.receipt(caller, id, digest, current) ?? {};
             break;
           }
-          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, hosted, eligibility, checkAccess);
+          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, hosted, checkAccess);
           break;
         case "pull":
           result = this.pull(fields(input, ["after"]).after, caller, checkAccess);
           break;
         case "ack":
           result = this.ack(fields(input, ["seq"]).seq, caller, checkAccess);
+          break;
+        case "session-ack":
+        case "session-reset":
+          result = await this.sessionControl(operation === "session-ack" ? "ack" : "reset", input,
+            room, caller, hosted, eligibility, checkAccess);
           break;
       }
       return { status: 200, result };
@@ -612,45 +661,189 @@ export class Room extends DurableObject {
     });
   }
 
-  claim(id, room, caller, { recipients, check }, checkAccess) {
+  #claimedKey(caller, id, recipient) {
+    return this.first("SELECT key_id,record,valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
+      caller, id, recipient);
+  }
+
+  #availableKey(recipient, now) {
+    return this.first(
+      "SELECT key_id,record,expires FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
+      "AND record <> '' ORDER BY expires,key_id LIMIT 1",
+      recipient, now, now,
+    );
+  }
+
+  #consumeKey(caller, id, recipient, key, now) {
+    const window = Math.floor(now / 600);
+    const { count } = this.sql.exec(
+      "INSERT INTO claim_rates VALUES (?,?,?,1) ON CONFLICT (sender,recipient) DO UPDATE SET " +
+      "count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END, window = excluded.window RETURNING count",
+      caller, recipient, window,
+    ).one();
+    require(count <= 120, 429, "claim_rate_limited");
+    this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
+      caller, id, recipient, key.key_id);
+  }
+
+  #activeSession(caller, recipient) {
+    return this.first("SELECT * FROM sessions WHERE sender = ? AND recipient = ?", caller, recipient);
+  }
+
+  #usableSession(session, ts, exp = ts) {
+    return session && !session.retired && ts >= session.opened && ts - session.opened < MAX_MESSAGE_AGE &&
+      (session.ack_iat !== null || exp - session.prekey_expiry <= MAX_MESSAGE_AGE);
+  }
+
+  #validAck(session, ts, now) {
+    return session?.ack_exp > Math.max(ts, now) && session.ack_iat <= Math.min(ts, now) + CLOCK_SKEW && session.ack;
+  }
+
+  #hasNextIndex(caller, recipient, next = MAX_SESSION_MESSAGES - 1) {
+    return !this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n IN (?, ?) LIMIT 1",
+      caller, recipient, next, MAX_SESSION_MESSAGES - 1);
+  }
+
+  claim(input, room, caller, ts, { recipients, check }, checkAccess) {
+    const persistent = Object.hasOwn(input ?? {}, "sessions");
+    const hasExpiry = persistent && Object.hasOwn(input, "exp");
+    const hasReconcile = persistent && Object.hasOwn(input, "reconcile");
+    const { id, sessions, exp, reconcile } = fields(input, persistent
+      ? ["id", "sessions", ...(hasExpiry ? ["exp"] : []), ...(hasReconcile ? ["reconcile"] : [])] : ["id"]);
     decodeInput(id, 16);
+    const offered = new Map();
+    if (persistent) {
+      require(Array.isArray(sessions) && sessions.length <= MAX_SESSION_OFFERS && (!hasReconcile || reconcile === true),
+        400, "invalid_sessions");
+      const members = new Set(room.peers.map(({ instanceId }) => encode(instanceId)));
+      members.delete(encode(room.peers[caller].instanceId));
+      for (const entry of sessions) {
+        const hasAck = Object.hasOwn(entry ?? {}, "acknowledged");
+        const { instance, session_id: sessionId, next, acknowledged } = fields(entry,
+          ["instance", "session_id", "next", ...(hasAck ? ["acknowledged"] : [])]);
+        decodeInput(instance, 16);
+        decodeInput(sessionId, 32);
+        const binding = `${instance}:${sessionId}`;
+        const validNext = next === null ? reconcile : Number.isSafeInteger(next) && next >= 0 && next <= MAX_SESSION_MESSAGES;
+        require(members.has(instance) && !offered.has(binding) && validNext && (!hasAck || acknowledged === true),
+          400, "invalid_sessions");
+        offered.set(binding, { next, acknowledged });
+      }
+    }
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
       checkAccess(now);
       check(now);
+      require(!hasExpiry || Number.isSafeInteger(exp) && exp > now && exp - now <= MAX_MESSAGE_AGE + CLOCK_SKEW,
+        400, "invalid_message_expiry");
+      const openings = {};
+      const live = {};
+      const unavailable = {};
+      const claims = [];
+      let planExpiry = now + 2 * CLOCK_SKEW;
       const records = recipients.map((recipient) => {
-        const claimed = this.first("SELECT record,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
-          caller, id, recipient);
+        const instance = encode(room.peers[recipient].instanceId);
+        const active = persistent && this.#activeSession(caller, recipient);
+        if (reconcile && active && !active.retired) live[instance] = active.session_id;
+        const claimed = this.#claimedKey(caller, id, recipient);
         if (claimed) {
           require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
-          return claimed.record;
+          if (persistent) {
+            openings[recipient] = { key: claimed.key_id, prior: active?.session_id ?? null };
+            planExpiry = Math.max(planExpiry, claimed.expires);
+          }
+          return { instance, record: claimed.record };
         }
-        const next = this.first(
-          "SELECT key_id,record FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
-          "AND record <> '' ORDER BY expires,key_id LIMIT 1",
-          recipient, now, now,
-        );
-        require(next, 409, "pending");
-        this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
-          caller, id, recipient, next.key_id);
-        return next.record;
+        const proposal = active && offered.get(`${instance}:${active.session_id}`);
+        const ack = this.#validAck(active, ts, now);
+        const usable = this.#usableSession(active, ts, exp);
+        if (reconcile && usable && !proposal && this.#hasNextIndex(caller, recipient)) {
+          unavailable[instance] = active.session_id;
+          return { instance, pending: true };
+        }
+        const cannotContinue = proposal?.next === MAX_SESSION_MESSAGES || proposal?.next === null;
+        const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
+        const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
+        const rotate = reusable && active.ack_iat !== null && ts - active.opened >= SESSION_REKEY_AGE;
+        const key = (!reusable || rotate) && this.#availableKey(recipient, now);
+        if (key) {
+          claims.push([recipient, key]);
+          if (persistent) {
+            openings[recipient] = { key: key.key_id, prior: active?.session_id ?? null };
+            planExpiry = Math.max(planExpiry, key.expires);
+          }
+          return { instance, record: key.record };
+        }
+        if (reusable) {
+          return { instance, session_id: active.session_id, ...(ack ? { ack: json(ack) } : {}) };
+        }
+        require(persistent, 409, "pending");
+        if (usable && cannotContinue) openings[recipient] = { unusable: active.session_id };
+        else if (needsAck) openings[recipient] = { needsAck: active.session_id };
+        else if (usable && this.#hasNextIndex(caller, recipient)) {
+          require(reconcile, 409, "session_changed");
+          unavailable[instance] = active.session_id;
+        }
+        return { instance, pending: true };
       });
-      if (room.peers.length === 2) return { record: records[0] };
-      return { records: recipients.map((recipient, index) => ({
-        instance: encode(room.peers[recipient].instanceId), record: records[index],
-      })) };
+      if (Object.keys(unavailable).length) return { active: live, unavailable };
+      require(records.some(({ pending }) => !pending), 409, "pending");
+      for (const [recipient, key] of claims) this.#consumeKey(caller, id, recipient, key, now);
+      if (!persistent) return room.peers.length === 2 ? { record: records[0].record } : { records };
+      this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
+        "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
+      return { records, ...(reconcile ? { active: live } : {}) };
     });
   }
 
+  async sessionControl(kind, input, room, caller, hosted, { recipients, check }, checkAccess) {
+    const now = nowSeconds();
+    require(verifyControl(kind, input, room.keys[caller], now), 400, "invalid_session_control");
+    const sender = room.peers.findIndex(({ instanceId }) => encode(instanceId) === input.sender);
+    require(input.room === room.id && input.recipient === encode(room.peers[caller].instanceId) &&
+      recipients.includes(sender), 403, "invalid_session_parties");
+    const wake = this.ctx.storage.transactionSync(() => {
+      const committedAt = nowSeconds();
+      checkAccess(committedAt);
+      check(committedAt);
+      require(input.exp > committedAt, 400, "invalid_session_control");
+      const active = this.#activeSession(sender, caller);
+      if (!active || active.retired || active.session_id !== input.session_id) return false;
+      require(input.iat >= active.opened - CLOCK_SKEW, 400, "invalid_session_control");
+      if (kind === "ack") {
+        if (active.ack_iat !== null && input.iat <= active.ack_iat) return false;
+        this.sql.exec("UPDATE sessions SET ack_iat = ?, ack_exp = ?, ack = ? WHERE sender = ? AND recipient = ?",
+          input.iat, input.exp, JSON.stringify(input), sender, caller);
+      } else {
+        const last = this.first("SELECT accepted FROM reset_rates WHERE sender = ? AND recipient = ?", sender, caller);
+        require(!last || committedAt - last.accepted >= 60, 429, "reset_rate_limited");
+        this.sql.exec("INSERT INTO reset_rates VALUES (?,?,?) ON CONFLICT (sender,recipient) DO UPDATE SET accepted = excluded.accepted",
+          sender, caller, committedAt);
+        this.sql.exec("UPDATE sessions SET retired = 1, ack = NULL WHERE sender = ? AND recipient = ?", sender, caller);
+      }
+      return true;
+    });
+    if (wake) await this.#wake(room, hosted, [sender]);
+    return { ok: true };
+  }
+
+  async #wake(room, hosted, recipients) {
+    if (hosted && this.ctx.getWebSockets?.().length) {
+      await this.ctx.storage.sync();
+      if (this.#directory().version === hosted.version) this.#refreshSockets(room, recipients);
+    }
+  }
+
   receipt(caller, id, digest, now) {
-    const saved = this.first("SELECT seq,digest,expires FROM messages WHERE sender = ? AND msg_id = ?", caller, id);
+    const saved = this.first("SELECT seq,digest,expires,recipients FROM messages LEFT JOIN send_results USING (seq) " +
+      "WHERE sender = ? AND msg_id = ?", caller, id);
     if (!saved) return;
     require(saved.expires > now, 409, "expired_message");
     require(saved.digest === digest, 409, "message_conflict");
-    return { seq: saved.seq, msg_id: id };
+    return { seq: saved.seq, msg_id: id, ...(saved.recipients === null ? {} : { recipients: json(saved.recipients) }) };
   }
 
-  async send(wire, room, caller, now, hosted, eligibility, checkAccess) {
+  async send(wire, room, caller, now, hosted, checkAccess) {
     require(typeof wire === "string", 400, "invalid_request");
     const wireBytes = utf8.encode(wire);
     require(wireBytes.length <= MAX_WIRE_BYTES, 413, "wire_too_large");
@@ -665,74 +858,117 @@ export class Room extends DurableObject {
     const digest = await hash(wireBytes);
     const receivedAt = nowSeconds();
     checkAccess(receivedAt);
-    eligibility?.check(receivedAt);
     const previous = this.receipt(caller, id, digest, receivedAt);
     if (previous) return previous;
 
     const group = room.peers.length > 2;
-    const { recipients, check } = eligibility ?? await this.#recipientAccess(room, caller, now);
+    const { recipients, check } = await this.#recipientAccess(room, caller, now);
     const from = room.peers[caller];
-    require(epoch === 1 && envelopes.every(({ n, openedAt }) => n === 0 && ts === openedAt) && ts <= now + CLOCK_SKEW &&
-      exp > now && exp > ts && exp - ts <= MAX_MESSAGE_AGE, 400, "invalid_envelope_time_or_setup");
+    require(epoch === 1 && ts <= now + CLOCK_SKEW && exp > now && exp > ts && exp - ts <= MAX_MESSAGE_AGE,
+      400, "invalid_envelope_time_or_setup");
     require(encode(wireRoom) === room.id && encode(senderAgent) === encode(from.agentId) &&
       encode(senderInstance) === encode(from.instanceId), 403, "invalid_envelope_parties");
-    const addressed = new Map(envelopes.map((envelope) => [encode(envelope.recipientInstance), envelope]));
-    require(envelopes.length === recipients.length && recipients.every((index) => addressed.has(encode(room.peers[index].instanceId))),
-      group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
+    const indices = new Map(recipients.map((index) => [encode(room.peers[index].instanceId), index]));
+    const addressed = new Map(envelopes.map((envelope) => [indices.get(encode(envelope.recipientInstance)), envelope]));
+    require(!addressed.has(undefined), group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
     require(verify("asm/v1/envelope", envelopeSignatureInput(headerBytes, ciphertext), signature, room.keys[caller]),
       400, "invalid_envelope_signature");
     if (hosted) await verified(() => deliveryRoom(hosted.directory, room, wire, now), 400, "invalid_envelope_certificates");
-    for (const recipient of recipients) {
+    for (const [recipient, envelope] of addressed) {
       const to = room.peers[recipient];
-      const envelope = addressed.get(encode(to.instanceId));
       if (!hosted) {
         const credentials = await Promise.all([from, to].map(
           (peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now),
         ));
-        require(credentials.every(({ validFrom, expiresAt }) => ts >= validFrom && ts < expiresAt) &&
+        require(credentials.every(({ validFrom, expiresAt }) => ts >= validFrom && ts < expiresAt &&
+          (!envelope.hasSetup || envelope.openedAt >= validFrom)) && (!envelope.hasSetup ||
           encode(envelope.senderCertHash) === encode(credentials[0].certHash) &&
-          encode(envelope.recipientCertHash) === encode(credentials[1].certHash), 400, "invalid_envelope_certificates");
+          encode(envelope.recipientCertHash) === encode(credentials[1].certHash)), 400, "invalid_envelope_certificates");
       }
-      const derived = await sessionId({ sender: from, recipient: to }, envelope.senderCertHash,
-        envelope.recipientCertHash, envelope.prekeyId, envelope.kemCiphertext, ts);
-      require(encode(derived) === encode(envelope.sessionId), 400, "invalid_session_id");
+      if (envelope.hasSetup) {
+        const derived = await sessionId({ sender: from, recipient: to }, envelope.senderCertHash,
+          envelope.recipientCertHash, envelope.prekeyId, envelope.kemCiphertext, envelope.openedAt);
+        require(encode(derived) === encode(envelope.sessionId), 400, "invalid_session_id");
+      }
     }
     let isNew = false;
     const receipt = this.ctx.storage.transactionSync(() => {
       const acceptedAt = nowSeconds();
       checkAccess(acceptedAt);
-      eligibility?.check(acceptedAt);
       const replay = this.receipt(caller, id, digest, acceptedAt);
       if (replay) return replay;
       check(acceptedAt);
       // Only advertise a stale wire after ruling out both prior and later commits of it.
       require(ts >= acceptedAt - CLOCK_SKEW, 400, "stale_envelope_timestamp");
       require(ts <= acceptedAt + CLOCK_SKEW, 400, "invalid_envelope_time_or_setup");
-      for (const recipient of recipients) {
-        const envelope = addressed.get(encode(room.peers[recipient].instanceId));
-        const key = this.first(
-          "SELECT valid_from,expires,record <> '' AS live FROM prekeys " +
-            "WHERE claimant = ? AND message_id = ? AND owner = ? AND key_id = ?",
-          caller, id, recipient, encode(envelope.prekeyId),
-        );
-        require(key && ts >= key.valid_from && ts < key.expires &&
-          exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
-        require(key.live && key.expires > acceptedAt, 409, "expired_claim");
-      }
       require(exp > acceptedAt, 409, "expired_message");
+      const plan = this.first("SELECT openings FROM send_plans WHERE sender = ? AND message_id = ? AND expires > ?",
+        caller, id, acceptedAt);
+      const openings = plan && json(plan.openings);
+      if (!plan) {
+        require(addressed.size === recipients.length, group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
+      }
+      const results = [];
+      for (const recipient of recipients) {
+        const envelope = addressed.get(recipient);
+        const key = this.#claimedKey(caller, id, recipient);
+        const active = this.#activeSession(caller, recipient);
+        const instance = encode(room.peers[recipient].instanceId);
+        if (!envelope) {
+          const opening = openings?.[recipient];
+          const usable = this.#usableSession(active, Math.max(ts, active?.opened ?? ts), exp) &&
+            opening?.unusable !== active.session_id &&
+            !(opening?.needsAck === active.session_id && exp - active.prekey_expiry > MAX_MESSAGE_AGE &&
+              !this.#validAck(active, ts, acceptedAt)) && this.#hasNextIndex(caller, recipient);
+          require(!usable && !(key?.record && key.expires > acceptedAt) &&
+            !this.#availableKey(recipient, acceptedAt), 409, "recipients_changed");
+          results.push({ instance, status: "skipped", reason: "no_prekey" });
+          continue;
+        }
+        this.#appendSession(caller, recipient, envelope, active, key, openings, acceptedAt);
+        results.push({ instance, status: "queued" });
+      }
       const { seq } = this.sql.exec(
         "INSERT INTO messages (sender,msg_id,digest,expires,wire) VALUES (?,?,?,?,?) RETURNING seq",
         caller, id, digest, exp, wire,
       ).one();
-      for (const recipient of recipients) this.sql.exec("INSERT INTO deliveries (seq,recipient) VALUES (?,?)", seq, recipient);
+      for (const recipient of addressed.keys()) this.sql.exec("INSERT INTO deliveries (seq,recipient) VALUES (?,?)", seq, recipient);
+      if (plan) {
+        this.sql.exec("INSERT INTO send_results VALUES (?,?)", seq, JSON.stringify(results));
+        this.sql.exec("DELETE FROM send_plans WHERE sender = ? AND message_id = ?", caller, id);
+      }
       isNew = true;
-      return { seq, msg_id: id };
+      return { seq, msg_id: id, ...(plan ? { recipients: results } : {}) };
     });
-    if (isNew && hosted && this.ctx.getWebSockets?.().length) {
-      await this.ctx.storage.sync();
-      if (this.#directory().version === hosted.version) this.#refreshSockets(room, recipients);
-    }
+    if (isNew) await this.#wake(room, hosted, [...addressed.keys()]);
     return receipt;
+  }
+
+  #appendSession(caller, recipient, envelope, active, key, openings, acceptedAt) {
+    const { n, ts, exp, hasSetup, openedAt } = envelope;
+    const session = encode(envelope.sessionId);
+    const opening = openings?.[recipient];
+    if (!openings) {
+      require(n === 0 && hasSetup && openedAt === ts && active?.session_id !== session, 409, "session_changed");
+    }
+    if (openings && active?.session_id === session) {
+      require(!opening && this.#usableSession(active, ts, exp) &&
+        (hasSetup ? openedAt === active.opened : active.ack_iat !== null) &&
+        (!hasSetup || exp - active.prekey_expiry <= MAX_MESSAGE_AGE), 409, "session_changed");
+    } else {
+      require(!openings || opening && opening.key === key?.key_id && opening.prior === (active?.session_id ?? null),
+        409, "session_changed");
+      require(hasSetup && n === 0 && openedAt === ts &&
+        key?.key_id === encode(envelope.prekeyId) && openedAt >= key.valid_from &&
+        openedAt < key.expires && exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
+      require(key.record && key.expires > acceptedAt, 409, "expired_claim");
+      this.sql.exec("DELETE FROM sessions WHERE sender = ? AND recipient = ?", caller, recipient);
+      this.sql.exec("INSERT INTO sessions (sender,recipient,session_id,opened,prekey_expiry) VALUES (?,?,?,?,?)",
+        caller, recipient, session, openedAt, key.expires);
+    }
+    require(!this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n = ?", caller, recipient, n),
+      409, "session_changed");
+    this.sql.exec("INSERT INTO session_indices VALUES (?,?,?)", caller, recipient, n);
   }
 
   pull(after, caller, checkAccess) {

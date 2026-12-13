@@ -201,14 +201,49 @@ class PairwiseTest(unittest.TestCase):
         receiver = Receiver(self.trust, first, self.kem.private_seed)
         outer = json.loads(wire)
         header = json.loads(_raw(outer["h"]))
-        header["recipients"][1]["n"] = 1
+        del header["recipients"][1]["prekey_id"]
         invalid = self._resign(outer, json.dumps(header).encode(), _raw(outer["c"]))
-        with self.assertRaisesRegex(ValueError, "one-shot"):
+        with self.assertRaisesRegex(ValueError, "recipient fields"):
             receiver.open(invalid, _NOW)
         with self.assertRaisesRegex(ValueError, "strict epoch 1"):
             Receiver(self.trust, first._replace(strict=False), self.kem.private_seed).open(wire, _NOW)
         self.assertEqual(receiver.open(wire, _NOW), "room payload")
         self.assertEqual(Receiver(self.trust, second, kem.private_seed).open(wire, _NOW), "room payload")
+
+    def test_signed_acknowledgment_and_offline_resume_across_renewal(self):
+        exp = _NOW + 500
+        first = self.sender.seal("skipped", _NOW, exp)
+        second = self.sender.seal(Payload("application/json", {"durable": True}), _NOW, exp)
+        with self.assertRaisesRegex(ValueError, "open_payload"):
+            self.receiver.open(second, _NOW)
+        saved = json.loads(json.dumps(self.receiver.snapshot()))
+        with self.assertRaisesRegex(ValueError, "does not match the pair"):
+            Receiver(self.trust, self.pair._replace(epoch=self.pair.epoch + 1), saved)
+
+        # Renew both credentials without changing their keys.
+        pair = self.pair._replace(
+            sender=self._enroll(self.pair.sender.agent_id, self.pair.sender.instance_id, self.send_key, b"4" * 16),
+            recipient=self._enroll(self.pair.recipient.agent_id, self.pair.recipient.instance_id, self.receive_key, b"5" * 16),
+        )
+        receiver = Receiver(self.trust, pair, saved)
+        self.assertEqual(receiver.open(first, _NOW), "skipped")
+        with self.assertRaisesRegex(ValueError, "Replay"):
+            receiver.open(second, _NOW)
+        renewed_sender = Sender(self.trust, pair, self.send_key.private_seed, json.loads(json.dumps(self.sender.snapshot())))
+        ack = receiver.acknowledgment(self.receive_key.private_seed, _NOW, _NOW + 10)
+        self.assertFalse(renewed_sender.acknowledge(ack, _NOW + 10))
+        self.assertFalse(renewed_sender.acknowledge({**ack, "sig": _b64(bytes(3309))}, _NOW))
+        self.assertFalse(renewed_sender.acknowledge({**ack, "session_id": _b64(bytes(32))}, _NOW))
+        self.assertTrue(renewed_sender.acknowledge(ack, _NOW))
+        self.assertFalse(renewed_sender.acknowledge(ack, _NOW))
+
+        resumed = Sender(self.trust, pair, self.send_key.private_seed, json.loads(json.dumps(renewed_sender.snapshot())))
+        wire = resumed.seal("setup-free", _NOW, exp)
+        entry = json.loads(_raw(json.loads(wire)["h"]))["recipients"][0]
+        self.assertEqual(set(entry), {"instance", "session_id", "n", "wrapped_key"})
+        with self.assertRaisesRegex(ValueError, "established pairwise session"):
+            Receiver(self.trust, pair, self.kem.private_seed).open(wire, _NOW)
+        self.assertEqual(receiver.open(wire, _NOW), "setup-free")
 
     def test_accepts_other_json_field_order_and_exact_wire_limit(self):
         def reordered(data):
@@ -411,4 +446,13 @@ class PairwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "message index"):
             self.sender.seal("overflow", _NOW, _NOW + 500)
         self.assertEqual(self.receiver.open(last, _NOW), "999")
-        self.assertEqual(self.receiver.open(first, _NOW), "first")
+        saved = json.loads(json.dumps(self.receiver.snapshot()))
+        self.assertEqual(saved["next"], 1000)
+        self.assertIsNone(saved["chainKey"])
+        self.assertEqual(len(saved["skipped"]), 999)
+        receiver = Receiver(self.trust, self.pair, saved)
+        self.assertEqual(receiver.open(first, _NOW), "first")
+        self.assertIsNone(receiver.snapshot()["chainKey"])
+        self.assertEqual(len(receiver.snapshot()["skipped"]), 998)
+        with self.assertRaisesRegex(ValueError, "Replay"):
+            receiver.open(last, _NOW)

@@ -29,7 +29,7 @@ export function cli(state, args, input = '') {
   });
 }
 
-export async function fixture(t) {
+export async function fixture(t, { members = 2, publishReviewer = true } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'darkband-send-'));
   const child = spawn(process.execPath, [relayScript, '--port', '0', '--data-dir', join(root, 'relay')], {
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -57,7 +57,7 @@ export async function fixture(t) {
     lines.close();
   }
 
-  const [master, admin, revoker, ...peers] = Array.from({ length: 5 }, () => generateSigningKeyPair());
+  const [master, admin, revoker, ...peers] = Array.from({ length: members + 3 }, () => generateSigningKeyPair());
   const issuedAt = nowSeconds() - 600;
   const grants = peers.map(() => ({
     master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
@@ -75,7 +75,7 @@ export async function fixture(t) {
     db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
     return { state, db, context: { room, manifest, enrollment, own }, seed };
   });
-  await refill(agents[1].db, agents[1].context);
+  if (publishReviewer) await refill(agents[1].db, agents[1].context);
   return agents;
 }
 

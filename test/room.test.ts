@@ -4,7 +4,7 @@ import test from 'node:test';
 import { certificateMetadata, CertificateValidityError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { encodePlaintext, parseEnvelope, parseEnvelopes, type Payload, utf8 } from '../src/crypto/pairwise-wire.ts';
-import { EnvelopeError, Receiver, sealRoom } from '../src/crypto/pairwise.ts';
+import { EnvelopeError, Receiver, sealRoom, sealSessions } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import {
@@ -65,7 +65,7 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   assert.throws(() => parseEnvelope(wire), /one recipient/);
   assert.ok(entries.every(({ headerBytes, ciphertext, signature }) => headerBytes === entries[0].headerBytes
     && ciphertext === entries[0].ciphertext && signature === entries[0].signature));
-  assert.equal(new Set(entries.map(({ kemCiphertext }) => encode(kemCiphertext))).size, 3);
+  assert.equal(new Set(entries.filter((entry) => entry.hasSetup).map(({ kemCiphertext }) => encode(kemCiphertext))).size, 3);
   assert.equal(new Set(entries.map(({ wrappedKey }) => encode(wrappedKey))).size, 3);
   for (const [index, pair] of pairs.entries()) {
     assert.deepEqual(await new Receiver(room.trust, pair, seed(60 + index)).openPayload(wire, now), handoff);
@@ -85,7 +85,8 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1] = recipients[0]; })), /distinct recipients/);
   assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1].sender_cert_hash = encode(seed(95)); })),
     /one sender certificate/);
-  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1].n = 1; })), /one-shot/);
+  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { delete recipients[1].prekey_id; })), /Unexpected JSON fields/);
+  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1].opened_at = now - 1; })), /opening time/);
   const corrupt = invalidWire((recipients) => { recipients[1].wrapped_key = encode(new Uint8Array(60)); });
   await assert.rejects(new Receiver(room.trust, pairs[0], seed(60)).open(corrupt, now), /Invalid envelope signature/);
 
@@ -98,6 +99,56 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   assert.deepEqual(await new Receiver(history.trust, { ...pairs[2], sender: history.peers[0], recipient: history.peers[3] },
     seed(62)).openPayload(wire, now + 2), handoff);
   await assert.rejects(deliveryRoom(renewed, current, wire, now + 2, 0), EnvelopeError);
+});
+
+test('independent send and receive ratchets resume across sender and recipient renewal', async () => {
+  const initial = await directory;
+  const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
+  const before = expiresAt - 120;
+  const renewedList = await reviseDirectory(initial, authority, 'renew', 3, before);
+  const old = await verifyDirectory(renewedList, pin, before, initial);
+  const renewedSender = await reviseDirectory(renewedList, authority, 'renew', 0, expiresAt - 2);
+  const renewed = await reviseDirectory(renewedSender, authority, 'renew', 1, expiresAt - 1);
+  const current = await verifyDirectory(renewed, pin, expiresAt, renewedList);
+  const pairs = await Promise.all([1, 3].map(async (index) => {
+    const key = generateKeyPair(XWING_SUITE, seed(70 + index));
+    const prekey = await signPrekey(key.publicKey, 'one-time', before, before + 300, seed(4 + index));
+    return { room: decode(old.id), epoch: 1, strict: true, sender: old.peers[0], recipient: old.peers[index], prekey };
+  }));
+  const expiry = before + 900;
+  const seal = (room: typeof current, targets: Parameters<typeof sealSessions>[1], text: string, t: number, idByte: number) =>
+    sealSessions(room.trust, targets, seed(4), text, t, expiry, decode(id(idByte)));
+  const first = await seal(old, [{ pair: pairs[0], acknowledged: false }], 'skipped', before, 80);
+  const [firstState] = JSON.parse(JSON.stringify(first.states));
+  const currentPairs = pairs.map((pair, i) => ({ ...pair, sender: current.peers[0], recipient: current.peers[[1, 3][i]] }));
+  const second = await seal(current, [
+    { pair: currentPairs[0], state: firstState, acknowledged: false }, { pair: currentPairs[1], acknowledged: false },
+  ], 'offline start', expiresAt, 81);
+  const [repeat, fresh] = parseEnvelopes(second.wire);
+  assert.ok(repeat.hasSetup && fresh.hasSetup);
+  assert.equal(repeat.n, 1);
+  assert.equal(repeat.openedAt, before);
+  assert.notDeepEqual(repeat.senderCertHash, fresh.senderCertHash);
+  const authenticated = await deliveryRoom(renewed, current, second.wire, expiresAt);
+  const receiver = new Receiver(current.trust, { ...currentPairs[0], sender: authenticated.peers[0],
+    recipient: authenticated.peers[1] }, seed(71));
+  assert.equal(await receiver.open(second.wire, expiresAt), 'offline start');
+  const saved = JSON.parse(JSON.stringify(receiver.snapshot()));
+  assert.throws(() => new Receiver(current.trust, { ...currentPairs[0], epoch: 2 }, saved), /does not match the pair/);
+  const third = await seal(current, [
+    { pair: currentPairs[0], state: second.states[0], acknowledged: true },
+    { pair: currentPairs[1], state: second.states[1], acknowledged: false },
+  ], 'continued', expiresAt, 82);
+  assert.deepEqual(parseEnvelopes(third.wire).map(({ n, hasSetup }) => [n, hasSetup]), [[2, false], [1, true]]);
+  await assert.rejects(new Receiver(current.trust, currentPairs[0], seed(71)).open(third.wire, expiresAt), /established/);
+  const resumed = new Receiver(current.trust, currentPairs[0], saved);
+  assert.equal(await resumed.open(third.wire, expiresAt), 'continued');
+  await assert.rejects(resumed.open(third.wire, expiresAt), /Replayed/);
+  const firstRoom = await deliveryRoom(renewed, current, first.wire, expiresAt, 1);
+  const delayed = new Receiver(current.trust, { ...currentPairs[0], sender: firstRoom.peers[0], recipient: firstRoom.peers[1] },
+    resumed.snapshot()!);
+  assert.equal(await delayed.open(first.wire, expiresAt), 'skipped');
+  assert.deepEqual(delayed.snapshot()!.skipped, []);
 });
 
 test('recipient eligibility distinguishes expiry and revocation and enforces the number of wraps on payload capacity', async () => {

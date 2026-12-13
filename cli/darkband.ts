@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
 import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex } from './hosted-admin.ts';
-import { inbox } from './inbox.ts';
+import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
@@ -24,6 +24,7 @@ const usage: Record<string, string> = {
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
   send: 'send ALIAS [--type {text/plain|application/json}] [--request-id ID | --retry ID] [--json]',
+  'session-reset': 'session-reset ALIAS --sender INSTANCE_ID --session SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
 };
 
@@ -31,7 +32,7 @@ const allowed: Record<string, string[]> = {
   init: ['remote', 'members', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
-  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type'], inbox: ['json', 'follow'],
+  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type'], 'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
 };
 
 function help(command?: string) {
@@ -54,6 +55,9 @@ function help(command?: string) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
     console.log('--json selects a JSON receipt. Retrying requires the same room, input type and stdin bytes.');
   }
+  if (command === 'session-reset') {
+    console.log('\nRequest a new session from a sender after losing the saved receive state.');
+  }
   if (command === 'inbox' || !command) {
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
@@ -74,6 +78,7 @@ async function main() {
     author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
     as: { type: 'string' }, members: { type: 'string' },
     'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' },
+    sender: { type: 'string' }, session: { type: 'string' },
     json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   } });
   const [command, operand, ...extra] = positionals;
@@ -92,7 +97,7 @@ async function main() {
   }
   const hasRole = command === 'deny' || command === 'renew' || command === 'revoke';
   const subcommand = command === 'room' ? 'accept' : command === 'cert' ? 'install' : undefined;
-  if (extra.length > 0 || (command === 'send' || hasRole ? operand === undefined : operand !== subcommand)) {
+  if (extra.length > 0 || (command === 'send' || command === 'session-reset' || hasRole ? operand === undefined : operand !== subcommand)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (values['request-id'] !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
@@ -152,6 +157,8 @@ async function main() {
       } else if (command === 'send') {
         const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true, type);
         if (!accepted) process.exitCode = 1;
+      } else if (command === 'session-reset') {
+        await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
       } else {
         await inbox(db, workspace, enrollment, values.follow === true);
       }

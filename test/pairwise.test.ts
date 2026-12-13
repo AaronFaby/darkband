@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import { setupPairwise } from '../examples/handoff.ts';
 import { sign } from '../src/crypto/mldsa.ts';
@@ -6,7 +7,9 @@ import {
   base64url, decodePayload, encodePlaintext, envelopeSignatureInput, parseEnvelope,
   parseJsonBody, type Payload, uint32, utf8,
 } from '../src/crypto/pairwise-wire.ts';
-import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, Sender, sessionId } from '../src/crypto/pairwise.ts';
+import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, sealSessions, Sender, sessionId,
+  type SendState,
+} from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 
@@ -160,6 +163,76 @@ test('pairwise ratchets keep skipped keys after failed authentication and serial
   await assert.rejects(receiver.open(one, now), /Replay/i);
 });
 
+test('restored session setup corruption is distinct from permanent wire rejection', async () => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  assert.equal(await receiver.open(await sender.seal('opening', now, now + 1800), now), 'opening');
+  const wire = await sender.seal('next', now, now + 1800);
+  const saved = receiver.snapshot()!;
+  const wrongHash = base64url(new Uint8Array(32));
+  for (const [overrides, diagnostic] of [
+    [{ senderKeyHash: wrongHash }, /current peer keys/],
+    [{ prekeyExpiry: saved.prekeyExpiry + 1 }, /saved session setup/],
+    [{ openedAt: saved.openedAt + 1 }, /saved session setup/],
+    [{ senderCertHash: wrongHash }, /saved session setup/],
+  ] as const) {
+    const damaged = new Receiver(trust, forward.pair, { ...saved, ...overrides });
+    await assert.rejects(damaged.open(wire, now),
+      (error: Error) => !(error instanceof EnvelopeError) && diagnostic.test(error.message));
+  }
+  const mismatched = alterHeader(wire, (original) => {
+    const header = JSON.parse(original);
+    header.recipients[0].sender_cert_hash = wrongHash;
+    return JSON.stringify(header);
+  });
+  const restored = new Receiver(trust, forward.pair, saved);
+  await assert.rejects(restored.open(resign(mismatched, forward.signingSeed), now), EnvelopeError);
+  assert.equal(await restored.open(wire, now), 'next');
+});
+
+test('saved skipped keys must be two-element arrays', async () => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const first = await sender.seal('first', now, now + 1800);
+  await receiver.open(await sender.seal('second', now, now + 1800), now);
+  const saved = receiver.snapshot()!;
+  const [entry] = saved.skipped;
+  for (const malformed of [[...entry, 'extra'], [entry[0]], new Set(entry)]) {
+    assert.throws(() => new Receiver(trust, forward.pair, { ...saved, skipped: [malformed as typeof entry] }),
+      /Invalid saved skipped key/);
+  }
+  assert.equal(await new Receiver(trust, forward.pair, saved).open(first, now), 'first');
+});
+
+test('exhausted snapshots carry no chain key and restore skipped receive keys', async () => {
+  const { trust, forward, now } = await setup();
+  const { pair, prekeySeed, signingSeed } = forward;
+  const seal = (index: number, state?: SendState) => sealSessions(trust, [{ pair, state, acknowledged: false }],
+    signingSeed, String(index), now, now + 1800, crypto.getRandomValues(new Uint8Array(16)));
+  const opening = await seal(0);
+  const [first] = opening.states;
+  let chain = Buffer.from(first.chainKey!, 'base64url');
+  // Advance past messages 1–998 without signing wires the receiver will never open.
+  for (let index = 1; index < 999; index++) chain = createHmac('sha256', chain).update('asm/v1/chain').digest();
+  const last = await seal(999, { ...first, next: 999, chainKey: base64url(chain) });
+  assert.equal(last.states[0].next, 1000);
+  assert.equal(last.states[0].chainKey, null);
+  await assert.rejects(seal(1000, last.states[0]), /message limit/);
+  const receiver = new Receiver(trust, pair, prekeySeed);
+  assert.equal(await receiver.open(last.wire, now), '999');
+  const saved = JSON.parse(JSON.stringify(receiver.snapshot()));
+  assert.equal(saved.next, 1000);
+  assert.equal(saved.chainKey, null);
+  assert.equal(saved.skipped.length, 999);
+  const restored = new Receiver(trust, pair, saved);
+  assert.equal(await restored.open(opening.wire, now), '0');
+  assert.equal(restored.snapshot()!.chainKey, null);
+  assert.equal(restored.snapshot()!.skipped.length, 998);
+  await assert.rejects(restored.open(last.wire, now), /Replayed envelope/);
+});
+
 test('pairwise envelopes reject malformed field names, encoding, times and size', async () => {
   const { trust, forward, now } = await setup();
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
@@ -222,7 +295,9 @@ test('pairwise treats a signed low-order KEM ciphertext as a permanent rejection
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
   const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
   const wire = await sender.seal('valid', now, now + 1800);
-  const { senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt } = parseEnvelope(wire);
+  const entry = parseEnvelope(wire);
+  assert.ok(entry.hasSetup);
+  const { senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt } = entry;
   kemCiphertext.fill(0, kemCiphertext.length - 32);
   const id = await sessionId(forward.pair, senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt);
   const altered = alterHeader(wire, (original) => {
@@ -321,13 +396,14 @@ test('authenticated malformed payloads consume their keys only under unchanged t
     (error: Error) => !(error instanceof EnvelopeError) && /Trust changed/.test(error.message));
   refreshTrust.mock.restore();
 
-  for (const malformed of [opening, delayed]) {
-    await assert.rejects(receiver.open(malformed, now),
-      (error: Error) => error instanceof PayloadError && /payload padding/.test(String(error.cause)));
-    await assert.rejects(receiver.open(malformed, now), { message: 'Replayed envelope' });
-  }
-  assert.equal(await receiver.open(valid, now), 'untouched skipped key');
-  assert.equal(await receiver.open(await sender.seal('next', now, exp), now), 'next');
+  const invalidPadding = (error: Error) => error instanceof PayloadError && /payload padding/.test(String(error.cause));
+  await assert.rejects(receiver.open(opening, now), invalidPadding);
+  const restored = new Receiver(trust, forward.pair, JSON.parse(JSON.stringify(receiver.snapshot())));
+  await assert.rejects(restored.open(opening, now), { message: 'Replayed envelope' });
+  await assert.rejects(restored.open(delayed, now), invalidPadding);
+  await assert.rejects(restored.open(delayed, now), { message: 'Replayed envelope' });
+  assert.equal(await restored.open(valid, now), 'untouched skipped key');
+  assert.equal(await restored.open(await sender.seal('next', now, exp), now), 'next');
 });
 
 test('authenticated invalid payload structures are rejected and consumed', async (t) => {

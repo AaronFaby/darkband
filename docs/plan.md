@@ -184,7 +184,7 @@ Invariant: no KEM ciphertext ever targets an instance's long-term identity mater
 
 Delete a one-time private prekey atomically with durable session establishment. Keep unused one-time keys and retired fallback keys only through their signed expiry plus 30 days, so already-sealed, unexpired entries can still establish sessions. Withdrawal stops new claims at an honest relay. The relay cannot see an opening a sender has signed but has yet to submit. Its reported backlog cannot justify earlier erasure. Erase expired secrets before processing new traffic on restart. A daily fallback key can therefore remain recoverable for up to 31 days from the start of its advertised validity on a running device. Compromise before actual erasure can expose recorded sessions opened with that key. Advance generation lengthens custody, and an offline device may retain the key beyond the deadline.
 
-**State loss.** A recipient that has lost a session can send a signed, replay-protected reset request naming both instances and that session. Authenticate and rate-limit the request, verify current authorization, and rekey for future messages. Recovery of earlier ciphertext requires its original decryption state.
+**State loss.** A recipient that has lost a session can send a signed, replay-protected reset request naming both instances and that session. Authenticate and rate-limit the request, verify current authorization, and rekey for future messages. Recovery of earlier ciphertext requires its original decryption state. The CLI exposes this as [`darkband session-reset`](local-handoff.md#inbox-recovery).
 
 **Prototype defaults.** Publish 100 one-time prekeys per instance and refill below 20. Apply the rekey and delivery-first erasure rules above. Check refill behavior and the exposure window before tuning these defaults.
 
@@ -443,7 +443,7 @@ If an authorized room read confirms a verified envelope has no recipient entry f
 | X-Wing ciphertext | 1,120 bytes per entry carrying session setup |
 | X-Wing public key | 1,216 bytes |
 
-- Assign distinct ML-DSA context strings by purpose. Use `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack`, `asm/v1/room-invite`, `asm/v1/enroll`, `asm/v1/enrollment-grant` and `asm/v1/directory`.
+- Assign distinct ML-DSA context strings by purpose. Use `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack`, `asm/v1/session-reset`, `asm/v1/room-invite`, `asm/v1/enroll`, `asm/v1/enrollment-grant` and `asm/v1/directory`.
 - The content key is sampled independently for each message. After X-Wing establishes the session secret, the messaging protocol derives symmetric keys using HKDF-SHA-256 with a labeled `info` string. A raw KEM shared secret is never used directly.
 - All crypto calls go through one internal interface in each SDK, with known-answer tests pinned in CI. The Workers `webcrypto_modern_algorithms` API "may change as the draft evolves" **[verified]**, so this indirection is required.
 
@@ -457,6 +457,7 @@ The server sees:
 - padded sizes and, once R2 attachments ship, their count and opaque object handles
 - IP addresses
 - delivery cursors
+- public session IDs, opening times, message indices, acknowledgments and resets
 
 It never sees payloads, attachment names or content, or private keys.
 
@@ -499,6 +500,16 @@ sequence number and separate delivery acknowledgments. The CLI and both
 [pairwise clients](pairwise.md#payloads) support encrypted text and JSON.
 The [optional skill](../skills/darkband/SKILL.md) describes the standalone
 agent workflow.
+
+In these strict rooms the CLI persists a separate ratchet per direction.
+It saves each outgoing envelope with the next chain state. Receivers
+commit the new state, used prekey deletion, replay record and pending
+output together before acknowledging the session. The room object
+checks claims, session IDs, indices and signed acknowledgments and
+resets. It returns the recipient's acknowledgment on a subsequent
+claim. This implements [offline delivery](local-handoff.md#how-offline-delivery-works)
+within one room. Routing through separate agent objects and support
+for fallback keys in non-strict rooms remain future work.
 
 The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
 certificate renewal and revocation, authenticated WebSocket wake-ups and

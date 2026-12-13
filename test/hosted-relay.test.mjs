@@ -8,12 +8,13 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { certificateMetadata, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
-import { Receiver, Sender } from "../src/crypto/pairwise.ts";
+import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { makeControl } from "../src/session-control.ts";
 
 import { post, start } from "./fixtures/hosted-relay.mjs";
 
@@ -157,7 +158,8 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(claims.map(([status]) => status).sort(), [200, 409]);
   const msgId = ids[claims.findIndex(([status]) => status === 200)];
   const pair = { room: decode(initial.id), epoch: 1, strict: true, sender: initial.peers[0], recipient: initial.peers[1], prekey: record };
-  const wire = await new Sender(initial.trust, pair, author.key.privateSeed).seal("before renewal", now() - 1, now() + 600, decode(msgId));
+  const { wire, states: [session] } = await sealSessions(initial.trust, [{ pair, acknowledged: false }],
+    author.key.privateSeed, "before renewal", now() - 1, now() + 600, decode(msgId));
 
   const renewals = await Promise.all([0, 1].map((target) => reviseDirectory(initialDirectory, authority, "renew", target, now())));
   const published = await Promise.all(renewals.map((directory) => hosted("publish", { directory })));
@@ -178,13 +180,36 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.equal(await new Receiver(reader.trust, { ...pair, sender: reader.peers[0], recipient: reader.peers[1] }, prekey.secretKey)
     .open(wire, now()), "before renewal");
 
+  const afterRenewal = randomId();
+  const instance = reviewer.grant.instanceId;
+  const hint = { instance, session_id: session.sessionId, next: session.next };
+  assert.deepEqual(await roomCall(author, "claim", { id: afterRenewal, sessions: [hint] }),
+    [200, { records: [{ instance, session_id: session.sessionId }] }]);
+  const continued = await sealSessions(refreshed.trust, [{
+    pair: { ...pair, sender: refreshed.peers[0], recipient: refreshed.peers[1] }, state: session, acknowledged: false,
+  }], author.key.privateSeed, "after renewal", now(), now() + 600, decode(afterRenewal));
+  const renewedReceipt = [200, { seq: 2, msg_id: afterRenewal, recipients: [{ instance, status: "queued" }] }];
+  assert.deepEqual(await roomCall(author, "send", { wire: continued.wire }), renewedReceipt);
+  assert.deepEqual(await roomCall(reviewer, "pull", { after: 1 }), [200, { seq: 2, wire: continued.wire }]);
+  const continuedReader = await deliveryRoom(renewed, refreshed, continued.wire, now(), 1);
+  assert.equal(await new Receiver(continuedReader.trust, {
+    ...pair, sender: continuedReader.peers[0], recipient: continuedReader.peers[1],
+  }, prekey.secretKey).open(continued.wire, now()), "after renewal");
+  const acknowledgment = makeControl("ack", {
+    room: initial.id, sender: author.grant.instanceId, recipient: instance, session_id: session.sessionId,
+    iat: now(), exp: now() + 600,
+  }, reviewer.key.privateSeed);
+  assert.deepEqual(await roomCall(reviewer, "session-ack", acknowledgment), [200, { ok: true }]);
+
   const revoked = await reviseDirectory(renewed, authority, "revoke", 1, now());
   assert.deepEqual(await hosted("publish", { directory: revoked }), [200, { ok: true, version: 3 }]);
   assert.deepEqual(await roomCall(reviewer, "ack", { seq: 1 }), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "publish", publication), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "pull", { after: 0 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await roomCall(reviewer, "session-ack", acknowledgment), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(author, "claim", { id: msgId }), [403, { error: "invalid_recipient" }]);
-  assert.deepEqual(await roomCall(author, "send", { wire }), [403, { error: "invalid_recipient" }]);
+  assert.deepEqual(await roomCall(author, "send", { wire }), [200, { seq: 1, msg_id: msgId }]);
+  assert.deepEqual(await roomCall(author, "send", { wire: continued.wire }), renewedReceipt);
   assert.deepEqual(await roomCall(author, "pull", { after: 0 }), [200, {}]);
   await assert.rejects(reviseDirectory(revoked, authority, "renew", 1, now()), /denied instance/);
 

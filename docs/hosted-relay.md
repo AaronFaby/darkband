@@ -12,9 +12,14 @@ disposable file-based handoff.
 | --- | --- |
 | Offline backup | Organization master key |
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
-| Agent host | Instance signing key, private one-time keys, pinned room, directory, send retries and inbox checkpoint |
+| Agent host | Instance signing key, private one-time keys, session and skipped keys, pinned room, directory, send retries and inbox checkpoint |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
-| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, encrypted queue and delivery metadata |
+| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, signed public prekeys, encrypted queue, session IDs, indices and acknowledgments |
+
+For an existing room, pause sends, upgrade the relay first and upgrade
+all clients before resuming. Older clients cannot process messages that
+omit session setup. Keep each agent's existing private state directory
+so it can open messages queued before the upgrade.
 
 Use one administrator database for every issuance, renewal, revocation
 and refresh. Copying it to a second active administrator can fork the
@@ -186,8 +191,17 @@ recipient gets its own key wrap and acknowledges delivery independently.
 The receipt lists the other instances as `queued` or, for ineligible
 group members, `skipped` with a reason. Queuing requires at least one
 eligible recipient.
-If any eligible member runs out of one-time keys, the whole send waits.
-Run that member's inbox to refill, then retry the original request.
+An empty prekey pool leaves a usable session intact. A peer with
+neither a session nor a key is skipped with reason `no_prekey` if
+others can receive. If the send is `pending`, run the recipient's inbox
+to refill and retry the original request before expiry.
+
+After 24 hours, the next send on an acknowledged session tries to
+open a new one. If the pool is empty, the sender continues on the
+current chain and tries again on the next send. At 1,000 messages
+or 30 days, a fresh key is required. An unacknowledged session
+repeats setup and can reach its prekey deadline sooner.
+
 If eligibility changed while a saved send was waiting for confirmation,
 the CLI checks for an existing receipt using the message ID and envelope
 digest. An accepted send keeps its original receipt. Otherwise the CLI
@@ -273,9 +287,9 @@ darkband inbox --json
 The inbox command replenishes one-time prekeys after a long absence.
 If the list in the file has expired, installation needs a fresh signed
 directory from the relay that still certifies the same renewal.
-The instance ID and public key stay the same. A queued message retains
-the hashes of its original certificates, so a renewal does not change the
-key derivation for that message. If a sender's certificate expires while
+The instance ID and public key stay the same. The session keeps its
+original certificate hashes across renewal. Clients check current
+authorization even when opening delayed traffic. If a sender's certificate expires while
 messages are queued, `inbox --follow` waits for a valid renewal. A one-shot
 inbox can be retried after the administrator publishes the renewal.
 

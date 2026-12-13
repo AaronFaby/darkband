@@ -389,44 +389,60 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
   } catch (error) {
     throw new EnvelopeError('Invalid delivery envelope', { cause: error });
   }
-  const { room: roomId, epoch, senderInstance, senderAgent, senderCertHash, openedAt, ts } = envelopes[0];
+  const { room: roomId, epoch, senderInstance, senderAgent, ts } = envelopes[0];
   const sender = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, senderInstance));
   if (encode(roomId) !== room.id || epoch !== 1 || sender === -1 || !equalBytes(room.peers[sender].agentId, senderAgent)) {
     throw new EnvelopeError('Envelope does not match the room peers');
   }
-  const recipients = envelopes.map(({ recipientInstance, recipientCertHash }) => {
-    const index = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, recipientInstance));
+  const recipients = envelopes.map((entry) => {
+    const index = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, entry.recipientInstance));
     if (index < 0 || index === sender) throw new EnvelopeError('Envelope does not match the room peers');
-    return { index, hash: recipientCertHash };
+    return { index, entry };
   });
   const selected = recipientIndex === undefined ? recipients : recipients.filter(({ index }) => index === recipientIndex);
   if (!selected.length) throw new EnvelopeError('Envelope does not match the room peers');
 
   const sequence = room.trust.sequence;
-  await Promise.all(selected.map(({ index }) => {
-    const { chain, agentId, instanceId } = room.peers[index];
-    return room.trust.verify(chain, agentId, instanceId, now);
-  }));
   if (room.trust.revocations!.deniedInstanceIds.some((id) => equalBytes(id, senderInstance))) {
     throw new EnvelopeError('Revoked sender instance');
   }
   const peers = room.peers.slice();
-  await Promise.all([{ index: sender, hash: senderCertHash }, ...selected].map(async ({ index, hash }) => {
+  const openings = selected.flatMap(({ entry }) => entry.hasSetup
+    ? [{ hash: encode(entry.senderCertHash), at: entry.openedAt }] : []);
+  const checkPeer = async (index: number, setup: typeof openings) => {
     const peer = room.peers[index];
+    const { chain, agentId, instanceId } = peer;
     try {
-      const historical = snapshot.history[index].get(encode(hash));
-      if (!historical || openedAt < historical.validFrom || ts < openedAt || ts >= historical.expiresAt) {
-        throw new EnvelopeError('Envelope time or certificate hash does not match the room certificate history');
-      }
-      if (index === sender) await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
-      const historicalChain = { admin: peer.chain.admin, instance: historical.record };
-      await room.trust.verifyHistorical(historicalChain, peer.agentId, peer.instanceId, now, ts);
-      peers[index] = { ...peer, historicalChain };
+      await room.trust.verify(chain, agentId, instanceId, now);
     } catch (error) {
-      if (error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
+      if (index === sender && error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
       throw error;
     }
-  }));
+    const timeline = snapshot.history[index];
+    const verifyAt = async (cert: HistoricalCertificate | undefined, at: number) => {
+      if (!cert || at < cert.validFrom || at >= cert.expiresAt) {
+        throw new EnvelopeError('Envelope time or certificate hash does not match the room certificate history');
+      }
+      const historicalChain = { admin: chain.admin, instance: cert.record };
+      try {
+        await room.trust.verifyHistorical(historicalChain, agentId, instanceId, now, at);
+      } catch (error) {
+        if (error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
+        throw error;
+      }
+      return historicalChain;
+    };
+    const messageCert = [...timeline.values()].findLast(({ validFrom, expiresAt }) => validFrom <= ts && ts < expiresAt);
+    const [messageChain, ...historicalChains] = await Promise.all([
+      verifyAt(messageCert, ts), ...setup.map(({ hash, at }) => verifyAt(timeline.get(hash), at)),
+    ]);
+    peers[index] = { ...peer, messageChain, historicalChain: historicalChains[0], historicalChains };
+  };
+  await Promise.all([
+    checkPeer(sender, openings),
+    ...selected.map(({ index, entry }) => checkPeer(index, entry.hasSetup
+      ? [{ hash: encode(entry.recipientCertHash), at: entry.openedAt }] : [])),
+  ]);
   if (room.trust.sequence !== sequence) throw new Error('Trust changed during delivery authentication');
   return { ...room, peers };
 }

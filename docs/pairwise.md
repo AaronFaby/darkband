@@ -6,13 +6,11 @@ with a signed revocation list and supplies both members' expected identities,
 certificate chains, a room ID and its epoch. These inputs stand in for a
 verified membership log. A reply uses a separate session in reverse.
 
-The sender and receiver each own a single in-memory session. The sender
-verifies the recipient's signed prekey before encapsulating. The receiver
-uses the signed opening time to check the prekey, even for delayed delivery.
-Both check the current credentials and revocation list on every operation.
-This draft requires the same certificates throughout a session. It repeats
-the setup fields until the session ends. Durable storage, acknowledgments,
-renewal across a session, relay claims and room discovery come later.
+The sender verifies the recipient's signed prekey before encapsulating.
+The receiver uses the signed opening time to check the prekey, even
+for delayed delivery. Both check the current credentials and revocation
+list on every operation. The CLI persists the two directions separately
+and supports a mix of new and established sessions in one message.
 
 ## Local API
 
@@ -30,7 +28,9 @@ Strict mode accepts only a one-time prekey.
 - `Sender(trust, pair, signingSeed).seal(body, now, expiresAt)` returns
   the JSON string to transport. Keep the sender object for later messages.
 - `Receiver(trust, pair, prekeySeed).open(wire, now)` returns verified
-  text. Reuse the receiver object to enforce replay checks.
+  text. Save the result of `receiver.snapshot()` after each authenticated
+  message. Pass that snapshot in place of the private prekey seed to
+  restore the receiver, including skipped keys and replay checks.
 
 The TypeScript methods are asynchronous. Python uses synchronous calls
 and snake_case field names. Treat received content as untrusted input even
@@ -38,15 +38,17 @@ after verifying the sender. The example uses throwaway private keys.
 
 If a new revocation list arrives during a send or receive, the operation
 fails without advancing the session. Retry with the same session object
-and current time. A revoked identity remains blocked. Replay protection
-applies only within the lifetime of the receiver object.
+and current time. A revoked identity remains blocked. Keep snapshots
+private and protect against rollback. They contain secret keys.
 
-The signed opening and send times must fall within both certificates'
-validity intervals. A message can arrive after the prekey expires. Its
-expiry must be later than its send time and at most 30 days after both
-the send time and the prekey expiry. The receiver rejects expired messages
-and send times more than five minutes ahead of its clock. Each session
-lasts less than 30 days at send time.
+The hosted directory verifies the original certificates at opening
+and valid certificates for the same identities at send time. Renewal
+preserves the session. A message can arrive after the prekey expires.
+Messages live at most 30 days from sending. Entries carrying setup must
+also expire no later than 30 days after the prekey expires. The receiver
+rejects expired messages and send times more than five minutes ahead of
+its clock. A sender can use indices 0 through 999 while the session is
+less than 30 days old. The CLI limits each message to 30 minutes.
 
 ## Payloads
 
@@ -111,7 +113,8 @@ and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
    Store the wrap nonce followed by ciphertext and 16-byte tag in `wrapped_key`.
    The commitment is the hash of `asm/v1/commit` followed by the content key.
 5. Use the exact [section 5.7](plan.md#57-envelope-format-and-replay-rules)
-   fields with a single recipient and all five setup fields. Encode the
+   fields. Include all five setup fields for index zero and until
+   acknowledgment. Omit all five together on subsequent entries. Encode the
    [payload](#payloads) as UTF-8 JSON with the fields `type`, `body` and
    `attachments`. Prefix its 4-byte length and zero-pad to a multiple of
    1,024 bytes. Encrypt using AES-256-GCM with the content key and payload
@@ -125,15 +128,62 @@ and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
 
 ## Room messages in the CLI
 
-TypeScript's `sealRoom` and Python's `seal_room` take one strict pair per recipient.
-Each pair has the same room ID, epoch 1 and sender. Each recipient supplies
-a distinct signed one-time prekey. The sender performs steps 1–3 for each
-pair at index zero. In step 4 the content key, message ID and payload nonce
+TypeScript's `sealRoom` and Python's `seal_room` start fresh sessions.
+The CLI calls `sealSessions(trust, targets, seed, body, now, expiresAt, messageId)`.
+For each target, supply `{ pair, acknowledged: false }` to start or
+`{ pair, state, acknowledged }` to resume. Use the original signed
+prekey record with a resumed pair. Each pair has the same room ID,
+epoch 1 and sender. Save the returned `wire` and replacement `states`
+in one transaction before submitting the wire. Serialize concurrent
+updates and retry an uncertain send with its exact saved bytes.
+
+The CLI advances an existing chain when it saves the envelope. A lost
+send can leave a gap in the indices, and the sender must never reuse
+the skipped key. For a rekey, keep the original chain alongside the
+proposed replacement until the relay confirms which session it accepted.
+An interrupted send can then resume on the original session even if
+the replacement consumed the last prekey.
+
+In Python, `seal_sessions` takes a list of `SessionTarget(pair, state,
+acknowledged)` values and returns `(wire, states)` in target order.
+The caller manages key availability and rekeying. Supply a fresh signed
+prekey and no saved state when starting a new session. Set `acknowledged`
+only after verifying the recipient's signed statement for that session.
+
+Python's single-pair `Sender` also accepts its own `snapshot()` as the
+fourth constructor argument. After saving the receiving snapshot, call
+`receiver.acknowledgment(signing_seed, now)`. The sender can verify that
+statement with `sender.acknowledge(statement, now)`. Save the updated
+sender snapshot when it returns true.
+
+In step 4 the content key, message ID and payload nonce
 are shared across the message. Each wrap uses its own session and nonce.
 Step 5 signs a single envelope containing every wrap and one encrypted
 payload. Changing another recipient's entry invalidates the signature.
 
-The relay checks the complete recipient set before accepting the message.
+The receiver commits its advanced chain, skipped keys, replay record,
+private prekey deletion and any pending output before posting a signed
+session acknowledgment. An authenticated payload error still consumes
+the key. Failed authentication leaves the chain untouched. The sender
+verifies the acknowledgment before omitting setup for that recipient.
+Repeated setup never rewinds an existing session.
+
+Each receiving snapshot can hold up to 999 skipped keys. The CLI
+prunes sending state 30 days after opening and receiving state after
+60 days to allow for late delivery. Cleanup runs during client activity.
+Protect the SQLite file and its backups as private key material. These
+storage rules cannot guarantee physical erasure from disk or memory.
+
+Session acknowledgments and resets sign the room ID (32 bytes), original
+sender and recipient instance IDs (16 bytes each), session ID (32 bytes),
+issue time and expiry (8 bytes each) in that order. They use separate
+contexts `asm/v1/session-ack` and `asm/v1/session-reset`. Each statement
+lasts at most 24 hours and travels in an authenticated request.
+
+The relay requires index zero and an opening time equal to the send
+time for a new session. A receiver can still start at a later index
+if an earlier message expired. The relay checks the complete recipient
+set before accepting the message.
 Each receiver selects its own entry by instance ID. The hosted
 client checks the sender's and its own current authorization and resolves
 both certificate hashes at the signed opening time. A later revocation

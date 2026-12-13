@@ -2,6 +2,7 @@ import { concatBytes } from '@noble/post-quantum/utils.js';
 
 export const MAX_WIRE_BYTES = 262144;
 export const MAX_RECIPIENTS = 3;
+export const MAX_SESSION_MESSAGES = 1000;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
 // The header and signature leave 186 padded blocks, minus two per additional fixed-size wrap.
@@ -150,35 +151,47 @@ export function parseEnvelopes(wire: string) {
     commitment: decodeField(header.key_commitment, 32),
   };
   const recipients = header.recipients.map((value) => {
-    const recipient = exactFields(value, [
-      'instance', 'session_id', 'n', 'wrapped_key', 'prekey_id', 'kem_ct', 'opened_at',
-      'sender_cert_hash', 'recipient_cert_hash',
-    ]);
-    const { n, opened_at: openedAt } = recipient;
+    const fixed = ['instance', 'session_id', 'n', 'wrapped_key'];
+    const setupFields = ['prekey_id', 'kem_ct', 'opened_at', 'sender_cert_hash', 'recipient_cert_hash'];
+    const hasSetup = typeof value === 'object' && value !== null && setupFields.some((field) => Object.hasOwn(value, field));
+    const recipient = exactFields(value, hasSetup ? [...fixed, ...setupFields] : fixed);
+    const { n } = recipient;
     requireInteger(n);
-    requireInteger(openedAt);
-    return {
-      ...common, n, openedAt,
+    if (n >= MAX_SESSION_MESSAGES) throw new RangeError('Pairwise session message limit exceeded');
+    const entry = {
+      ...common, n,
       recipientInstance: decodeField(recipient.instance, 16),
       sessionId: decodeField(recipient.session_id, 32),
       wrappedKey: decodeField(recipient.wrapped_key, 60),
+    };
+    if (!hasSetup) {
+      if (n === 0) throw new TypeError('Opening entry requires session setup');
+      return {
+        ...entry, hasSetup: false as const, openedAt: undefined, prekeyId: undefined,
+        kemCiphertext: undefined, senderCertHash: undefined, recipientCertHash: undefined,
+      };
+    }
+    const { opened_at: openedAt } = recipient;
+    requireInteger(openedAt);
+    if (openedAt > ts || (n === 0 && openedAt !== ts)) throw new TypeError('Invalid session opening time');
+    return {
+      ...entry, hasSetup: true as const, openedAt,
       prekeyId: decodeField(recipient.prekey_id, 32),
       kemCiphertext: decodeField(recipient.kem_ct, 1120),
       senderCertHash: decodeField(recipient.sender_cert_hash, 32),
       recipientCertHash: decodeField(recipient.recipient_cert_hash, 32),
     };
   });
-  if (recipients.length > 1) {
-    const instances = recipients.map(({ recipientInstance }) => base64url(recipientInstance));
-    if (instances.includes(base64url(common.senderInstance)) || new Set(instances).size !== recipients.length
-      || new Set(recipients.map(({ prekeyId }) => base64url(prekeyId))).size !== recipients.length) {
-      throw new TypeError('Room envelope requires distinct recipients and prekeys');
-    }
-    const senderHash = base64url(recipients[0].senderCertHash);
-    if (epoch !== 1 || recipients.some(({ n, openedAt, senderCertHash }) => n !== 0 || openedAt !== ts
-      || base64url(senderCertHash) !== senderHash)) {
-      throw new TypeError('Room envelope requires epoch 1, one-shot sessions and one sender certificate');
-    }
+  const instances = recipients.map(({ recipientInstance }) => base64url(recipientInstance));
+  const prekeys = recipients.filter((entry) => entry.hasSetup).map(({ prekeyId }) => base64url(prekeyId));
+  if (instances.includes(base64url(common.senderInstance)) || new Set(instances).size !== recipients.length
+    || new Set(prekeys).size !== prekeys.length) {
+    throw new TypeError('Room envelope requires distinct recipients and prekeys');
+  }
+  const openingSenders = recipients.flatMap(({ hasSetup, n, senderCertHash }) =>
+    hasSetup && n === 0 ? [base64url(senderCertHash)] : []);
+  if (recipients.length > 1 && (epoch !== 1 || new Set(openingSenders).size > 1)) {
+    throw new TypeError('Room envelope requires epoch 1 and one sender certificate for new sessions');
   }
   return recipients;
 }

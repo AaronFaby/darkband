@@ -11,11 +11,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openState, storeMetadata } from '../cli/state.ts';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
+import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+import { makeControl, verifyControl } from '../src/session-control.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -71,7 +74,7 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
-test('paired CLI agents recover a legacy send and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
+test('paired CLI agents recover sends across schema upgrades and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
   let relay;
   let follower;
@@ -157,6 +160,41 @@ test('paired CLI agents recover a legacy send and hand off a PR with JSON', { ti
   assert.deepEqual(receipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
   cli(send, { input: message, failure: /request/i });
   cli(retry, { input: 'Different review\n', failure: /content changed/i });
+
+  // The first send uses the same opening wire as PR #9. Keep its queue and the sender's pre-receipt row.
+  await relay.stop();
+  const storage = join(cwd, 'relay/darkband-room-v1');
+  const shard = readdirSync(storage).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+  assert.ok(shard);
+  {
+    using relayDb = new DatabaseSync(join(storage, shard));
+    assert.deepEqual(relayDb.prepare('SELECT seq, recipient, delivered, acked FROM deliveries').all().map(
+      ({ seq, recipient, delivered, acked }) => [seq, recipient, delivered, acked],
+    ), [[receipt.seq, 1, 0, 0]]);
+    relayDb.exec(`
+      DROP TABLE session_indices;
+      DROP TABLE sessions;
+      DROP TABLE send_plans;
+      DROP TABLE claim_rates;
+      DROP TABLE reset_rates;
+      DROP TABLE send_results;
+      DROP INDEX prekey_claim_expiry;
+    `);
+  }
+  for (const path of [authorStatePath, join(cwd, 'reviewer/state.sqlite')]) {
+    using agentDb = new DatabaseSync(path);
+    agentDb.exec('DROP TABLE outgoing_sessions; DROP TABLE incoming_sessions; DROP TABLE session_acks; DROP TABLE IF EXISTS outgoing_openings;');
+  }
+  {
+    using agentDb = new DatabaseSync(authorStatePath);
+    const saved = agentDb.prepare('SELECT wire, recipients FROM sends WHERE request_id = ?');
+    const staged = saved.get(receipt.request_id);
+    assert.deepEqual(JSON.parse(staged.recipients), receipt.recipients);
+    agentDb.prepare('UPDATE sends SET receipt = NULL WHERE request_id = ?').run(receipt.request_id);
+    assert.equal(await startRelay(port), listening);
+    assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
+    assert.deepEqual(saved.get(receipt.request_id), staged);
+  }
 
   const legacy = new DatabaseSync(authorStatePath);
   let savedWire;
@@ -333,7 +371,9 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const queues = new Map();
   const pulls = [];
   const acks = [];
+  const sessionAcks = [];
   let failPull;
+  let failSessionAck;
   let onPull;
   let follower;
   const server = createServer(async (request, response) => {
@@ -358,9 +398,19 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
         acks.push({ roomId, seq: input.seq });
         output = { ok: true };
         break;
+      case 'session-ack':
+        sessionAcks.push(input);
+        if (failSessionAck) {
+          response.statusCode = failSessionAck.status;
+          output = { error: failSessionAck.code };
+          failSessionAck = undefined;
+        } else {
+          output = { ok: true };
+        }
+        break;
       default:
         assert.equal(operation, 'publish');
-        output = { ok: true, available: 8 };
+        output = { ok: true, available: 100 };
     }
     response.end(JSON.stringify(output));
   });
@@ -423,8 +473,9 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
       db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, keyId, encode(record), secretKey, now + 3600);
     }
     const pair = { room: decode(room.id), epoch: 1, sender: room.peers[0], recipient: room.peers[1], prekey: record, strict: true };
-    const wire = await new Sender(room.trust, pair, author.privateSeed).seal(body, ts, now + 1800, decode(messageId));
-    return { wire, keyId, messageId };
+    const sender = new Sender(room.trust, pair, author.privateSeed);
+    const wire = await sender.seal(body, ts, now + 1800, decode(messageId));
+    return { wire, keyId, messageId, sender };
   }
   const missing = await seal('Unusable key', { missing: true });
   const live = await seal('Continue past the rejected delivery');
@@ -522,6 +573,87 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   assert.equal(cursor.get(room.id).cursor, 8);
   assert.equal(prekey.get(room.id, future.keyId).key_id, future.keyId);
   assert.equal(seen.get(room.id, grants[0].instanceId, future.messageId), undefined);
+
+  const opening = await seal('Resume after session acknowledgment transport fails');
+  const sessionId = encode(parseEnvelope(opening.wire).sessionId);
+  queues.set(room.id, [{ seq: 9, wire: opening.wire }]);
+  failSessionAck = { status: 503, code: 'temporarily_unavailable' };
+  const interrupted = await cli(['inbox']);
+  assert.equal(interrupted.status, 1);
+  assert.match(interrupted.stderr, /session-ack.*503/);
+  assert.equal(interrupted.stdout, '');
+  assert.equal(cursor.get(room.id).cursor, 8);
+  assert.equal(pending.get(room.id).seq, 9);
+  assert.equal(prekey.get(room.id, opening.keyId), undefined);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM incoming_sessions WHERE session_id = ?').get(sessionId).count, 1);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 0);
+  assert.equal(acks.some(({ seq }) => seq === 9), false);
+  const signed = sessionAcks.at(-1);
+  assert.equal(signed.session_id, sessionId);
+  assert.equal(verifyControl('ack', signed, reviewer.publicKey, now), true);
+
+  failSessionAck = { status: 400, code: 'invalid_session_control' };
+  const rejected = await cli(['inbox']);
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, '');
+  assert.match(rejected.stderr, /session-ack.*400.*invalid_session_control/);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 0);
+  assert.equal(acks.at(-1).seq, 8);
+
+  const resumed = await cli(['inbox']);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(JSON.parse(resumed.stdout).body, 'Resume after session acknowledgment transport fails');
+  assert.deepEqual(sessionAcks.at(-1), signed);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 1);
+  assert.equal(acks.at(-1).seq, 9);
+
+  const next = await opening.sender.seal('Retry after repairing the saved session', now, now + 1800);
+  queues.set(room.id, [{ seq: 10, wire: next }]);
+  const { state } = db.prepare('SELECT state FROM incoming_sessions WHERE session_id = ?').get(sessionId);
+  const saved = JSON.parse(state);
+  const updateState = db.prepare('UPDATE incoming_sessions SET state = ? WHERE session_id = ?');
+  updateState.run(JSON.stringify({ ...saved, prekeyExpiry: saved.prekeyExpiry + 1 }), sessionId);
+  const damaged = await cli(['inbox']);
+  assert.equal(damaged.status, 1);
+  assert.equal(damaged.stdout, '');
+  assert.match(damaged.stderr, /Invalid saved session setup/);
+  assert.equal(cursor.get(room.id).cursor, 9);
+  assert.equal(pending.get(room.id), undefined);
+  assert.equal(acks.at(-1).seq, 9);
+
+  updateState.run(state, sessionId);
+  const repaired = await cli(['inbox']);
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.equal(JSON.parse(repaired.stdout).body, 'Retry after repairing the saved session');
+  assert.equal(cursor.get(room.id).cursor, 10);
+  assert.equal(acks.at(-1).seq, 10);
+
+  const expiring = await seal('Deliver even when the relay clock has expired the session acknowledgment');
+  const expiringId = encode(parseEnvelope(expiring.wire).sessionId);
+  queues.set(room.id, [{ seq: 11, wire: expiring.wire }]);
+  failSessionAck = { status: 503, code: 'temporarily_unavailable' };
+  assert.equal((await cli(['inbox'])).status, 1);
+  assert.equal(pending.get(room.id).seq, 11);
+  const localNow = Math.floor(Date.now() / 1000);
+  const nearExpiry = makeControl('ack', { ...sessionAcks.at(-1), exp: localNow + CLOCK_SKEW / 2 }, reviewer.privateSeed);
+  assert.equal(verifyControl('ack', nearExpiry, reviewer.publicKey, localNow), true);
+  assert.equal(verifyControl('ack', nearExpiry, reviewer.publicKey, localNow + CLOCK_SKEW), false);
+  db.prepare('UPDATE session_acks SET statement = ?, expires_at = ? WHERE session_id = ?')
+    .run(JSON.stringify(nearExpiry), nearExpiry.exp, expiringId);
+  failSessionAck = { status: 400, code: 'invalid_request' };
+  const otherRejection = await cli(['inbox']);
+  assert.equal(otherRejection.status, 1);
+  assert.match(otherRejection.stderr, /session-ack.*400.*invalid_request/);
+  assert.equal(pending.get(room.id).seq, 11);
+  assert.equal(acks.at(-1).seq, 10);
+  failSessionAck = { status: 400, code: 'invalid_session_control' };
+  const deliveredDespiteSkew = await cli(['inbox']);
+  assert.equal(deliveredDespiteSkew.status, 0, deliveredDespiteSkew.stderr);
+  assert.equal(JSON.parse(deliveredDespiteSkew.stdout).body, 'Deliver even when the relay clock has expired the session acknowledgment');
+  assert.deepEqual(sessionAcks.at(-1), nearExpiry);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(expiringId), undefined);
+  assert.equal(cursor.get(room.id).cursor, 11);
+  assert.equal(acks.at(-1).seq, 11);
 
   const following = new Promise((resolve) => { onPull = resolve; });
   follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });
