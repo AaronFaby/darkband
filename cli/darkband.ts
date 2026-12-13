@@ -9,11 +9,11 @@ import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
-import { sendMessage } from './send.ts';
+import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote] [--members {2|3|4}] [--fallback-days N] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
@@ -25,16 +25,18 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
-  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--request-id ID | --retry ID] [--json]',
+  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id ID | --retry ID] [--json]',
+  status: 'status ALIAS --request-id ID [--json]',
   'session-reset': 'session-reset ALIAS --sender INSTANCE_ID --session SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'members', 'fallback-days', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
+  init: ['remote', 'members', 'fallback-days', 'retention', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
-  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach'], 'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
+  'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
 };
 
 function help(command?: string) {
@@ -49,6 +51,7 @@ function help(command?: string) {
     console.log(`--fallback-days N accepts 1 through ${MAX_FALLBACK_DAYS} to enable daily fallback prekeys in a new room.`);
     console.log('Local fallback coverage ends at the revocation-list cutoff, less than 24 hours after approval.');
     console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
+    console.log('Ephemeral rooms delete relay ciphertext after all recipients acknowledge it or it expires. Persistent rooms keep it until expiry.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
@@ -63,7 +66,11 @@ function help(command?: string) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
     console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
     console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit. Older clients skip messages with attachments.`);
+    console.log(`New messages expire after seven days by default. --ttl accepts 1 through ${MAX_MESSAGE_TTL} seconds. Retries keep the original expiry.`);
     console.log('--json selects a JSON receipt. Retrying requires the same room, input type, stdin bytes and ordered attachment names and bytes.');
+  }
+  if (!command || command === 'status') {
+    console.log('\nStatus checks relay delivery for a locally saved accepted send. Pulled and acknowledged describe relay delivery, without confirming that anyone read the message.');
   }
   if (command === 'session-reset') {
     console.log('\nRequest a new session from a sender after losing the saved receive state.');
@@ -88,6 +95,7 @@ async function main() {
     'master-sha256': { type: 'string' },
     author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
     as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
+    retention: { type: 'string' }, ttl: { type: 'string' },
     'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
     sender: { type: 'string' }, session: { type: 'string' },
     json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
@@ -108,10 +116,12 @@ async function main() {
   }
   const hasRole = command === 'deny' || command === 'renew' || command === 'revoke';
   const subcommand = command === 'room' ? 'accept' : command === 'cert' ? 'install' : undefined;
-  if (extra.length > 0 || (command === 'send' || command === 'session-reset' || hasRole ? operand === undefined : operand !== subcommand)) {
+  const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasRole;
+  if (extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
-  if (values['request-id'] !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
+  const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];
+  if (requestId !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
   const type = values.type ?? 'text/plain';
   if (type !== 'text/plain' && type !== 'application/json') throw new Error('Unsupported input type. Use text/plain or application/json');
   if (command === 'monitor') required(values['state-dir'], 'state-dir');
@@ -129,8 +139,12 @@ async function main() {
         || String(fallbackDays) !== values['fallback-days'])) {
         throw new Error(`--fallback-days requires an integer from 1 through ${MAX_FALLBACK_DAYS}`);
       }
-      if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays);
-      else initialize(db, origin, output, members, fallbackDays);
+      const { retention } = values;
+      if (retention !== undefined && retention !== 'ephemeral' && retention !== 'persistent') {
+        throw new Error('--retention requires ephemeral or persistent');
+      }
+      if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays, retention);
+      else initialize(db, origin, output, members, fallbackDays, retention);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');
       if (values.out !== undefined) {
@@ -171,9 +185,15 @@ async function main() {
         const pinned = await acceptRoom(db, enrollment, required(values.from, 'from'), required(values.as, 'as'));
         await publishRoom(db, pinned.room, pinned.manifest, enrollment);
       } else if (command === 'send') {
-        const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true, type,
-          values.attach);
+        let ttl: number | undefined;
+        if (values.ttl !== undefined) {
+          ttl = Number(values.ttl);
+          if (String(ttl) !== values.ttl) ttl = NaN;
+        }
+        const accepted = await sendMessage(db, enrollment, operand!, requestId, values.retry, values.json === true, type, values.attach, ttl);
         if (!accepted) process.exitCode = 1;
+      } else if (command === 'status') {
+        await sendStatus(db, enrollment, operand!, requestId!, values.json === true);
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
       } else {

@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
-import { sendMessage } from '../cli/send.ts';
+import { sendMessage, sendStatus } from '../cli/send.ts';
 import { openState, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
@@ -152,7 +152,7 @@ test('a relay ahead of the recipient can refuse an expiring fallback without blo
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
   const [author, reviewer] = await fixture(t, { publishReviewer: false });
   const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
-  const sendWithType = (flag, id, type, body) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json'], body);
+  const sendWithType = (flag, id, type, body, ...options) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json', ...options], body);
   const privateMarker = 'private-input-marker';
   for (const [type, body, error] of [
     ['application/json', '', /JSON/i],
@@ -184,15 +184,17 @@ test('send preflights padded wire size and retries after recipient inbox refills
   const request = 'pending-send';
   const body = ['Send after the recipient refills its pool.', true];
   const input = JSON.stringify(body) + '\n';
-  const pending = await sendWithType('--request-id', request, 'application/json', input);
+  const startedAt = nowSeconds();
+  const pending = await sendWithType('--request-id', request, 'application/json', input, '--ttl', '600');
   assert.equal(pending.code, 1);
   assert.match(pending.stderr, /--retry pending-send/);
-  const { message_id: messageId, digest, wire: savedWire, receipt } = author.db.prepare(
-    'SELECT message_id, digest, wire, receipt FROM sends WHERE request_id = ?',
+  const { message_id: messageId, digest, wire: savedWire, receipt, expires_at: expiry } = author.db.prepare(
+    'SELECT message_id, digest, wire, receipt, expires_at FROM sends WHERE request_id = ?',
   ).get(request);
   assert.equal(digest, createHash('sha256').update('application/json\0').update(input).digest('hex'));
   assert.equal(savedWire, null);
   assert.equal(receipt, null);
+  assert.ok(expiry >= startedAt + 600 && expiry <= nowSeconds() + 600);
   assert.deepEqual(JSON.parse(pending.stdout), { status: 'pending', request_id: request, msg_id: messageId });
   assert.equal((await pool()).available, 0);
 
@@ -201,6 +203,7 @@ test('send preflights padded wire size and retries after recipient inbox refills
   const retried = JSON.parse(successful(await sendWithType('--retry', request, 'application/json', input)));
   assert.equal(retried.status, 'accepted');
   assert.equal(retried.msg_id, messageId);
+  assert.equal(savedEntries(author, request)[0].exp, expiry);
   const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
   assert.equal(delivered.msg_id, messageId);
   assert.equal(delivered.type, 'application/json');
@@ -417,13 +420,51 @@ test('a group send skips an empty pool and includes the peer after refill', { ti
     { instance_id: instance(tester), status: 'skipped', reason: 'no_prekey' },
   ]);
   assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).msg_id, first.msg_id);
+  const partialStatus = JSON.parse(successful(await cli(author.state, ['status', alias, '--request-id', 'partial', '--json'])));
+  assert.deepEqual(partialStatus.recipients, [
+    { instance_id: instance(reviewer), status: 'acknowledged' },
+    first.recipients[1],
+  ]);
   assert.equal(successful(await cli(tester.state, ['inbox'])), '');
   const second = JSON.parse(successful(await send(author, '--request-id', 'full', 'Both peers are available')));
-  const { wire } = author.db.prepare("SELECT wire FROM sends WHERE request_id = 'full'").get();
+  const { wire, expires_at } = author.db.prepare("SELECT wire, expires_at FROM sends WHERE request_id = 'full'").get();
   assert.deepEqual(parseEnvelopes(wire).map(({ n, hasSetup }) => [n, hasSetup]), [[1, false], [0, true]]);
   for (const agent of [reviewer, tester]) {
     assert.equal(JSON.parse(successful(await cli(agent.state, ['inbox']))).msg_id, second.msg_id);
   }
+
+  const recipients = second.recipients.map(({ instance_id }) => ({ instance_id, status: 'acknowledged' }));
+  const validStatus = { seq: second.seq, msg_id: second.msg_id, expires_at, recipients };
+  let forged;
+  let changeSavedSend = () => {};
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, init) => {
+    if (!url.endsWith('/status')) return realFetch(url, init);
+    assert.deepEqual(JSON.parse(JSON.parse(init.body).body), {
+      id: second.msg_id, digest: createHash('sha256').update(wire).digest('base64url'),
+    });
+    changeSavedSend();
+    return Promise.resolve(Response.json(forged));
+  });
+  const readStatus = () => sendStatus(author.db, author.context.enrollment, alias, 'full', true);
+  for (const response of [
+    { ...validStatus, seq: second.seq + 1 },
+    { ...validStatus, msg_id: first.msg_id },
+    { ...validStatus, expires_at: expires_at + 1 },
+    { ...validStatus, recipients: recipients.slice(0, 1) },
+    { ...validStatus, recipients: recipients.toReversed() },
+    { ...validStatus, recipients: [{ ...recipients[0], status: 'read' }, recipients[1]] },
+  ]) {
+    forged = response;
+    await assert.rejects(readStatus(), /invalid relay status response/i);
+  }
+  forged = validStatus;
+  const changeExpiry = author.db.prepare("UPDATE sends SET expires_at = ? WHERE request_id = 'full'");
+  changeSavedSend = () => changeExpiry.run(expires_at + 1);
+  await assert.rejects(readStatus(), /saved send changed/i);
+  changeExpiry.run(expires_at);
+  changeSavedSend = () => changeExpiry.run(nowSeconds());
+  await assert.rejects(readStatus(), /send expired/i);
 });
 
 test('a new CLI process recovers the staged wire after the relay reply is lost', { timeout: 30000 }, async (t) => {

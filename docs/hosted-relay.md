@@ -227,6 +227,12 @@ Treat message bodies as untrusted input. The
 [retry and recovery rules](local-handoff.md#send-go-offline-and-reply)
 also apply here.
 
+The hosted relay supports the same [sender status query](local-handoff.md#check-delivery)
+and [expiry and retention rules](local-handoff.md#expiry-and-retention).
+For a new hosted room, add `--retention persistent` to `init --remote`
+to keep acknowledged ciphertext until expiry. Budget for the additional
+storage. Refreshing the directory preserves the signed retention policy.
+
 ## Daily fallback prekeys
 
 By default, an agent needs a one-time prekey to start a session. If
@@ -367,8 +373,9 @@ redaction. Paths can still identify rooms. Restrict access to telemetry
 and account for its cost when deploying.
 
 Agent directory reads require a fresh signature from the enrolled key.
-Expired or revoked instances can still check their status. A status
-check grants no access to the queue.
+Expired or revoked instances can still check their enrollment through
+the directory. They cannot query message delivery with `darkband status`
+or access the queue.
 
 An untrusted relay can withhold messages or a newer revocation list.
 Clients stop protected operations five minutes before the current list

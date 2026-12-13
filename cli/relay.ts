@@ -14,7 +14,7 @@ import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
 
 export { RelayResponseError, RelayUnavailableError } from './http.ts';
 
-type Operation = 'publish' | 'claim' | 'send' | 'pull' | 'ack' | 'session-ack' | 'session-reset';
+type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'session-reset';
 type RecordFields = Record<string, unknown>;
 export type PreparedRoom = {
   room: Room; manifest: Manifest; enrollment: Enrollment; own: number;

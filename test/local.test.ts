@@ -6,7 +6,9 @@ import { Receiver, Sender, type Pair } from '../src/crypto/pairwise.ts';
 import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { authenticate, decode, encode, issue, prove, relayOrigin, verifyRequest, verifyRoom, type Manifest } from '../src/local.ts';
+import {
+  authenticate, decode, encode, issue, prove, relayOrigin, verifyRequest, verifyRoom, type Manifest, type Retention,
+} from '../src/local.ts';
 
 const now = 1_780_000_000;
 const seed = (value: number) => new Uint8Array(32).fill(value);
@@ -19,8 +21,8 @@ const grants = [1, 2].map((index) => ({
 }));
 const proofs = grants.map((grant, index) => prove(grant, seed(index + 4), now));
 
-function provision(grantBatch = grants, proofBatch = proofs, time = now, fallbackDays = 0) {
-  return issue(root.privateSeed, seed(2), seed(3), grantBatch, proofBatch, time, fallbackDays);
+function provision(grantBatch = grants, proofBatch = proofs, time = now, fallbackDays = 0, retention?: Retention) {
+  return issue(root.privateSeed, seed(2), seed(3), grantBatch, proofBatch, time, fallbackDays, retention);
 }
 
 const fixture = provision();
@@ -36,6 +38,7 @@ test('offline enrollment binds proofs to the issuing grant and the pinned local 
   assert.equal(room.id, createHash('sha256').update(decode(manifest.body)).digest('base64url'));
   assert.equal(room.strict, true);
   assert.equal(room.fallbackDays, 0);
+  assert.equal(room.retention, 'ephemeral');
   assert.equal(room.relay, relay);
   assert.equal(room.cutoff, now + 86400 - 300);
   assert.equal((await verifyRoom(manifest, now + 60, proofs[1])).id, room.id);
@@ -104,6 +107,33 @@ test('fallback duration is canonical, bounded and signed in the room manifest', 
   await assert.rejects(provision(grants, proofs, now, 31), /fallback prekey policy/);
 });
 
+test('persistent retention requires a canonical signed opt-in for strict and fallback rooms', async () => {
+  const decoder = new TextDecoder();
+  const explicitDefault = await provision(grants, proofs, now, 2, 'ephemeral');
+  assert.deepEqual(Object.keys(JSON.parse(decoder.decode(decode(explicitDefault.body)))),
+    ['epoch', 'strict', 'fallbackDays', 'admin', 'signer', 'list', 'members']);
+  assert.equal((await verifyRoom(explicitDefault, now, proofs[0])).retention, 'ephemeral');
+  for (const days of [0, 2]) {
+    const manifest = await provision(grants, proofs, now, days, 'persistent');
+    const text = decoder.decode(decode(manifest.body));
+    const room = await verifyRoom(manifest, now, proofs[0]);
+    assert.equal(room.retention, 'persistent');
+    assert.equal(room.fallbackDays, days);
+    assert.deepEqual(Object.keys(JSON.parse(text)),
+      ['epoch', 'strict', ...(days ? ['fallbackDays'] : []), 'retention', 'admin', 'signer', 'list', 'members']);
+    const field = '"retention":"persistent",';
+    const stripped = text.replace(field, '');
+    await assert.rejects(verifyRoom({ ...manifest, body: encode(new TextEncoder().encode(stripped)) }, now), /manifest signature/);
+    for (const policy of ['ephemeral', 'unknown', false, null, { mode: 'persistent' }]) {
+      await assert.rejects(verifyRoom(signedManifest(text.replace('"persistent"', JSON.stringify(policy))), now), /retention policy/);
+    }
+    for (const malformed of [text.replace(field, field.repeat(2)), `{"retention":"persistent",${stripped.slice(1)}`]) {
+      await assert.rejects(verifyRoom(signedManifest(malformed), now), /Noncanonical/);
+    }
+  }
+  await assert.rejects(provision(grants, proofs, now, 0, 'unknown' as Retention), /retention policy/);
+});
+
 test('signed requests bind the caller, operation, exact body, timestamp and nonce', async () => {
   const room = await verifyRoom(await fixture, now);
   const path = `/v1/${room.id}/claim`;
@@ -138,6 +168,10 @@ test('signed requests bind the caller, operation, exact body, timestamp and nonc
   await assert.rejects(verifyRequest(resetPath, body, ack, room, ts), /signature/);
   const reset = await authenticate(resetPath, body, grants[1].instanceId, seed(5), ts);
   assert.equal(await verifyRequest(resetPath, body, reset, room, ts), 1);
+  const statusPath = `/v1/${room.id}/status`;
+  const status = await authenticate(statusPath, body, grants[1].instanceId, seed(5), ts);
+  assert.equal(await verifyRequest(statusPath, body, status, room, ts), 1);
+  await assert.rejects(verifyRequest(statusPath, body, reset, room, ts), /signature/);
 });
 
 test('claimed message ID is copied before queueing and committed once per sender session', async () => {

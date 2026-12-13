@@ -56,7 +56,9 @@ Messages live at most 30 days from sending. Entries carrying setup must
 also expire no later than 30 days after the prekey expires. The receiver
 rejects expired messages and send times more than five minutes ahead of
 its clock. A sender can use indices 0 through 999 while the session is
-less than 30 days old. The CLI limits each message to 30 minutes.
+less than 30 days old. The CLI defaults to seven days for new sends.
+Use [`send --ttl SECONDS`](local-handoff.md#expiry-and-retention) to set
+a different lifetime. SDK callers continue to supply an absolute expiry.
 
 ## Payloads
 

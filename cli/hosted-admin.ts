@@ -6,7 +6,7 @@ import { CLOCK_SKEW, RevocationListFreshnessError, signAdmin } from '../src/cryp
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { createDirectory, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
-import { decode, encode, issueWithAdmin, relayOrigin, requireProof, type Proof } from '../src/local.ts';
+import { decode, encode, issueWithAdmin, relayOrigin, requireProof, requireRetention, type Proof, type Retention } from '../src/local.ts';
 import { authenticatedHostedRequest, hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
@@ -17,6 +17,7 @@ interface Admin extends Authority {
   adminCert: string;
   invites: Invite[];
   fallbackDays?: number;
+  retention?: Retention;
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
@@ -51,9 +52,10 @@ function requireUnused(db: DatabaseSync): void {
 }
 
 export async function initializeHosted(
-  db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number,
+  db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
 ): Promise<void> {
   const relay = relayOrigin(origin);
+  const policy = requireRetention(retention);
   const destination = directory(output, true, true);
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
   const masterPath = join(workspace, 'master.json');
@@ -91,6 +93,7 @@ export async function initializeHosted(
         relay, masterHash, adminCert: encode(adminCert), adminSeed: encode(administrator.privateSeed),
         revokerSeed: encode(revoker.privateSeed), invites: Array.from({ length: members ?? 2 }, makeInvite),
         ...(fallbackDays === undefined ? {} : { fallbackDays }),
+        ...(policy === 'persistent' ? { retention: policy } : {}),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -106,6 +109,7 @@ export async function initializeHosted(
   if (admin.relay !== relay) throw new Error('This state directory already has a different relay');
   if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
   if (fallbackDays !== undefined && admin.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
+  if (retention !== undefined && (admin.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(`Keep ${masterPath} offline after initialization`);
@@ -201,7 +205,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     try {
       const now = nowSeconds();
       const manifest = await issueWithAdmin(decode(admin.adminCert), adminSeed, revokerSeed,
-        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays);
+        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
         const concurrent = metadata<Directory>(db, directoryKey);
