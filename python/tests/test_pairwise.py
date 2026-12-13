@@ -3,13 +3,16 @@ import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from secrets import token_bytes
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair, sign, verify
-from darkband.pairwise import Pair, Peer, Receiver, Sender
+from darkband.pairwise import Pair, Peer, Receiver, Sender, _decode_body, _encode_body
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
 
@@ -227,6 +230,53 @@ class PairwiseTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "list changed"):
                 self.receiver.open(wire, _NOW)
         self.assertEqual(self.receiver.open(wire, _NOW), "retry")
+
+    def test_authenticated_malformed_payload_consumes_keys_under_unchanged_trust(self):
+        exp = _NOW + 500
+        valid = self.sender.seal("untouched skipped key", _NOW, exp)
+
+        def corrupt_padding(body):
+            return _encode_body(body)[:-1] + b"\x01"
+
+        with patch("darkband.pairwise._encode_body", side_effect=corrupt_padding):
+            delayed = self.sender.seal("delayed malformed payload", _NOW, exp)
+            opening = self.sender.seal("malformed payload opens session", _NOW, exp)
+
+        with ThreadPoolExecutor(1) as updates:
+            def refresh_trust(key):
+                decrypt = AESGCM(key).decrypt
+
+                def decrypt_and_refresh(*args):
+                    plaintext = decrypt(*args)
+                    if len(plaintext) >= 1024:
+                        updates.submit(self._publish, 2, _NOW, []).result()
+                    return plaintext
+
+                return SimpleNamespace(decrypt=decrypt_and_refresh)
+
+            with patch("darkband.pairwise.AESGCM", side_effect=refresh_trust):
+                with self.assertRaisesRegex(ValueError, "list changed"):
+                    self.receiver.open(opening, _NOW)
+
+            def decode_and_refresh(plaintext):
+                updates.submit(self._publish, 3, _NOW, []).result()
+                return _decode_body(plaintext)
+
+            with patch("darkband.pairwise._decode_body", side_effect=decode_and_refresh):
+                with self.assertRaisesRegex(ValueError, "list changed"):
+                    self.receiver.open(opening, _NOW)
+        self.assertIsNone(self.receiver._session)
+        self.assertEqual(self.receiver._prekey_seed, self.kem.private_seed)
+
+        for malformed in (opening, delayed):
+            with self.assertRaisesRegex(ValueError, "payload length or padding"):
+                self.receiver.open(malformed, _NOW)
+            with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+                self.receiver.open(malformed, _NOW)
+        self.assertIsNone(self.receiver._prekey_seed)
+        self.assertNotIn(1, self.receiver._skipped)
+        self.assertEqual(self.receiver.open(valid, _NOW), "untouched skipped key")
+        self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, exp), _NOW), "next")
 
     def test_concurrent_operations_keep_unique_indices_and_allow_one_open(self):
         with ThreadPoolExecutor(2) as threads:

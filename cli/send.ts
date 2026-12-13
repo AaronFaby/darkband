@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
-import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
+import { encodePlaintext, MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { decode, encode } from '../src/local.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
-import { pairFor, positiveSequence, post, resolveRoom } from './relay.ts';
+import { pairFor, positiveSequence, post, RelayResponseError, resolveRoom, type PreparedRoom } from './relay.ts';
 import { transaction } from './state.ts';
 
 interface SendRecord {
@@ -35,6 +35,7 @@ async function readInput(): Promise<{ text: string; digest: string }> {
     const input = Buffer.concat(chunks);
     try {
       const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
+      encodePlaintext(text).fill(0);
       const digest = createHash('sha256').update('text/plain\0').update(input).digest('hex');
       return { text, digest };
     } finally {
@@ -49,6 +50,53 @@ function savedSend(db: DatabaseSync, id: string): SendRecord | undefined {
   return db.prepare('SELECT * FROM sends WHERE request_id = ?').get(id) as unknown as SendRecord | undefined;
 }
 
+function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
+  const current = savedSend(db, record.request_id);
+  if (current?.message_id !== record.message_id || current.expires_at <= nowSeconds()) throw new Error('Send expired');
+  return current;
+}
+
+async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object) {
+  try {
+    return await post(context, operation, input);
+  } catch (error) {
+    if (error instanceof RelayResponseError && error.status === 409 && error.code === 'expired_claim') {
+      throw new Error('The one-time prekey claim expired. Send again with a new request ID', { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, text: string,
+  replacing: string | null): Promise<string | undefined> {
+  const saved = currentSend(db, record);
+  if (saved.wire !== replacing || saved.receipt !== null) return saved.wire ?? undefined;
+  const response = await postSend(context, 'claim', { id: record.message_id });
+  if (response === undefined) return;
+  if (typeof response.record !== 'string') throw new Error('Invalid claimed prekey response');
+  const claimed = decode(response.record, 4575);
+  const seed = decode(context.enrollment.seed, ML_DSA_SEED_BYTES);
+  let proposed: string;
+  try {
+    const sender = new Sender(context.room.trust, pairFor(context, context.own, claimed), seed);
+    proposed = await sender.seal(text, nowSeconds(), record.expires_at, decode(record.message_id, 16));
+  } finally {
+    seed.fill(0);
+  }
+  return transaction(db, () => {
+    const current = currentSend(db, record);
+    if (current.wire !== replacing || current.receipt !== null) return current.wire ?? undefined;
+    db.prepare('UPDATE sends SET wire = ? WHERE request_id = ?').run(proposed, record.request_id);
+    return proposed;
+  });
+}
+
+function writePending(record: SendRecord, json: boolean): false {
+  console.error(`Waiting for a one-time prekey. Retry with --retry ${record.request_id}`);
+  if (json) console.log(JSON.stringify({ status: 'pending', request_id: record.request_id, msg_id: record.message_id }));
+  return false;
+}
+
 function writeReceipt(receipt: Receipt, json: boolean): void {
   console.log(json ? JSON.stringify(receipt) : `Accepted ${receipt.msg_id} at sequence ${receipt.seq}`);
 }
@@ -60,12 +108,12 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
   const id = retry ?? requestId ?? randomId();
   if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error('Invalid request ID');
   const input = await readInput();
-  db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(nowSeconds());
-  const record = transaction(db, (): SendRecord => {
+  const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
+    db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
     const existing = savedSend(db, id);
     if (retry !== undefined) {
-      if (!existing || existing.expires_at <= now) throw new Error('Retry request ID is missing or expired');
+      if (!existing) return;
       if (existing.room_id !== row.id || existing.digest !== input.digest) throw new Error('Retry room or stdin content changed');
       return existing;
     }
@@ -78,39 +126,33 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
       .run(id, row.id, input.digest, created.message_id, created.expires_at);
     return created;
   });
+  if (!record) throw new Error('Retry request ID is missing or expired');
   if (requestId === undefined && retry === undefined) console.error(`Request ID ${id}`);
   if (record.receipt) {
     writeReceipt(JSON.parse(record.receipt) as Receipt, json);
     return true;
   }
   const context = await resolveRoom(row, enrollment);
-  let wire = record.wire;
-  if (wire === null) {
-    const response = await post(context, 'claim', { id: record.message_id });
-    if (response === undefined) {
-      console.error(`Waiting for a one-time prekey. Retry with --retry ${id}`);
-      if (json) console.log(JSON.stringify({ status: 'pending', request_id: id, msg_id: record.message_id }));
-      return false;
+  let wire = record.wire ?? await stageWire(db, context, record, input.text, null);
+  if (wire === undefined) return writePending(record, json);
+  let accepted;
+  try {
+    accepted = await postSend(context, 'send', { wire });
+  } catch (error) {
+    if (!(error instanceof RelayResponseError)) throw error;
+    if (error.status === 400 && error.code === 'stale_envelope_timestamp') {
+      wire = await stageWire(db, context, record, input.text, wire);
+    } else if (error.status === 409 && error.code === 'message_conflict') {
+      // A concurrent retry may have already committed the replacement wire.
+      const current = currentSend(db, record);
+      if (current.wire === null || current.wire === wire) throw error;
+      wire = current.wire;
+    } else {
+      throw error;
     }
-    if (typeof response.record !== 'string') throw new Error('Invalid claimed prekey response');
-    const claimed = decode(response.record, 4575);
-    const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
-    let proposed: string;
-    try {
-      const sender = new Sender(context.room.trust, pairFor(context, context.own, claimed), seed);
-      proposed = await sender.seal(input.text, nowSeconds(), record.expires_at, decode(record.message_id, 16));
-    } finally {
-      seed.fill(0);
-    }
-    wire = transaction(db, () => {
-      const current = savedSend(db, id);
-      if (current?.message_id !== record.message_id || current.expires_at <= nowSeconds()) throw new Error('Send expired');
-      if (current.wire !== null) return current.wire;
-      db.prepare('UPDATE sends SET wire = ? WHERE request_id = ?').run(proposed, id);
-      return proposed;
-    });
+    if (wire === undefined) return writePending(record, json);
+    accepted = await postSend(context, 'send', { wire });
   }
-  const accepted = await post(context, 'send', { wire });
   if (accepted?.msg_id !== record.message_id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay receipt');
   const receipt: Receipt = {
     request_id: id, msg_id: record.message_id, seq: accepted.seq, status: 'accepted',

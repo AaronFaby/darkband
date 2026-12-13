@@ -5,6 +5,8 @@ import { encapsulate, XWING_PUBLIC_KEY_BYTES, XWING_SUITE } from './xwing.ts';
 
 export type PrekeyKind = 'one-time' | 'fallback';
 
+export class PrekeyValidityError extends RangeError {}
+
 const PREKEY_CONTEXT = 'asm/v1/prekey';
 const KEY_ID_OFFSET = 18;
 const PUBLIC_KEY_OFFSET = KEY_ID_OFFSET + 32;
@@ -69,8 +71,6 @@ export async function verifyPrekey(record: Uint8Array, signerPublicKey: Uint8Arr
   const validFrom = Number(times.getBigUint64(2));
   const expiresAt = Number(times.getBigUint64(10));
   requireInterval(kind, validFrom, expiresAt);
-  if (now < validFrom || now >= expiresAt) throw new RangeError('Prekey is outside its validity interval');
-
   if (!verify(PREKEY_CONTEXT, body, bytes.subarray(BODY_BYTES), signerPublicKey)) {
     throw new Error('Invalid prekey signature');
   }
@@ -78,6 +78,7 @@ export async function verifyPrekey(record: Uint8Array, signerPublicKey: Uint8Arr
   const publicKey = body.subarray(PUBLIC_KEY_OFFSET);
   const digest = await crypto.subtle.digest('SHA-256', publicKey);
   if (!equalBytes(keyId, new Uint8Array(digest))) throw new Error('Invalid prekey ID');
+  if (now < validFrom || now >= expiresAt) throw new PrekeyValidityError('Prekey is outside its validity interval');
   return { publicKey, keyId, kind, validFrom, expiresAt } as const;
 }
 

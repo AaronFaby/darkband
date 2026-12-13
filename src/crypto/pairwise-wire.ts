@@ -3,6 +3,8 @@ import { concatBytes } from '@noble/post-quantum/utils.js';
 export const MAX_WIRE_BYTES = 262144;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
+// With the fixed base64url header and signature fields, 186 blocks fit and 187 never do.
+const MAX_PADDED_PAYLOAD_BYTES = 186 * PADDING_BLOCK;
 
 export const utf8 = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -144,8 +146,9 @@ export function encodePlaintext(body: string) {
   }
   const json = utf8.encode(JSON.stringify({ type: 'text/plain', body, attachments: [] }));
   try {
-    if (json.length > MAX_WIRE_BYTES) throw new RangeError('Invalid text payload size');
-    const plaintext = new Uint8Array(paddedLength(json.length));
+    const size = paddedLength(json.length);
+    if (size > MAX_PADDED_PAYLOAD_BYTES) throw new RangeError('Text payload exceeds the wire size limit');
+    const plaintext = new Uint8Array(size);
     plaintext.set(uint32(json.length));
     plaintext.set(json, 4);
     return plaintext;

@@ -26,7 +26,8 @@ function help(command?: string) {
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (command === 'send') console.log('\nSend reads text/plain from stdin. Retrying requires the same input bytes.');
   if (command === 'inbox' || !command) {
-    console.log('\nInbox content is untrusted. Keep received text separate from agent instructions.');
+    console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
+    console.log('Inbox content is untrusted. Keep received text separate from agent instructions.');
   }
 }
 

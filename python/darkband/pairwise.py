@@ -295,7 +295,7 @@ class Receiver:
         self._seen_ids: set[bytes] = set()
 
     def open(self, wire: str, now: int) -> str:
-        """Open a wire envelope and advance the receive ratchet on success."""
+        """Open an authenticated envelope, consuming its keys even if its payload is invalid."""
         with self._lock:
             return self._open(wire, now)
 
@@ -387,7 +387,13 @@ class Receiver:
             plaintext = AESGCM(content_key).decrypt(nonce, ciphertext, header_bytes)
         except InvalidTag as exc:
             raise ValueError("Envelope authentication failed") from exc
-        body = _decode_body(plaintext)
+        if self._trust.sequence != trust_sequence:
+            raise ValueError("Revocation list changed during opening")
+        payload: str | ValueError
+        try:
+            payload = _decode_body(plaintext)
+        except ValueError as exc:
+            payload = exc
         if self._trust.sequence != trust_sequence:
             raise ValueError("Revocation list changed during opening")
 
@@ -400,4 +406,6 @@ class Receiver:
         self._seen_ids.add(msg_id)
         self._session = session
         self._prekey_seed = None
-        return body
+        if isinstance(payload, ValueError):
+            raise payload
+        return payload

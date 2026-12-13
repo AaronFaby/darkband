@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -171,31 +173,34 @@ test("relay authenticates and preserves claims, queues and receipts across resta
   }
 });
 
-test("relay expires claims and delivers acknowledged gaps in sequence", { timeout: 30000 }, async () => {
+test("relay expires claims, delivers gaps and prunes expired receipts after newer ACKs", { timeout: 30000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "darkband-relay-expiry-"));
   let server;
   try {
     server = await start(directory);
     const { manifest, room, peers, call, prekey, pairFor } = await enrolled(server.relay);
     const deadline = now() + 5;
-    const keys = await Promise.all(Array.from({ length: 3 }, () => prekey(1, "one-time", deadline)));
+    const keys = await Promise.all([deadline, deadline, deadline, deadline, deadline + 500]
+      .map((expiry) => prekey(1, "one-time", expiry)));
     const records = keys.map(({ record }) => record);
-    assert.deepEqual(await call(1, "publish", { manifest, records }), [200, { ok: true, available: 3 }]);
+    assert.deepEqual(await call(1, "publish", { manifest, records }), [200, { ok: true, available: 5 }]);
     const messages = [];
-    for (const expiry of [deadline, deadline + 500, deadline + 500]) {
+    for (const expiry of [deadline, deadline + 500, deadline, deadline + 500, deadline]) {
       const messageId = id();
       const [status, { record }] = await call(0, "claim", { id: messageId });
       assert.equal(status, 200);
       const sender = new Sender(room.trust, pairFor(0, record), peers[0].privateSeed);
       const wire = await sender.seal("text", now(), expiry, decode(messageId));
-      messages.push({ messageId, wire });
+      messages.push({ messageId, wire, record });
     }
-    const [expiring, live, deferred] = messages;
+    const [expiring, live, latest, deferred, guarded] = messages;
     assert.deepEqual(await call(0, "send", { wire: expiring.wire }), [200, { seq: 1, msg_id: expiring.messageId }]);
     const receipt = [200, { seq: 2, msg_id: live.messageId }];
     assert.deepEqual(await call(0, "send", { wire: live.wire }), receipt);
+    assert.deepEqual(await call(0, "send", { wire: guarded.wire }), [200, { seq: 3, msg_id: guarded.messageId }]);
+    assert.deepEqual(await call(0, "send", { wire: latest.wire }), [200, { seq: 4, msg_id: latest.messageId }]);
 
-    await setTimeout(Math.max(0, deadline * 1000 - Date.now()));
+    await setTimeout(Math.max(0, deadline * 1000 - Date.now()) + 50);
     assert.deepEqual(await call(0, "claim", { id: deferred.messageId }), [409, { error: "expired_claim" }]);
     assert.deepEqual(await call(0, "send", { wire: deferred.wire }), [409, { error: "expired_claim" }]);
     assert.deepEqual(await call(0, "send", { wire: expiring.wire }), [409, { error: "expired_message" }]);
@@ -207,10 +212,85 @@ test("relay expires claims and delivers acknowledged gaps in sequence", { timeou
     assert.deepEqual(await call(1, "pull", { after: 0 }), gap);
     assert.deepEqual(await call(1, "ack", { seq: 1 }), [200, { ok: true }]);
     assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: 2, wire: live.wire }]);
+    assert.deepEqual(await call(1, "ack", { seq: 2 }), [200, { ok: true }]);
+    assert.deepEqual(await call(1, "pull", { after: 2 }), [200, { seq: 3, expired: true }]);
+    assert.deepEqual(await call(1, "ack", { seq: 3 }), [200, { ok: true }]);
+    assert.deepEqual(await call(1, "pull", { after: 3 }), [200, { seq: 4, expired: true }]);
+    assert.deepEqual(await call(1, "ack", { seq: 4 }), [200, { ok: true }]);
+    assert.deepEqual(await call(1, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);
+    assert.deepEqual(await call(0, "send", { wire: live.wire }), receipt);
+    const reusedClaim = await new Sender(room.trust, pairFor(0, guarded.record), peers[0].privateSeed)
+      .seal("same claim", now(), now() + 500, decode(guarded.messageId));
+    assert.deepEqual(await call(0, "send", { wire: reusedClaim }), [409, { error: "expired_message" }]);
+
+    const expiredKey = keys.find(({ record }) => record === expiring.record);
+    const reused = generateKeyPair(XWING_SUITE, expiredKey.secretKey).publicKey;
+    const extended = encode(await signPrekey(reused, "one-time", now() - 30, now() + 600, peers[1].privateSeed));
+    assert.deepEqual(await call(1, "publish", { manifest, records: [extended] }), [409, { error: "prekey_conflict" }]);
+    const fresh = await prekey(1);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [fresh.record] }), [200, { ok: true, available: 1 }]);
+    assert.deepEqual(await call(0, "claim", { id: expiring.messageId }), [409, { error: "expired_claim" }]);
+    const secondAppend = await new Sender(room.trust, pairFor(0, fresh.record), peers[0].privateSeed)
+      .seal("same ID", now(), now() + 500, decode(expiring.messageId));
+    assert.deepEqual(await call(0, "send", { wire: secondAppend }), [409, { error: "invalid_claim" }]);
+    assert.deepEqual(await call(0, "claim", { id: id() }), [200, { record: fresh.record }]);
+
+    const port = Number(new URL(server.relay).port);
+    await server.stop();
+    const storage = join(directory, "darkband-room-v1");
+    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+    assert.ok(shard, "Expected the room database on disk");
+    const persisted = new DatabaseSync(join(storage, shard), { readOnly: true });
+    try {
+      assert.equal(persisted.prepare("SELECT COUNT(*) AS count FROM prekeys WHERE record = ''").get().count, 4);
+      assert.deepEqual(persisted.prepare("SELECT seq FROM messages ORDER BY seq").all().map(({ seq }) => seq), [2, 3, 4]);
+    } finally {
+      persisted.close();
+    }
+    server = await start(directory, port);
+    assert.deepEqual(await call(1, "ack", { seq: 4 }), [200, { ok: true }]);
+    assert.deepEqual(await call(1, "pull", { after: 4 }), [200, {}]);
   } finally {
     await server?.stop();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("relay rechecks the signed request's age before recording its nonce", async (t) => {
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== "cloudflare:workers") return next(specifier, context);
+      const stub = "export class DurableObject { constructor(ctx) { this.ctx = ctx; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true };
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { Room } = await import("../relay/worker.mjs");
+  const origin = "http://127.0.0.1:8787";
+  const { manifest, path, prepare } = await enrolled(origin);
+  let clock = now();
+  const request = await prepare(0, "pull", { after: 0 }, clock - 300);
+  t.mock.method(Date, "now", () => clock * 1000);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  let transactions = 0;
+  const room = new Room({ storage: {
+    sql: {
+      exec(query, ...bindings) {
+        if (query.includes("CREATE TABLE")) return db.exec(query);
+        const rows = db.prepare(query).all(...bindings);
+        return { toArray: () => rows };
+      },
+    },
+    transactionSync(callback) {
+      if (++transactions === 2) clock++;
+      return callback();
+    },
+  } });
+  db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
+  assert.deepEqual(await room.request(path("pull"), origin, request), { status: 401, result: { error: "invalid_auth" } });
+  assert.equal(transactions, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM nonces").get().count, 0);
 });
 
 test("CLI refill retries a committed batch and replaces abandoned claims", { timeout: 30000 }, async () => {

@@ -91,6 +91,7 @@ export class Room extends DurableObject {
         valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
         PRIMARY KEY (owner, key_id), UNIQUE (claimant, message_id)
       );
+      CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
       CREATE TABLE IF NOT EXISTS messages (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL, recipient INTEGER NOT NULL,
         msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
@@ -99,11 +100,25 @@ export class Room extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS recipient_seq ON messages (recipient, seq) WHERE acked = 0;
       CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS acked_expiry ON messages (expires) WHERE acked = 1;
     `);
   }
 
   first(query, ...bindings) {
     return this.sql.exec(query, ...bindings).toArray()[0];
+  }
+
+  #pruneExpired(now) {
+    this.ctx.storage.transactionSync(() => {
+      // Keep the key fingerprint and claim ID after dropping the signed record.
+      this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
+      this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
+      // Keep the last ACK per recipient and prevent another send while its claim is live.
+      this.sql.exec(`DELETE FROM messages WHERE acked = 1 AND expires <= ?
+        AND seq NOT IN (SELECT MAX(seq) FROM messages WHERE acked = 1 GROUP BY recipient)
+        AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
+          AND message_id = messages.msg_id AND expires > ?)`, now, now);
+    });
   }
 
   async request(path, origin, envelope) {
@@ -120,6 +135,7 @@ export class Room extends DurableObject {
         candidate = JSON.stringify({ body, signature });
       }
       const now = nowSeconds();
+      if (saved) this.#pruneExpired(now);
       let room;
       try {
         room = await verifyRoom(json(saved?.manifest ?? candidate), now);
@@ -135,12 +151,14 @@ export class Room extends DurableObject {
       }
       require(caller === 0 || caller === 1, 401, "invalid_auth");
 
-      this.ctx.storage.transactionSync(() => {
-        this.sql.exec("DELETE FROM nonces WHERE expires < ?", now);
+      const authenticatedAt = this.ctx.storage.transactionSync(() => {
+        const current = nowSeconds();
+        require(Math.abs(auth.ts - current) <= CLOCK_SKEW, 401, "invalid_auth");
+        this.sql.exec("DELETE FROM nonces WHERE expires < ?", current);
         const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, auth.nonce);
         require(!replay, 409, "replay");
         this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, auth.nonce, auth.ts + CLOCK_SKEW);
-        this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
+        return current;
       });
 
       let result;
@@ -152,7 +170,7 @@ export class Room extends DurableObject {
           result = this.claim(fields(input, ["id"]).id, caller, nowSeconds());
           break;
         case "send":
-          result = await this.send(fields(input, ["wire"]).wire, room, caller, now);
+          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt);
           break;
         case "pull":
           result = this.pull(fields(input, ["after"]).after, caller, nowSeconds());
@@ -190,9 +208,11 @@ export class Room extends DurableObject {
       require(!saved || saved.manifest === manifest, 409, "manifest_conflict");
       if (!saved) this.sql.exec("INSERT INTO room VALUES (1, ?)", manifest);
       for (const { record, id, validFrom, expires } of verified) {
-        const existing = this.first("SELECT record FROM prekeys WHERE owner = ? AND key_id = ?", caller, id);
+        const existing = this.first("SELECT record,valid_from,expires FROM prekeys WHERE owner = ? AND key_id = ?", caller, id);
         if (existing) {
-          require(existing.record === record, 409, "prekey_conflict");
+          const same = existing.record === record ||
+            (existing.record === "" && existing.valid_from === validFrom && existing.expires === expires);
+          require(same, 409, "prekey_conflict");
         } else {
           require(expires > now, 400, "expired_prekey");
           this.sql.exec("INSERT INTO prekeys (owner,key_id,record,valid_from,expires) VALUES (?,?,?,?,?)",
@@ -201,7 +221,7 @@ export class Room extends DurableObject {
       }
       const pool = this.first(
         "SELECT COUNT(*) AS total, COUNT(CASE WHEN valid_from <= ? THEN 1 END) AS available " +
-        "FROM prekeys WHERE owner = ? AND claimant IS NULL AND expires > ?",
+        "FROM prekeys WHERE owner = ? AND claimant IS NULL AND expires > ? AND record <> ''",
         now, caller, now,
       );
       require(pool.total <= MAX_PREKEYS, 409, "prekey_pool_full");
@@ -214,11 +234,12 @@ export class Room extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const claimed = this.first("SELECT record,expires FROM prekeys WHERE claimant = ? AND message_id = ?", caller, id);
       if (claimed) {
-        require(claimed.expires > now, 409, "expired_claim");
+        require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
         return { record: claimed.record };
       }
       const next = this.first(
-        "SELECT key_id,record FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? ORDER BY expires,key_id LIMIT 1",
+        "SELECT key_id,record FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
+          "AND record <> '' ORDER BY expires,key_id LIMIT 1",
         1 - caller, now, now,
       );
       require(next, 409, "pending");
@@ -255,7 +276,7 @@ export class Room extends DurableObject {
     const from = room.peers[caller];
     const to = room.peers[recipient];
     const { ts, exp, openedAt, n, epoch } = envelope;
-    require(epoch === 1 && n === 0 && ts === openedAt && Math.abs(ts - now) <= CLOCK_SKEW &&
+    require(epoch === 1 && n === 0 && ts === openedAt && ts <= now + CLOCK_SKEW &&
       exp > now && exp > ts && exp - ts <= MAX_MESSAGE_AGE, 400, "invalid_envelope_time_or_setup");
     require(encode(envelope.room) === room.id && encode(envelope.senderAgent) === encode(from.agentId) &&
       encode(envelope.senderInstance) === encode(from.instanceId) &&
@@ -276,13 +297,17 @@ export class Room extends DurableObject {
       const acceptedAt = nowSeconds();
       const replay = this.receipt(caller, id, digest, acceptedAt);
       if (replay) return replay;
+      // Only advertise a stale wire after ruling out both prior and later commits of it.
+      require(ts >= acceptedAt - CLOCK_SKEW, 400, "stale_envelope_timestamp");
+      require(ts <= acceptedAt + CLOCK_SKEW, 400, "invalid_envelope_time_or_setup");
       const key = this.first(
-        "SELECT valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ? AND key_id = ?",
+        "SELECT valid_from,expires,record <> '' AS live FROM prekeys " +
+          "WHERE claimant = ? AND message_id = ? AND owner = ? AND key_id = ?",
         caller, id, recipient, encode(envelope.prekeyId),
       );
       require(key && openedAt >= key.valid_from && openedAt < key.expires &&
         exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
-      require(key.expires > acceptedAt, 409, "expired_claim");
+      require(key.live && key.expires > acceptedAt, 409, "expired_claim");
       require(exp > acceptedAt, 409, "expired_message");
       const { seq } = this.sql.exec(
         "INSERT INTO messages (sender,recipient,msg_id,digest,expires,wire) VALUES (?,?,?,?,?,?) RETURNING seq",

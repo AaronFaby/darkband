@@ -11,7 +11,7 @@
     "build:cli": "node scripts/build-cli.mjs",
     "test": "npm run test:node",
     "test:node": "node --test test/*.test.ts",
-    "test:local": "node --test test/relay.test.mjs test/cli.test.mjs",
+    "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs",
     "test:interop": "node --test test/interop.test.mjs",
     "typecheck": "tsc && tsc -p tsconfig.test.json"
   },

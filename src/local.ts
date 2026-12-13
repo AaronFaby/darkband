@@ -65,7 +65,7 @@ function proofBody(grant: Grant, publicKey: string) {
   return utf8.encode(JSON.stringify({ grant, publicKey, kind: 'agent', coHosted: false }));
 }
 
-function requireProof(value: unknown): Proof {
+export function requireProof(value: unknown): Proof {
   const object = fields(value, 'grant', 'publicKey', 'signature');
   const grant = readGrant(object.grant);
   const publicKey = encodedField(object.publicKey, KEY_BYTES);
@@ -185,7 +185,7 @@ function readManifest(body: Uint8Array<ArrayBuffer>) {
   return manifest;
 }
 
-// shortcut: with no own proof, the caller must supply the manifest over the trusted provisioning channel.
+// shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
 export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof): Promise<Room> {
   requireInteger(now);
   const object = fields(manifest, 'body', 'signature');

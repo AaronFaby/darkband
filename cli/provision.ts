@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import {
-  decode, encode, issue, prove, relayOrigin, verifyRoom, type Grant, type Manifest, type Proof, type Room,
+  decode, encode, issue, prove, relayOrigin, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
 } from '../src/local.ts';
 import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
 
@@ -113,7 +113,7 @@ export function enroll(db: DatabaseSync, source: string, output: string): void {
 export async function approve(db: DatabaseSync, author: string, reviewer: string, output: string): Promise<void> {
   const admin = metadata<Admin>(db, 'admin');
   if (!admin) throw new Error('Initialize administrator state first');
-  const proofs = [readDocument<Proof>(author), readDocument<Proof>(reviewer)];
+  const proofs = [readDocument<unknown>(author), readDocument<unknown>(reviewer)].map(requireProof);
   const matching = proofs.map(compareProof);
   const checked = (approved: Approval): Manifest => {
     if (approved.proofs.some((proof, index) => proof !== matching[index])) {

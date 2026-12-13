@@ -23,6 +23,7 @@ jobs:
       - run: python -m pip install -r python/requirements.txt
       - run: npm run typecheck
       - run: npm test
+      - run: npm run demo
       - run: npm run test:local
       - run: PYTHONPATH=python python -m unittest discover -s python/tests -v
       - run: npm run test:interop

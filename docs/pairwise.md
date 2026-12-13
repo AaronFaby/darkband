@@ -80,8 +80,10 @@ and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
    nonce, authenticating the original UTF-8 header bytes. Append the
    16-byte tag. Sign the two length-prefixed byte strings under
    `asm/v1/envelope` as defined in the plan. Verify before unwrapping,
-   check the commitment before payload decryption and advance receive
-   state only after successful authentication and validation.
+   check the commitment before payload decryption and recheck the trust
+   sequence after authentication. With unchanged trust, advance receive
+   state, record the message ID and erase the used keys even if payload
+   validation rejects the plaintext without returning its body.
 
 ## Test vector
 

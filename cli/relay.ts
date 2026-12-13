@@ -15,8 +15,25 @@ export type Prekey = { key_id: string; record: string; seed: Uint8Array };
 const poolSize = 8;
 const maximumAge = 30 * 86400;
 
-export function requireFresh(room: Room): void {
-  if (nowSeconds() >= room.cutoff) throw new Error('The signed revocation list is at its freshness cutoff');
+export class RelayUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'Relay transport failed', { cause });
+  }
+}
+
+export class RelayResponseError extends Error {
+  readonly status: number;
+  readonly code: unknown;
+
+  constructor(operation: Operation, status: number, code: unknown) {
+    super(`Relay ${operation} failed (HTTP ${status})`);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function requireFresh(room: Room, now = nowSeconds()): void {
+  if (now >= room.cutoff) throw new Error('The signed revocation list is at its freshness cutoff');
 }
 
 function prepare(room: Room, manifest: Manifest, enrollment: Enrollment): PreparedRoom {
@@ -47,7 +64,7 @@ async function responseJSON(response: Response): Promise<RecordFields> {
   const chunks: Uint8Array[] = [];
   try {
     for (;;) {
-      const next = await reader.read();
+      const next = await reader.read().catch((error: unknown) => { throw new RelayUnavailableError(error); });
       if (next.done) break;
       length += next.value.length;
       if (length > 1024 * 1024) throw new Error('Relay response exceeds the size limit');
@@ -56,8 +73,9 @@ async function responseJSON(response: Response): Promise<RecordFields> {
     const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
     if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) throw new Error('Invalid relay response');
     return decoded as RecordFields;
-  } catch {
+  } catch (error) {
     await reader.cancel().catch(() => {});
+    if (error instanceof RelayUnavailableError) throw error;
     throw new Error('Invalid or oversized relay response');
   } finally {
     reader.releaseLock();
@@ -77,14 +95,19 @@ export async function post(context: PreparedRoom, operation: Operation, input: o
     seed.fill(0);
   }
   requireFresh(room);
-  const response = await fetch(`${relayOrigin(room.relay)}${path}`, {
+  const url = `${relayOrigin(room.relay)}${path}`;
+  const response = await fetch(url, {
     method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ auth, body }), signal: AbortSignal.timeout(10000),
-  });
+  }).catch((error: unknown) => { throw new RelayUnavailableError(error); });
+  if (response.status >= 500 || response.status === 408 || response.status === 429) {
+    await response.body?.cancel().catch(() => {});
+    throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
+  }
   const output = await responseJSON(response);
   if (!response.ok) {
     if (operation === 'claim' && response.status === 409 && output.error === 'pending') return undefined;
-    throw new Error(`Relay ${operation} failed (HTTP ${response.status})`);
+    throw new RelayResponseError(operation, response.status, output.error);
   }
   return output;
 }
@@ -95,8 +118,8 @@ export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ac
 
 export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<void> {
   const { room, manifest, enrollment } = context;
-  requireFresh(room);
   const now = nowSeconds();
+  requireFresh(room, now);
   const revisionName = `prekeys-revision:${room.id}`;
   const revision = () => db.prepare('SELECT value FROM metadata WHERE name = ?').get(revisionName)?.value;
   const pending = () => db.prepare(
@@ -117,9 +140,6 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
   }
 
   const snapshot = transaction(db, () => {
-    if (!db.prepare('PRAGMA table_info(prekeys)').all().some(({ name }) => name === 'published')) {
-      db.exec('ALTER TABLE prekeys ADD COLUMN published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1))');
-    }
     db.prepare('DELETE FROM prekeys WHERE room_id = ? AND expires_at <= ?').run(room.id, now - maximumAge);
     return { revision: revision(), records: pending() };
   });
