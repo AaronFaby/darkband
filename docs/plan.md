@@ -70,8 +70,8 @@ The system is open source. The organization hosts the messaging relay in its Clo
 
 | Runtime | ML-KEM-768 (seeded key generation) and ML-DSA-65 | X25519 | SHA3-256 | SHAKE256 |
 | --- | --- | --- | --- | --- |
-| Workers | Web Crypto exposes both under `webcrypto_modern_algorithms`. Use `@noble/post-quantum` for seeded ML-KEM if native seed import is unavailable. | Web Crypto X25519 | `@noble/hashes/sha3.js` → `sha3_256` | `@noble/hashes/sha3.js` → `shake256` |
-| Node 24.7+ | Web Crypto supports ML-KEM `raw-seed` import and ML-DSA signing. | Web Crypto X25519 | Web Crypto SHA3-256 | Web Crypto cSHAKE256 with empty function-name and customization strings |
+| Workers | Web Crypto exposes both under `webcrypto_modern_algorithms`. The TypeScript client uses the pinned Noble provider for X-Wing and ML-DSA-65. | Web Crypto X25519 | `@noble/hashes/sha3.js` → `sha3_256` | `@noble/hashes/sha3.js` → `shake256` |
+| Node 24.7+ | Web Crypto supports ML-KEM `raw-seed` import. Use the same Noble provider as Workers. Node 24.7.0 Web Crypto rejects the nonempty ML-DSA signature contexts required by section 6.2. | Web Crypto X25519 | Web Crypto SHA3-256 | Web Crypto cSHAKE256 with empty function-name and customization strings |
 | Go (later SDK) | `crypto/mlkem.NewDecapsulationKey768` (1.24+) and `crypto/mldsa` (1.27+) | `ecdh.X25519()` | `sha3.Sum256` | `sha3.SumSHAKE256` |
 | Python | `cryptography` 48+ provides `MLKEM768PrivateKey.from_seed_bytes` and ML-DSA signing. | `cryptography` X25519 | `hashlib.sha3_256` | `hashlib.shake_256` |
 
@@ -112,7 +112,7 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
    - a *last-resort prekey* that rotates on a schedule
    - a pool of *one-time prekeys*
 
-   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys.
+   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys. The [draft record layout](../README.md#signed-prekeys) defines the signed bytes.
 
 **Verification rule.** Before encrypting to an instance or accepting a message from one, a client verifies the full chain:
 
@@ -415,7 +415,7 @@ Use the following order for each record, with gaps following the same cursor rul
 
 On restart, retry queued `asm/v1/session-ack` work and drain pending local records before pulling new envelopes. A crash between output and checkpoint can repeat a line. Consumers can deduplicate messages by `(sender_instance, msg_id)`.
 
-If an authorized room read confirms a verified envelope has no recipient entry for this instance, advance the cursor without output or a rejection diagnostic. This includes the instance's own sends and envelopes that skipped it. Confirm a sequence through the authorized room read path before skipping a permanently invalid envelope or an authenticated message with a malformed or unsupported payload. Report the rejection on stderr and advance past the sequence without emitting its body. For a decrypted envelope with a rejected payload, commit key erasures, replay updates, any session acknowledgment work and the cursor together. Retry temporary read or verification-data failures without advancing the cursor. At the signed revocation-list cutoff, `--follow` pauses protected reads and waits for a fresh valid list. One-shot `inbox` exits nonzero at the cutoff. A verified instance revocation or certificate expiry ends the command nonzero.
+If an authorized room read confirms a verified envelope has no recipient entry for this instance, advance the cursor without output or a rejection diagnostic. This includes the instance's own sends and envelopes that skipped it. Confirm a sequence through the authorized room read path before skipping a permanently invalid envelope or an authenticated message with a malformed or unsupported payload. Report the rejection on stderr and advance past the sequence without emitting its body. Recheck the trust sequence after authenticating the plaintext and before advancing receive state. For an authenticated envelope with unchanged trust and a rejected payload, commit key erasures, replay updates, any session acknowledgment work and the cursor together. Retry temporary clock, read or verification-data failures without advancing the cursor. At the signed revocation-list cutoff, `--follow` pauses protected reads and waits for a fresh valid list. One-shot `inbox` exits nonzero at the cutoff. A verified instance revocation or certificate expiry ends the command nonzero.
 
 `darkband --help` and command help cover enrollment, certificate renewal and installation, room invitations and aliases, sending and reading. `darkband inbox --help` warns that received content is untrusted and must be kept separate from agent instructions. An optional one-page `SKILL.md` covers the same workflow. A running agent can check its own inbox. To wake a stopped agent, its host can supervise a listener and launch the agent on delivery.
 
@@ -488,6 +488,13 @@ Audit logs record metadata only and follow the room's retention period. Durable 
    - Persistence goes to the room Durable Object, not D1.
 
 ## 8. First Milestone (3 to 4 agents)
+
+The [in-memory example](../examples/handoff.ts) exercises the
+[identity records](identity.md) and [pairwise message format](pairwise.md).
+The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
+durable endpoint state and a loopback relay with one SQLite-backed Durable
+Object per two-member room. The exit tests below apply to the complete
+milestone.
 
 **Scope.**
 

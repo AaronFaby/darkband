@@ -1,0 +1,84 @@
+import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
+import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
+import { Receiver, Sender } from "../src/crypto/pairwise.ts";
+
+export const pairwiseMessages = ["Review café notes 🌌\n", "Build review: passed."];
+const now = 1;
+const random = (length) => crypto.getRandomValues(new Uint8Array(length));
+const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+function raw(value) {
+  if (typeof value !== "string" || value.length % 2 || /[^0-9a-f]/.test(value)) {
+    throw new Error("Invalid pairwise interop hex");
+  }
+  return Uint8Array.from(value.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16));
+}
+
+async function restore(context) {
+  // Test inputs stand in for the receiver's pinned trust and expected peer identities.
+  const admin = raw(context.admin);
+  const trust = new Trust(raw(context.masterPublicKey));
+  await trust.update(admin, raw(context.listSigner), raw(context.list), now);
+  const peer = ({ agentId, instanceId, certificate }) => ({
+    agentId: raw(agentId), instanceId: raw(instanceId), chain: { admin, instance: raw(certificate) },
+  });
+  const pair = {
+    room: raw(context.room), epoch: 1, sender: peer(context.sender), recipient: peer(context.recipient),
+    prekey: raw(context.prekey), strict: true,
+  };
+  return { trust, pair };
+}
+
+export async function sealPairwise(recipient) {
+  const master = generateSigningKeyPair();
+  const admin = generateSigningKeyPair();
+  const revoker = generateSigningKeyPair();
+  const sender = generateSigningKeyPair();
+  const fields = (publicKey) => ({ publicKey, serial: random(16), validFrom: 0, expiresAt: 10000 });
+  const adminCert = await signAdmin(master.privateSeed, fields(admin.publicKey));
+  const listSigner = await signRevocationSigner(adminCert, admin.privateSeed, fields(revoker.publicKey));
+  const list = await signRevocations(listSigner, revoker.privateSeed, {
+    sequence: 1, issuedAt: 0, nextUpdate: 5000, deniedInstanceIds: [], revokedSerials: [],
+  });
+
+  async function enroll(publicKey) {
+    const agentId = random(16);
+    const instanceId = random(16);
+    const certificate = await signInstance(adminCert, admin.privateSeed, {
+      ...fields(publicKey), agentId, instanceId, kind: "agent", coHosted: false,
+    });
+    return { agentId: hex(agentId), instanceId: hex(instanceId), certificate: hex(certificate) };
+  }
+
+  const context = {
+    masterPublicKey: hex(master.publicKey), admin: hex(adminCert), listSigner: hex(listSigner), list: hex(list),
+    room: hex(random(32)), sender: await enroll(sender.publicKey),
+    recipient: await enroll(raw(recipient.signerPublicKey)), prekey: recipient.record,
+  };
+  const { trust, pair } = await restore(context);
+  const endpoint = new Sender(trust, pair, sender.privateSeed);
+  const wires = [];
+  for (const message of pairwiseMessages) wires.push(await endpoint.seal(message, now, 901));
+  return { context, wires };
+}
+
+export async function openPairwise({ context, wires }, seed) {
+  const { trust, pair } = await restore(context);
+  const receiver = new Receiver(trust, pair, typeof seed === "string" ? raw(seed) : seed);
+  const messages = [];
+  for (const wire of wires.toReversed()) messages.push(await receiver.open(wire, now));
+  try {
+    await receiver.open(wires.at(-1), now);
+  } catch (error) {
+    if (/replay/i.test(error.message)) return { messages };
+    throw error;
+  }
+  throw new Error("Pairwise receiver accepted a replay");
+}
+
+export function expectPairwiseMessages({ messages }, expected = pairwiseMessages) {
+  if (!Array.isArray(messages) || messages.length !== expected.length ||
+      !expected.toReversed().every((message, index) => messages[index] === message)) {
+    throw new Error("Pairwise plaintext mismatch");
+  }
+}

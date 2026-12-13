@@ -1,0 +1,355 @@
+import { equalBytes } from '@noble/post-quantum/utils.js';
+import { requireBytes } from './bytes.ts';
+import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './mldsa.ts';
+
+export type Chain = { admin: Uint8Array; instance: Uint8Array };
+
+type CertificateFields = { publicKey: Uint8Array; serial: Uint8Array; validFrom: number; expiresAt: number };
+type InstanceFields = CertificateFields & {
+  agentId: Uint8Array;
+  instanceId: Uint8Array;
+  kind: 'agent' | 'human';
+  coHosted: boolean;
+};
+type RevocationFields = {
+  sequence: number;
+  issuedAt: number;
+  nextUpdate: number;
+  deniedInstanceIds: readonly Uint8Array[];
+  revokedSerials: readonly { serial: Uint8Array; expiresAt: number }[];
+};
+
+const VERSION = 1;
+const ADMIN = 1;
+const INSTANCE = 2;
+const REVOCATION_SIGNER = 3;
+const DAY = 86400;
+const CLOCK_SKEW = 300;
+const ID_BYTES = 16;
+const CERT_CONTEXT = 'asm/v1/cert';
+const LIST_CONTEXT = 'asm/v1/revocation';
+const CERT_FIELDS_END = 116;
+const CERT_BODY_BYTES = CERT_FIELDS_END + KEY_BYTES;
+export const CERTIFICATE_BYTES = CERT_BODY_BYTES + ML_DSA_SIGNATURE_BYTES;
+const LIST_HEADER_BYTES = 81;
+const SERIAL_ENTRY_BYTES = ID_BYTES + 8;
+const ZERO_ID = new Uint8Array(ID_BYTES);
+
+function copy(bytes: Uint8Array, name: string, length?: number) {
+  requireBytes(bytes, length, name);
+  return new Uint8Array(bytes);
+}
+
+// Read the key only after verifying the certificate chain.
+export function readCertificatePublicKey(record: Uint8Array) {
+  return copy(record, 'Certificate', CERTIFICATE_BYTES).subarray(CERT_FIELDS_END, CERT_BODY_BYTES);
+}
+
+async function digest(bytes: Uint8Array<ArrayBuffer>) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+function requireU53(value: number) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError('Expected a nonnegative safe integer');
+}
+
+function readU53(view: DataView, offset: number) {
+  const value = Number(view.getBigUint64(offset));
+  requireU53(value);
+  return value;
+}
+
+function requireInterval(start: number, end: number, maximum: number) {
+  requireU53(start);
+  requireU53(end);
+  if (end <= start || end - start > maximum) throw new RangeError('Invalid validity interval');
+}
+
+function idKey(id: Uint8Array) {
+  requireBytes(id, ID_BYTES, 'ID or serial');
+  return String.fromCharCode(...id);
+}
+
+function writeCertificate(role: number, issuer: Uint8Array, fields: CertificateFields) {
+  requireBytes(fields.serial, ID_BYTES, 'Certificate serial');
+  requireBytes(fields.publicKey, KEY_BYTES, 'Certificate public key');
+  const record = new Uint8Array(CERTIFICATE_BYTES);
+  const view = new DataView(record.buffer);
+  record[0] = VERSION;
+  record[1] = role;
+  record.set(issuer, 34);
+  record.set(fields.serial, 50);
+  requireInterval(fields.validFrom, fields.expiresAt, Number.MAX_SAFE_INTEGER);
+  view.setBigUint64(66, BigInt(fields.validFrom));
+  view.setBigUint64(74, BigInt(fields.expiresAt));
+  record.set(fields.publicKey, CERT_FIELDS_END);
+  return record;
+}
+
+function readCertificate(record: Uint8Array<ArrayBuffer>, role: number) {
+  if (record[0] !== VERSION || record[1] !== role) throw new Error('Invalid certificate version or role');
+  const view = new DataView(record.buffer);
+  const org = record.subarray(2, 34);
+  const issuer = record.subarray(34, 50);
+  const serial = record.subarray(50, 66);
+  const validFrom = readU53(view, 66);
+  const expiresAt = readU53(view, 74);
+  const agentId = record.subarray(82, 98);
+  const instanceId = record.subarray(98, 114);
+  const kindCode = record[114];
+  const hostedCode = record[115];
+  if (role === INSTANCE) {
+    if ((kindCode !== 1 && kindCode !== 2) || hostedCode > 1) throw new Error('Invalid instance kind or hosting');
+  } else if (!equalBytes(agentId, ZERO_ID) || !equalBytes(instanceId, ZERO_ID) || kindCode || hostedCode) {
+    throw new Error('Unexpected identity fields on a non-instance certificate');
+  }
+  if (role === ADMIN && !equalBytes(issuer, ZERO_ID)) throw new Error('Invalid admin issuer');
+  const maximum = role === INSTANCE ? 30 * DAY : role === REVOCATION_SIGNER ? 90 * DAY : Number.MAX_SAFE_INTEGER;
+  requireInterval(validFrom, expiresAt, maximum);
+  const kind = kindCode === 1 ? 'agent' : 'human';
+  const publicKey = record.subarray(CERT_FIELDS_END, CERT_BODY_BYTES);
+  return { org, issuer, serial, validFrom, expiresAt, agentId, instanceId, kind, coHosted: hostedCode === 1, publicKey } as const;
+}
+
+function requireChild(child: CertificateFields, admin: CertificateFields) {
+  if (equalBytes(child.serial, admin.serial) || child.validFrom < admin.validFrom || child.expiresAt > admin.expiresAt) {
+    throw new Error('Invalid child certificate serial or lifetime');
+  }
+}
+
+function signAs(record: Uint8Array, context: string, seed: Uint8Array, issuerPublicKey: Uint8Array) {
+  const body = record.subarray(0, record.length - ML_DSA_SIGNATURE_BYTES);
+  const signature = sign(context, body, seed);
+  if (!verify(context, body, signature, issuerPublicKey)) throw new Error('Signing seed does not match issuer');
+  record.set(signature, body.length);
+}
+
+export async function signAdmin(masterSeed: Uint8Array, fields: CertificateFields) {
+  requireBytes(masterSeed, ML_DSA_SEED_BYTES, 'Master seed');
+  const record = writeCertificate(ADMIN, ZERO_ID, fields);
+  const master = generateSigningKeyPair(masterSeed);
+  try {
+    record.set(await digest(master.publicKey), 2);
+    record.set(sign(CERT_CONTEXT, record.subarray(0, CERT_BODY_BYTES), master.privateSeed), CERT_BODY_BYTES);
+    return record;
+  } finally {
+    master.privateSeed.fill(0);
+  }
+}
+
+function signChild(adminRecord: Uint8Array, seed: Uint8Array, role: number, fields: CertificateFields, instance?: InstanceFields) {
+  const admin = readCertificate(copy(adminRecord, 'Admin certificate', CERTIFICATE_BYTES), ADMIN);
+  const record = writeCertificate(role, admin.serial, fields);
+  record.set(admin.org, 2);
+  if (instance) {
+    requireBytes(instance.agentId, ID_BYTES, 'Agent ID');
+    requireBytes(instance.instanceId, ID_BYTES, 'Instance ID');
+    if ((instance.kind !== 'agent' && instance.kind !== 'human') || typeof instance.coHosted !== 'boolean') {
+      throw new Error('Invalid instance kind or hosting');
+    }
+    record.set(instance.agentId, 82);
+    record.set(instance.instanceId, 98);
+    record[114] = instance.kind === 'agent' ? 1 : 2;
+    record[115] = Number(instance.coHosted);
+  }
+  requireChild(readCertificate(record, role), admin);
+  signAs(record, CERT_CONTEXT, seed, admin.publicKey);
+  return record;
+}
+
+export async function signInstance(admin: Uint8Array, adminSeed: Uint8Array, fields: InstanceFields) {
+  return signChild(admin, adminSeed, INSTANCE, fields, fields);
+}
+
+export async function signRevocationSigner(admin: Uint8Array, adminSeed: Uint8Array, fields: CertificateFields) {
+  return signChild(admin, adminSeed, REVOCATION_SIGNER, fields);
+}
+
+function requireListInterval(issuedAt: number, nextUpdate: number, signer: CertificateFields) {
+  requireInterval(issuedAt, nextUpdate, DAY);
+  if (issuedAt < signer.validFrom || nextUpdate > signer.expiresAt) {
+    throw new Error('Revocation list outlives signer interval');
+  }
+}
+
+function listLength(instanceCount: number, serialCount: number) {
+  return LIST_HEADER_BYTES + instanceCount * ID_BYTES + serialCount * SERIAL_ENTRY_BYTES + ML_DSA_SIGNATURE_BYTES;
+}
+
+export async function signRevocations(signerRecord: Uint8Array, signerSeed: Uint8Array, fields: RevocationFields) {
+  const signer = readCertificate(copy(signerRecord, 'Revocation signer certificate', CERTIFICATE_BYTES), REVOCATION_SIGNER);
+  const { sequence, issuedAt, nextUpdate } = fields;
+  requireU53(sequence);
+  requireListInterval(issuedAt, nextUpdate, signer);
+  const instances = new Map<string, Uint8Array>();
+  const serials = new Map<string, { serial: Uint8Array; expiresAt: number }>();
+  for (const id of fields.deniedInstanceIds) instances.set(idKey(id), id);
+  for (const entry of fields.revokedSerials) {
+    requireU53(entry.expiresAt);
+    serials.set(idKey(entry.serial), entry);
+  }
+  if (instances.size !== fields.deniedInstanceIds.length || serials.size !== fields.revokedSerials.length) {
+    throw new Error('Duplicate revocation entry');
+  }
+  const record = new Uint8Array(listLength(instances.size, serials.size));
+  const view = new DataView(record.buffer);
+  record[0] = VERSION;
+  record.set(signer.org, 1);
+  record.set(signer.serial, 33);
+  view.setBigUint64(49, BigInt(sequence));
+  view.setBigUint64(57, BigInt(issuedAt));
+  view.setBigUint64(65, BigInt(nextUpdate));
+  view.setUint32(73, instances.size);
+  view.setUint32(77, serials.size);
+  let offset = LIST_HEADER_BYTES;
+  for (const key of [...instances.keys()].sort()) {
+    record.set(instances.get(key)!, offset);
+    offset += ID_BYTES;
+  }
+  for (const key of [...serials.keys()].sort()) {
+    const { serial, expiresAt } = serials.get(key)!;
+    record.set(serial, offset);
+    view.setBigUint64(offset + ID_BYTES, BigInt(expiresAt));
+    offset += SERIAL_ENTRY_BYTES;
+  }
+  signAs(record, LIST_CONTEXT, signerSeed, signer.publicKey);
+  return record;
+}
+
+function requireSignature(record: Uint8Array, bodyLength: number, context: string, publicKey: Uint8Array) {
+  if (!verify(context, record.subarray(0, bodyLength), record.subarray(bodyLength), publicKey)) {
+    throw new Error('Invalid identity signature');
+  }
+}
+
+function requireFreshList(issuedAt: number, nextUpdate: number, now: number) {
+  if (issuedAt - now > CLOCK_SKEW || now >= nextUpdate - CLOCK_SKEW) throw new Error('Revocation list is not current');
+}
+
+type Certificate = ReturnType<typeof readCertificate>;
+
+function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate, now: number) {
+  if (record.length < listLength(0, 0) || record[0] !== VERSION) throw new Error('Invalid revocation list version or length');
+  if (!equalBytes(record.subarray(1, 33), signer.org) || !equalBytes(record.subarray(33, 49), signer.serial)) {
+    throw new Error('Revocation list does not match its signer');
+  }
+  const view = new DataView(record.buffer);
+  const sequence = readU53(view, 49);
+  const issuedAt = readU53(view, 57);
+  const nextUpdate = readU53(view, 65);
+  const instanceCount = view.getUint32(73);
+  const serialCount = view.getUint32(77);
+  if (record.length !== listLength(instanceCount, serialCount)) throw new Error('Invalid revocation list length');
+  requireListInterval(issuedAt, nextUpdate, signer);
+  requireFreshList(issuedAt, nextUpdate, now);
+  requireSignature(record, record.length - ML_DSA_SIGNATURE_BYTES, LIST_CONTEXT, signer.publicKey);
+
+  const instances = new Set<string>();
+  const serials = new Map<string, number>();
+  let offset = LIST_HEADER_BYTES;
+  let previous = '';
+  for (let i = 0; i < instanceCount; i++) {
+    const id = idKey(record.subarray(offset, offset + ID_BYTES));
+    if (id <= previous) throw new Error('Unsorted or repeated denied instance');
+    instances.add(id);
+    previous = id;
+    offset += ID_BYTES;
+  }
+  previous = '';
+  for (let i = 0; i < serialCount; i++) {
+    const serial = idKey(record.subarray(offset, offset + ID_BYTES));
+    if (serial <= previous) throw new Error('Unsorted or repeated revoked serial');
+    serials.set(serial, readU53(view, offset + ID_BYTES));
+    previous = serial;
+    offset += SERIAL_ENTRY_BYTES;
+  }
+  if (serials.has(idKey(admin.serial)) || serials.has(idKey(signer.serial))) throw new Error('Revoked list signer chain');
+  return { sequence, issuedAt, nextUpdate, instances, serials, signerValidFrom: signer.validFrom };
+}
+
+function requireCurrentCertificate(cert: Certificate, now: number) {
+  if (now < cert.validFrom || now >= cert.expiresAt) throw new Error('Certificate is outside its validity interval');
+}
+
+export class Trust {
+  readonly #master: Uint8Array<ArrayBuffer>;
+  readonly #org: Promise<Uint8Array<ArrayBuffer>>;
+  // shortcut: revision history lives in memory until the client has durable local trust storage.
+  #current?: ReturnType<typeof readRevocations> & { digest: Uint8Array };
+
+  constructor(masterPublicKey: Uint8Array) {
+    this.#master = copy(masterPublicKey, 'Pinned master public key', KEY_BYTES);
+    this.#org = digest(this.#master);
+  }
+
+  get sequence(): number | undefined {
+    return this.#current?.sequence;
+  }
+
+  get cutoff(): number | undefined {
+    if (this.#current) return this.#current.nextUpdate - CLOCK_SKEW;
+  }
+
+  async #verifyChain(adminRecord: Uint8Array<ArrayBuffer>, childRecord: Uint8Array<ArrayBuffer>, role: number, now: number) {
+    requireU53(now);
+    const admin = readCertificate(adminRecord, ADMIN);
+    const child = readCertificate(childRecord, role);
+    requireChild(child, admin);
+    requireCurrentCertificate(admin, now);
+    requireCurrentCertificate(child, now);
+    if (!equalBytes(admin.org, await this.#org) || !equalBytes(child.org, admin.org) || !equalBytes(child.issuer, admin.serial)) {
+      throw new Error('Certificate chain does not match its organization or issuer');
+    }
+    requireSignature(adminRecord, CERT_BODY_BYTES, CERT_CONTEXT, this.#master);
+    requireSignature(childRecord, CERT_BODY_BYTES, CERT_CONTEXT, admin.publicKey);
+    return { admin, child };
+  }
+
+  async update(adminCert: Uint8Array, signerCert: Uint8Array, list: Uint8Array, now: number) {
+    const listRecord = copy(list, 'Revocation list');
+    const { admin, child } = await this.#verifyChain(
+      copy(adminCert, 'Admin certificate', CERTIFICATE_BYTES),
+      copy(signerCert, 'Revocation signer certificate', CERTIFICATE_BYTES), REVOCATION_SIGNER, now,
+    );
+    const next = readRevocations(listRecord, admin, child, now);
+    const hash = await digest(listRecord);
+    const current = this.#current;
+    if (current) {
+      if (next.sequence < current.sequence || (next.sequence === current.sequence && !equalBytes(hash, current.digest))) {
+        throw new Error('Revocation sequence rollback or conflict');
+      }
+      if (current.serials.has(idKey(admin.serial)) || current.serials.has(idKey(child.serial))) {
+        throw new Error('Previously revoked list signer chain');
+      }
+      for (const id of current.instances) {
+        if (!next.instances.has(id)) throw new Error('Revocation list dropped a denied instance');
+      }
+      for (const [serial, expiresAt] of current.serials) {
+        const nextExpiry = next.serials.get(serial);
+        if (nextExpiry === undefined ? now - CLOCK_SKEW < expiresAt : nextExpiry !== expiresAt) {
+          throw new Error('Revocation list dropped or changed a revoked serial');
+        }
+      }
+    }
+    this.#current = { ...next, digest: hash };
+  }
+
+  async verify(chain: Chain, expectedAgentId: Uint8Array, expectedInstanceId: Uint8Array, now: number) {
+    const agentId = copy(expectedAgentId, 'Expected agent ID', ID_BYTES);
+    const instanceId = copy(expectedInstanceId, 'Expected instance ID', ID_BYTES);
+    const instanceRecord = copy(chain.instance, 'Instance certificate', CERTIFICATE_BYTES);
+    const { admin, child } = await this.#verifyChain(copy(chain.admin, 'Admin certificate', CERTIFICATE_BYTES), instanceRecord, INSTANCE, now);
+    if (!equalBytes(child.agentId, agentId) || !equalBytes(child.instanceId, instanceId)) {
+      throw new Error('Certificate does not match expected identity');
+    }
+    const certHash = await digest(instanceRecord);
+    const current = this.#current;
+    if (!current || now < current.signerValidFrom) throw new Error('No current revocation list');
+    requireFreshList(current.issuedAt, current.nextUpdate, now);
+    if (current.instances.has(idKey(instanceId)) || current.serials.has(idKey(admin.serial)) || current.serials.has(idKey(child.serial))) {
+      throw new Error('Revoked instance or certificate');
+    }
+    const { publicKey, kind, coHosted, validFrom, expiresAt } = child;
+    return { publicKey, certHash, kind, coHosted, validFrom, expiresAt };
+  }
+}

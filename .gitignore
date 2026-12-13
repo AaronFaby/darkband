@@ -1,3 +1,6 @@
 node_modules/
 __pycache__/
 .venv/
+/dist/
+/.darkband-local/
+/.darkband-relay/

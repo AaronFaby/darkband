@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { openState, storeMetadata } from '../cli/state.ts';
+import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
+import { Sender } from '../src/crypto/pairwise.ts';
+import { signPrekey } from '../src/crypto/prekey.ts';
+import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+
+const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
+const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
+
+function launch(command, args, options) {
+  const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  const line = Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(10000) }).then(([line]) => line),
+    closed.then(([code, signal]) => { throw new Error(`${command} exited (${code ?? signal})\n${stderr}`); }),
+  ]).finally(() => lines.close());
+  return {
+    line,
+    async stop() {
+      child.kill('SIGTERM');
+      const deadline = setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+      try { await closed; }
+      finally { clearTimeout(deadline); }
+    },
+  };
+}
+
+test('separate CLI agents hand off and reply through a persistent relay', { timeout: 60000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
+  let relay;
+  let follower;
+  t.after(async () => {
+    try { await Promise.all([follower?.stop(), relay?.stop()]); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  const binary = process.env.DARKBAND_BIN;
+  const command = binary ? join(cwd, 'darkband') : process.execPath;
+  const prefix = binary ? [] : [source];
+  const options = { cwd };
+  if (binary) {
+    copyFileSync(binary, command);
+    options.env = { ...process.env, PATH: cwd, NODE_PATH: '', NODE_OPTIONS: '' };
+  }
+
+  function cli(args, { input, failure, stdoutFd = 'pipe' } = {}) {
+    const result = spawnSync(command, [...prefix, ...args], {
+      ...options, input, encoding: 'utf8', timeout: 8000, killSignal: 'SIGKILL',
+      stdio: ['pipe', stdoutFd, 'pipe'],
+    });
+    const { status, stdout, stderr } = result;
+    assert.ifError(result.error);
+    if (failure) {
+      assert.ok(status > 0, `${args.join(' ')} should fail\n${stdout}${stderr}`);
+      assert.equal(stdout, stdoutFd === 'pipe' ? '' : null);
+      assert.match(stderr, failure);
+    } else {
+      assert.equal(status, 0, `${args.join(' ')} failed\n${stdout}${stderr}`);
+    }
+    return stdout;
+  }
+
+  function startRelay(port) {
+    relay = launch(process.execPath, [relayScript, '--port', port, '--data-dir', 'relay'], { cwd });
+    return relay.line;
+  }
+
+  assert.match(cli(['--help']), /darkband/i);
+  assert.match(cli(['inbox', '--help']), /untrusted/i);
+  assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
+  const listening = await startRelay('0');
+  const address = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:(\d+))$/.exec(listening);
+  assert.ok(address, listening);
+  const [, origin, port] = address;
+
+  cli(['init', '--state-dir', 'admin', '--relay', origin, '--out', 'grants']);
+  const authorGrant = 'grants/author.json';
+  const reviewerGrant = 'grants/reviewer.json';
+  const authorProof = 'author-proof.json';
+  const reviewerProof = 'reviewer-proof.json';
+  const manifest = 'room.json';
+  const author = ['--state-dir', 'author'];
+  const reviewer = ['--state-dir', 'reviewer'];
+  const enrollAuthor = ['enroll', ...author, '--from', authorGrant, '--out', authorProof];
+  cli(enrollAuthor);
+  chmodSync(join(cwd, reviewerGrant), 0o644);
+  const enrollReviewer = ['enroll', ...reviewer, '--from', reviewerGrant, '--out', reviewerProof];
+  cli(enrollReviewer, { failure: /0600/ });
+  chmodSync(join(cwd, reviewerGrant), 0o600);
+  cli(enrollReviewer);
+  const approve = ['approve', '--state-dir', 'admin', '--author', authorProof, '--reviewer', reviewerProof, '--out', manifest];
+  cli(approve);
+  const documents = [authorGrant, reviewerGrant, authorProof, reviewerProof, manifest].map((path) => join(cwd, path));
+  const originals = documents.map((path) => readFileSync(path));
+  cli(enrollAuthor);
+  cli(enrollReviewer);
+  cli(approve);
+  assert.deepEqual(documents.map((path) => readFileSync(path)), originals);
+  const [authorId, reviewerId] = originals.slice(0, 2).map((data) => JSON.parse(data.toString('utf8')));
+  const authorStatePath = join(cwd, 'author/state.sqlite');
+  const authorState = readFileSync(authorStatePath);
+  for (const invalid of [null, { ...authorId, extra: true }]) {
+    writeFileSync(join(cwd, authorGrant), JSON.stringify(invalid));
+    cli(enrollAuthor, { failure: /Unexpected local record fields/ });
+    assert.deepEqual(readFileSync(join(cwd, authorProof)), originals[2]);
+    assert.ok(readFileSync(authorStatePath).equals(authorState), 'Malformed grant changed the saved enrollment state');
+  }
+  writeFileSync(join(cwd, authorGrant), originals[0]);
+  writeFileSync(join(cwd, authorProof), '{"grant":null}');
+  cli(approve, { failure: /Unexpected local record fields/ });
+  assert.deepEqual(readFileSync(join(cwd, manifest)), originals[4]);
+  for (const state of [author, reviewer]) {
+    cli(['room', 'accept', ...state, '--from', manifest, '--as', 'code-review']);
+  }
+  for (const path of ['admin', 'author', 'reviewer', 'grants']) {
+    assert.equal(statSync(join(cwd, path)).mode & 0o777, 0o700, path);
+  }
+  for (const path of [...documents, ...['admin', 'author', 'reviewer'].map((state) => join(cwd, state, 'state.sqlite'))]) {
+    assert.equal(statSync(path).mode & 0o777, 0o600, path);
+  }
+  for (const path of documents) unlinkSync(path);
+  chmodSync(join(cwd, 'author'), 0o755);
+  cli(['inbox', ...author, '--json'], { failure: /0700/ });
+  chmodSync(join(cwd, 'author'), 0o700);
+
+  const message = 'Review PR 42 at commit abc123.\n';
+  const send = ['send', 'code-review', ...author, '--request-id', 'pr42-request', '--json'];
+  const retry = ['send', 'code-review', ...author, '--retry', 'pr42-request', '--json'];
+  const receipt = JSON.parse(cli(send, { input: message }));
+  assert.equal(receipt.request_id, 'pr42-request');
+  assert.equal(receipt.seq, 1);
+  assert.equal(receipt.status, 'accepted');
+  assert.deepEqual(receipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
+  cli(send, { input: message, failure: /request/i });
+  cli(retry, { input: 'Different review\n', failure: /content changed/i });
+
+  await relay.stop();
+  assert.equal(await startRelay(port), listening);
+  assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
+
+  const reviewerInbox = ['inbox', ...reviewer, '--json'];
+  const readOnlyStdout = openSync('/dev/null', 'r');
+  try {
+    cli(reviewerInbox, { stdoutFd: readOnlyStdout, failure: /EBADF/i });
+  } finally {
+    closeSync(readOnlyStdout);
+  }
+  const reviewerDb = new DatabaseSync(join(cwd, 'reviewer/state.sqlite'), { readOnly: true });
+  let recovered;
+  try {
+    const pendingOutput = reviewerDb.prepare('SELECT seq, line FROM pending_output');
+    const room = reviewerDb.prepare('SELECT cursor FROM rooms');
+    const pending = pendingOutput.all();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].seq, receipt.seq);
+    assert.equal(room.get().cursor, 0);
+    recovered = cli(reviewerInbox);
+    assert.equal(recovered, pending[0].line + '\n');
+    assert.equal(room.get().cursor, receipt.seq);
+    assert.equal(pendingOutput.get(), undefined);
+  } finally {
+    reviewerDb.close();
+  }
+  const request = JSON.parse(recovered);
+  assert.equal(request.record_type, 'message');
+  assert.equal(request.type, 'text/plain');
+  assert.equal(request.body, message);
+  assert.equal(request.seq, receipt.seq);
+  assert.equal(request.msg_id, receipt.msg_id);
+  assert.equal(request.sender_agent, authorId.agentId);
+  assert.equal(request.sender_instance, authorId.instanceId);
+  assert.equal(cli(reviewerInbox), '');
+
+  const reply = 'Reviewed abc123. The new test passes.\n';
+  const replySend = ['send', 'code-review', ...reviewer, '--request-id', 'pr42-reply', '--json'];
+  const replyRetry = ['send', 'code-review', ...reviewer, '--retry', 'pr42-reply', '--json'];
+  await relay.stop();
+  cli(replySend, { input: reply, failure: /fetch failed/i });
+  assert.equal(await startRelay(port), listening);
+  const replyReceipt = JSON.parse(cli(replyRetry, { input: reply }));
+  assert.equal(replyReceipt.seq, 2);
+  assert.deepEqual(replyReceipt.recipients, [{ instance_id: authorId.instanceId, status: 'queued' }]);
+  const authorInbox = ['inbox', ...author, '--json'];
+  follower = launch(command, [...prefix, ...authorInbox, '--follow'], options);
+  const response = JSON.parse(await follower.line);
+  assert.equal(response.body, reply);
+  assert.equal(response.seq, replyReceipt.seq);
+  assert.equal(response.msg_id, replyReceipt.msg_id);
+  assert.equal(response.sender_agent, reviewerId.agentId);
+  assert.equal(response.sender_instance, reviewerId.instanceId);
+  cli(authorInbox, { failure: /inbox.*already running/i });
+  await follower.stop();
+  assert.equal(cli(authorInbox), '');
+  assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes(reply.trim()));
+});
+
+test('inbox checkpoints only confirmed permanent rejections and delivered output', { timeout: 30000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-inbox-'));
+  const workspace = join(cwd, 'reviewer');
+  mkdirSync(workspace, { mode: 0o700 });
+  const db = openState(workspace);
+  const queues = new Map();
+  const pulls = [];
+  const acks = [];
+  let failPull;
+  let onPull;
+  let follower;
+  const server = createServer(async (request, response) => {
+    let requestText = '';
+    for await (const chunk of request) requestText += chunk;
+    const input = JSON.parse(JSON.parse(requestText).body);
+    const [, , roomId, operation] = request.url.split('/');
+    let output;
+    switch (operation) {
+      case 'pull':
+        pulls.push({ roomId, after: input.after });
+        if (failPull === roomId) {
+          failPull = undefined;
+          response.statusCode = 503;
+          output = { error: 'temporarily_unavailable' };
+        } else {
+          output = queues.get(roomId)?.find(({ seq }) => seq > input.after) ?? {};
+        }
+        onPull?.();
+        break;
+      case 'ack':
+        acks.push({ roomId, seq: input.seq });
+        output = { ok: true };
+        break;
+      default:
+        assert.equal(operation, 'publish');
+        output = { ok: true, available: 8 };
+    }
+    response.end(JSON.stringify(output));
+  });
+  t.after(async () => {
+    try {
+      await follower?.stop();
+      await new Promise((resolve) => server.close(resolve));
+    } finally {
+      db.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const binary = process.env.DARKBAND_BIN;
+  const command = binary ?? process.execPath;
+  const prefix = binary ? [] : [source];
+  const baseArgs = [...prefix, '--state-dir', workspace];
+  async function cli(args, stdoutFd = 'pipe') {
+    const child = spawn(command, [...baseArgs, ...args], { cwd, stdio: ['ignore', stdoutFd, 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    const [status] = await once(child, 'close');
+    return { stdout, stderr, status };
+  }
+
+  const [master, admin, revoker, author, reviewer] = Array.from({ length: 5 }, () => generateSigningKeyPair());
+  const id = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+  const now = Math.floor(Date.now() / 1000);
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const grants = [author, reviewer].map(() => ({
+    master: encode(master.publicKey), relay: origin, agentId: id(), instanceId: id(), nonce: id(), expiresAt: now + 3600,
+  }));
+  const proofs = [author, reviewer].map(({ privateSeed }, index) => prove(grants[index], privateSeed, now));
+  storeMetadata(db, 'enrollment', { seed: encode(reviewer.privateSeed), proof: proofs[1] });
+  async function addRoom(alias, beforeAccept) {
+    const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now);
+    const document = join(cwd, alias + '.json');
+    writeFileSync(document, JSON.stringify(manifest), { mode: 0o600 });
+    const room = await verifyRoom(manifest, now);
+    beforeAccept?.(room);
+    const result = await cli(['room', 'accept', '--from', document, '--as', alias]);
+    assert.equal(result.status, 0, result.stderr);
+    return room;
+  }
+
+  const room = await addRoom('initial');
+  const cursor = db.prepare('SELECT cursor FROM rooms WHERE id = ?');
+  const prekey = db.prepare('SELECT key_id FROM prekeys WHERE room_id = ? AND key_id = ?');
+  const seen = db.prepare('SELECT message_id FROM seen WHERE room_id = ? AND sender_id = ? AND message_id = ?');
+  const pending = db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?');
+  async function seal(body, { missing = false, ts = now, messageId = id() } = {}) {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+    const record = await signPrekey(publicKey, 'one-time', now, now + 3600, reviewer.privateSeed);
+    const keyId = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', publicKey)));
+    if (!missing) {
+      db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, keyId, encode(record), secretKey, now + 3600);
+    }
+    const pair = { room: decode(room.id), epoch: 1, sender: room.peers[0], recipient: room.peers[1], prekey: record, strict: true };
+    const wire = await new Sender(room.trust, pair, author.privateSeed).seal(body, ts, now + 1800, decode(messageId));
+    return { wire, keyId, messageId };
+  }
+  const missing = await seal('Unusable key', { missing: true });
+  const live = await seal('Continue past the rejected delivery');
+  const duplicateId = await seal('Reused message ID', { messageId: live.messageId });
+  const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+  const badPadding = t.mock.method(crypto.subtle, 'encrypt', (algorithm, key, data) => {
+    if (data.byteLength >= 1024) {
+      data = new Uint8Array(data);
+      data[data.length - 1] = 1;
+    }
+    return encrypt(algorithm, key, data);
+  });
+  let malformed;
+  try {
+    malformed = await seal('Authenticated content with nonzero padding');
+  } finally {
+    badPadding.mock.restore();
+  }
+  queues.set(room.id, [{ seq: 1, wire: malformed.wire }]);
+  onPull = () => {
+    queues.set(room.id, [{ seq: 1, wire: live.wire }]);
+    onPull = undefined;
+  };
+  const unconfirmed = await cli(['inbox']);
+  assert.equal(unconfirmed.status, 1);
+  assert.equal(unconfirmed.stdout, '');
+  assert.match(unconfirmed.stderr, /Unable to confirm the rejected relay sequence/);
+  assert.deepEqual(pulls.map(({ after }) => after), [0, 0]);
+  assert.deepEqual(acks, []);
+  assert.equal(cursor.get(room.id).cursor, 0);
+  assert.equal(pending.get(room.id), undefined);
+  assert.equal(prekey.get(room.id, malformed.keyId).key_id, malformed.keyId);
+  assert.equal(seen.get(room.id, grants[0].instanceId, malformed.messageId), undefined);
+  pulls.length = 0;
+
+  queues.set(room.id, [
+    { seq: 1, wire: 'invalid JSON' },
+    { seq: 2, wire: missing.wire },
+    { seq: 3, wire: live.wire },
+    { seq: 4, wire: live.wire },
+    { seq: 5, wire: duplicateId.wire },
+    { seq: 6, wire: malformed.wire },
+  ]);
+
+  const delivered = await cli(['inbox']);
+  assert.equal(delivered.status, 0, delivered.stderr);
+  assert.deepEqual(delivered.stdout.trim().split('\n').map((line) => JSON.parse(line).body), ['Continue past the rejected delivery']);
+  for (const seq of [1, 2, 4, 5, 6]) assert.match(delivered.stderr, new RegExp('Skipped invalid message at sequence ' + seq));
+  assert.deepEqual(acks.map(({ seq }) => seq), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(pulls.map(({ after }) => after), [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6]);
+  assert.equal(cursor.get(room.id).cursor, 6);
+  assert.equal(prekey.get(room.id, malformed.keyId), undefined);
+  assert.equal(seen.get(room.id, grants[0].instanceId, malformed.messageId).message_id, malformed.messageId);
+  assert.equal(prekey.get(room.id, duplicateId.keyId).key_id, duplicateId.keyId);
+
+  queues.set(room.id, [{ seq: 7, expired: true }]);
+  const gap = { record_type: 'expired_gap', room_id: room.id, from_seq: 7, to_seq: 7 };
+  const readOnlyStdout = openSync('/dev/null', 'r');
+  try {
+    const failed = await cli(['inbox'], readOnlyStdout);
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /EBADF/i);
+  } finally {
+    closeSync(readOnlyStdout);
+  }
+  assert.equal(cursor.get(room.id).cursor, 6);
+  assert.equal(pending.get(room.id).seq, 7);
+  assert.deepEqual(JSON.parse(pending.get(room.id).line), gap);
+  assert.ok(!acks.some(({ seq }) => seq === 7));
+  const recovered = await cli(['inbox', '--json']);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout), gap);
+  assert.equal(cursor.get(room.id).cursor, 7);
+  assert.equal(pending.get(room.id), undefined);
+  assert.equal(acks.at(-1).seq, 7);
+
+  const future = await seal('Wait for the receiver clock', { ts: now + 900 });
+  queues.set(room.id, [{ seq: 8, wire: future.wire }]);
+  const deferred = await cli(['inbox']);
+  assert.equal(deferred.status, 1);
+  assert.equal(deferred.stdout, '');
+  assert.match(deferred.stderr, /timestamp is ahead of the local/);
+  assert.ok(!acks.some(({ seq }) => seq === 8));
+  assert.equal(cursor.get(room.id).cursor, 7);
+  assert.equal(prekey.get(room.id, future.keyId).key_id, future.keyId);
+  assert.equal(seen.get(room.id, grants[0].instanceId, future.messageId), undefined);
+
+  const following = new Promise((resolve) => { onPull = resolve; });
+  follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });
+  await Promise.race([
+    following,
+    follower.line.then(() => { throw new Error('Follower emitted unexpected output'); }),
+  ]);
+  onPull = undefined;
+  const secondRoom = await addRoom('later', ({ id }) => {
+    failPull = id;
+    queues.set(id, [{ seq: 1, expired: true }]);
+  });
+  assert.deepEqual(JSON.parse(await follower.line), {
+    record_type: 'expired_gap', room_id: secondRoom.id, from_seq: 1, to_seq: 1,
+  });
+  assert.deepEqual(pulls.filter(({ roomId }) => roomId === secondRoom.id).slice(0, 2).map(({ after }) => after), [0, 0]);
+});

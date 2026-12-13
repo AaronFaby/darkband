@@ -1,0 +1,274 @@
+import { equalBytes } from '@noble/post-quantum/utils.js';
+import { requireBytes } from './crypto/bytes.ts';
+import { CERTIFICATE_BYTES, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
+import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
+import type { Peer } from './crypto/pairwise.ts';
+import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
+
+export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
+export type Proof = { grant: Grant; publicKey: string; signature: string };
+export type Manifest = { body: string; signature: string };
+export type Room = { id: string; relay: string; cutoff: number; trust: Trust; peers: Peer[]; keys: Uint8Array[] };
+export type Auth = { instance: string; ts: number; nonce: string; signature: string };
+
+const ID_BYTES = 16;
+const DAY = 86400;
+const REQUEST_WINDOW = 300;
+const ENROLL_CONTEXT = 'asm/v1/enroll';
+const ROOM_CONTEXT = 'asm/v1/membership';
+const REQUEST_CONTEXT = 'asm/v1/request';
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack']);
+
+export function encode(bytes: Uint8Array): string {
+  requireBytes(bytes, undefined, 'Bytes to encode');
+  return base64url(bytes);
+}
+
+export function decode(value: string, length?: number): Uint8Array<ArrayBuffer> {
+  return decodeField(value, length);
+}
+
+function encodedField(value: unknown, length?: number) {
+  if (typeof value !== 'string') throw new TypeError('Expected an encoded field');
+  decode(value, length);
+  return value;
+}
+
+function fields(value: unknown, ...names: string[]): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).length !== names.length || !names.every((name) => Object.hasOwn(value, name))) {
+    throw new TypeError('Unexpected local record fields');
+  }
+  return value as Record<string, unknown>;
+}
+
+export function relayOrigin(input: string): string {
+  const match = typeof input === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(input);
+  if (!match || match[0] !== input || Number(match[1]) === 80 || Number(match[1]) > 65535) {
+    throw new TypeError('Expected a loopback relay origin with a nondefault port');
+  }
+  return input;
+}
+
+export function requireGrant(value: unknown): Grant {
+  const { master, relay, agentId, instanceId, nonce, expiresAt } = fields(value, 'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt');
+  if (typeof relay !== 'string') throw new TypeError('Expected a loopback relay origin');
+  requireInteger(expiresAt);
+  return {
+    master: encodedField(master, KEY_BYTES), relay: relayOrigin(relay), agentId: encodedField(agentId, ID_BYTES),
+    instanceId: encodedField(instanceId, ID_BYTES), nonce: encodedField(nonce, ID_BYTES), expiresAt,
+  };
+}
+
+function proofBody(grant: Grant, publicKey: string) {
+  return utf8.encode(JSON.stringify({ grant, publicKey, kind: 'agent', coHosted: false }));
+}
+
+export function requireProof(value: unknown): Proof {
+  const object = fields(value, 'grant', 'publicKey', 'signature');
+  const grant = requireGrant(object.grant);
+  const publicKey = encodedField(object.publicKey, KEY_BYTES);
+  const signature = encodedField(object.signature, ML_DSA_SIGNATURE_BYTES);
+  if (!verify(ENROLL_CONTEXT, proofBody(grant, publicKey), decode(signature), decode(publicKey))) {
+    throw new Error('Invalid enrollment proof signature');
+  }
+  return { grant, publicKey, signature };
+}
+
+function fresh(grant: Grant, now: number) {
+  if (now >= grant.expiresAt) throw new Error('Enrollment grant has expired');
+}
+
+function signingPublicKey(seed: Uint8Array) {
+  requireBytes(seed, ML_DSA_SEED_BYTES, 'ML-DSA private seed');
+  const pair = generateSigningKeyPair(seed);
+  pair.privateSeed.fill(0);
+  return pair.publicKey;
+}
+
+export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
+  requireInteger(now);
+  const approved = requireGrant(grant);
+  fresh(approved, now);
+  const publicKey = encode(signingPublicKey(seed));
+  return { grant: approved, publicKey, signature: encode(sign(ENROLL_CONTEXT, proofBody(approved, publicKey), seed)) };
+}
+
+function requirePair(grants: Grant[]) {
+  const [left, right] = grants;
+  if (left.master !== right.master || left.relay !== right.relay) throw new Error('Enrollment grants disagree on the organization or relay');
+  if (left.agentId === right.agentId || left.instanceId === right.instanceId || left.nonce === right.nonce) {
+    throw new Error('Enrollment requires two distinct agents, instances and grants');
+  }
+}
+
+function requireDistinctKeys(keys: string[]) {
+  if (new Set(keys).size !== keys.length) throw new Error('Enrollment requires distinct signing keys for each role');
+}
+
+function randomId() {
+  return crypto.getRandomValues(new Uint8Array(ID_BYTES));
+}
+
+export async function issue(
+  masterSeed: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
+  grants: Grant[], proofs: Proof[], now: number,
+): Promise<Manifest> {
+  requireInteger(now);
+  if (!Array.isArray(grants) || !Array.isArray(proofs) || grants.length !== 2 || proofs.length !== 2) {
+    throw new Error('Enrollment requires exactly two grants and proofs');
+  }
+  const approved = [requireGrant(grants[0]), requireGrant(grants[1])];
+  const enrolled = [requireProof(proofs[0]), requireProof(proofs[1])];
+  requirePair(approved);
+  for (const [index, grant] of approved.entries()) {
+    fresh(grant, now);
+    if (JSON.stringify(grant) !== JSON.stringify(enrolled[index].grant)) throw new Error('Enrollment proof does not match its issued grant');
+  }
+
+  const seeds = [masterSeed, adminSeed, revokerSeed];
+  for (const seed of seeds) requireBytes(seed, ML_DSA_SEED_BYTES, 'ML-DSA private seed');
+  const [master, admin, revoker] = seeds.map((seed) => new Uint8Array(seed));
+  try {
+    const masterKey = encode(signingPublicKey(master));
+    const adminKey = signingPublicKey(admin);
+    const revokerKey = signingPublicKey(revoker);
+    if (approved[0].master !== masterKey) throw new Error('Enrollment grant does not match the issuing master');
+    requireDistinctKeys([masterKey, encode(adminKey), encode(revokerKey), ...enrolled.map(({ publicKey }) => publicKey)]);
+    const serials = Array.from({ length: 4 }, randomId);
+    if (new Set(serials.map(encode)).size !== serials.length) throw new Error('Repeated certificate serial');
+    const validFrom = now;
+    const expiresAt = now + 30 * DAY;
+    const adminCert = await signAdmin(master, { publicKey: adminKey, serial: serials[0], validFrom, expiresAt });
+    const signer = await signRevocationSigner(adminCert, admin, { publicKey: revokerKey, serial: serials[1], validFrom, expiresAt });
+    const list = await signRevocations(signer, revoker, {
+      sequence: 1, issuedAt: now, nextUpdate: now + DAY, deniedInstanceIds: [], revokedSerials: [],
+    });
+    const members = [];
+    for (const [index, grant] of approved.entries()) {
+      const { publicKey } = enrolled[index];
+      const instance = await signInstance(adminCert, admin, {
+        publicKey: decode(publicKey), serial: serials[index + 2], validFrom, expiresAt,
+        agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), kind: 'agent', coHosted: false,
+      });
+      members.push({ grant, publicKey, instance: encode(instance) });
+    }
+    const body = utf8.encode(JSON.stringify({
+      epoch: 1, strict: true, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
+    }));
+    return { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
+  } finally {
+    for (const seed of [master, admin, revoker]) seed.fill(0);
+  }
+}
+
+async function digest(bytes: Uint8Array<ArrayBuffer>) {
+  return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+}
+
+function readManifest(body: Uint8Array<ArrayBuffer>) {
+  const object = fields(JSON.parse(decoder.decode(body)), 'epoch', 'strict', 'admin', 'signer', 'list', 'members');
+  if (object.epoch !== 1 || object.strict !== true || !Array.isArray(object.members) || object.members.length !== 2) {
+    throw new Error('Expected a strict epoch 1 room with two members');
+  }
+  const members = object.members.map((entry) => {
+    const { grant, publicKey, instance } = fields(entry, 'grant', 'publicKey', 'instance');
+    return { grant: requireGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
+  });
+  requirePair(members.map(({ grant }) => grant));
+  const manifest = {
+    epoch: 1, strict: true, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
+    list: encodedField(object.list), members,
+  };
+  if (!equalBytes(body, utf8.encode(JSON.stringify(manifest)))) throw new Error('Noncanonical local room manifest');
+  return manifest;
+}
+
+// shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
+export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof): Promise<Room> {
+  requireInteger(now);
+  const object = fields(manifest, 'body', 'signature');
+  if (typeof object.body !== 'string' || typeof object.signature !== 'string') throw new TypeError('Invalid room manifest');
+  const body = decode(object.body);
+  const signature = decode(object.signature, ML_DSA_SIGNATURE_BYTES);
+  const data = readManifest(body);
+  const own = ownProof === undefined ? undefined : requireProof(ownProof);
+  if (own && !data.members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
+    throw new Error('Enrollment proof does not match this room');
+  }
+  const { master, relay } = own?.grant ?? data.members[0].grant;
+  const admin = decode(data.admin);
+  const signer = decode(data.signer);
+  const trust = new Trust(decode(master));
+  await trust.update(admin, signer, decode(data.list), now);
+  const cutoff = trust.cutoff!;
+  const adminKey = readCertificatePublicKey(admin);
+  if (!verify(ROOM_CONTEXT, body, signature, adminKey)) throw new Error('Invalid room manifest signature');
+  requireDistinctKeys([master, encode(adminKey), encode(readCertificatePublicKey(signer)), ...data.members.map(({ publicKey }) => publicKey)]);
+  const peers = data.members.map(({ grant, instance }) => ({
+    agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), chain: { admin: admin.slice(), instance: decode(instance) },
+  }));
+  const keys = await Promise.all(peers.map(async (peer, index) => {
+    const certified = await trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
+    if (certified.kind !== 'agent' || certified.coHosted || encode(certified.publicKey) !== data.members[index].publicKey) {
+      throw new Error('Room membership does not match the certified key or strict room policy');
+    }
+    return certified.publicKey;
+  }));
+  return { id: await digest(body), relay, cutoff, trust, peers, keys };
+}
+
+function requestRoom(path: string) {
+  if (typeof path !== 'string') throw new TypeError('Invalid local relay path');
+  const parts = path.split('/');
+  if (parts.length !== 4 || parts[0] !== '' || parts[1] !== 'v1' || !operations.has(parts[3])) {
+    throw new TypeError('Invalid local relay path');
+  }
+  return encodedField(parts[2], 32);
+}
+
+async function requestBody(path: string, body: string, instance: string, ts: number, nonce: string) {
+  if (typeof body !== 'string' || !body.isWellFormed()) throw new TypeError('Invalid relay request body text');
+  return utf8.encode(JSON.stringify({
+    purpose: 'darkband-local-relay', method: 'POST', path, digest: await digest(utf8.encode(body)), instance, ts, nonce,
+  }));
+}
+
+export async function authenticate(path: string, body: string, instance: string, seed: Uint8Array, now: number): Promise<Auth> {
+  requestRoom(path);
+  decode(instance, ID_BYTES);
+  requireInteger(now);
+  requireBytes(seed, ML_DSA_SEED_BYTES, 'ML-DSA private seed');
+  const signingSeed = new Uint8Array(seed);
+  try {
+    const nonce = encode(randomId());
+    const message = await requestBody(path, body, instance, now, nonce);
+    return { instance, ts: now, nonce, signature: encode(sign(REQUEST_CONTEXT, message, signingSeed)) };
+  } finally {
+    signingSeed.fill(0);
+  }
+}
+
+export async function verifyRequest(path: string, body: string, auth: Auth, room: Room, now: number): Promise<number> {
+  if (requestRoom(path) !== room.id) throw new Error('Request does not match this room');
+  requireInteger(now);
+  const values = fields(auth, 'instance', 'ts', 'nonce', 'signature');
+  const instance = encodedField(values.instance, ID_BYTES);
+  const nonce = encodedField(values.nonce, ID_BYTES);
+  const signature = decode(encodedField(values.signature, ML_DSA_SIGNATURE_BYTES));
+  const { ts } = values;
+  requireInteger(ts);
+  if (Math.abs(ts - now) > REQUEST_WINDOW) throw new Error('Request timestamp is outside its authentication window');
+  const index = room.peers.findIndex((peer) => encode(peer.instanceId) === instance);
+  if (index < 0) throw new Error('Request instance is outside the room');
+  const message = await requestBody(path, body, instance, ts, nonce);
+  const { chain, agentId, instanceId } = room.peers[index];
+  const sequence = room.trust.sequence;
+  const member = await room.trust.verify(chain, agentId, instanceId, now);
+  if (room.trust.sequence !== sequence) throw new Error('Trust changed during request authentication');
+  if (member.kind !== 'agent' || member.coHosted || !verify(REQUEST_CONTEXT, message, signature, member.publicKey)) {
+    throw new Error('Invalid request signature or room credential');
+  }
+  return index;
+}

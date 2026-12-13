@@ -1,0 +1,47 @@
+# Draft identity records
+
+Darkband verifies instance and revocation-signer certificates against a locally pinned raw ML-DSA-65 master public key. The organization identifier in every record is SHA-256 of that 1,952-byte key. These records cover the local verification portion of the [identity and key management plan](plan.md#51-identity-and-key-management).
+
+All integers are unsigned big-endian. Times are Unix seconds, and times and sequence numbers must be in `0..2^53−1`. Identifiers and serials are raw 16-byte values. Issuers allocate serials uniquely across the organization.
+
+## Certificates
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Version `1` |
+| 1 | 1 | Role `1` admin, `2` instance, `3` revocation signer |
+| 2 | 32 | Organization identifier |
+| 34 | 16 | Issuing admin serial, or zeros for an admin certificate |
+| 50 | 16 | Certificate serial |
+| 66 | 8 | Valid from, inclusive |
+| 74 | 8 | Expires at, exclusive |
+| 82 | 16 | Agent ID |
+| 98 | 16 | Instance ID |
+| 114 | 1 | Kind `1` agent, `2` human |
+| 115 | 1 | Co-hosted `0` false, `1` true |
+| 116 | 1952 | Subject's raw ML-DSA-65 public key |
+| 2068 | 3309 | ML-DSA-65 signature of bytes `0..2067` under `asm/v1/cert` |
+
+The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and revocation-signer certificates. The master signs admin certificates. An admin signs instance and revocation-signer certificates. Each child has an interval contained in its admin's interval and a different serial. Instance certificates last at most 30 days and revocation-signer certificates at most 90 days. The certificate hash returned by verification is SHA-256 of all 5,377 instance certificate bytes, including the signature.
+
+## Revocation snapshots
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Version `1` |
+| 1 | 32 | Organization identifier |
+| 33 | 16 | Signing certificate serial |
+| 49 | 8 | Sequence |
+| 57 | 8 | Issued at |
+| 65 | 8 | Next update |
+| 73 | 4 | Denied instance ID count |
+| 77 | 4 | Revoked serial count |
+| 81 | Variable | Denied instance IDs, 16 bytes each |
+| After IDs | Variable | Revoked serial entries, 16 bytes for serial and 8 for its certificate expiry |
+| After entries | 3309 | ML-DSA-65 signature of all preceding bytes under `asm/v1/revocation` |
+
+Both lists use ascending byte order of the identifier or serial and contain each value at most once. The signed interval must be positive, no longer than 24 hours, and contained in the revocation-signer certificate's interval. At the caller's trusted local time, installation rejects issuance more than 300 seconds in the future. Verification requires a current snapshot and stops at `next_update − 300`. The signing chain must be valid and unrevoked when installed.
+
+`Trust.update` accepts an exact replay of the current signed snapshot while it is fresh. It rejects older sequences, conflicting records at the same sequence, omitted previously denied instance IDs, and changes to known serial expiries. A later snapshot may omit a revoked serial once local time reaches the original certificate expiry plus 300 seconds. `Trust.verify` checks the expected agent and instance IDs, certificate validity and both serials against the installed snapshot. `Trust.sequence` exposes the accepted sequence to callers coordinating verification with other local state.
+
+This implementation keeps revocation history in memory for the lifetime of each `Trust` object. A new object starts with only the pinned master key and requires a fresh signed snapshot before it can verify an instance. Issuance and revocation distribution, clock synchronization, and durable sequence and revocation storage belong to the surrounding client and provisioning workflows.

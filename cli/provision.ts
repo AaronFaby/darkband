@@ -1,0 +1,185 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import {
+  decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
+} from '../src/local.ts';
+import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
+
+interface Admin {
+  masterSeed: string;
+  adminSeed: string;
+  revokerSeed: string;
+  grants: Grant[];
+}
+
+interface Approval {
+  proofs: string[];
+  manifest: Manifest;
+}
+
+export interface Enrollment {
+  seed: string;
+  proof: Proof;
+}
+
+export interface PinnedRoom {
+  id: string;
+  alias: string;
+  manifest: string;
+  cursor: number;
+}
+
+export const nowSeconds = (): number => Math.floor(Date.now() / 1000);
+export const randomId = (): string => encode(randomBytes(16));
+export const fingerprint = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+
+function compareGrant(grant: Grant): string {
+  return JSON.stringify([grant.master, grant.relay, grant.agentId, grant.instanceId, grant.nonce, grant.expiresAt]);
+}
+
+function compareProof(proof: Proof): string {
+  return JSON.stringify([compareGrant(proof.grant), proof.publicKey, proof.signature]);
+}
+
+function sameManifest(a: Manifest, b: Manifest): boolean {
+  return a.body === b.body && a.signature === b.signature;
+}
+
+function newAdmin(relay: string): Admin {
+  const master = generateSigningKeyPair();
+  const admin = randomBytes(ML_DSA_SEED_BYTES);
+  const revoker = randomBytes(ML_DSA_SEED_BYTES);
+  try {
+    const makeGrant = (): Grant => ({
+      master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
+      expiresAt: nowSeconds() + 3600,
+    });
+    return {
+      masterSeed: encode(master.privateSeed), adminSeed: encode(admin), revokerSeed: encode(revoker),
+      grants: [makeGrant(), makeGrant()],
+    };
+  } finally {
+    master.privateSeed.fill(0);
+    admin.fill(0);
+    revoker.fill(0);
+  }
+}
+
+export function initialize(db: DatabaseSync, relay: string, output: string): void {
+  const origin = relayOrigin(relay);
+  const admin = transaction(db, () => {
+    if (metadata<Enrollment>(db, 'enrollment')) throw new Error('This is an agent state directory');
+    const saved = metadata<Admin>(db, 'admin');
+    if (saved) {
+      if (saved.grants[0].relay !== origin) throw new Error('This state directory already has a different relay');
+      return saved;
+    }
+    const created = newAdmin(origin);
+    storeMetadata(db, 'admin', created);
+    return created;
+  });
+  const destination = directory(output, true, true);
+  writeDocument(join(destination, 'author.json'), admin.grants[0]);
+  writeDocument(join(destination, 'reviewer.json'), admin.grants[1]);
+}
+
+export function enroll(db: DatabaseSync, source: string, output: string): void {
+  const grant = requireGrant(readDocument<unknown>(source));
+  const enrollment = transaction(db, () => {
+    if (metadata<Admin>(db, 'admin')) throw new Error('This is an administrator state directory');
+    const saved = metadata<Enrollment>(db, 'enrollment');
+    if (saved) {
+      if (compareGrant(grant) !== compareGrant(saved.proof.grant)) {
+        throw new Error('This state directory already has a different enrollment');
+      }
+      return saved;
+    }
+    const seed = randomBytes(ML_DSA_SEED_BYTES);
+    try {
+      const created = { seed: encode(seed), proof: prove(grant, seed, nowSeconds()) };
+      storeMetadata(db, 'enrollment', created);
+      return created;
+    } finally {
+      seed.fill(0);
+    }
+  });
+  console.error(`Enrollment key SHA-256 ${fingerprint(decode(enrollment.proof.publicKey, 1952))}`);
+  writeDocument(output, enrollment.proof);
+}
+
+export async function approve(db: DatabaseSync, author: string, reviewer: string, output: string): Promise<void> {
+  const admin = metadata<Admin>(db, 'admin');
+  if (!admin) throw new Error('Initialize administrator state first');
+  const proofs = [readDocument<unknown>(author), readDocument<unknown>(reviewer)].map(requireProof);
+  const matching = proofs.map(compareProof);
+  const checked = (approved: Approval): Manifest => {
+    if (approved.proofs.some((proof, index) => proof !== matching[index])) {
+      throw new Error('This administrator state already approved different proofs');
+    }
+    return approved.manifest;
+  };
+  const saved = metadata<Approval>(db, 'approval');
+  let manifest: Manifest;
+  if (saved) {
+    manifest = checked(saved);
+  } else {
+    const seeds = [admin.masterSeed, admin.adminSeed, admin.revokerSeed].map((seed) => decode(seed, ML_DSA_SEED_BYTES));
+    try {
+      const issued = await issue(seeds[0], seeds[1], seeds[2], admin.grants, proofs, nowSeconds());
+      manifest = transaction(db, () => {
+        const concurrent = metadata<Approval>(db, 'approval');
+        if (concurrent) return checked(concurrent);
+        storeMetadata(db, 'approval', { proofs: matching, manifest: issued });
+        return issued;
+      });
+    } finally {
+      for (const seed of seeds) seed.fill(0);
+    }
+  }
+  for (const [index, name] of ['Author', 'Reviewer'].entries()) {
+    console.error(`${name} key SHA-256 ${fingerprint(decode(proofs[index].publicKey, 1952))}`);
+  }
+  writeDocument(output, manifest);
+}
+
+export function requireEnrollment(db: DatabaseSync): Enrollment {
+  const enrollment = metadata<Enrollment>(db, 'enrollment');
+  if (!enrollment) throw new Error('Enroll this instance first');
+  return enrollment;
+}
+
+export async function loadRoom(manifest: Manifest, enrollment: Enrollment, now: number): Promise<Room> {
+  const room = await verifyRoom(manifest, now, enrollment.proof);
+  if (relayOrigin(room.relay) !== relayOrigin(enrollment.proof.grant.relay)) {
+    throw new Error('Room relay does not match the enrollment grant');
+  }
+  return room;
+}
+
+export async function acceptRoom(db: DatabaseSync, enrollment: Enrollment, source: string, alias: string) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(alias)) throw new Error('Invalid room alias');
+  const manifest = readDocument<Manifest>(source);
+  const room = await loadRoom(manifest, enrollment, nowSeconds());
+  const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+  try {
+    const keys = generateSigningKeyPair(seed);
+    keys.privateSeed.fill(0);
+    if (encode(keys.publicKey) !== enrollment.proof.publicKey) throw new Error('Saved seed does not match the approved key');
+  } finally {
+    seed.fill(0);
+  }
+  transaction(db, () => {
+    const existing = db.prepare('SELECT * FROM rooms WHERE alias = ? OR id = ?').all(alias, room.id) as unknown as PinnedRoom[];
+    if (existing.length !== 0) {
+      if (existing.length !== 1 || existing[0].alias !== alias || existing[0].id !== room.id
+        || !sameManifest(JSON.parse(existing[0].manifest) as Manifest, manifest)) {
+        throw new Error('Room ID, alias or manifest already pinned differently');
+      }
+      return;
+    }
+    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
+  });
+  return { room, manifest };
+}

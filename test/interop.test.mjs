@@ -11,15 +11,22 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build } from "esbuild";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
+import pairwiseFixture from "../test-vectors/pairwise-v1.json" with { type: "json" };
 import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
+import { expectPairwiseMessages, openPairwise, pairwiseMessages, sealPairwise } from "./interop-pairwise.mjs";
+import { encapsulateSignedPrekey, generateSignedPrekey } from "./interop-prekey.mjs";
 
+const signedPrekeyLengths = { record: 9150, signerPublicKey: 3904 };
+const encapsulationLengths = { ciphertext: 2240, sharedSecret: 64 };
 const outputLengths = {
   generate: { publicKey: 2432, secretKey: 64 },
-  encapsulate: { ciphertext: 2240, sharedSecret: 64 },
+  generateSigned: { ...signedPrekeyLengths, secretKey: 64 },
+  encapsulate: encapsulationLengths,
+  encapsulateSigned: encapsulationLengths,
   decapsulate: { sharedSecret: 64 },
 };
 
-function node(operation, input) {
+async function node(operation, input) {
   switch (operation) {
     case "generate": {
       const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
@@ -28,8 +35,25 @@ function node(operation, input) {
         secretKey: Buffer.from(secretKey).toString("hex"),
       };
     }
+    case "generateSigned": {
+      const { record, signerPublicKey, secretKey } = await generateSignedPrekey();
+      return {
+        record: Buffer.from(record).toString("hex"),
+        signerPublicKey: Buffer.from(signerPublicKey).toString("hex"),
+        secretKey: Buffer.from(secretKey).toString("hex"),
+      };
+    }
     case "encapsulate": {
       const { ciphertext, sharedSecret } = encapsulate(XWING_SUITE, Buffer.from(input.publicKey, "hex"));
+      return {
+        ciphertext: Buffer.from(ciphertext).toString("hex"),
+        sharedSecret: Buffer.from(sharedSecret).toString("hex"),
+      };
+    }
+    case "encapsulateSigned": {
+      const { ciphertext, sharedSecret } = await encapsulateSignedPrekey(
+        Buffer.from(input.record, "hex"), Buffer.from(input.signerPublicKey, "hex"),
+      );
       return {
         ciphertext: Buffer.from(ciphertext).toString("hex"),
         sharedSecret: Buffer.from(sharedSecret).toString("hex"),
@@ -41,6 +65,10 @@ function node(operation, input) {
       );
       return { sharedSecret: Buffer.from(sharedSecret).toString("hex") };
     }
+    case "pairwiseSeal":
+      return sealPairwise(input);
+    case "pairwiseOpen":
+      return openPairwise(input, input.secretKey);
     default:
       throw new Error("Unknown interoperability test operation");
   }
@@ -66,39 +94,89 @@ function python(operation, input = {}) {
   }
 }
 
-function run(adapter, operation, input) {
-  const result = adapter(operation, input);
-  for (const [field, length] of Object.entries(outputLengths[operation])) {
-    const value = result?.[field];
+function checkedHex(data, lengths, label) {
+  const result = {};
+  for (const [field, length] of Object.entries(lengths)) {
+    const value = data?.[field];
     assert.ok(
       typeof value === "string" && value.length === length && !/[^0-9a-f]/.test(value),
-      `${adapter.name} ${operation} returned invalid ${field} hex`,
+      `${label} invalid ${field} hex`,
     );
+    result[field] = value;
   }
   return result;
 }
 
+async function run(adapter, operation, input) {
+  const result = await adapter(operation, input);
+  if (operation === "pairwiseSeal") return checkedTransfer(result);
+  if (operation === "pairwiseOpen") {
+    const messages = result?.messages;
+    assert.ok(Array.isArray(messages) && messages.length === 2 &&
+      messages.every((message) => typeof message === "string"), "Invalid pairwise plaintext response");
+    return { messages };
+  }
+  return checkedHex(result, outputLengths[operation], `${adapter.name} ${operation} returned`);
+}
+
+function checkedTransfer(result) {
+  const { context, wires } = result ?? {};
+  assert.ok(Array.isArray(wires) && wires.length === 2 && wires.every(
+    (wire) => typeof wire === "string" && wire.length > 0 && wire.length <= 262144,
+  ), "Invalid pairwise wire response");
+  const label = "Pairwise transfer";
+  const peerLengths = { agentId: 32, instanceId: 32, certificate: 10754 };
+  return {
+    context: {
+      ...checkedHex(context, {
+        masterPublicKey: 3904, admin: 10754, listSigner: 10754, list: 6780, room: 64, prekey: 9150,
+      }, label),
+      sender: checkedHex(context?.sender, peerLengths, label),
+      recipient: checkedHex(context?.recipient, peerLengths, label),
+    },
+    wires,
+  };
+}
+
 for (const [sender, recipient] of [[node, python], [python, node]]) {
-  test(`${sender.name} → ${recipient.name} X-Wing interoperability`, () => {
-    const { publicKey, secretKey } = run(recipient, "generate");
-    const { ciphertext, sharedSecret } = run(sender, "encapsulate", { publicKey });
-    const received = run(recipient, "decapsulate", { ciphertext, secretKey });
-    assert.ok(received.sharedSecret === sharedSecret, "Shared secret mismatch");
+  for (const [label, generate, encapsulateOperation] of [
+    ["X-Wing", "generate", "encapsulate"],
+    ["signed X-Wing prekey", "generateSigned", "encapsulateSigned"],
+  ]) {
+    test(`${sender.name} → ${recipient.name} ${label} interoperability`, async () => {
+      const { secretKey, ...publicPrekey } = await run(recipient, generate);
+      const { ciphertext, sharedSecret } = await run(sender, encapsulateOperation, publicPrekey);
+      const received = await run(recipient, "decapsulate", { ciphertext, secretKey });
+      assert.ok(received.sharedSecret === sharedSecret, "Shared secret mismatch");
+    });
+  }
+  test(`${sender.name} → ${recipient.name} encrypted pairwise interoperability`, async () => {
+    const { secretKey, ...prekey } = await run(recipient, "generateSigned");
+    const transfer = await run(sender, "pairwiseSeal", { ...prekey, messages: pairwiseMessages });
+    expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey }));
   });
 }
 
-test("Node and Python agree on ML-KEM implicit rejection", () => {
+for (const adapter of [node, python]) {
+  test(`${adapter.name} opens the fixed pairwise wire vector`, async () => {
+    const transfer = checkedTransfer(pairwiseFixture);
+    const result = await run(adapter, "pairwiseOpen", { ...transfer, secretKey: pairwiseFixture.prekeySeed });
+    expectPairwiseMessages(result, pairwiseFixture.messages);
+  });
+}
+
+test("Node and Python agree on ML-KEM implicit rejection", async () => {
   const { ct, sk, ss } = fixture.vectors[0];
   const altered = Buffer.from(ct, "hex");
   altered[0] ^= 1;
   const input = { ciphertext: altered.toString("hex"), secretKey: sk };
-  const fromNode = run(node, "decapsulate", input);
-  const fromPython = run(python, "decapsulate", input);
+  const fromNode = await run(node, "decapsulate", input);
+  const fromPython = await run(python, "decapsulate", input);
   assert.ok(fromNode.sharedSecret === fromPython.sharedSecret, "Implicit-rejection secret mismatch");
   assert.ok(fromNode.sharedSecret !== ss, "Implicit rejection returned the original shared secret");
 });
 
-test("workerd X-Wing vectors and interoperability", async () => {
+test("workerd vectors and runtime interoperability", async () => {
   const directory = await mkdtemp(join(tmpdir(), "xw-"));
   const socket = join(directory, "sock");
   const secretKeys = new Map();
@@ -113,19 +191,37 @@ test("workerd X-Wing vectors and interoperability", async () => {
         if (!adapter) throw new Error("Unknown interoperability host runtime");
         let result;
         switch (operation) {
-          case "generate": {
-            const { publicKey, secretKey } = run(adapter, operation);
+          case "generate":
+          case "generateSigned": {
+            const { secretKey, ...publicPrekey } = await run(adapter, operation);
             secretKeys.set(runtime, secretKey);
-            result = { publicKey };
+            result = publicPrekey;
             break;
           }
           case "encapsulate":
-            result = run(adapter, operation, { publicKey: input.publicKey });
+            result = await run(adapter, operation, checkedHex(input, { publicKey: 2432 }, "workerd sent"));
             break;
+          case "encapsulateSigned":
+            result = await run(adapter, operation, checkedHex(input, signedPrekeyLengths, "workerd sent"));
+            break;
+          case "pairwiseSeal": {
+            const prekey = checkedHex(input, signedPrekeyLengths, "workerd sent");
+            result = await run(adapter, operation, { ...prekey, messages: pairwiseMessages });
+            break;
+          }
           case "decapsulate": {
             const secretKey = secretKeys.get(runtime);
             if (!secretKey) throw new Error("Interoperability host decapsulation requires a generated key");
-            result = run(adapter, operation, { ciphertext: input.ciphertext, secretKey });
+            const { ciphertext } = checkedHex(input, { ciphertext: 2240 }, "workerd sent");
+            result = await run(adapter, operation, { ciphertext, secretKey });
+            secretKeys.delete(runtime);
+            break;
+          }
+          case "pairwiseOpen": {
+            const secretKey = secretKeys.get(runtime);
+            if (!secretKey) throw new Error("Interoperability host open requires a generated prekey");
+            result = await run(adapter, operation, { ...checkedTransfer(input), secretKey });
+            secretKeys.delete(runtime);
             break;
           }
           default:
@@ -161,13 +257,20 @@ const config :Workerd.Config = (services = [
 ]);
 `);
     const workerd = fileURLToPath(new URL("../node_modules/.bin/workerd", import.meta.url));
-    for (const entrypoint of ["vectorsTest", "interopTest"]) {
+    for (const entrypoint of [
+      "vectorsTest", "signedVectorTest", "pairwiseVectorTest",
+      "interopTest", "signedInteropTest", "pairwiseInteropTest",
+    ]) {
       await promisify(execFile)(workerd, ["test", config, `xwing:${entrypoint}`], { timeout: 60_000 });
     }
     if (hostError) throw hostError;
     assert.deepEqual(calls, [
       "node:encapsulate", "node:generate", "node:decapsulate",
       "python:encapsulate", "python:generate", "python:decapsulate",
+      "node:encapsulateSigned", "node:generateSigned", "node:decapsulate",
+      "python:encapsulateSigned", "python:generateSigned", "python:decapsulate",
+      "node:pairwiseSeal", "node:generateSigned", "node:pairwiseOpen",
+      "python:pairwiseSeal", "python:generateSigned", "python:pairwiseOpen",
     ]);
   } catch (error) {
     throw hostError ?? error;

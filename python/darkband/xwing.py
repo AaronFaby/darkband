@@ -20,6 +20,7 @@ _MLKEM_PUBLIC_KEY_SIZE = 1184
 _MLKEM_CIPHERTEXT_SIZE = 1088
 _X25519_PUBLIC_KEY_SIZE = 32
 _XWING_LABEL = bytes.fromhex("5c2e2f2f5e5c")
+XWING_PUBLIC_KEY_SIZE = _MLKEM_PUBLIC_KEY_SIZE + _X25519_PUBLIC_KEY_SIZE
 
 
 class XWingKeyPair(NamedTuple):
@@ -77,7 +78,7 @@ def generate_keypair(suite: int, *, seed: bytes | None = None) -> XWingKeyPair:
 def encapsulate(suite: int, public_key: bytes) -> XWingEncapsulation:
     """Encapsulate to a verified prekey and return (shared_secret, ciphertext)."""
     _require_suite(suite)
-    _require_size(public_key, _MLKEM_PUBLIC_KEY_SIZE + _X25519_PUBLIC_KEY_SIZE, "public key")
+    _require_size(public_key, XWING_PUBLIC_KEY_SIZE, "public key")
     mlkem_public = MLKEM768PublicKey.from_public_bytes(public_key[:_MLKEM_PUBLIC_KEY_SIZE])
     recipient_public = public_key[_MLKEM_PUBLIC_KEY_SIZE:]
     ephemeral_key = X25519PrivateKey.generate()
