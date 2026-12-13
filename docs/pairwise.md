@@ -77,12 +77,14 @@ authenticated message, so choose the typed method before opening.
 
 JSON bodies can be objects, arrays, strings, numbers, booleans or null.
 Use unique string keys, valid Unicode and at most 64 nested containers.
-Numbers use finite double precision. Integers must be between
-−9,007,199,254,740,991 and 9,007,199,254,740,991. Encode larger identifiers
-or exact decimals as strings. JSON preserves values, with no guarantee
-of whitespace, numeric spelling or key order. The encrypted payload has
-an empty `attachments` array. Other media types, including the reserved
-`application/a2a+json`, are unsupported.
+All JSON numbers must be finite double-precision values in the range
+−9,007,199,254,740,991 through 9,007,199,254,740,991, inclusive. This limit
+also applies to scientific notation. Encode larger values such as `"1.5e20"`
+and exact decimals as strings. Serializing a value again can change
+whitespace, numeric spelling and key order.
+
+The encrypted payload has an empty `attachments` array. Other media types,
+including the reserved `application/a2a+json`, are unsupported.
 
 ## Encoding and derivation
 

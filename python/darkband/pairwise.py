@@ -207,7 +207,7 @@ def _validate_json(value: JSONValue, budget: int = _MAX_WIRE, depth: int = 0) ->
         if not -_MAX_INTEGER <= value <= _MAX_INTEGER:
             raise ValueError("JSON body integer exceeds the safe range")
     elif kind is float:
-        if not isfinite(value) or (value.is_integer() and abs(value) > _MAX_INTEGER):
+        if not isfinite(value) or abs(value) > _MAX_INTEGER:
             raise ValueError("JSON body number is nonfinite or exceeds the safe integer range")
     elif kind is list or kind is dict:
         if depth >= _MAX_JSON_DEPTH:
@@ -249,13 +249,11 @@ def _encode_body(body: str | Payload, recipient_count: int = 1) -> bytes:
         raise ValueError("Message body must be text or a typed payload")
     _validate_payload(body)
     payload = _json({"type": body.type, "body": body.body, "attachments": []}).encode("utf-8")
-    if len(payload) > _MAX_WIRE:
+    prefixed_size = 4 + len(payload)
+    padding = -prefixed_size % _BLOCK
+    if prefixed_size + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
         raise ValueError("Envelope exceeds the wire limit")
-    length_prefixed = len(payload).to_bytes(4, "big") + payload
-    padding = -len(length_prefixed) % _BLOCK
-    if len(length_prefixed) + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
-        raise ValueError("Envelope exceeds the wire limit")
-    return length_prefixed + bytes(padding)
+    return len(payload).to_bytes(4, "big") + payload + bytes(padding)
 
 
 def _decode_body(plaintext: bytes) -> Payload:

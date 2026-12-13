@@ -90,7 +90,7 @@ test('JSON payloads accept one interoperable value and reject ambiguous or lossy
 
   for (const raw of [
     '', 'null true', '{"x":1,"\\u0078":2}', '["\\uD800"]', '{"\\uDC00":0}',
-    '9007199254740992', '-9007199254740992', '9007199254740992e0', '9007199254740992.0', '1e400', depth65,
+    '9007199254740992', '-9007199254740992', '9007199254740992e0', '9007199254740992.0', '1.5e20', '1e400', depth65,
   ]) {
     assert.throws(() => parseJsonBody(raw), TypeError);
   }
@@ -101,7 +101,7 @@ test('JSON payloads accept one interoperable value and reject ambiguous or lossy
   const cyclic: { self?: unknown } = {};
   cyclic.self = cyclic;
   for (const body of [
-    undefined, NaN, Infinity, 9007199254740992, 1n, Symbol(), hook, '\ud800', new Date(), cyclic, Array(1),
+    undefined, NaN, Infinity, 9007199254740992, 1.5e20, 1n, Symbol(), hook, '\ud800', new Date(), cyclic, Array(1),
     { hidden: undefined }, { toJSON: hook }, { get x() { return hook(); } }, { [Symbol()]: true },
     new Proxy({}, { ownKeys() { throw new Error('private caught error'); } }), JSON.parse(depth65),
   ]) {
@@ -335,6 +335,7 @@ test('authenticated invalid payload structures are rejected and consumed', async
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
   const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
   const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+  const depth65 = '['.repeat(65) + 'null' + ']'.repeat(65);
   for (const [raw, reason] of [
     ['{"type":"application/a2a+json","body":{},"attachments":[]}', 'Unsupported payload type'],
     ['{"type":"text/plain","body":[0.5],"attachments":[]}', 'Invalid text payload'],
@@ -342,9 +343,12 @@ test('authenticated invalid payload structures are rejected and consumed', async
     ['{"type":"application/json","body":false,"attachments":["unexpected"]}', 'Invalid payload attachments'],
     ['{"type":"application/json","body":{"a":1,"\\u0061":2},"attachments":[]}', 'Duplicate JSON field'],
     ['{"type":"application/json","body":9007199254740992e0,"attachments":[]}', 'Invalid JSON payload number'],
+    [`{"type":"application/json","body":${depth65},"attachments":[]}`, 'JSON payload is nested too deeply'],
+    ['{"type":"application/json","body":"\\uD800","attachments":[]}', 'Invalid Unicode in JSON payload'],
+    [Buffer.from('{"type":"application/json","body":"\xff","attachments":[]}', 'latin1'), undefined],
     ['{"type":"application/json","body":"⚠ private invalid contents","attachments":', 'Invalid payload JSON'],
   ] as const) {
-    const payload = utf8.encode(raw);
+    const payload = typeof raw === 'string' ? utf8.encode(raw) : raw;
     const malformed = t.mock.method(crypto.subtle, 'encrypt', (...args: Parameters<typeof encrypt>) => {
       const [, , data] = args;
       if (data instanceof Uint8Array && data.length >= 1024) {
@@ -357,7 +361,8 @@ test('authenticated invalid payload structures are rejected and consumed', async
     const wire = await sender.seal('text', now, now + 1800);
     malformed.mock.restore();
     await assert.rejects(receiver.openPayload(wire, now),
-      (error: Error) => error instanceof PayloadError && error.cause instanceof Error && error.cause.message === reason);
+      (error: Error) => error instanceof PayloadError && error.cause instanceof TypeError
+        && (reason === undefined || error.cause.message === reason));
     await assert.rejects(receiver.openPayload(wire, now), { message: 'Replayed envelope' });
   }
 });

@@ -59,7 +59,7 @@ export function requireInteger(value: unknown): asserts value is number {
 }
 
 function requireJsonNumber(value: number) {
-  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+  if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
     throw new TypeError('Invalid JSON payload number');
   }
 }

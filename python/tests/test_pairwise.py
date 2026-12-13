@@ -125,7 +125,7 @@ class PairwiseTest(unittest.TestCase):
         cycle.append(cycle)
         for invalid in (
             cycle, [nested], {1: "nonstring key"}, {"\ud800": 1}, "\udfff", (1,), b"bytes", object(),
-            float("nan"), float("inf"), float("-inf"), 9007199254740992, -9007199254740992.0,
+            float("nan"), float("inf"), float("-inf"), 9007199254740992, -9007199254740992.0, 1.5e20,
         ):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
@@ -375,6 +375,7 @@ class PairwiseTest(unittest.TestCase):
             (b'1e400', "nonfinite"),
             (b'9007199254740992', "safe range"),
             (b'-9007199254740992e0', "safe integer range"),
+            (b'1.5e20', "safe integer range"),
             (b'[' * 65 + b'null' + b']' * 65, "depth limit"),
         ):
             with self.subTest(body=body):
