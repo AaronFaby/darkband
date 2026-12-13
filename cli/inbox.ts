@@ -3,7 +3,7 @@ import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { envelopeSignatureInput, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver } from '../src/crypto/pairwise.ts';
-import { RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { verify } from '../src/crypto/mldsa.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
@@ -39,7 +39,12 @@ function advance(db: DatabaseSync, roomId: string, after: number, seq: number): 
   if (changed.changes !== 1) throw new Error('Inbox cursor changed');
 }
 
-async function flush(db: DatabaseSync, context: PreparedRoom, replayAck: boolean): Promise<void> {
+async function refreshRoom(db: DatabaseSync, row: PinnedRoom, context: PreparedRoom): Promise<PreparedRoom | undefined> {
+  const refreshed = await resolveRoom(db, row, context.enrollment);
+  if (refreshed.directory?.body !== context.directory?.body) return refreshed;
+}
+
+async function flush(db: DatabaseSync, context: PreparedRoom, row: PinnedRoom, replayAck: boolean): Promise<PreparedRoom> {
   requireOperational(context);
   const roomId = context.room.id;
   let pending = db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?').get(roomId) as unknown as PendingOutput | undefined;
@@ -47,17 +52,31 @@ async function flush(db: DatabaseSync, context: PreparedRoom, replayAck: boolean
   if (pending && context.directory) {
     const record = JSON.parse(pending.line) as { record_type: string; sender_instance?: string };
     if (record.record_type === 'message') {
-      const sender = context.room.peers[1 - context.own];
-      if (record.sender_instance !== encode(sender.instanceId)) throw new Error('Pending sender does not match the hosted room');
-      try {
-        await context.room.trust.verify(sender.chain, sender.agentId, sender.instanceId, nowSeconds());
-      } catch (error) {
-        if (!(error instanceof RevokedCertificateError)) throw error;
-        transaction(db, () => {
-          requireOperational(context);
-          db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ?').run(roomId, pending!.seq);
-        });
-        pending = undefined;
+      for (let canRefresh = true; ; canRefresh = false) {
+        const sender = context.room.peers[1 - context.own];
+        if (record.sender_instance !== encode(sender.instanceId)) throw new Error('Pending sender does not match the hosted room');
+        const now = nowSeconds();
+        requireOperational(context);
+        try {
+          const { expiresAt } = certificateMetadata(sender.chain.instance);
+          // Check revocation even when the cached certificate has already expired.
+          await context.room.trust.verifyHistorical(sender.chain, sender.agentId, sender.instanceId, now, Math.min(now, expiresAt - 1));
+          if (now >= expiresAt) throw new CertificateValidityError();
+        } catch (error) {
+          if (error instanceof CertificateValidityError) {
+            const refreshed = canRefresh ? await refreshRoom(db, row, context) : undefined;
+            if (!refreshed) throw new RelayUnavailableError(error);
+            context = refreshed;
+            continue;
+          }
+          if (!(error instanceof RevokedCertificateError)) throw error;
+          transaction(db, () => {
+            requireOperational(context);
+            db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ?').run(roomId, pending!.seq);
+          });
+          pending = undefined;
+        }
+        break;
       }
     }
   }
@@ -75,6 +94,7 @@ async function flush(db: DatabaseSync, context: PreparedRoom, replayAck: boolean
   }
   const ack = pending?.seq ?? cursor;
   if ((pending || replayAck) && ack > 0) await expectOK(context, 'ack', { seq: ack });
+  return context;
 }
 
 function consume(db: DatabaseSync, roomId: string, key: Consumed): void {
@@ -165,9 +185,11 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
       try {
         verifiedRoom = await deliveryRoom(context.directory, room, delivery.wire, now);
       } catch (error) {
-        if (!(error instanceof EnvelopeError)) throw error;
-        const refreshed = await resolveRoom(db, row, context.enrollment);
-        if (refreshed.directory?.body !== context.directory.body) return refreshed;
+        if (!(error instanceof EnvelopeError || error instanceof CertificateValidityError)) throw error;
+        requireOperational(context);
+        const refreshed = await refreshRoom(db, row, context);
+        if (refreshed) return refreshed;
+        if (error instanceof CertificateValidityError) throw new RelayUnavailableError(error);
         await skipConfirmed(db, context, after, delivery);
         return;
       }
@@ -214,7 +236,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
       for (const room of rooms) {
         try {
           let context = await resolveRoom(db, room, enrollment);
-          await flush(db, context, !resumed.has(room.id));
+          context = await flush(db, context, room, !resumed.has(room.id));
           resumed.add(room.id);
           let handled = false;
           for (;;) {
@@ -229,7 +251,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
                 throw new RelayUnavailableError(new Error('Directory updated during delivery. Retry with current trust'));
               }
             }
-            if (currentCursor(db, room.id) === after) await flush(db, context, false);
+            if (currentCursor(db, room.id) === after) context = await flush(db, context, room, false);
             handled = true;
           }
           if (!context.directory || !follow || handled || nowSeconds() - (lastRefill.get(room.id) ?? 0) >= 60) {

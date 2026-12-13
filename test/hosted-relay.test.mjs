@@ -286,6 +286,18 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   }
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 200, result: {} });
   const activeAt = clock;
+  clock = neverClaimed.grant.expiresAt;
+  const behind = clock - 60;
+  const unused = { invite: neverClaimed.invite, proof: neverClaimed.proof };
+  const attempt = (input, key) => signed("enroll", input, key, behind)
+    .then((envelope) => room.directoryRequest("enroll", origin, envelope));
+  assert.deepEqual(await attempt(unused, neverClaimed.key), { status: 403, result: { error: "enrollment_expired" } });
+  assert.deepEqual(await attempt(unused, author.key), { status: 401, result: { error: "invalid_auth" } });
+  assert.deepEqual(await attempt({ ...unused, invite: { ...unused.invite, signature: author.invite.signature } }, neverClaimed.key),
+    { status: 400, result: { error: "invalid_invite" } });
+  const unusedLookup = await signed("directory", { proof: neverClaimed.proof }, neverClaimed.key, behind);
+  assert.deepEqual(await room.directoryRequest("directory", origin, unusedLookup), { status: 404, result: { error: "unknown_enrollment" } });
+
   clock = current.cutoff;
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
 

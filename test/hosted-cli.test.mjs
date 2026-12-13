@@ -351,14 +351,24 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   unlinkSync(join(cwd, 'admin/master.json'));
   const restart = () => startWorkerd(harness, bundle, pin, now);
   relay = await restart();
-  const agents = [start(enrollment(author, 'grants/author.json')), start(enrollment(reviewer, 'grants/reviewer.json'))];
+  const enrollmentCommands = [enrollment(author, 'grants/author.json'), enrollment(reviewer, 'grants/reviewer.json')];
+  const agents = enrollmentCommands.map((args) => start(args));
   const [[, authorKey], [, reviewerKey]] = await Promise.all(agents.map((agent) => agent.match('stderr', fingerprint)));
   await eventually(async () => {
     const entries = JSON.parse(await run([...admin, 'pending']));
     return entries[0].fingerprint === authorKey && entries[1].fingerprint === reviewerKey;
   }, 'Enrollment proofs did not arrive');
+  await Promise.all(agents.map((agent) => agent.stop()));
   await run([...admin, 'approve', '--author', authorKey, '--reviewer', reviewerKey]);
-  for (const { status, stderr } of await Promise.all(agents.map((agent) => agent.done))) assert.equal(status, 0, stderr);
+  await relay.stop();
+  const grantExpiresAt = JSON.parse(readFileSync(join(cwd, 'grants/author.json'))).grant.expiresAt;
+  setTime(grantExpiresAt - 60);
+  relay = await startWorkerd(harness, bundle, pin, grantExpiresAt);
+  const resumed = enrollmentCommands.map((args) => start(args, { DARKBAND_TEST_WATCH_RELAY: '1' }));
+  for (const { status, stderr } of await Promise.all(resumed.map((agent) => agent.done))) {
+    assert.equal(status, 0, stderr);
+    assert.match(stderr, /\/v1\/hosted\/enroll HTTP 403[\s\S]*\/v1\/hosted\/directory HTTP 200/);
+  }
 
   const directory = () => meta('admin', 'hosted:admin-directory');
   const published = () => meta('admin', 'hosted:published-version');

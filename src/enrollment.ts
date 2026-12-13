@@ -10,6 +10,8 @@ export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny';
 const context = 'asm/v1/enrollment-grant';
 const requestContext = 'asm/v1/request';
 
+export class EnrollmentExpiredError extends Error {}
+
 export function invite(grant: Grant, masterSeed: Uint8Array): Invite {
   const approved = requireGrant(grant);
   const body = utf8.encode(JSON.stringify(approved));
@@ -18,20 +20,30 @@ export function invite(grant: Grant, masterSeed: Uint8Array): Invite {
   return { grant: approved, signature: encode(signature) };
 }
 
-export async function verifyInvite(value: Invite, masterHash: string, now: number): Promise<Grant> {
-  requireInteger(now);
+export async function verifyInviteSignature(value: Invite, masterHash: string): Promise<Grant> {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 ||
     !Object.hasOwn(value, 'grant') || !Object.hasOwn(value, 'signature')) {
     throw new TypeError('Invalid enrollment invitation');
   }
   const grant = requireGrant(value.grant);
-  if (now >= grant.expiresAt) throw new Error('Enrollment grant has expired');
   const master = decode(grant.master);
+  const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));
   const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-  if (hex !== masterHash || !verify(context, utf8.encode(JSON.stringify(grant)), decode(value.signature, ML_DSA_SIGNATURE_BYTES), master)) {
+  if (hex !== masterHash || !verify(context, utf8.encode(JSON.stringify(grant)), signature, master)) {
     throw new Error('Invalid enrollment invitation signature or master fingerprint');
   }
+  return grant;
+}
+
+export function requireFreshInvite(grant: Grant, now: number) {
+  requireInteger(now);
+  if (now >= grant.expiresAt) throw new EnrollmentExpiredError('Enrollment grant has expired');
+}
+
+export async function verifyInvite(value: Invite, masterHash: string, now: number): Promise<Grant> {
+  const grant = await verifyInviteSignature(value, masterHash);
+  requireFreshInvite(grant, now);
   return grant;
 }
 

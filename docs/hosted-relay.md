@@ -118,6 +118,9 @@ Each agent generates its signing key locally. Send the printed key
 fingerprint back to the administrator through the trusted channel.
 If interrupted, rerun with the same state directory and invitation.
 The relay binds the grant to the first verified key.
+If the grant expires during polling, an already approved agent can finish
+with that same key by fetching the signed directory. The relay rejects
+new claims after expiry.
 
 On the administrator host, compare both fingerprints with the pending
 requests. Use the values confirmed by the agents for approval. The relay
@@ -186,7 +189,10 @@ If the list in the file has expired, installation needs a fresh signed
 directory from the relay that still certifies the same renewal.
 The instance ID and public key stay the same. A queued message retains
 the hashes of its original certificates, so a renewal does not change the
-key derivation for that message.
+key derivation for that message. If a sender's certificate expires while
+messages are queued, `inbox --follow` waits for a valid renewal. A one-shot
+inbox can be retried after the administrator publishes the renewal.
+
 Choose a new output filename for each renewal. Retry with the original
 path to resume an interrupted renewal. Once published, the agent must
 install the new certificate before resuming normal operations.

@@ -78,7 +78,7 @@ test('a failed pre-approval renewal leaves its path available to the other membe
   assert.equal(directoryVersion(metadata(db, adminDirectory)), 2);
 });
 
-test('one-shot inbox recovers when a sender expires and renews mid-batch, and publishes immediately usable prekeys', async (t) => {
+async function setupInbox(t) {
   const { workspace, db, admin, proofs, initial } = await setup(t);
   const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
   const before = expiresAt - 1;
@@ -88,40 +88,10 @@ test('one-shot inbox recovers when a sender expires and renews mid-batch, and pu
   pinRoom(db, previousRoom, previous.manifest, enrollment.alias);
   const renewed = await reviseDirectory(previous, admin, 'renew', 0, expiresAt);
   const newRoom = await verifyDirectory(renewed, admin.masterHash, expiresAt, previous);
-  const wire = await Promise.all([previousRoom, newRoom].map(async (room, index) => {
-    const prekey = generateKeyPair(XWING_SUITE, seed(index + 3));
-    const record = await signPrekey(prekey.publicKey, 'one-time', before, before + 600, seed(2));
-    const { keyId } = await verifyPrekey(record, room.keys[1], before);
-    db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, encode(keyId), encode(record), prekey.secretKey, before + 600);
-    return new Sender(room.trust, {
-      room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record,
-    }, seed(1)).seal(`Delivery ${index + 1}`, before + index, before + 300);
-  }));
-  let current = before;
-  Date.now.mock.mockImplementation(() => current * 1000);
-  let directories = 0;
-  const acks = [];
-  const published = [];
-  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
-    const operation = url.slice(url.lastIndexOf('/') + 1);
-    const input = JSON.parse(JSON.parse(body).body);
-    if (operation === 'directory') {
-      directories++;
-      return Response.json({ directory: current < expiresAt ? previous : renewed });
-    }
-    if (operation === 'pull') return Response.json(input.after < wire.length ? { seq: input.after + 1, wire: wire[input.after] } : {});
-    if (operation === 'ack') {
-      acks.push(input.seq);
-      current = expiresAt;
-      return Response.json({ ok: true });
-    }
-    assert.equal(operation, 'publish');
-    for (const record of input.records) {
-      published.push(await verifyPrekey(decode(record), newRoom.keys[1], expiresAt - 300));
-    }
-    return Response.json({ ok: true, available: input.records.length });
-  });
+  return { workspace, db, admin, enrollment, before, expiresAt, previous, previousRoom, renewed, newRoom };
+}
 
+function captureOutput(t) {
   const originalWrite = process.stdout.write;
   const messages = [];
   t.mock.method(process.stdout, 'write', function (data, ...args) {
@@ -130,12 +100,109 @@ test('one-shot inbox recovers when a sender expires and renews mid-batch, and pu
     queueMicrotask(args.at(-1));
     return true;
   });
-  await inbox(db, workspace, enrollment, false);
-  assert.deepEqual(messages, ['Delivery 1', 'Delivery 2']);
-  assert.deepEqual(acks, [1, 2]);
-  assert.equal(directories, 2);
-  assert.equal(directoryVersion(metadata(db, agentDirectory)), directoryVersion(renewed));
-  assert.equal(published.length, 8);
+  return messages;
+}
+
+for (const scenario of ['renewed certificate', 'old certificate', 'temporary expiry']) {
+  test(`one-shot inbox handles a mid-batch sender expiry with ${scenario}`, async (t) => {
+    const { workspace, db, enrollment, before, expiresAt, previous, previousRoom, renewed, newRoom } = await setupInbox(t);
+    const rooms = [previousRoom, scenario === 'renewed certificate' ? newRoom : previousRoom];
+    const deliveries = await Promise.all(rooms.map(async (room, index) => {
+      const prekey = generateKeyPair(XWING_SUITE, seed(index + 3));
+      const record = await signPrekey(prekey.publicKey, 'one-time', before, before + 600, seed(2));
+      const { keyId } = await verifyPrekey(record, room.keys[1], before);
+      const key = encode(keyId);
+      db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, key, encode(record), prekey.secretKey, before + 600);
+      const wire = await new Sender(room.trust, {
+        room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record,
+      }, seed(1)).seal(`Delivery ${index + 1}`, room === newRoom ? expiresAt : before, before + 300);
+      return { key, wire };
+    }));
+    let current = before;
+    Date.now.mock.mockImplementation(() => current * 1000);
+    let renewalAvailable = scenario !== 'temporary expiry';
+    let directories = 0;
+    const acks = [];
+    const published = [];
+    t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+      const operation = url.slice(url.lastIndexOf('/') + 1);
+      const input = JSON.parse(JSON.parse(body).body);
+      if (operation === 'directory') {
+        directories++;
+        return Response.json({ directory: current < expiresAt || !renewalAvailable ? previous : renewed });
+      }
+      if (operation === 'pull') {
+        const next = deliveries[input.after];
+        return Response.json(next ? { seq: input.after + 1, wire: next.wire } : {});
+      }
+      if (operation === 'ack') {
+        acks.push(input.seq);
+        current = expiresAt;
+        return Response.json({ ok: true });
+      }
+      assert.equal(operation, 'publish');
+      for (const record of input.records) {
+        published.push(await verifyPrekey(decode(record), newRoom.keys[1], expiresAt - 300));
+      }
+      return Response.json({ ok: true, available: input.records.length });
+    });
+    const messages = captureOutput(t);
+
+    if (!renewalAvailable) {
+      await assert.rejects(inbox(db, workspace, enrollment, false), RelayUnavailableError);
+      assert.deepEqual(messages, ['Delivery 1']);
+      assert.deepEqual(acks, [1]);
+      assert.equal(directories, 2);
+      assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 1);
+      assert.equal(db.prepare('SELECT key_id FROM prekeys').get().key_id, deliveries[1].key);
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM pending_output').get().count, 0);
+      renewalAvailable = true;
+    }
+
+    await inbox(db, workspace, enrollment, false);
+    assert.deepEqual(messages, ['Delivery 1', 'Delivery 2']);
+    assert.deepEqual(acks, scenario === 'temporary expiry' ? [1, 1, 2] : [1, 2]);
+    assert.equal(directories, scenario === 'temporary expiry' ? 3 : 2);
+    assert.equal(directoryVersion(metadata(db, agentDirectory)), directoryVersion(renewed));
+    assert.equal(published.length, 8);
+  });
+}
+
+test('following inbox preserves pending output until the expired sender renews', { timeout: 30000 }, async (t) => {
+  const { workspace, db, enrollment, expiresAt, previous, previousRoom, renewed } = await setupInbox(t);
+  const line = JSON.stringify({ record_type: 'message', sender_instance: encode(previousRoom.peers[0].instanceId), body: 'Staged message' });
+  db.prepare('INSERT INTO pending_output VALUES (?, ?, ?)').run(previousRoom.id, 1, line);
+  Date.now.mock.mockImplementation(() => expiresAt * 1000);
+  const messages = captureOutput(t);
+  const acks = [];
+  let directories = 0;
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const operation = url.slice(url.lastIndexOf('/') + 1);
+    if (operation === 'directory') {
+      directories++;
+      if (directories === 3) {
+        assert.equal(db.prepare('SELECT line FROM pending_output').get().line, line);
+        assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 0);
+        assert.deepEqual(acks, []);
+        assert.deepEqual(messages, []);
+      }
+      return Response.json({ directory: directories < 3 ? previous : renewed });
+    }
+    if (operation === 'ack') {
+      acks.push(JSON.parse(JSON.parse(body).body).seq);
+      return Response.json({ ok: true });
+    }
+    if (operation === 'pull') return Response.json({});
+    assert.equal(operation, 'publish');
+    return Response.json({ error: 'test_finished' }, { status: 403 });
+  });
+
+  await assert.rejects(inbox(db, workspace, enrollment, true), /test_finished/);
+  assert.deepEqual(messages, ['Staged message']);
+  assert.deepEqual(acks, [1]);
+  assert.equal(directories, 3);
+  assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM pending_output').get().count, 0);
 });
 
 test('crossing the list cutoff during agent authorization produces a retryable error', async (t) => {

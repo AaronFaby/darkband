@@ -282,9 +282,14 @@ function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, si
 }
 
 function requireCurrentCertificate(cert: Certificate, now: number) {
-  if (now < cert.validFrom || now >= cert.expiresAt) throw new Error('Certificate is outside its validity interval');
+  if (now < cert.validFrom || now >= cert.expiresAt) throw new CertificateValidityError();
 }
 
+export class CertificateValidityError extends Error {
+  constructor() {
+    super('Certificate is outside its validity interval');
+  }
+}
 export class RevokedCertificateError extends Error {}
 export class RevocationListFreshnessError extends Error {}
 

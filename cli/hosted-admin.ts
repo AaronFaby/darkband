@@ -211,7 +211,7 @@ async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', 
   const readRevision = () => {
     const saved = id ? metadata<Revision>(db, id) : undefined;
     if (output && id) {
-      if (saved && (saved.target ?? metadata<{ target: number }>(db, id + ':target')?.target) !== target) {
+      if (saved && saved.target !== target) {
         throw new Error('That renewal path belongs to another instance');
       }
       if (!saved && existsSync(output)) throw new Error('Choose a new path for the renewal document');

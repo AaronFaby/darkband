@@ -139,8 +139,9 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
   });
   console.error(`Enrollment key SHA-256 ${fingerprint(decode(enrollment.proof.publicKey, ML_DSA_PUBLIC_KEY_BYTES))}`);
   let candidate: unknown;
+  let expiredByRelay = false;
   for (;;) {
-    if (enrollment.invite && nowSeconds() < grant.expiresAt) {
+    if (enrollment.invite && !expiredByRelay && nowSeconds() < grant.expiresAt) {
       try {
         const result = await authenticatedHostedRequest(grant.relay, 'enroll',
           { invite: enrollment.invite, proof: enrollment.proof }, enrollment.seed, nowSeconds());
@@ -150,6 +151,10 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
         }
         if (result.status !== 'pending') throw new Error('Invalid hosted enrollment response');
       } catch (error) {
+        if (error instanceof RelayResponseError && error.status === 403 && error.code === 'enrollment_expired') {
+          expiredByRelay = true;
+          continue;
+        }
         if (!(error instanceof RelayUnavailableError)) throw error;
       }
       await sleep(1000);
@@ -157,7 +162,8 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
       try {
         candidate = await fetchDirectory(enrollment);
       } catch (error) {
-        if (error instanceof RelayResponseError && error.status < 500 && nowSeconds() >= grant.expiresAt) {
+        if (error instanceof RelayResponseError && error.status === 404 && error.code === 'unknown_enrollment'
+          && (expiredByRelay || nowSeconds() >= grant.expiresAt)) {
           throw new Error('Enrollment grant expired before approval', { cause: error });
         }
         throw error;

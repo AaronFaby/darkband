@@ -5,7 +5,7 @@ import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, verifyDirectory } from "../src/directory.ts";
-import { verifyHostedRequest, verifyInvite } from "../src/enrollment.ts";
+import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 
 const MAX_POST_BYTES = 1024 * 1024;
@@ -180,7 +180,7 @@ export class Room extends DurableObject {
   }
 
   async #invite(invite, origin) {
-    const grant = await verified(() => verifyInvite(invite, this.pin, nowSeconds()), 400, "invalid_invite");
+    const grant = await verified(() => verifyInviteSignature(invite, this.pin), 400, "invalid_invite");
     require(grant.relay === origin, 403, "invalid_origin");
     return grant;
   }
@@ -231,7 +231,7 @@ export class Room extends DurableObject {
         this.sql.exec("UPDATE directory SET version = ?, snapshot = ? WHERE singleton = 1", version, snapshot);
       } else {
         for (const { grant, publicKey } of members) {
-          require(committedAt < grant.expiresAt, 403, "enrollment_expired");
+          requireFreshInvite(grant, committedAt);
           const row = this.#enrollment(grant);
           require(!row?.denied, 403, "enrollment_denied");
           require(row?.proof && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
@@ -260,7 +260,7 @@ export class Room extends DurableObject {
     const signed = await verified(() => verifyHostedRequest(operation, body, auth, decode(publicKey), nowSeconds()), 401, "invalid_auth");
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
-      if (enrolling) require(now < grant.expiresAt, 403, "enrollment_expired");
+      if (enrolling) requireFreshInvite(grant, now);
       const directory = this.#directory();
       const row = this.#enrollment(grant);
       require(!row?.denied, 403, "enrollment_denied");
@@ -295,7 +295,7 @@ export class Room extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const committedAt = nowSeconds();
       require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
-      require(grants.every(({ expiresAt }) => committedAt < expiresAt), 403, "enrollment_expired");
+      for (const grant of grants) requireFreshInvite(grant, committedAt);
       this.#acceptNonce(`admin:${encode(certificate.serial)}`, signed, committedAt, 401);
       if (!denying) return { proofs: grants.map((grant) => {
         const row = this.#enrollment(grant);
@@ -331,6 +331,7 @@ export class Room extends DurableObject {
       }
       return { status: 200, result };
     } catch (error) {
+      if (error instanceof EnrollmentExpiredError) return { status: 403, result: { error: "enrollment_expired" } };
       return failure(error, "hosted");
     }
   }
