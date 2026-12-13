@@ -493,8 +493,13 @@ The [in-memory example](../examples/handoff.ts) exercises the
 [identity records](identity.md) and [pairwise message format](pairwise.md).
 The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
 durable endpoint state and a loopback relay with one SQLite-backed Durable
-Object per two-member room. The exit tests below apply to the complete
-milestone.
+Object per two-member room. The [hosted walkthrough](hosted-relay.md)
+adds remote enrollment, certificate renewal and revocation for one fixed
+pair per deployment. The Worker stores the signed directory and message
+queue in the same Durable Object so it can check the current revision at
+commit time. Multi-room distribution through D1, WebSockets and an
+independent expiry monitor remain planned. The exit tests below apply
+to the complete milestone.
 
 **Scope.**
 

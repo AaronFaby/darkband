@@ -111,6 +111,15 @@ function readCertificate(record: Uint8Array<ArrayBuffer>, role: number) {
   return { org, issuer, serial, validFrom, expiresAt, agentId, instanceId, kind, coHosted: hostedCode === 1, publicKey } as const;
 }
 
+export function certificateMetadata(record: Uint8Array) {
+  const bytes = copy(record, 'Certificate', CERTIFICATE_BYTES);
+  if (bytes[1] !== ADMIN && bytes[1] !== INSTANCE && bytes[1] !== REVOCATION_SIGNER) {
+    throw new Error('Invalid certificate role');
+  }
+  const { serial, validFrom, expiresAt } = readCertificate(bytes, bytes[1]);
+  return { serial, validFrom, expiresAt };
+}
+
 function requireChild(child: CertificateFields, admin: CertificateFields) {
   if (equalBytes(child.serial, admin.serial) || child.validFrom < admin.validFrom || child.expiresAt > admin.expiresAt) {
     throw new Error('Invalid child certificate serial or lifetime');
@@ -228,20 +237,23 @@ function requireFreshList(issuedAt: number, nextUpdate: number, now: number) {
 
 type Certificate = ReturnType<typeof readCertificate>;
 
-function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate, now: number) {
+export function revocationInterval(record: Uint8Array) {
   if (record.length < listLength(0, 0) || record[0] !== VERSION) throw new Error('Invalid revocation list version or length');
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65) };
+}
+
+function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate) {
+  const { issuedAt, nextUpdate } = revocationInterval(record);
   if (!equalBytes(record.subarray(1, 33), signer.org) || !equalBytes(record.subarray(33, 49), signer.serial)) {
     throw new Error('Revocation list does not match its signer');
   }
   const view = new DataView(record.buffer);
   const sequence = readU53(view, 49);
-  const issuedAt = readU53(view, 57);
-  const nextUpdate = readU53(view, 65);
   const instanceCount = view.getUint32(73);
   const serialCount = view.getUint32(77);
   if (record.length !== listLength(instanceCount, serialCount)) throw new Error('Invalid revocation list length');
   requireListInterval(issuedAt, nextUpdate, signer);
-  requireFreshList(issuedAt, nextUpdate, now);
   requireSignature(record, record.length - ML_DSA_SIGNATURE_BYTES, LIST_CONTEXT, signer.publicKey);
 
   const instances = new Set<string>();
@@ -271,6 +283,8 @@ function requireCurrentCertificate(cert: Certificate, now: number) {
   if (now < cert.validFrom || now >= cert.expiresAt) throw new Error('Certificate is outside its validity interval');
 }
 
+export class RevokedCertificateError extends Error {}
+
 export class Trust {
   readonly #master: Uint8Array<ArrayBuffer>;
   readonly #org: Promise<Uint8Array<ArrayBuffer>>;
@@ -290,6 +304,17 @@ export class Trust {
     if (this.#current) return this.#current.nextUpdate - CLOCK_SKEW;
   }
 
+  get revocations(): RevocationFields | undefined {
+    const current = this.#current;
+    if (!current) return;
+    const { sequence, issuedAt, nextUpdate, instances, serials } = current;
+    const bytes = (value: string) => Uint8Array.from(value, (character) => character.charCodeAt(0));
+    return {
+      sequence, issuedAt, nextUpdate, deniedInstanceIds: [...instances].map(bytes),
+      revokedSerials: [...serials].map(([serial, expiresAt]) => ({ serial: bytes(serial), expiresAt })),
+    };
+  }
+
   async #verifyChain(adminRecord: Uint8Array<ArrayBuffer>, childRecord: Uint8Array<ArrayBuffer>, role: number, now: number) {
     requireU53(now);
     const admin = readCertificate(adminRecord, ADMIN);
@@ -307,11 +332,13 @@ export class Trust {
 
   async update(adminCert: Uint8Array, signerCert: Uint8Array, list: Uint8Array, now: number) {
     const listRecord = copy(list, 'Revocation list');
+    const { issuedAt, nextUpdate } = revocationInterval(listRecord);
+    requireFreshList(issuedAt, nextUpdate, now);
     const { admin, child } = await this.#verifyChain(
       copy(adminCert, 'Admin certificate', CERTIFICATE_BYTES),
       copy(signerCert, 'Revocation signer certificate', CERTIFICATE_BYTES), REVOCATION_SIGNER, now,
     );
-    const next = readRevocations(listRecord, admin, child, now);
+    const next = readRevocations(listRecord, admin, child);
     const hash = await digest(listRecord);
     const current = this.#current;
     if (current) {
@@ -334,22 +361,34 @@ export class Trust {
     this.#current = { ...next, digest: hash };
   }
 
-  async verify(chain: Chain, expectedAgentId: Uint8Array, expectedInstanceId: Uint8Array, now: number) {
+  async verifyInstanceCertificate(chain: Chain, expectedAgentId: Uint8Array, expectedInstanceId: Uint8Array, at: number) {
     const agentId = copy(expectedAgentId, 'Expected agent ID', ID_BYTES);
     const instanceId = copy(expectedInstanceId, 'Expected instance ID', ID_BYTES);
     const instanceRecord = copy(chain.instance, 'Instance certificate', CERTIFICATE_BYTES);
-    const { admin, child } = await this.#verifyChain(copy(chain.admin, 'Admin certificate', CERTIFICATE_BYTES), instanceRecord, INSTANCE, now);
+    const { admin, child } = await this.#verifyChain(copy(chain.admin, 'Admin certificate', CERTIFICATE_BYTES), instanceRecord, INSTANCE, at);
     if (!equalBytes(child.agentId, agentId) || !equalBytes(child.instanceId, instanceId)) {
       throw new Error('Certificate does not match expected identity');
     }
     const certHash = await digest(instanceRecord);
+    const { publicKey, kind, coHosted, validFrom, expiresAt, serial } = child;
+    return { publicKey, certHash, kind, coHosted, validFrom, expiresAt, serial, adminSerial: admin.serial };
+  }
+
+  verify(chain: Chain, expectedAgentId: Uint8Array, expectedInstanceId: Uint8Array, now: number) {
+    return this.verifyHistorical(chain, expectedAgentId, expectedInstanceId, now, now);
+  }
+
+  async verifyHistorical(chain: Chain, expectedAgentId: Uint8Array, expectedInstanceId: Uint8Array, now: number, signedAt: number) {
+    requireU53(now);
+    const instanceId = copy(expectedInstanceId, 'Expected instance ID', ID_BYTES);
+    const { publicKey, certHash, kind, coHosted, validFrom, expiresAt, serial, adminSerial } =
+      await this.verifyInstanceCertificate(chain, expectedAgentId, instanceId, signedAt);
     const current = this.#current;
     if (!current || now < current.signerValidFrom) throw new Error('No current revocation list');
     requireFreshList(current.issuedAt, current.nextUpdate, now);
-    if (current.instances.has(idKey(instanceId)) || current.serials.has(idKey(admin.serial)) || current.serials.has(idKey(child.serial))) {
-      throw new Error('Revoked instance or certificate');
+    if (current.instances.has(idKey(instanceId)) || current.serials.has(idKey(adminSerial)) || current.serials.has(idKey(serial))) {
+      throw new RevokedCertificateError('Revoked instance or certificate');
     }
-    const { publicKey, kind, coHosted, validFrom, expiresAt } = child;
     return { publicKey, certHash, kind, coHosted, validFrom, expiresAt };
   }
 }

@@ -1,0 +1,63 @@
+type Fields = Record<string, unknown>;
+export const relayResponseLimit = 1024 * 1024;
+
+export class RelayUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'Relay transport failed', { cause });
+  }
+}
+
+export class RelayResponseError extends Error {
+  readonly status: number;
+  readonly code: unknown;
+
+  constructor(operation: string, status: number, code: unknown) {
+    super(`Relay ${operation} failed (HTTP ${status}${typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? `, ${code}` : ''})`);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function responseJSON(response: Response): Promise<Fields> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Relay response is missing its body');
+  let length = 0;
+  const chunks: Uint8Array[] = [];
+  try {
+    for (;;) {
+      const next = await reader.read().catch((error: unknown) => { throw new RelayUnavailableError(error); });
+      if (next.done) break;
+      length += next.value.length;
+      if (length > relayResponseLimit) throw new Error('Relay response exceeds the size limit');
+      chunks.push(next.value);
+    }
+    const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) throw new Error('Invalid relay response');
+    return decoded as Fields;
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    if (error instanceof RelayUnavailableError) throw error;
+    throw new Error('Invalid or oversized relay response');
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function request(origin: string, path: string, input: object): Promise<Fields> {
+  const operation = path.slice(path.lastIndexOf('/') + 1);
+  const response = await fetch(origin + path, {
+    method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input), signal: AbortSignal.timeout(10000),
+  }).catch((error: unknown) => { throw new RelayUnavailableError(error); });
+  if (response.status >= 500 || response.status === 408 || response.status === 429) {
+    await response.body?.cancel().catch(() => {});
+    throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
+  }
+  const output = await responseJSON(response);
+  if (!response.ok) throw new RelayResponseError(operation, response.status, output.error);
+  return output;
+}
+
+export function hostedRequest(origin: string, operation: string, input: object): Promise<Fields> {
+  return request(origin, `/v1/hosted/${operation}`, input);
+}

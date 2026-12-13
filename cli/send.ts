@@ -6,7 +6,7 @@ import { Sender } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { decode, encode } from '../src/local.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
-import { pairFor, positiveSequence, post, RelayResponseError, resolveRoom, type PreparedRoom } from './relay.ts';
+import { pairFor, positiveSequence, post, RelayResponseError, requireOperational, resolveRoom, type PreparedRoom } from './relay.ts';
 import { transaction } from './state.ts';
 
 interface SendRecord {
@@ -57,6 +57,10 @@ function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
 }
 
 async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object) {
+  if (context.directory) {
+    const recipient = context.room.peers[1 - context.own];
+    await context.room.trust.verify(recipient.chain, recipient.agentId, recipient.instanceId, nowSeconds());
+  }
   try {
     return await post(context, operation, input);
   } catch (error) {
@@ -84,6 +88,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     seed.fill(0);
   }
   return transaction(db, () => {
+    requireOperational(context);
     const current = currentSend(db, record);
     if (current.wire !== replacing || current.receipt !== null) return current.wire ?? undefined;
     db.prepare('UPDATE sends SET wire = ? WHERE request_id = ?').run(proposed, record.request_id);
@@ -132,7 +137,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     writeReceipt(JSON.parse(record.receipt) as Receipt, json);
     return true;
   }
-  const context = await resolveRoom(row, enrollment);
+  const context = await resolveRoom(db, row, enrollment);
   let wire = record.wire ?? await stageWire(db, context, record, input.text, null);
   if (wire === undefined) return writePending(record, json);
   let accepted;
@@ -159,6 +164,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     recipients: [{ instance_id: encode(context.room.peers[1 - context.own].instanceId), status: 'queued' }],
   };
   transaction(db, () => {
+    requireOperational(context);
     const current = savedSend(db, id);
     if (current?.message_id !== record.message_id || wire !== current.wire) throw new Error('Saved send changed');
     const encoded = JSON.stringify(receipt);

@@ -1,0 +1,190 @@
+import { randomBytes } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
+import { verifyInvite, type Invite } from '../src/enrollment.ts';
+import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
+import { hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
+import { fingerprint, nowSeconds, pinRoom, requireAlias } from './provision.ts';
+import { metadata, readDocument, setMetadata, storeMetadata, transaction } from './state.ts';
+
+export interface HostedEnrollment {
+  hosted: true;
+  seed: string;
+  proof: Proof;
+  masterHash: string;
+  alias: string;
+  invite?: Invite;
+  installed?: string;
+}
+
+const enrollmentKey = 'hosted:enrollment';
+const directoryKey = 'hosted:accepted-directory';
+
+export function hostedEnrollment(db: DatabaseSync): HostedEnrollment | undefined {
+  return metadata<HostedEnrollment>(db, enrollmentKey);
+}
+
+function sameDirectory(a: Directory | undefined, b: Directory | undefined): boolean {
+  return a === undefined ? b === undefined : a.body === b?.body && a.signature === b?.signature
+    && a.manifest.body === b.manifest.body && a.manifest.signature === b.manifest.signature;
+}
+
+function sameInvite(a: Invite, b: Invite): boolean {
+  return a.signature === b.signature && JSON.stringify(requireGrant(a.grant)) === JSON.stringify(requireGrant(b.grant));
+}
+
+function checkOrigin(room: Room, enrollment: HostedEnrollment): 0 | 1 {
+  if (room.relay !== enrollment.proof.grant.relay) throw new Error('Hosted directory relay does not match the enrollment grant');
+  const own = room.peers.findIndex((peer) => encode(peer.instanceId) === enrollment.proof.grant.instanceId);
+  if (own !== 0 && own !== 1) throw new Error('Enrollment does not identify a hosted room member');
+  return own;
+}
+
+async function applyDirectory(
+  db: DatabaseSync, enrollment: HostedEnrollment, candidate: Directory, install?: 'bootstrap' | 'renewal' | 'observe',
+): Promise<{ room: Room; directory: Directory; assertCurrent: () => void }> {
+  for (;;) {
+    const previous = metadata<Directory>(db, directoryKey);
+    const now = nowSeconds();
+    const room = await verifyDirectory(candidate, enrollment.masterHash, now, previous, enrollment.proof).catch((error: unknown) => {
+      if (error instanceof Error && error.message === 'Revocation list is not current') throw new RelayUnavailableError(error);
+      throw error;
+    });
+    const own = checkOrigin(room, enrollment);
+    const member = room.peers[own];
+    const certificate = encode(member.chain.instance);
+    const accepted = transaction(db, () => {
+      if (!sameDirectory(previous, metadata<Directory>(db, directoryKey))) return false;
+      if (!sameDirectory(previous, candidate)) setMetadata(db, directoryKey, candidate);
+      return true;
+    });
+    if (!accepted) continue;
+
+    // Record verified denials before failing authorization.
+    const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds());
+    const authorized = transaction(db, () => {
+      if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) return false;
+      const saved = hostedEnrollment(db);
+      if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
+      if (install === 'renewal' || (install === 'bootstrap' && saved.invite)) {
+        setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
+      } else if (install !== 'observe' && saved.installed !== certificate) {
+        throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+      }
+      return true;
+    });
+    if (!authorized) continue;
+
+    const assertCurrent = () => {
+      if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) {
+        throw new RelayUnavailableError(new Error('The verified directory changed during this operation. Retry with current trust'));
+      }
+      if (nowSeconds() >= room.cutoff) throw new RelayUnavailableError(new Error('The signed revocation list is at its freshness cutoff'));
+      if (nowSeconds() >= verified.expiresAt) throw new Error('Instance certificate expired. Install a renewal');
+    };
+    return { room, directory: candidate, assertCurrent };
+  }
+}
+
+export async function currentHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment) {
+  const { directory } = await hostedRequest(enrollment.proof.grant.relay, 'directory', { proof: enrollment.proof });
+  return applyDirectory(db, enrollment, directory as Directory);
+}
+
+export async function enrollHosted(db: DatabaseSync, source: string, alias: string) {
+  requireAlias(alias);
+  const submitted = readDocument<Invite>(source);
+  const grant = requireGrant(submitted?.grant);
+  const masterHash = fingerprint(decode(grant.master, ML_DSA_PUBLIC_KEY_BYTES));
+  const saved = hostedEnrollment(db);
+  if (!saved) await verifyInvite(submitted, masterHash, nowSeconds());
+  const enrollment = transaction(db, () => {
+    if (metadata(db, 'admin') || metadata(db, 'hosted:admin') || metadata(db, 'enrollment')) {
+      throw new Error('This state directory already serves another Darkband role');
+    }
+    const concurrent = hostedEnrollment(db);
+    if (concurrent) {
+      if (masterHash !== concurrent.masterHash || JSON.stringify(grant) !== JSON.stringify(concurrent.proof.grant)
+        || (concurrent.invite && !sameInvite(submitted, concurrent.invite)) || alias !== concurrent.alias) {
+        throw new Error('This state directory already has a different enrollment or alias');
+      }
+      return concurrent;
+    }
+    const seed = randomBytes(ML_DSA_SEED_BYTES);
+    try {
+      const created: HostedEnrollment = {
+        hosted: true, masterHash, alias, seed: encode(seed), proof: prove(grant, seed, nowSeconds()), invite: submitted,
+      };
+      storeMetadata(db, enrollmentKey, created);
+      return created;
+    } finally {
+      seed.fill(0);
+    }
+  });
+  console.error(`Enrollment key SHA-256 ${fingerprint(decode(enrollment.proof.publicKey, ML_DSA_PUBLIC_KEY_BYTES))}`);
+  let candidate: unknown;
+  for (;;) {
+    if (enrollment.invite && nowSeconds() < grant.expiresAt) {
+      try {
+        const result = await hostedRequest(grant.relay, 'enroll', { invite: enrollment.invite, proof: enrollment.proof });
+        if (result.status === 'approved') {
+          candidate = result.directory;
+          break;
+        }
+        if (result.status !== 'pending') throw new Error('Invalid hosted enrollment response');
+      } catch (error) {
+        if (!(error instanceof RelayUnavailableError)) throw error;
+      }
+      await sleep(1000);
+    } else {
+      try {
+        ({ directory: candidate } = await hostedRequest(grant.relay, 'directory', { proof: enrollment.proof }));
+      } catch (error) {
+        if (error instanceof RelayResponseError && error.status < 500 && nowSeconds() >= grant.expiresAt) {
+          throw new Error('Enrollment grant expired before approval', { cause: error });
+        }
+        throw error;
+      }
+      break;
+    }
+  }
+  const context = await applyDirectory(db, enrollment, candidate as Directory, enrollment.invite ? 'bootstrap' : undefined);
+  pinRoom(db, context.room, context.directory.manifest, alias, context.assertCurrent);
+  return { ...context, enrollment };
+}
+
+export function finishHostedEnrollment(db: DatabaseSync, enrollment: HostedEnrollment, assertCurrent: () => void): void {
+  transaction(db, () => {
+    assertCurrent();
+    const saved = hostedEnrollment(db);
+    if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
+    const { invite, ...retained } = saved;
+    if (invite) setMetadata(db, enrollmentKey, retained);
+  });
+}
+
+export async function installCertificate(db: DatabaseSync, enrollment: HostedEnrollment, source: string): Promise<void> {
+  if (enrollment.invite || !enrollment.installed) throw new Error('Complete hosted enrollment before installing certificates');
+  const input = readDocument<{ instance_id: string; certificate: string; directory: Directory }>(source, relayResponseLimit * 2);
+  if (!input || Object.keys(input).length !== 3 || typeof input.certificate !== 'string' || !Object.hasOwn(input, 'directory')) {
+    throw new Error('Invalid renewal document');
+  }
+  if (input.instance_id !== enrollment.proof.grant.instanceId) throw new Error('Renewal document is for another instance');
+  const deadlines = directoryDeadlines(input.directory);
+  const original = await verifyDirectory(input.directory, enrollment.masterHash, deadlines.issuedAt, undefined, enrollment.proof);
+  const own = checkOrigin(original, enrollment);
+  if (input.certificate !== encode(original.peers[own].chain.instance)) throw new Error('Renewal document does not match its signed certificate');
+  const current = metadata<Directory>(db, directoryKey);
+  let candidate = current && directoryVersion(current) > directoryVersion(input.directory) ? current : input.directory;
+  if (nowSeconds() >= directoryDeadlines(candidate).list - 300) {
+    const output = await hostedRequest(enrollment.proof.grant.relay, 'directory', { proof: enrollment.proof });
+    candidate = output.directory as Directory;
+  }
+  if (input.certificate !== directoryCertificate(candidate, own)) {
+    await applyDirectory(db, enrollment, candidate, 'observe');
+    throw new Error('Certificate installation would roll back the active certificate');
+  }
+  await applyDirectory(db, enrollment, candidate, 'renewal');
+}

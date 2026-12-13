@@ -11,9 +11,14 @@ import { build } from "esbuild";
 const { values } = parseArgs({ options: {
   port: { type: "string", default: "8787" },
   "data-dir": { type: "string", default: ".darkband-relay" },
+  "master-sha256": { type: "string" },
 } });
 if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) {
   throw new Error("--port must be an integer between 0 and 65535");
+}
+const pin = values["master-sha256"];
+if (pin !== undefined && (pin.length !== 64 || !/^[0-9a-f]+$/.test(pin))) {
+  throw new Error("--master-sha256 must contain 64 lowercase hexadecimal characters");
 }
 const state = resolve(values["data-dir"]);
 await mkdir(state, { recursive: true, mode: 0o700 });
@@ -24,6 +29,7 @@ try {
     entryPoints: [fileURLToPath(new URL("worker.mjs", import.meta.url))],
     outfile: join(directory, "worker.mjs"),
     external: ["cloudflare:workers"],
+    define: { DARKBAND_LOOPBACK_RELAY: "true" },
     bundle: true,
     format: "esm",
   });
@@ -37,7 +43,10 @@ const config :Workerd.Config = (
     (name = "relay", worker = (
       modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
       compatibilityDate = "2026-12-10",
-      bindings = [(name = "ROOMS", durableObjectNamespace = "Room")],
+      bindings = [
+        (name = "ROOMS", durableObjectNamespace = "Room"),
+        ${pin === undefined ? "" : `(name = "DARKBAND_MASTER_SHA256", text = "${pin}"),`}
+      ],
       durableObjectNamespaces = [(className = "Room", uniqueKey = "darkband-room-v1", enableSql = true)],
       durableObjectStorage = (localDisk = "state"),
     )),

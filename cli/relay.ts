@@ -4,46 +4,49 @@ import type { Pair } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import type { Directory } from '../src/directory.ts';
 import { authenticate, decode, encode, relayOrigin, type Manifest, type Room } from '../src/local.ts';
 import { loadRoom, nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
 import { transaction } from './state.ts';
+import { currentHostedRoom } from './hosted-agent.ts';
+import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
+
+export { RelayResponseError, RelayUnavailableError } from './http.ts';
 
 type Operation = 'publish' | 'claim' | 'send' | 'pull' | 'ack';
 type RecordFields = Record<string, unknown>;
-export type PreparedRoom = { room: Room; manifest: Manifest; enrollment: Enrollment; own: number };
+export type PreparedRoom = {
+  room: Room; manifest: Manifest; enrollment: Enrollment; own: 0 | 1;
+  directory?: Directory; assertCurrent?: () => void; refreshedAt: number;
+};
 export type Prekey = { key_id: string; record: string; seed: Uint8Array };
 const poolSize = 8;
 const maximumAge = 30 * 86400;
 
-export class RelayUnavailableError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : 'Relay transport failed', { cause });
-  }
-}
-
-export class RelayResponseError extends Error {
-  readonly status: number;
-  readonly code: unknown;
-
-  constructor(operation: Operation, status: number, code: unknown) {
-    super(`Relay ${operation} failed (HTTP ${status})`);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-export function requireFresh(room: Room, now = nowSeconds()): void {
+function requireFresh(room: Room, now = nowSeconds()): void {
   if (now >= room.cutoff) throw new Error('The signed revocation list is at its freshness cutoff');
 }
 
-function prepare(room: Room, manifest: Manifest, enrollment: Enrollment): PreparedRoom {
-  const own = room.peers.findIndex((peer) => encode(peer.instanceId) === enrollment.proof.grant.instanceId);
-  if (own !== 0 && own !== 1) throw new Error('Enrollment does not identify a member of this room');
-  return { room, manifest, enrollment, own };
+export function requireOperational(context: PreparedRoom): void {
+  context.assertCurrent?.();
+  requireFresh(context.room);
 }
 
-export async function resolveRoom(row: PinnedRoom, enrollment: Enrollment): Promise<PreparedRoom> {
+function prepare(room: Room, manifest: Manifest, enrollment: Enrollment,
+  details?: Pick<PreparedRoom, 'directory' | 'assertCurrent'>): PreparedRoom {
+  const own = room.peers.findIndex((peer) => encode(peer.instanceId) === enrollment.proof.grant.instanceId);
+  if (own !== 0 && own !== 1) throw new Error('Enrollment does not identify a member of this room');
+  return { room, manifest, enrollment, own, refreshedAt: nowSeconds(), ...details };
+}
+
+export async function resolveRoom(db: DatabaseSync, row: PinnedRoom, enrollment: Enrollment): Promise<PreparedRoom> {
   const manifest = JSON.parse(row.manifest) as Manifest;
+  if (enrollment.hosted) {
+    const context = await currentHostedRoom(db, enrollment);
+    if (context.room.id !== row.id || context.directory.manifest.body !== manifest.body
+      || context.directory.manifest.signature !== manifest.signature) throw new Error('Pinned hosted room manifest mismatch');
+    return prepare(context.room, manifest, enrollment, context);
+  }
   const room = await loadRoom(manifest, enrollment, nowSeconds());
   if (room.id !== row.id) throw new Error('Pinned room ID mismatch');
   return prepare(room, manifest, enrollment);
@@ -57,34 +60,9 @@ export function pairFor(context: PreparedRoom, sender: number, record: Uint8Arra
   };
 }
 
-async function responseJSON(response: Response): Promise<RecordFields> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Relay response is missing its body');
-  let length = 0;
-  const chunks: Uint8Array[] = [];
-  try {
-    for (;;) {
-      const next = await reader.read().catch((error: unknown) => { throw new RelayUnavailableError(error); });
-      if (next.done) break;
-      length += next.value.length;
-      if (length > 1024 * 1024) throw new Error('Relay response exceeds the size limit');
-      chunks.push(next.value);
-    }
-    const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-    if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) throw new Error('Invalid relay response');
-    return decoded as RecordFields;
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    if (error instanceof RelayUnavailableError) throw error;
-    throw new Error('Invalid or oversized relay response');
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 export async function post(context: PreparedRoom, operation: Operation, input: object): Promise<RecordFields | undefined> {
   const { room, enrollment } = context;
-  requireFresh(room);
+  requireOperational(context);
   const path = `/v1/${room.id}/${operation}`;
   const body = JSON.stringify(input);
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
@@ -94,22 +72,20 @@ export async function post(context: PreparedRoom, operation: Operation, input: o
   } finally {
     seed.fill(0);
   }
-  requireFresh(room);
-  const url = `${relayOrigin(room.relay)}${path}`;
-  const response = await fetch(url, {
-    method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ auth, body }), signal: AbortSignal.timeout(10000),
-  }).catch((error: unknown) => { throw new RelayUnavailableError(error); });
-  if (response.status >= 500 || response.status === 408 || response.status === 429) {
-    await response.body?.cancel().catch(() => {});
-    throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
+  requireOperational(context);
+  try {
+    const output = await request(relayOrigin(room.relay), path, { auth, body });
+    requireOperational(context);
+    return output;
+  } catch (error) {
+    if (error instanceof RelayResponseError) {
+      if (operation === 'claim' && error.status === 409 && error.code === 'pending') return undefined;
+      if (context.directory && (error.code === 'directory_changed' || error.code === 'stale_directory')) {
+        throw new RelayUnavailableError(error);
+      }
+    }
+    throw error;
   }
-  const output = await responseJSON(response);
-  if (!response.ok) {
-    if (operation === 'claim' && response.status === 409 && output.error === 'pending') return undefined;
-    throw new RelayResponseError(operation, response.status, output.error);
-  }
-  return output;
 }
 
 export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ack', input: object): Promise<void> {
@@ -119,7 +95,7 @@ export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ac
 export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<void> {
   const { room, manifest, enrollment } = context;
   const now = nowSeconds();
-  requireFresh(room, now);
+  requireOperational(context);
   const revisionName = `prekeys-revision:${room.id}`;
   const revision = () => db.prepare('SELECT value FROM metadata WHERE name = ?').get(revisionName)?.value;
   const pending = () => db.prepare(
@@ -133,6 +109,7 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
       throw new Error('Invalid relay publish response');
     }
     transaction(db, () => {
+      requireOperational(context);
       const mark = db.prepare('UPDATE prekeys SET published = 1 WHERE room_id = ? AND key_id = ? AND record = ?');
       for (const { key_id, record } of records) mark.run(room.id, key_id, record);
     });
@@ -148,7 +125,7 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
   if (missing === 0) return;
 
   const candidates: Prekey[] = [];
-  const expiresAt = room.cutoff;
+  const expiresAt = context.directory ? now + maximumAge : room.cutoff;
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   try {
     for (let i = 0; i < missing; i++) {
@@ -162,8 +139,8 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
         throw error;
       }
     }
-    requireFresh(room);
     const records = transaction(db, () => {
+      requireOperational(context);
       // Another refiller may have staged a batch while the availability request was in flight.
       if (revision() !== snapshot.revision) return pending();
       const slots = Math.max(0, missing - pending().length);
@@ -182,8 +159,9 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
   }
 }
 
-export async function publishRoom(db: DatabaseSync, room: Room, manifest: Manifest, enrollment: Enrollment): Promise<void> {
-  await refill(db, prepare(room, manifest, enrollment));
+export async function publishRoom(db: DatabaseSync, room: Room, manifest: Manifest, enrollment: Enrollment,
+  details?: Pick<PreparedRoom, 'directory' | 'assertCurrent'>): Promise<void> {
+  await refill(db, prepare(room, manifest, enrollment, details));
 }
 
 export function positiveSequence(value: unknown): value is number {

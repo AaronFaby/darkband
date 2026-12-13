@@ -3,12 +3,14 @@ import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { envelopeSignatureInput, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver } from '../src/crypto/pairwise.ts';
+import { RevokedCertificateError } from '../src/crypto/identity.ts';
 import { verify } from '../src/crypto/mldsa.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import { deliveryRoom } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { expectOK, pairFor, positiveSequence, post, refill, RelayUnavailableError, requireFresh, resolveRoom, type Prekey, type PreparedRoom } from './relay.ts';
+import { expectOK, pairFor, positiveSequence, post, refill, RelayUnavailableError, requireOperational, resolveRoom, type Prekey, type PreparedRoom } from './relay.ts';
 import { lockInbox, transaction } from './state.ts';
 
 type Delivery = { seq: number; wire: string } | { seq: number; expired: true };
@@ -39,15 +41,33 @@ function advance(db: DatabaseSync, roomId: string, after: number, seq: number): 
 
 async function flush(db: DatabaseSync, context: PreparedRoom, replayAck: boolean): Promise<void> {
   const roomId = context.room.id;
-  const pending = db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?').get(roomId) as unknown as PendingOutput | undefined;
+  let pending = db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?').get(roomId) as unknown as PendingOutput | undefined;
   const cursor = currentCursor(db, roomId);
+  if (pending && context.directory) {
+    const record = JSON.parse(pending.line) as { record_type: string; sender_instance?: string };
+    if (record.record_type === 'message') {
+      const sender = context.room.peers[1 - context.own];
+      if (record.sender_instance !== encode(sender.instanceId)) throw new Error('Pending sender does not match the hosted room');
+      try {
+        await context.room.trust.verify(sender.chain, sender.agentId, sender.instanceId, nowSeconds());
+      } catch (error) {
+        if (!(error instanceof RevokedCertificateError)) throw error;
+        transaction(db, () => {
+          requireOperational(context);
+          db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ?').run(roomId, pending!.seq);
+        });
+        pending = undefined;
+      }
+    }
+  }
   if (pending) {
     if (pending.seq <= cursor) throw new Error('Pending output is behind the inbox cursor');
-    requireFresh(context.room);
+    requireOperational(context);
     await new Promise<void>((resolve, reject) => {
       stdout.write(pending.line + '\n', (error) => error ? reject(error) : resolve());
     });
     transaction(db, () => {
+      requireOperational(context);
       advance(db, roomId, cursor, pending.seq);
       db.prepare('DELETE FROM pending_output WHERE room_id = ?').run(roomId);
     });
@@ -70,8 +90,8 @@ async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: num
     throw new Error('Unable to confirm the rejected relay sequence');
   }
   const roomId = context.room.id;
-  requireFresh(context.room);
   transaction(db, () => {
+    requireOperational(context);
     if (consumed) consume(db, roomId, consumed);
     advance(db, roomId, after, delivery.seq);
   });
@@ -79,24 +99,26 @@ async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: num
   await expectOK(context, 'ack', { seq: delivery.seq });
 }
 
-function stage(db: DatabaseSync, roomId: string, after: number, next: PendingOutput, key?: Consumed): void {
+function stage(db: DatabaseSync, context: PreparedRoom, after: number, next: PendingOutput, key?: Consumed): void {
+  const roomId = context.room.id;
   transaction(db, () => {
+    requireOperational(context);
     if (currentCursor(db, roomId) !== after) throw new Error('Inbox cursor changed');
     if (key) consume(db, roomId, key);
     db.prepare('INSERT INTO pending_output VALUES (?, ?, ?)').run(roomId, next.seq, next.line);
   });
 }
 
-async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: number, delivery: Delivery): Promise<void> {
+async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: number, delivery: Delivery, row: PinnedRoom): Promise<void> {
   const { room } = context;
   if ('expired' in delivery) {
-    requireFresh(room);
     const line = JSON.stringify({ record_type: 'expired_gap', room_id: room.id, from_seq: delivery.seq, to_seq: delivery.seq });
-    stage(db, room.id, after, { seq: delivery.seq, line });
+    stage(db, context, after, { seq: delivery.seq, line });
     return;
   }
   const now = nowSeconds();
-  const peers = await Promise.all(room.peers.map((peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now)));
+  const peers = context.directory ? undefined
+    : await Promise.all(room.peers.map((peer) => room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now)));
   let parsed: ReturnType<typeof parseEnvelope>;
   try {
     parsed = parseEnvelope(delivery.wire);
@@ -108,9 +130,9 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const senderIndex = room.peers.findIndex((peer) => encode(peer.instanceId) === encode(parsed.senderInstance)
     && encode(peer.agentId) === encode(parsed.senderAgent));
   if (senderIndex < 0 || encode(parsed.room) !== room.id || parsed.epoch !== 1 || parsed.n !== 0 || parsed.ts !== parsed.openedAt
-    || encode(parsed.senderCertHash) !== encode(peers[senderIndex].certHash)
+    || (peers && encode(parsed.senderCertHash) !== encode(peers[senderIndex].certHash))
     || !verify('asm/v1/envelope', envelopeSignatureInput(parsed.headerBytes, parsed.ciphertext), parsed.signature,
-      peers[senderIndex].publicKey)) {
+      room.keys[senderIndex])) {
     await skipConfirmed(db, context, after, delivery);
     return;
   }
@@ -137,6 +159,20 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const key = { keyId, senderId, messageId, expiresAt: parsed.exp };
   let receiver: Receiver;
   try {
+    let verifiedRoom = room;
+    if (context.directory) {
+      try {
+        verifiedRoom = await deliveryRoom(context.directory, room, delivery.wire, now);
+      } catch (error) {
+        if (!(error instanceof EnvelopeError)) throw error;
+        const refreshed = await resolveRoom(db, row, context.enrollment);
+        if (refreshed.directory?.body !== context.directory.body) {
+          throw new RelayUnavailableError(new Error('Directory updated during delivery. Retry with current trust'));
+        }
+        await skipConfirmed(db, context, after, delivery);
+        return;
+      }
+    }
     const record = decode(prekey.record, 4575);
     const validFrom = Number(new DataView(record.buffer).getBigUint64(2));
     const verified = await verifyPrekey(record, room.keys[context.own], validFrom);
@@ -145,7 +181,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     if (encode(verified.keyId) !== keyId || encode(verified.publicKey) !== encode(local.publicKey)) {
       throw new Error('Stored prekey does not match its signed record');
     }
-    receiver = new Receiver(room.trust, pairFor(context, senderIndex, record), prekey.seed);
+    receiver = new Receiver(room.trust, pairFor({ ...context, room: verifiedRoom }, senderIndex, record), prekey.seed);
   } finally {
     prekey.seed.fill(0);
   }
@@ -157,14 +193,14 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     await skipConfirmed(db, context, after, delivery, error instanceof PayloadError ? key : undefined);
     return;
   }
-  requireFresh(room);
-  const certified = peers[senderIndex];
+  const sender = room.peers[senderIndex];
+  const certified = peers?.[senderIndex] ?? await room.trust.verify(sender.chain, sender.agentId, sender.instanceId, now);
   const line = JSON.stringify({
     record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
     sender_agent: encode(parsed.senderAgent), sender_instance: senderId,
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: 'text/plain', body,
   });
-  stage(db, room.id, after, { seq: delivery.seq, line }, key);
+  stage(db, context, after, { seq: delivery.seq, line }, key);
 }
 
 export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean): Promise<void> {
@@ -172,29 +208,36 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
   try {
     const listRooms = db.prepare('SELECT * FROM rooms ORDER BY id');
     const resumed = new Set<string>();
+    const lastRefill = new Map<string, number>();
     for (;;) {
       const rooms = listRooms.all() as unknown as PinnedRoom[];
       if (!follow && rooms.length === 0) throw new Error('Accept a room before reading the inbox');
       for (const room of rooms) {
         try {
-          const context = await resolveRoom(room, enrollment);
+          let context = await resolveRoom(db, room, enrollment);
           await flush(db, context, !resumed.has(room.id));
           resumed.add(room.id);
+          let handled = false;
           for (;;) {
+            if (context.directory && nowSeconds() - context.refreshedAt >= 3600) context = await resolveRoom(db, room, enrollment);
             const after = currentCursor(db, room.id);
             const next = await pull(context, after);
             if (next === undefined) break;
-            await recordDelivery(db, context, after, next);
+            await recordDelivery(db, context, after, next, room);
             if (currentCursor(db, room.id) === after) await flush(db, context, false);
+            handled = true;
           }
-          await refill(db, context);
+          if (!context.directory || !follow || handled || nowSeconds() - (lastRefill.get(room.id) ?? 0) >= 60) {
+            await refill(db, context);
+            lastRefill.set(room.id, nowSeconds());
+          }
         } catch (error) {
           if (!follow || !(error instanceof RelayUnavailableError || error instanceof FutureEnvelopeError)) throw error;
           if (error instanceof RelayUnavailableError) resumed.delete(room.id);
         }
       }
       if (!follow) break;
-      await sleep(1000);
+      await sleep(enrollment.hosted ? 5000 : 1000);
     }
   } finally {
     lock.close();

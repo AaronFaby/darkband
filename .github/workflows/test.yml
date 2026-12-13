@@ -31,4 +31,4 @@ jobs:
         with:
           node-version: '26'
       - run: npm run build:cli
-      - run: DARKBAND_BIN="$PWD/dist/darkband" node --test test/cli.test.mjs
+      - run: DARKBAND_BIN="$PWD/dist/darkband" node --test test/cli.test.mjs test/hosted-cli.test.mjs

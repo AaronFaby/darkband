@@ -6,6 +6,7 @@ import {
   decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, verifyRoom, type Grant, type Manifest, type Proof, type Room,
 } from '../src/local.ts';
 import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
+import type { HostedEnrollment } from './hosted-agent.ts';
 
 interface Admin {
   masterSeed: string;
@@ -19,10 +20,13 @@ interface Approval {
   manifest: Manifest;
 }
 
-export interface Enrollment {
+interface LocalEnrollment {
+  hosted?: false;
   seed: string;
   proof: Proof;
 }
+
+export type Enrollment = LocalEnrollment | HostedEnrollment;
 
 export interface PinnedRoom {
   id: string;
@@ -69,8 +73,10 @@ function newAdmin(relay: string): Admin {
 
 export function initialize(db: DatabaseSync, relay: string, output: string): void {
   const origin = relayOrigin(relay);
+  if (!origin.startsWith('http://127.0.0.1:')) throw new Error('Use init --remote with an HTTPS relay');
   const admin = transaction(db, () => {
-    if (metadata<Enrollment>(db, 'enrollment')) throw new Error('This is an agent state directory');
+    if (metadata(db, 'hosted:admin') || metadata(db, 'hosted:enrollment')) throw new Error('This is a hosted state directory');
+    if (metadata<LocalEnrollment>(db, 'enrollment')) throw new Error('This is an agent state directory');
     const saved = metadata<Admin>(db, 'admin');
     if (saved) {
       if (saved.grants[0].relay !== origin) throw new Error('This state directory already has a different relay');
@@ -87,9 +93,11 @@ export function initialize(db: DatabaseSync, relay: string, output: string): voi
 
 export function enroll(db: DatabaseSync, source: string, output: string): void {
   const grant = requireGrant(readDocument<unknown>(source));
+  if (!grant.relay.startsWith('http://127.0.0.1:')) throw new Error('Use a signed hosted enrollment invite with an HTTPS relay');
   const enrollment = transaction(db, () => {
+    if (metadata(db, 'hosted:admin') || metadata(db, 'hosted:enrollment')) throw new Error('This is a hosted state directory');
     if (metadata<Admin>(db, 'admin')) throw new Error('This is an administrator state directory');
-    const saved = metadata<Enrollment>(db, 'enrollment');
+    const saved = metadata<LocalEnrollment>(db, 'enrollment');
     if (saved) {
       if (compareGrant(grant) !== compareGrant(saved.proof.grant)) {
         throw new Error('This state directory already has a different enrollment');
@@ -145,8 +153,9 @@ export async function approve(db: DatabaseSync, author: string, reviewer: string
 }
 
 export function requireEnrollment(db: DatabaseSync): Enrollment {
-  const enrollment = metadata<Enrollment>(db, 'enrollment');
+  const enrollment = metadata<HostedEnrollment>(db, 'hosted:enrollment') ?? metadata<LocalEnrollment>(db, 'enrollment');
   if (!enrollment) throw new Error('Enroll this instance first');
+  if (enrollment.hosted && enrollment.invite) throw new Error('Resume hosted enrollment before using this instance');
   return enrollment;
 }
 
@@ -158,19 +167,14 @@ export async function loadRoom(manifest: Manifest, enrollment: Enrollment, now: 
   return room;
 }
 
-export async function acceptRoom(db: DatabaseSync, enrollment: Enrollment, source: string, alias: string) {
+export function requireAlias(alias: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(alias)) throw new Error('Invalid room alias');
-  const manifest = readDocument<Manifest>(source);
-  const room = await loadRoom(manifest, enrollment, nowSeconds());
-  const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
-  try {
-    const keys = generateSigningKeyPair(seed);
-    keys.privateSeed.fill(0);
-    if (encode(keys.publicKey) !== enrollment.proof.publicKey) throw new Error('Saved seed does not match the approved key');
-  } finally {
-    seed.fill(0);
-  }
+}
+
+export function pinRoom(db: DatabaseSync, room: Room, manifest: Manifest, alias: string, assertCurrent?: () => void): void {
+  requireAlias(alias);
   transaction(db, () => {
+    assertCurrent?.();
     const existing = db.prepare('SELECT * FROM rooms WHERE alias = ? OR id = ?').all(alias, room.id) as unknown as PinnedRoom[];
     if (existing.length !== 0) {
       if (existing.length !== 1 || existing[0].alias !== alias || existing[0].id !== room.id
@@ -181,5 +185,20 @@ export async function acceptRoom(db: DatabaseSync, enrollment: Enrollment, sourc
     }
     db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
   });
+}
+
+export async function acceptRoom(db: DatabaseSync, enrollment: LocalEnrollment, source: string, alias: string) {
+  requireAlias(alias);
+  const manifest = readDocument<Manifest>(source);
+  const room = await loadRoom(manifest, enrollment, nowSeconds());
+  const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+  try {
+    const keys = generateSigningKeyPair(seed);
+    keys.privateSeed.fill(0);
+    if (encode(keys.publicKey) !== enrollment.proof.publicKey) throw new Error('Saved seed does not match the approved key');
+  } finally {
+    seed.fill(0);
+  }
+  pinRoom(db, room, manifest, alias);
   return { room, manifest };
 }
