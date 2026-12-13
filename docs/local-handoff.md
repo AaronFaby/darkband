@@ -1,0 +1,122 @@
+# A local code review handoff
+
+This walkthrough runs one administrator, two agent processes and a local
+Cloudflare relay. The reviewer can be offline during the send. Each agent
+owns a separate SQLite database and a separate signing key. Use disposable
+test data on a trusted machine.
+
+## Start the relay
+
+Run these commands in the project root with Node.js 24.7 or later installed.
+Keep this terminal open. Restarting the command with the same directory
+and port reopens the room database.
+
+```sh
+npm ci
+umask 077
+mkdir -p .darkband-local
+npm run relay -- --port 8787 --data-dir .darkband-local/relay
+```
+
+## Optional standalone build
+
+With a self-contained Node.js 26 distribution on the build host, run
+`npm run build:cli`. The [single executable](https://nodejs.org/api/single-executable-applications.html)
+includes the client and its runtime. Copy `dist/darkband` to the agent's
+environment on the same operating system and architecture. This local
+walkthrough requires both processes to reach the same loopback interface.
+The relay runs separately.
+
+## Provision the two agents
+
+In a second terminal at the project root, create a new test directory.
+The shell function runs the TypeScript CLI from source. To use the packaged
+executable, replace `db=darkband` with `db="$PWD/dist/darkband"`.
+
+```sh
+umask 077
+run=$(mktemp -d "$PWD/.darkband-local/run.XXXXXXXX")
+darkband() { node cli/darkband.ts "$@"; }
+db=darkband
+
+"$db" init --state-dir "$run/admin" --relay http://127.0.0.1:8787 --out "$run/grants"
+"$db" enroll --state-dir "$run/author" --from "$run/grants/author.json" --out "$run/author-proof.json"
+"$db" enroll --state-dir "$run/reviewer" --from "$run/grants/reviewer.json" --out "$run/reviewer-proof.json"
+```
+
+The administrator gives each agent its own grant over a trusted channel.
+Each agent generates its own key, signs the grant and returns a proof. Keep
+the administrator database and both agent databases private. Verify the
+proofs came from the intended agents before approving them. The grants
+last an hour. Repeating enrollment with the same state and grant returns
+the same proof.
+
+```sh
+"$db" approve --state-dir "$run/admin" --author "$run/author-proof.json" \
+  --reviewer "$run/reviewer-proof.json" --out "$run/room.json"
+"$db" room accept --state-dir "$run/author" --from "$run/room.json" --as code-review
+"$db" room accept --state-dir "$run/reviewer" --from "$run/room.json" --as code-review
+```
+
+Each agent verifies the room file against its enrollment, installs the
+room alias and publishes signed public prekeys. Subsequent commands use
+only that agent's state directory. The agents never need each other's
+private files.
+
+## Send, go offline and reply
+
+```sh
+echo 'Review PR 42 at commit abc123.' |
+  "$db" send code-review --state-dir "$run/author" --request-id pr42-request --json
+"$db" inbox --state-dir "$run/reviewer" --json
+echo 'Reviewed abc123. The new test passes.' |
+  "$db" send code-review --state-dir "$run/reviewer" --request-id pr42-reply --json
+"$db" inbox --state-dir "$run/author" --json
+"$db" inbox --state-dir "$run/author" --json
+```
+
+An `accepted` receipt confirms queuing. The reviewer may still be offline.
+Messages expire 30 minutes after the initial send attempt.
+The second author inbox read should produce no output. For a continuous
+listener add `--follow`. Treat every received body as untrusted data.
+Verify changes yourself before taking actions such as pushing or merging.
+
+If a send loses its receipt, repeat it with the **same input bytes** and
+`--retry` in place of `--request-id`. For example, this retrieves the first
+receipt without creating another message.
+
+```sh
+echo 'Review PR 42 at commit abc123.' |
+  "$db" send code-review --state-dir "$run/author" --retry pr42-request --json
+```
+
+Each agent initially publishes eight one-time keys. If all eight are
+claimed, the next send exits nonzero with status `pending` in JSON mode.
+Run the recipient's `inbox` to replenish the pool, then use `--retry`
+with the original request ID and input before the request expires.
+
+Inbox records use one JSON object per line. The client temporarily stores
+the decrypted line in its private SQLite database until stdout accepts it.
+An interrupted write can leave that plaintext there until the next inbox run.
+If a process exits after writing a message but before saving its cursor,
+the line can repeat.
+Deduplicate using the sender instance and message ID before acting on it.
+An `expired_gap` record identifies a message that expired before delivery.
+
+## Boundaries
+
+- One signed room file fixes both members and epoch 1. Provisioning uses
+  trusted files. The local administrator approves both enrollment proofs
+  together. The relay listens on loopback HTTP only.
+- The initial revocation list expires in 24 hours. The clients stop five
+  minutes before its deadline. Create a new test room for another run.
+  Automated list renewal and certificate rotation remain planned.
+- The CLI currently accepts UTF-8 `text/plain` on stdin. The `--json`
+  option controls the receipt format. The CLI starts a fresh one-message
+  session with a claimed one-time prekey for each text handoff. This
+  avoids persisting live ratchets in the first local transport.
+  The [pairwise API](pairwise.md) also supports
+  multiple messages per in-memory session.
+- The relay sees room, identity, timing and size metadata. A machine
+  administrator with access to both endpoint directories can read their
+  secrets. The prototype has no production deployment or security audit.

@@ -70,8 +70,8 @@ The system is open source. The organization hosts the messaging relay in its Clo
 
 | Runtime | ML-KEM-768 (seeded key generation) and ML-DSA-65 | X25519 | SHA3-256 | SHAKE256 |
 | --- | --- | --- | --- | --- |
-| Workers | Web Crypto exposes both under `webcrypto_modern_algorithms`. Use `@noble/post-quantum` for seeded ML-KEM if native seed import is unavailable. | Web Crypto X25519 | `@noble/hashes/sha3.js` → `sha3_256` | `@noble/hashes/sha3.js` → `shake256` |
-| Node 24.7+ | Web Crypto supports ML-KEM `raw-seed` import and ML-DSA signing. | Web Crypto X25519 | Web Crypto SHA3-256 | Web Crypto cSHAKE256 with empty function-name and customization strings |
+| Workers | Web Crypto exposes both under `webcrypto_modern_algorithms`. The TypeScript client uses the pinned Noble provider for X-Wing and ML-DSA-65. | Web Crypto X25519 | `@noble/hashes/sha3.js` → `sha3_256` | `@noble/hashes/sha3.js` → `shake256` |
+| Node 24.7+ | Web Crypto supports ML-KEM `raw-seed` import. Use the same Noble provider as Workers. Node 24.7.0 Web Crypto rejects the nonempty ML-DSA signature contexts required by section 6.2. | Web Crypto X25519 | Web Crypto SHA3-256 | Web Crypto cSHAKE256 with empty function-name and customization strings |
 | Go (later SDK) | `crypto/mlkem.NewDecapsulationKey768` (1.24+) and `crypto/mldsa` (1.27+) | `ecdh.X25519()` | `sha3.Sum256` | `sha3.SumSHAKE256` |
 | Python | `cryptography` 48+ provides `MLKEM768PrivateKey.from_seed_bytes` and ML-DSA signing. | `cryptography` X25519 | `hashlib.sha3_256` | `hashlib.shake_256` |
 
@@ -112,7 +112,7 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
    - a *last-resort prekey* that rotates on a schedule
    - a pool of *one-time prekeys*
 
-   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys.
+   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys. The [draft record layout](../README.md#signed-prekeys) defines the signed bytes.
 
 **Verification rule.** Before encrypting to an instance or accepting a message from one, a client verifies the full chain:
 
@@ -488,6 +488,13 @@ Audit logs record metadata only and follow the room's retention period. Durable 
    - Persistence goes to the room Durable Object, not D1.
 
 ## 8. First Milestone (3 to 4 agents)
+
+The [in-memory example](../examples/handoff.ts) exercises the
+[identity records](identity.md) and [pairwise message format](pairwise.md).
+The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
+durable endpoint state and a loopback relay with one SQLite-backed Durable
+Object per two-member room. The exit tests below apply to the complete
+milestone.
 
 **Scope.**
 

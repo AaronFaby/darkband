@@ -1,0 +1,128 @@
+import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { stdin } from 'node:process';
+import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
+import { Sender } from '../src/crypto/pairwise.ts';
+import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import { decode, encode } from '../src/local.ts';
+import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
+import { pairFor, positiveSequence, post, resolveRoom } from './relay.ts';
+import { transaction } from './state.ts';
+
+interface SendRecord {
+  request_id: string;
+  room_id: string;
+  digest: string;
+  message_id: string;
+  expires_at: number;
+  wire: string | null;
+  receipt: string | null;
+}
+
+type Receipt = { request_id: string; msg_id: string; seq: number; status: 'accepted';
+  recipients: [{ instance_id: string; status: 'queued' }] };
+
+async function readInput(): Promise<{ text: string; digest: string }> {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  try {
+    for await (const part of stdin) {
+      const chunk = Buffer.isBuffer(part) ? part : Buffer.from(part);
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length > MAX_WIRE_BYTES) throw new Error('Input exceeds the size limit');
+    }
+    const input = Buffer.concat(chunks);
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
+      const digest = createHash('sha256').update('text/plain\0').update(input).digest('hex');
+      return { text, digest };
+    } finally {
+      input.fill(0);
+    }
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+  }
+}
+
+function savedSend(db: DatabaseSync, id: string): SendRecord | undefined {
+  return db.prepare('SELECT * FROM sends WHERE request_id = ?').get(id) as unknown as SendRecord | undefined;
+}
+
+function writeReceipt(receipt: Receipt, json: boolean): void {
+  console.log(json ? JSON.stringify(receipt) : `Accepted ${receipt.msg_id} at sequence ${receipt.seq}`);
+}
+
+export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
+  retry: string | undefined, json: boolean): Promise<boolean> {
+  const row = db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias) as unknown as PinnedRoom | undefined;
+  if (!row) throw new Error('No room is pinned under that alias');
+  const id = retry ?? requestId ?? randomId();
+  if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error('Invalid request ID');
+  const input = await readInput();
+  db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(nowSeconds());
+  const record = transaction(db, (): SendRecord => {
+    const now = nowSeconds();
+    const existing = savedSend(db, id);
+    if (retry !== undefined) {
+      if (!existing || existing.expires_at <= now) throw new Error('Retry request ID is missing or expired');
+      if (existing.room_id !== row.id || existing.digest !== input.digest) throw new Error('Retry room or stdin content changed');
+      return existing;
+    }
+    if (existing) throw new Error('Request ID already exists. Use --retry with the original input');
+    const created = {
+      request_id: id, room_id: row.id, digest: input.digest, message_id: randomId(),
+      expires_at: now + 1800, wire: null, receipt: null,
+    };
+    db.prepare('INSERT INTO sends VALUES (?, ?, ?, ?, ?, NULL, NULL)')
+      .run(id, row.id, input.digest, created.message_id, created.expires_at);
+    return created;
+  });
+  if (requestId === undefined && retry === undefined) console.error(`Request ID ${id}`);
+  if (record.receipt) {
+    writeReceipt(JSON.parse(record.receipt) as Receipt, json);
+    return true;
+  }
+  const context = await resolveRoom(row, enrollment);
+  let wire = record.wire;
+  if (wire === null) {
+    const response = await post(context, 'claim', { id: record.message_id });
+    if (response === undefined) {
+      console.error(`Waiting for a one-time prekey. Retry with --retry ${id}`);
+      if (json) console.log(JSON.stringify({ status: 'pending', request_id: id, msg_id: record.message_id }));
+      return false;
+    }
+    if (typeof response.record !== 'string') throw new Error('Invalid claimed prekey response');
+    const claimed = decode(response.record, 4575);
+    const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+    let proposed: string;
+    try {
+      const sender = new Sender(context.room.trust, pairFor(context, context.own, claimed), seed);
+      proposed = await sender.seal(input.text, nowSeconds(), record.expires_at, decode(record.message_id, 16));
+    } finally {
+      seed.fill(0);
+    }
+    wire = transaction(db, () => {
+      const current = savedSend(db, id);
+      if (current?.message_id !== record.message_id || current.expires_at <= nowSeconds()) throw new Error('Send expired');
+      if (current.wire !== null) return current.wire;
+      db.prepare('UPDATE sends SET wire = ? WHERE request_id = ?').run(proposed, id);
+      return proposed;
+    });
+  }
+  const accepted = await post(context, 'send', { wire });
+  if (accepted?.msg_id !== record.message_id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay receipt');
+  const receipt: Receipt = {
+    request_id: id, msg_id: record.message_id, seq: accepted.seq, status: 'accepted',
+    recipients: [{ instance_id: encode(context.room.peers[1 - context.own].instanceId), status: 'queued' }],
+  };
+  transaction(db, () => {
+    const current = savedSend(db, id);
+    if (current?.message_id !== record.message_id || wire !== current.wire) throw new Error('Saved send changed');
+    const encoded = JSON.stringify(receipt);
+    if (current.receipt !== null && current.receipt !== encoded) throw new Error('Conflicting relay receipt');
+    db.prepare('UPDATE sends SET receipt = ? WHERE request_id = ?').run(encoded, id);
+  });
+  writeReceipt(receipt, json);
+  return true;
+}

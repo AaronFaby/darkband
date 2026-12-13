@@ -1,0 +1,405 @@
+import { concatBytes, equalBytes } from '@noble/post-quantum/utils.js';
+import { requireBytes } from './bytes.ts';
+import type { Chain, Trust } from './identity.ts';
+import { generateSigningKeyPair, sign, verify } from './mldsa.ts';
+import {
+  base64url, decodePlaintext, encodePlaintext, envelopeSignatureInput, parseEnvelope,
+  requireInteger, requireWireSize, uint32, uint64, utf8,
+} from './pairwise-wire.ts';
+import { verifyPrekey } from './prekey.ts';
+import { decapsulate, encapsulate, generateKeyPair, XWING_SUITE } from './xwing.ts';
+
+export interface Peer {
+  agentId: Uint8Array;
+  instanceId: Uint8Array;
+  chain: Chain;
+}
+
+export interface Pair {
+  room: Uint8Array;
+  epoch: number;
+  sender: Peer;
+  recipient: Peer;
+  prekey: Uint8Array;
+  strict: boolean;
+}
+
+export class PayloadError extends Error {
+  constructor(cause: unknown) {
+    super('Invalid authenticated payload', { cause });
+  }
+}
+
+type Bytes = Uint8Array<ArrayBuffer>;
+type Credentials = Awaited<ReturnType<Trust['verify']>>;
+type Envelope = ReturnType<typeof parseEnvelope>;
+
+const CONTEXT = 'asm/v1/envelope';
+const MAX_MESSAGES = 1000;
+const MAX_AGE = 30 * 86400;
+const FUTURE_SKEW = 300;
+const ROOT_LABEL = utf8.encode('asm/v1/root');
+const MESSAGE_LABEL = utf8.encode('asm/v1/message');
+const CHAIN_LABEL = utf8.encode('asm/v1/chain');
+const COMMIT_LABEL = utf8.encode('asm/v1/commit');
+
+function copyPeer(peer: Peer): Peer {
+  requireBytes(peer.agentId, 16, 'Agent ID');
+  requireBytes(peer.instanceId, 16, 'Instance ID');
+  requireBytes(peer.chain.admin, undefined, 'Admin certificate');
+  requireBytes(peer.chain.instance, undefined, 'Instance certificate');
+  return {
+    agentId: new Uint8Array(peer.agentId),
+    instanceId: new Uint8Array(peer.instanceId),
+    chain: { admin: new Uint8Array(peer.chain.admin), instance: new Uint8Array(peer.chain.instance) },
+  };
+}
+
+function copyPair(pair: Pair): Pair {
+  requireBytes(pair.room, 32, 'Room ID');
+  requireBytes(pair.prekey, 4575, 'Signed prekey');
+  requireInteger(pair.epoch);
+  if (typeof pair.strict !== 'boolean') throw new TypeError('Expected a strict room policy');
+  const sender = copyPeer(pair.sender);
+  const recipient = copyPeer(pair.recipient);
+  if (equalBytes(sender.instanceId, recipient.instanceId)) throw new TypeError('Pairwise roles must be distinct');
+  return {
+    room: new Uint8Array(pair.room), epoch: pair.epoch, prekey: new Uint8Array(pair.prekey),
+    strict: pair.strict, sender, recipient,
+  };
+}
+
+function authorize(trust: Trust, { sender, recipient }: Pair, now: number) {
+  return Promise.all([
+    trust.verify(sender.chain, sender.agentId, sender.instanceId, now),
+    trust.verify(recipient.chain, recipient.agentId, recipient.instanceId, now),
+  ]);
+}
+
+function requireTiming(ts: number, exp: number, openedAt: number, now: number): void {
+  if (ts - now > FUTURE_SKEW || exp <= ts || exp <= now || exp - ts > MAX_AGE
+    || ts < openedAt || ts - openedAt >= MAX_AGE) {
+    throw new RangeError('Envelope is outside its validity window');
+  }
+}
+
+function requireCredentialTimes(credentials: Credentials[], openedAt: number, ts: number): void {
+  if (credentials.some(({ validFrom, expiresAt }) => openedAt < validFrom || ts >= expiresAt)) {
+    throw new RangeError('Envelope time is outside its certificate validity');
+  }
+}
+
+async function digest(bytes: Bytes): Promise<Bytes> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+export function sessionId(pair: Pick<Pair, 'sender' | 'recipient'>, senderHash: Uint8Array, recipientHash: Uint8Array,
+  prekeyId: Uint8Array, ciphertext: Uint8Array, openedAt: number) {
+  return digest(concatBytes(
+    Uint8Array.of(XWING_SUITE), pair.sender.instanceId, pair.recipient.instanceId,
+    senderHash, recipientHash, prekeyId, ciphertext, uint64(openedAt),
+  ));
+}
+
+async function deriveRoot(secret: Bytes, id: Bytes): Promise<Bytes> {
+  const key = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: id, info: ROOT_LABEL }, key, 256);
+  return new Uint8Array(bits);
+}
+
+async function step(chain: Bytes) {
+  const key = await crypto.subtle.importKey('raw', chain, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const wrap = new Uint8Array(await crypto.subtle.sign('HMAC', key, MESSAGE_LABEL));
+  try {
+    const next = new Uint8Array(await crypto.subtle.sign('HMAC', key, CHAIN_LABEL));
+    return { wrap, next };
+  } catch (error) {
+    wrap.fill(0);
+    throw error;
+  }
+}
+
+async function crypt(operation: 'encrypt' | 'decrypt', key: Bytes, nonce: Bytes, data: Bytes, aad: Bytes) {
+  const cryptoKey = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, [operation]);
+  const parameters = { name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 };
+  return new Uint8Array(await crypto.subtle[operation](parameters, cryptoKey, data));
+}
+
+async function commitKey(key: Bytes): Promise<Bytes> {
+  const input = concatBytes(COMMIT_LABEL, key);
+  try {
+    return await digest(input);
+  } finally {
+    input.fill(0);
+  }
+}
+
+function wrapAAD(pair: Pair, id: Bytes, n: number, msgId: Bytes): Bytes {
+  return concatBytes(id, uint32(n), msgId, pair.room, uint64(pair.epoch));
+}
+
+function random(length: number) {
+  return crypto.getRandomValues(new Uint8Array(length));
+}
+
+class Serial {
+  #tail: Promise<void> = Promise.resolve();
+
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(task);
+    this.#tail = result.then(() => {}, () => {});
+    return result;
+  }
+}
+
+interface SendSession {
+  id: Bytes;
+  openedAt: number;
+  prekeyId: Bytes;
+  prekeyExpiry: number;
+  ciphertext: Bytes;
+  chain: Bytes;
+  next: number;
+  sent: Set<string>;
+}
+
+export class Sender {
+  #trust: Trust;
+  #pair: Pair;
+  #signingKey: ReturnType<typeof generateSigningKeyPair>;
+  #session?: SendSession;
+  #serial = new Serial();
+
+  constructor(trust: Trust, pair: Pair, signingSeed: Uint8Array) {
+    this.#trust = trust;
+    this.#pair = copyPair(pair);
+    requireBytes(signingSeed, 32, 'ML-DSA private seed');
+    this.#signingKey = generateSigningKeyPair(signingSeed);
+  }
+
+  async seal(body: string, now: number, expiresAt: number, msgId?: Uint8Array): Promise<string> {
+    if (msgId !== undefined) requireBytes(msgId, 16, 'Message ID');
+    const id = msgId === undefined ? random(16) : new Uint8Array(msgId);
+    return this.#serial.run(() => this.#seal(body, now, expiresAt, id));
+  }
+
+  async #start(sender: Credentials, recipient: Credentials, now: number): Promise<SendSession> {
+    const prekey = await verifyPrekey(this.#pair.prekey, recipient.publicKey, now);
+    if (this.#pair.strict && prekey.kind !== 'one-time') throw new Error('Room requires a one-time prekey');
+    const { ciphertext, sharedSecret } = encapsulate(XWING_SUITE, prekey.publicKey);
+    try {
+      const id = await sessionId(this.#pair, sender.certHash, recipient.certHash, prekey.keyId, ciphertext, now);
+      const chain = await deriveRoot(sharedSecret, id);
+      return { id, openedAt: now, prekeyId: prekey.keyId, prekeyExpiry: prekey.expiresAt, ciphertext, chain, next: 0, sent: new Set() };
+    } finally {
+      sharedSecret.fill(0);
+    }
+  }
+
+  async #seal(body: string, now: number, expiresAt: number, msgId: Bytes): Promise<string> {
+    requireInteger(now);
+    requireInteger(expiresAt);
+    const previous = this.#session;
+    requireTiming(now, expiresAt, previous?.openedAt ?? now, now);
+    if (previous?.next === MAX_MESSAGES) throw new RangeError('Pairwise session message limit reached');
+    const encodedId = base64url(msgId);
+    if (previous?.sent.has(encodedId)) throw new Error('Message ID already used in this session');
+    const trustSequence = this.#trust.sequence;
+    const credentials = await authorize(this.#trust, this.#pair, now);
+    const [sender, recipient] = credentials;
+    requireCredentialTimes(credentials, previous?.openedAt ?? now, now);
+    if (!equalBytes(sender.publicKey, this.#signingKey.publicKey)) throw new Error('Signing seed does not match sender');
+    const session = previous ?? await this.#start(sender, recipient, now);
+    let plaintext: Bytes | undefined;
+    let keys: Awaited<ReturnType<typeof step>> | undefined;
+    let contentKey: Bytes | undefined;
+    let committed = false;
+    try {
+      if (expiresAt - session.prekeyExpiry > MAX_AGE) throw new RangeError('Envelope exceeds its prekey expiry bound');
+      plaintext = encodePlaintext(body);
+      keys = await step(session.chain);
+      contentKey = random(32);
+      const nonce = random(12);
+      const wrapNonce = random(12);
+      const n = session.next;
+      const wrapped = await crypt('encrypt', keys.wrap, wrapNonce, contentKey, wrapAAD(this.#pair, session.id, n, msgId));
+      const header = utf8.encode(JSON.stringify({
+        suite: XWING_SUITE,
+        room: base64url(this.#pair.room), epoch: this.#pair.epoch, msg_id: encodedId,
+        sender_agent: base64url(this.#pair.sender.agentId), sender_instance: base64url(this.#pair.sender.instanceId),
+        ts: now, exp: expiresAt,
+        recipients: [{
+          instance: base64url(this.#pair.recipient.instanceId), session_id: base64url(session.id), n,
+          wrapped_key: base64url(concatBytes(wrapNonce, wrapped)), prekey_id: base64url(session.prekeyId),
+          kem_ct: base64url(session.ciphertext), opened_at: session.openedAt,
+          sender_cert_hash: base64url(sender.certHash), recipient_cert_hash: base64url(recipient.certHash),
+        }],
+        nonce: base64url(nonce), key_commitment: base64url(await commitKey(contentKey)),
+      }));
+      const ciphertext = await crypt('encrypt', contentKey, nonce, plaintext, header);
+      const signature = sign(CONTEXT, envelopeSignatureInput(header, ciphertext), this.#signingKey.privateSeed);
+      const wire = JSON.stringify({ v: 1, h: base64url(header), c: base64url(ciphertext), s: base64url(signature) });
+      requireWireSize(wire);
+      if (this.#trust.sequence !== trustSequence) throw new Error('Trust changed during pairwise operation');
+
+      session.chain.fill(0);
+      session.chain = keys.next;
+      session.next++;
+      session.sent.add(encodedId);
+      if (session.next === MAX_MESSAGES) session.chain.fill(0);
+      this.#session = session;
+      committed = true;
+      return wire;
+    } finally {
+      if (!committed) {
+        keys?.next.fill(0);
+        if (!previous) session.chain.fill(0);
+      }
+      keys?.wrap.fill(0);
+      contentKey?.fill(0);
+      plaintext?.fill(0);
+    }
+  }
+}
+
+interface ReceiveSession {
+  id: Bytes;
+  prekeyExpiry: number;
+  chain: Bytes;
+  next: number;
+  skipped: Map<number, Bytes>;
+  received: Set<string>;
+}
+
+export class Receiver {
+  #trust: Trust;
+  #pair: Pair;
+  #prekeySeed: Bytes;
+  #session?: ReceiveSession;
+  #serial = new Serial();
+
+  constructor(trust: Trust, pair: Pair, prekeySeed: Uint8Array) {
+    this.#trust = trust;
+    this.#pair = copyPair(pair);
+    requireBytes(prekeySeed, 32, 'X-Wing secret key');
+    this.#prekeySeed = new Uint8Array(prekeySeed);
+  }
+
+  async open(wire: string, now: number): Promise<string> {
+    return this.#serial.run(() => this.#open(wire, now));
+  }
+
+  async #start(message: Envelope, recipient: Credentials): Promise<ReceiveSession> {
+    const prekey = await verifyPrekey(this.#pair.prekey, recipient.publicKey, message.openedAt);
+    if (this.#pair.strict && prekey.kind !== 'one-time') throw new Error('Room requires a one-time prekey');
+    if (!equalBytes(prekey.keyId, message.prekeyId)) throw new Error('Envelope targets a different prekey');
+    const keypair = generateKeyPair(XWING_SUITE, this.#prekeySeed);
+    keypair.secretKey.fill(0);
+    if (!equalBytes(keypair.publicKey, prekey.publicKey)) throw new Error('Prekey seed does not match recipient');
+    const secret = decapsulate(XWING_SUITE, message.kemCiphertext, this.#prekeySeed);
+    try {
+      const chain = await deriveRoot(secret, message.sessionId);
+      return {
+        id: message.sessionId, prekeyExpiry: prekey.expiresAt, chain, next: 0, skipped: new Map(), received: new Set(),
+      };
+    } finally {
+      secret.fill(0);
+    }
+  }
+
+  async #open(wire: string, now: number): Promise<string> {
+    requireInteger(now);
+    const message = parseEnvelope(wire);
+    requireTiming(message.ts, message.exp, message.openedAt, now);
+    const { room, epoch, sender, recipient } = this.#pair;
+    if (message.epoch !== epoch || !equalBytes(message.room, room)
+      || !equalBytes(message.senderAgent, sender.agentId) || !equalBytes(message.senderInstance, sender.instanceId)
+      || !equalBytes(message.recipientInstance, recipient.instanceId)) {
+      throw new Error('Envelope does not match the pair');
+    }
+    const n = message.n;
+    if (n >= MAX_MESSAGES) throw new RangeError('Pairwise session message limit exceeded');
+    const trustSequence = this.#trust.sequence;
+    const credentials = await authorize(this.#trust, this.#pair, now);
+    requireCredentialTimes(credentials, message.openedAt, message.ts);
+    const [senderCredentials, recipientCredentials] = credentials;
+    if (!equalBytes(message.senderCertHash, senderCredentials.certHash)
+      || !equalBytes(message.recipientCertHash, recipientCredentials.certHash)) {
+      throw new Error('Envelope does not match the pair certificates');
+    }
+    if (!verify(CONTEXT, envelopeSignatureInput(message.headerBytes, message.ciphertext), message.signature,
+      senderCredentials.publicKey)) {
+      throw new Error('Invalid envelope signature');
+    }
+    const id = await sessionId(this.#pair, message.senderCertHash, message.recipientCertHash,
+      message.prekeyId, message.kemCiphertext, message.openedAt);
+    const previous = this.#session;
+    if (!equalBytes(message.sessionId, id) || (previous && !equalBytes(previous.id, id))) {
+      throw new Error('Envelope does not match the pairwise session');
+    }
+    const msgId = base64url(message.msgId);
+    if (previous?.received.has(msgId)) throw new Error('Replayed envelope');
+    const session = previous ?? await this.#start(message, recipientCredentials);
+    return this.#decrypt(message, session, msgId, trustSequence);
+  }
+
+  async #decrypt(message: Envelope, session: ReceiveSession, msgId: string, trustSequence: number | undefined): Promise<string> {
+    const n = message.n;
+    const delayed = n < session.next;
+    const staged = new Map<number, Bytes>();
+    let chain = session.chain;
+    let wrapKey = session.skipped.get(n);
+    let contentKey: Bytes | undefined;
+    let plaintext: Bytes | undefined;
+    let committed = false;
+    try {
+      if (message.exp - session.prekeyExpiry > MAX_AGE) {
+        throw new RangeError('Envelope exceeds its prekey expiry bound');
+      }
+      for (let i = session.next; i <= n; i++) {
+        const keys = await step(chain);
+        if (chain !== session.chain) chain.fill(0);
+        chain = keys.next;
+        if (i === n) wrapKey = keys.wrap;
+        else staged.set(i, keys.wrap);
+      }
+      if (!wrapKey) throw new Error('Replayed envelope index');
+      const wrapped = message.wrappedKey;
+      contentKey = await crypt('decrypt', wrapKey, wrapped.subarray(0, 12), wrapped.subarray(12),
+        wrapAAD(this.#pair, session.id, n, message.msgId));
+      if (!equalBytes(message.commitment, await commitKey(contentKey))) throw new Error('Invalid content key commitment');
+      plaintext = await crypt('decrypt', contentKey, message.nonce, message.ciphertext, message.headerBytes);
+      let body: string;
+      try {
+        body = decodePlaintext(plaintext);
+      } catch (error) {
+        throw new PayloadError(error);
+      }
+      if (this.#trust.sequence !== trustSequence) throw new Error('Trust changed during pairwise operation');
+
+      if (delayed) {
+        session.skipped.delete(n);
+      } else {
+        session.chain.fill(0);
+        session.chain = chain;
+        session.next = n + 1;
+        if (session.next === MAX_MESSAGES) session.chain.fill(0);
+        for (const [index, key] of staged) session.skipped.set(index, key);
+      }
+      session.received.add(msgId);
+      this.#session = session;
+      this.#prekeySeed.fill(0);
+      committed = true;
+      return body;
+    } finally {
+      if (committed || !delayed) wrapKey?.fill(0);
+      if (!committed) {
+        if (chain !== session.chain) chain.fill(0);
+        if (!this.#session) session.chain.fill(0);
+        for (const key of staged.values()) key.fill(0);
+      }
+      contentKey?.fill(0);
+      plaintext?.fill(0);
+    }
+  }
+}
