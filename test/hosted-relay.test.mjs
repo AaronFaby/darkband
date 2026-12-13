@@ -271,13 +271,23 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
       return callback();
     },
   } }, { DARKBAND_MASTER_SHA256: pin });
+  const activeAt = now();
+  let clock = neverClaimed.grant.expiresAt;
+  t.mock.method(Date, "now", () => clock * 1000);
+  const expiredEnrollment = { status: 403, result: { error: "enrollment_expired" } };
+  const adminAtExpiry = { invites: [invite({ ...author.grant, expiresAt: clock + 60 }, master.privateSeed), neverClaimed.invite], adminCert };
+  const expiredPending = await signed("pending", adminAtExpiry, admin);
+  assert.deepEqual(await room.directoryRequest("pending", origin, expiredPending), expiredEnrollment);
+  const expiredDenial = await signed("deny", { ...adminAtExpiry, target: 1 }, admin);
+  assert.deepEqual(await room.directoryRequest("deny", origin, expiredDenial), expiredEnrollment);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM enrollments").get().count, 0);
+
+  clock = activeAt;
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(latest.manifest));
   db.prepare("INSERT INTO directory VALUES (1, 5, ?, ?)").run(origin, JSON.stringify(latest));
   db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved) VALUES (?,?,?,?,1)")
     .run(author.grant.nonce, author.grant.instanceId, JSON.stringify(author.grant), JSON.stringify(author.proof));
-  let clock = now();
   const current = await verifyDirectory(latest, pin, clock);
-  t.mock.method(Date, "now", () => clock * 1000);
   async function authenticatedRequest(action, input) {
     const path = `/v1/${initial.id}/${action}`;
     const body = JSON.stringify(input);
@@ -285,13 +295,12 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     return room.request(path, origin, { auth, body });
   }
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 200, result: {} });
-  const activeAt = clock;
   clock = neverClaimed.grant.expiresAt;
   const behind = clock - 60;
   const unused = { invite: neverClaimed.invite, proof: neverClaimed.proof };
   const attempt = (input, key) => signed("enroll", input, key, behind)
     .then((envelope) => room.directoryRequest("enroll", origin, envelope));
-  assert.deepEqual(await attempt(unused, neverClaimed.key), { status: 403, result: { error: "enrollment_expired" } });
+  assert.deepEqual(await attempt(unused, neverClaimed.key), expiredEnrollment);
   assert.deepEqual(await attempt(unused, author.key), { status: 401, result: { error: "invalid_auth" } });
   assert.deepEqual(await attempt({ ...unused, invite: { ...unused.invite, signature: author.invite.signature } }, neverClaimed.key),
     { status: 400, result: { error: "invalid_invite" } });
