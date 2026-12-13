@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { certificateMetadata, signAdmin } from "../src/crypto/identity.ts";
+import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
+import { Receiver, Sender } from "../src/crypto/pairwise.ts";
+import { signPrekey } from "../src/crypto/prekey.ts";
+import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
+import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { invite, signHostedRequest } from "../src/enrollment.ts";
+import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+
+const launcher = fileURLToPath(new URL("../relay/serve.mjs", import.meta.url));
+const now = () => Math.floor(Date.now() / 1000);
+const randomId = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+
+async function start(profile, pin, port = "0") {
+  const child = spawn(process.execPath, [launcher, "--port", port, "--data-dir", profile, "--master-sha256", pin], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exit = once(child, "exit");
+  const output = createInterface({ input: child.stdout });
+  let diagnostics = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { diagnostics += chunk; });
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await exit;
+  };
+  try {
+    const line = once(output, "line", { signal: AbortSignal.timeout(10000) }).then(([line]) => line);
+    const ready = await Promise.race([line, exit.then(() => { throw new Error(diagnostics); })]);
+    const origin = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(ready)?.[1];
+    assert.ok(origin);
+    return { origin, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  } finally {
+    output.close();
+  }
+}
+
+async function post(origin, path, input) {
+  const response = await fetch(origin + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    signal: AbortSignal.timeout(10000),
+  });
+  return [response.status, await response.json()];
+}
+
+test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 30000 }, async (t) => {
+  const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
+  const pin = createHash("sha256").update(master.publicKey).digest("hex");
+  const profile = await mkdtemp(join(tmpdir(), "darkband-hosted-relay-test-"));
+  let server;
+  t.after(async () => {
+    await server?.stop();
+    await rm(profile, { recursive: true, force: true });
+  });
+  server = await start(profile, pin);
+  const { origin } = server;
+  const enrolledAt = now() - 60;
+  function member(organization = master, relay = origin) {
+    const key = generateSigningKeyPair();
+    const grant = {
+      master: encode(organization.publicKey), relay, agentId: randomId(), instanceId: randomId(),
+      nonce: randomId(), expiresAt: enrolledAt + 1200,
+    };
+    return { key, grant, invite: invite(grant, organization.privateSeed), proof: prove(grant, key.privateSeed, enrolledAt) };
+  }
+  const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+  async function snapshot(organization, members) {
+    const manifest = await issue(organization.privateSeed, admin.privateSeed, revoker.privateSeed,
+      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt);
+    return createDirectory(manifest, authority, enrolledAt);
+  }
+  const hosted = (action, input) => post(origin, `/v1/hosted/${action}`, input);
+  async function signed(action, input, key, ts = now()) {
+    const body = JSON.stringify(input);
+    return { body, auth: await signHostedRequest(action, body, key.privateSeed, ts) };
+  }
+  async function memberCall(action, { key, invite, proof }) {
+    return hosted(action, await signed(action, action === "enroll" ? { invite, proof } : { proof }, key));
+  }
+  const enroll = (member) => memberCall("enroll", member);
+  const unauthorized = [401, { error: "invalid_auth" }];
+  const replay = [401, { error: "replay" }];
+
+  const [author, reviewer, spare, denied, neverClaimed] = Array.from({ length: 5 }, () => member());
+  const invites = [author.invite, reviewer.invite];
+  const invalid = { ...author.invite, grant: { ...author.grant, nonce: randomId() } };
+  assert.deepEqual(await enroll({ ...author, invite: invalid }), [400, { error: "invalid_invite" }]);
+  assert.deepEqual(await enroll(member(outsider)), [400, { error: "invalid_invite" }]);
+  const otherOrigin = origin.endsWith(":8787") ? "http://127.0.0.1:8788" : "http://127.0.0.1:8787";
+  assert.deepEqual(await enroll(member(master, otherOrigin)), [403, { error: "invalid_origin" }]);
+  assert.deepEqual(await enroll({ ...author, proof: reviewer.proof }), [400, { error: "grant_mismatch" }]);
+
+  const outsiderSnapshot = await snapshot(outsider, [member(outsider), member(outsider)]);
+  assert.deepEqual(await hosted("publish", { directory: outsiderSnapshot }), [400, { error: "invalid_directory" }]);
+  const initialDirectory = await snapshot(master, [author, reviewer]);
+  const adminCert = readRoomManifest(initialDirectory.manifest).data.admin;
+  const pending = { invites, adminCert };
+  const denial = { invites: [author.invite, denied.invite], adminCert, target: 1 };
+  const adminCall = async (action, input) => hosted(action, await signed(action, input, admin));
+  for (const [action, valid] of [["pending", pending], ["deny", denial]]) {
+    const { adminCert: _, ...inviteOnly } = valid;
+    assert.deepEqual(await hosted(action, inviteOnly), unauthorized);
+    assert.deepEqual(await hosted(action, await signed(action, inviteOnly, admin)), unauthorized);
+    const invalidSignature = await signed(action, valid, admin);
+    invalidSignature.auth.signature = "bad";
+    assert.deepEqual(await hosted(action, invalidSignature), unauthorized);
+    assert.deepEqual(await hosted(action, await signed(action, valid, author.key)), unauthorized);
+    const outsiderCert = readRoomManifest(outsiderSnapshot.manifest).data.admin;
+    assert.deepEqual(await adminCall(action, { ...valid, adminCert: outsiderCert }), unauthorized);
+    assert.deepEqual(await hosted(action, await signed(action, valid, admin, now() - 301)), unauthorized);
+    assert.deepEqual(await hosted(action, await signed(action, valid, admin, now() + 600)), unauthorized);
+  }
+  const expiredCert = encode(await signAdmin(master.privateSeed, {
+    publicKey: admin.publicKey, serial: decode(randomId()), validFrom: enrolledAt - 1, expiresAt: enrolledAt,
+  }));
+  assert.deepEqual(await adminCall("pending", { ...pending, adminCert: expiredCert }), unauthorized);
+  assert.deepEqual(await adminCall("pending", { ...pending, invites: [author.invite, author.invite] }),
+    [400, { error: "invalid_invites" }]);
+  const signedDenial = await signed("deny", denial, admin);
+  assert.deepEqual(await hosted("deny", { ...signedDenial, body: JSON.stringify({ ...denial, target: 0 }) }), unauthorized);
+  assert.deepEqual(await hosted("deny", await signed("pending", denial, admin)), unauthorized);
+  const initial = await verifyDirectory(initialDirectory, pin, now());
+  async function roomCall(member, action, input, room = initial) {
+    const path = `/v1/${room.id}/${action}`;
+    const body = JSON.stringify(input);
+    const auth = await authenticate(path, body, member.grant.instanceId, member.key.privateSeed, now());
+    return post(origin, path, { auth, body });
+  }
+  const publication = { manifest: initialDirectory.manifest, records: [] };
+  assert.deepEqual(await roomCall(author, "publish", publication), [404, { error: "unknown_room" }]);
+
+  const claimant = generateSigningKeyPair();
+  const rival = { ...spare, key: claimant, proof: prove(spare.grant, claimant.privateSeed, enrolledAt) };
+  const attempts = await Promise.all([enroll(spare), enroll(rival)]);
+  assert.deepEqual(attempts.map(([status]) => status).sort(), [200, 409]);
+  const winner = attempts[0][0] === 200 ? spare : rival;
+  assert.deepEqual(await enroll(winner), [200, { status: "pending" }]);
+  const incomplete = await snapshot(master, [winner, neverClaimed]);
+  assert.deepEqual(await hosted("publish", { directory: incomplete }), [409, { error: "missing_enrollment_proof" }]);
+  assert.deepEqual(await hosted("deny", signedDenial), [200, { ok: true }]);
+  assert.deepEqual(await hosted("deny", signedDenial), replay);
+  assert.deepEqual(await enroll(denied), [403, { error: "enrollment_denied" }]);
+
+  assert.deepEqual(await enroll(author), [200, { status: "pending" }]);
+  const signedPending = await signed("pending", pending, admin);
+  const pendingResponses = await Promise.all([hosted("pending", signedPending), hosted("pending", signedPending)]);
+  pendingResponses.sort(([a], [b]) => a - b);
+  assert.deepEqual(pendingResponses, [[200, { proofs: [author.proof, null] }], replay]);
+  assert.deepEqual(await enroll(reviewer), [200, { status: "pending" }]);
+  assert.deepEqual(await adminCall("pending", pending), [200, { proofs: [author.proof, reviewer.proof] }]);
+  const approved = [200, { ok: true, version: 1 }];
+  assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
+    [approved, approved]);
+  assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
+  assert.deepEqual(await hosted("enroll", { invite: author.invite, proof: author.proof }), unauthorized);
+  assert.deepEqual(await hosted("directory", { proof: reviewer.proof }), unauthorized);
+  assert.deepEqual(await hosted("directory", await signed("directory", { proof: reviewer.proof }, author.key)), unauthorized);
+  assert.deepEqual(await hosted("directory", await signed("enroll", { proof: reviewer.proof }, reviewer.key)), unauthorized);
+  assert.deepEqual(await hosted("directory", await signed("directory", { proof: reviewer.proof }, reviewer.key, now() - 301)), unauthorized);
+  const invalidProof = { ...reviewer.proof, signature: author.proof.signature };
+  assert.deepEqual(await memberCall("directory", { ...reviewer, proof: invalidProof }), [400, { error: "invalid_proof" }]);
+  const otherProof = prove(reviewer.grant, claimant.privateSeed, enrolledAt);
+  assert.deepEqual(await memberCall("directory", { key: claimant, proof: otherProof }), [404, { error: "unknown_enrollment" }]);
+  const otherAgent = prove({ ...reviewer.grant, agentId: randomId() }, reviewer.key.privateSeed, enrolledAt);
+  assert.deepEqual(await memberCall("directory", { ...reviewer, proof: otherAgent }), [409, { error: "grant_conflict" }]);
+  const directoryAccess = await signed("directory", { proof: reviewer.proof }, reviewer.key);
+  assert.deepEqual(await hosted("directory", directoryAccess), [200, { directory: initialDirectory }]);
+  assert.deepEqual(await hosted("directory", directoryAccess), replay);
+  assert.deepEqual(await enroll(winner), [403, { error: "enrollment_closed" }]);
+  assert.deepEqual(await memberCall("directory", winner), [404, { error: "unknown_enrollment" }]);
+  assert.deepEqual(await adminCall("deny", { ...pending, target: 1 }), [409, { error: "enrollment_closed" }]);
+
+  const prekey = generateKeyPair(XWING_SUITE);
+  const record = await signPrekey(prekey.publicKey, "one-time", enrolledAt, enrolledAt + 1200, reviewer.key.privateSeed);
+  assert.deepEqual(await roomCall(reviewer, "publish", { ...publication, records: [encode(record)] }), [200, { ok: true, available: 1 }]);
+  const ids = [randomId(), randomId()];
+  const claims = await Promise.all(ids.map((id) => roomCall(author, "claim", { id })));
+  assert.deepEqual(claims.map(([status]) => status).sort(), [200, 409]);
+  const msgId = ids[claims.findIndex(([status]) => status === 200)];
+  const pair = { room: decode(initial.id), epoch: 1, strict: true, sender: initial.peers[0], recipient: initial.peers[1], prekey: record };
+  const wire = await new Sender(initial.trust, pair, author.key.privateSeed).seal("before renewal", now() - 1, now() + 600, decode(msgId));
+
+  const renewals = await Promise.all([0, 1].map((target) => reviseDirectory(initialDirectory, authority, "renew", target, now())));
+  const published = await Promise.all(renewals.map((directory) => hosted("publish", { directory })));
+  assert.deepEqual(published.map(([status]) => status).sort(), [200, 409]);
+  const renewed = renewals[published.findIndex(([status]) => status === 200)];
+  assert.deepEqual(await hosted("publish", { directory: initialDirectory }), [409, { error: "directory_rollback" }]);
+  assert.deepEqual(await roomCall(author, "send", { wire }), [200, { seq: 1, msg_id: msgId }]);
+
+  const port = new URL(origin).port;
+  await server.stop();
+  server = await start(profile, pin, port);
+  assert.deepEqual(await hosted("directory", directoryAccess), replay);
+  assert.deepEqual(await memberCall("directory", author), [200, { directory: renewed }]);
+  const refreshed = await verifyDirectory(renewed, pin, now(), initialDirectory, reviewer.proof);
+  const delivery = await roomCall(reviewer, "pull", { after: 0 });
+  assert.deepEqual(delivery, [200, { seq: 1, wire }]);
+  const reader = await deliveryRoom(renewed, refreshed, wire, now());
+  assert.equal(await new Receiver(reader.trust, { ...pair, sender: reader.peers[0], recipient: reader.peers[1] }, prekey.secretKey)
+    .open(wire, now()), "before renewal");
+
+  const revoked = await reviseDirectory(renewed, authority, "revoke", 1, now());
+  assert.deepEqual(await hosted("publish", { directory: revoked }), [200, { ok: true, version: 3 }]);
+  assert.deepEqual(await roomCall(reviewer, "ack", { seq: 1 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await roomCall(reviewer, "publish", publication), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await roomCall(reviewer, "pull", { after: 0 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await roomCall(author, "claim", { id: msgId }), [403, { error: "invalid_recipient" }]);
+  assert.deepEqual(await roomCall(author, "send", { wire }), [403, { error: "invalid_recipient" }]);
+  assert.deepEqual(await roomCall(author, "pull", { after: 0 }), [200, {}]);
+  await assert.rejects(reviseDirectory(revoked, authority, "renew", 1, now()), /denied instance/);
+
+  const refresh = (directory) => reviseDirectory(directory, authority, "refresh", undefined, now());
+  const fork = await refresh(await refresh(renewed));
+  assert.deepEqual(await hosted("publish", { directory: fork }), [400, { error: "invalid_directory" }]);
+  const latest = await refresh(await refresh(revoked));
+  assert.deepEqual(await hosted("publish", { directory: latest }), [200, { ok: true, version: 5 }]);
+
+  await server.stop();
+  server = await start(profile, pin, port);
+  assert.deepEqual(await roomCall(reviewer, "pull", { after: 0 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await memberCall("directory", reviewer), [200, { directory: latest }]);
+
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== "cloudflare:workers") return next(specifier, context);
+      const mock = "export class DurableObject { constructor(ctx) { this.ctx = ctx; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(mock)}`, shortCircuit: true };
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { Room, default: worker } = await import("../relay/worker.mjs");
+  const health = (url, env) => worker.fetch(new Request(`${url}/health`), env);
+  assert.equal((await health(origin, {})).status, 503);
+  assert.equal((await health("https://relay.example", { DARKBAND_MASTER_SHA256: `${pin}\n` })).status, 503);
+  assert.equal((await health(origin, { DARKBAND_MASTER_SHA256: pin })).status, 403);
+  assert.equal((await health("https://relay.example", { DARKBAND_MASTER_SHA256: pin })).status, 200);
+  const log = t.mock.method(console, "error", () => {});
+  const failure = await worker.fetch(new Request("https://relay.example/v1/hosted/publish", { method: "POST", body: "{}" }), {
+    DARKBAND_MASTER_SHA256: pin, ROOMS: { getByName() { throw new Error("private exception"); } },
+  });
+  assert.deepEqual([failure.status, await failure.json()], [500, { error: "relay_failure" }]);
+  assert.deepEqual(log.mock.calls.map(({ arguments: values }) => values), [[{ event: "relay_failure", component: "worker", status: 500 }]]);
+  log.mock.restore();
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  let beforeTransaction;
+  const room = new Room({ storage: {
+    sql: {
+      exec(query, ...bindings) {
+        if (query.includes("CREATE TABLE")) return db.exec(query);
+        return { toArray: () => db.prepare(query).all(...bindings) };
+      },
+    },
+    transactionSync(callback) {
+      beforeTransaction?.();
+      return callback();
+    },
+  } }, { DARKBAND_MASTER_SHA256: pin });
+  const activeAt = now();
+  let clock = neverClaimed.grant.expiresAt;
+  t.mock.method(Date, "now", () => clock * 1000);
+  const expiredEnrollment = { status: 403, result: { error: "enrollment_expired" } };
+  const adminAtExpiry = { invites: [invite({ ...author.grant, expiresAt: clock + 60 }, master.privateSeed), neverClaimed.invite], adminCert };
+  const expiredPending = await signed("pending", adminAtExpiry, admin);
+  assert.deepEqual(await room.directoryRequest("pending", origin, expiredPending), expiredEnrollment);
+  const expiredDenial = await signed("deny", { ...adminAtExpiry, target: 1 }, admin);
+  assert.deepEqual(await room.directoryRequest("deny", origin, expiredDenial), expiredEnrollment);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM enrollments").get().count, 0);
+
+  clock = activeAt;
+  db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(latest.manifest));
+  db.prepare("INSERT INTO directory VALUES (1, 5, ?, ?)").run(origin, JSON.stringify(latest));
+  db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved) VALUES (?,?,?,?,1)")
+    .run(author.grant.nonce, author.grant.instanceId, JSON.stringify(author.grant), JSON.stringify(author.proof));
+  const current = await verifyDirectory(latest, pin, clock);
+  async function authenticatedRequest(action, input) {
+    const path = `/v1/${initial.id}/${action}`;
+    const body = JSON.stringify(input);
+    const auth = await authenticate(path, body, author.grant.instanceId, author.key.privateSeed, now());
+    return room.request(path, origin, { auth, body });
+  }
+  assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 200, result: {} });
+  clock = neverClaimed.grant.expiresAt;
+  const behind = clock - 60;
+  const unused = { invite: neverClaimed.invite, proof: neverClaimed.proof };
+  const attempt = (input, key) => signed("enroll", input, key, behind)
+    .then((envelope) => room.directoryRequest("enroll", origin, envelope));
+  assert.deepEqual(await attempt(unused, neverClaimed.key), expiredEnrollment);
+  assert.deepEqual(await attempt(unused, author.key), { status: 401, result: { error: "invalid_auth" } });
+  assert.deepEqual(await attempt({ ...unused, invite: { ...unused.invite, signature: author.invite.signature } }, neverClaimed.key),
+    { status: 400, result: { error: "invalid_invite" } });
+  const unusedLookup = await signed("directory", { proof: neverClaimed.proof }, neverClaimed.key, behind);
+  assert.deepEqual(await room.directoryRequest("directory", origin, unusedLookup), { status: 404, result: { error: "unknown_enrollment" } });
+
+  clock = current.cutoff;
+  assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
+
+  clock = activeAt;
+  const revokedAuthor = await reviseDirectory(latest, authority, "revoke", 0, clock);
+  const future = await reviseDirectory(latest, authority, "refresh", undefined, clock + 301);
+  const directPublish = (directory) => room.directoryRequest("publish", origin, { directory });
+  assert.deepEqual(await directPublish(future), { status: 400, result: { error: "invalid_directory" } });
+  clock = (await verifyDirectory(revokedAuthor, pin, activeAt)).cutoff;
+  assert.deepEqual(await directPublish(revokedAuthor), { status: 403, result: { error: "stale_directory" } });
+  assert.deepEqual(await directPublish({ ...revokedAuthor, signature: latest.signature }), { status: 400, result: { error: "invalid_directory" } });
+  clock = certificateMetadata(current.peers[0].chain.instance).expiresAt;
+  const expiredAccess = await signed("directory", { proof: author.proof }, author.key);
+  assert.deepEqual(await room.directoryRequest("directory", origin, expiredAccess), { status: 200, result: { directory: latest } });
+  clock = activeAt;
+  const authorKey = generateKeyPair(XWING_SUITE);
+  const authorRecord = await signPrekey(authorKey.publicKey, "one-time", clock, clock + 600, author.key.privateSeed);
+  let transactions = 0;
+  beforeTransaction = () => {
+    if (++transactions === 2) db.prepare("UPDATE directory SET version = 6, snapshot = ?").run(JSON.stringify(revokedAuthor));
+  };
+  const guarded = await authenticatedRequest("publish", { ...publication, records: [encode(authorRecord)] });
+  assert.deepEqual(guarded, { status: 409, result: { error: "directory_changed" } });
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM prekeys").get().count, 0);
+  assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 401, result: { error: "invalid_auth" } });
+});

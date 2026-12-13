@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CERTIFICATE_BYTES, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
+import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
@@ -35,7 +35,7 @@ function encodedField(value: unknown, length?: number) {
   return value;
 }
 
-function fields(value: unknown, ...names: string[]): Record<string, unknown> {
+export function fields(value: unknown, ...names: string[]): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).length !== names.length || !names.every((name) => Object.hasOwn(value, name))) {
     throw new TypeError('Unexpected local record fields');
@@ -44,16 +44,19 @@ function fields(value: unknown, ...names: string[]): Record<string, unknown> {
 }
 
 export function relayOrigin(input: string): string {
+  if (typeof input === 'string' && input.startsWith('https://') && URL.canParse(input) && new URL(input).origin === input) {
+    return input;
+  }
   const match = typeof input === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(input);
   if (!match || match[0] !== input || Number(match[1]) === 80 || Number(match[1]) > 65535) {
-    throw new TypeError('Expected a loopback relay origin with a nondefault port');
+    throw new TypeError('Expected a canonical HTTPS relay origin or a loopback origin with a nondefault port');
   }
   return input;
 }
 
 export function requireGrant(value: unknown): Grant {
   const { master, relay, agentId, instanceId, nonce, expiresAt } = fields(value, 'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt');
-  if (typeof relay !== 'string') throw new TypeError('Expected a loopback relay origin');
+  if (typeof relay !== 'string') throw new TypeError('Expected a relay origin');
   requireInteger(expiresAt);
   return {
     master: encodedField(master, KEY_BYTES), relay: relayOrigin(relay), agentId: encodedField(agentId, ID_BYTES),
@@ -115,6 +118,34 @@ export async function issue(
   masterSeed: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
   grants: Grant[], proofs: Proof[], now: number,
 ): Promise<Manifest> {
+  requireBytes(masterSeed, ML_DSA_SEED_BYTES, 'Master seed');
+  const master = new Uint8Array(masterSeed);
+  try {
+    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, (publicKey, grant) => {
+      if (grant.master !== encode(signingPublicKey(master))) {
+        throw new Error('Enrollment grant does not match the issuing master');
+      }
+      const validFrom = Math.max(0, now - CLOCK_SKEW);
+      return signAdmin(master, { publicKey, serial: randomId(), validFrom, expiresAt: validFrom + 365 * DAY });
+    });
+  } finally {
+    master.fill(0);
+  }
+}
+
+export async function issueWithAdmin(
+  adminRecord: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
+  grants: Grant[], proofs: Proof[], now: number,
+): Promise<Manifest> {
+  requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
+  const adminCert = new Uint8Array(adminRecord);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, () => adminCert);
+}
+
+async function issueRoom(
+  adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number,
+  issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
+): Promise<Manifest> {
   requireInteger(now);
   if (!Array.isArray(grants) || !Array.isArray(proofs) || grants.length !== 2 || proofs.length !== 2) {
     throw new Error('Enrollment requires exactly two grants and proofs');
@@ -127,29 +158,31 @@ export async function issue(
     if (JSON.stringify(grant) !== JSON.stringify(enrolled[index].grant)) throw new Error('Enrollment proof does not match its issued grant');
   }
 
-  const seeds = [masterSeed, adminSeed, revokerSeed];
+  const seeds = [adminSeed, revokerSeed];
   for (const seed of seeds) requireBytes(seed, ML_DSA_SEED_BYTES, 'ML-DSA private seed');
-  const [master, admin, revoker] = seeds.map((seed) => new Uint8Array(seed));
+  const [admin, revoker] = seeds.map((seed) => new Uint8Array(seed));
   try {
-    const masterKey = encode(signingPublicKey(master));
     const adminKey = signingPublicKey(admin);
     const revokerKey = signingPublicKey(revoker);
-    if (approved[0].master !== masterKey) throw new Error('Enrollment grant does not match the issuing master');
-    requireDistinctKeys([masterKey, encode(adminKey), encode(revokerKey), ...enrolled.map(({ publicKey }) => publicKey)]);
-    const serials = Array.from({ length: 4 }, randomId);
-    if (new Set(serials.map(encode)).size !== serials.length) throw new Error('Repeated certificate serial');
-    const validFrom = now;
-    const expiresAt = now + 30 * DAY;
-    const adminCert = await signAdmin(master, { publicKey: adminKey, serial: serials[0], validFrom, expiresAt });
-    const signer = await signRevocationSigner(adminCert, admin, { publicKey: revokerKey, serial: serials[1], validFrom, expiresAt });
+    requireDistinctKeys([approved[0].master, encode(adminKey), encode(revokerKey), ...enrolled.map(({ publicKey }) => publicKey)]);
+    const adminCert = await issuerCertificate(adminKey, approved[0]);
+    const issuer = certificateMetadata(adminCert);
+    const serials = Array.from({ length: 3 }, randomId);
+    if (new Set([issuer.serial, ...serials].map(encode)).size !== 4) throw new Error('Repeated certificate serial');
+    const validFrom = Math.max(0, now - CLOCK_SKEW, issuer.validFrom);
+    const expiresAt = Math.min(validFrom + 30 * DAY, issuer.expiresAt);
+    const signerExpiry = Math.min(validFrom + 90 * DAY, issuer.expiresAt);
+    const signer = await signRevocationSigner(adminCert, admin, {
+      publicKey: revokerKey, serial: serials[0], validFrom, expiresAt: signerExpiry,
+    });
     const list = await signRevocations(signer, revoker, {
-      sequence: 1, issuedAt: now, nextUpdate: now + DAY, deniedInstanceIds: [], revokedSerials: [],
+      sequence: 1, issuedAt: now, nextUpdate: Math.min(now + DAY, signerExpiry), deniedInstanceIds: [], revokedSerials: [],
     });
     const members = [];
     for (const [index, grant] of approved.entries()) {
       const { publicKey } = enrolled[index];
       const instance = await signInstance(adminCert, admin, {
-        publicKey: decode(publicKey), serial: serials[index + 2], validFrom, expiresAt,
+        publicKey: decode(publicKey), serial: serials[index + 1], validFrom, expiresAt,
         agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), kind: 'agent', coHosted: false,
       });
       members.push({ grant, publicKey, instance: encode(instance) });
@@ -157,9 +190,11 @@ export async function issue(
     const body = utf8.encode(JSON.stringify({
       epoch: 1, strict: true, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
     }));
-    return { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
+    const manifest = { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
+    await verifyRoom(manifest, now, enrolled[0]);
+    return manifest;
   } finally {
-    for (const seed of [master, admin, revoker]) seed.fill(0);
+    for (const seed of [admin, revoker]) seed.fill(0);
   }
 }
 
@@ -167,7 +202,10 @@ async function digest(bytes: Uint8Array<ArrayBuffer>) {
   return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
 }
 
-function readManifest(body: Uint8Array<ArrayBuffer>) {
+export function readRoomManifest(manifest: Manifest) {
+  const input = fields(manifest, 'body', 'signature');
+  const body = decode(encodedField(input.body));
+  const signature = decode(encodedField(input.signature, ML_DSA_SIGNATURE_BYTES));
   const object = fields(JSON.parse(decoder.decode(body)), 'epoch', 'strict', 'admin', 'signer', 'list', 'members');
   if (object.epoch !== 1 || object.strict !== true || !Array.isArray(object.members) || object.members.length !== 2) {
     throw new Error('Expected a strict epoch 1 room with two members');
@@ -177,22 +215,18 @@ function readManifest(body: Uint8Array<ArrayBuffer>) {
     return { grant: requireGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
   });
   requirePair(members.map(({ grant }) => grant));
-  const manifest = {
+  const data = {
     epoch: 1, strict: true, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
     list: encodedField(object.list), members,
   };
-  if (!equalBytes(body, utf8.encode(JSON.stringify(manifest)))) throw new Error('Noncanonical local room manifest');
-  return manifest;
+  if (!equalBytes(body, utf8.encode(JSON.stringify(data)))) throw new Error('Noncanonical local room manifest');
+  return { body, signature, data };
 }
 
 // shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
 export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof): Promise<Room> {
   requireInteger(now);
-  const object = fields(manifest, 'body', 'signature');
-  if (typeof object.body !== 'string' || typeof object.signature !== 'string') throw new TypeError('Invalid room manifest');
-  const body = decode(object.body);
-  const signature = decode(object.signature, ML_DSA_SIGNATURE_BYTES);
-  const data = readManifest(body);
+  const { body, signature, data } = readRoomManifest(manifest);
   const own = ownProof === undefined ? undefined : requireProof(ownProof);
   if (own && !data.members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
     throw new Error('Enrollment proof does not match this room');

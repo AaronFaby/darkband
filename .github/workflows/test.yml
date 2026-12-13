@@ -30,5 +30,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+      - run: npm ci --prefix .github/cf
+      - name: Check Worker build and startup
+        run: |
+          ./node_modules/.bin/vite build
+          ./.github/cf/node_modules/.bin/cf deploy --prebuilt --dry-run
+          ./.github/cf/node_modules/.bin/cf workers check --prebuilt --outfile "$RUNNER_TEMP/darkband-worker-startup.cpuprofile"
+        env:
+          CF_SEND_TELEMETRY: 'false'
+          DARKBAND_MASTER_SHA256: '0000000000000000000000000000000000000000000000000000000000000000'
       - run: npm run build:cli
-      - run: DARKBAND_BIN="$PWD/dist/darkband" node --test test/cli.test.mjs
+      - run: node --test test/cli.test.mjs test/hosted-cli.test.mjs
+        env:
+          DARKBAND_BIN: ${{ github.workspace }}/dist/darkband
+          DARKBAND_WORKER_BUNDLE: ${{ github.workspace }}/.cloudflare/output/v1/workers/default/bundle/index.js

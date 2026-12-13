@@ -11,17 +11,20 @@
     "build:cli": "node scripts/build-cli.mjs",
     "test": "npm run test:node",
     "test:node": "node --test test/*.test.ts",
-    "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs",
+    "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
     "test:interop": "node --test test/interop.test.mjs",
-    "typecheck": "tsc && tsc -p tsconfig.test.json"
+    "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
   },
   "dependencies": {
     "@noble/post-quantum": "0.7.1"
   },
   "devDependencies": {
+    "@cloudflare/config": "1.1.1",
+    "@cloudflare/vite-plugin": "2.0.3",
     "@types/node": "24.19.5",
     "esbuild": "0.28.2",
     "typescript": "6.0.3",
+    "vite": "8.4.2",
     "workerd": "1.20261210.1"
   }
 }

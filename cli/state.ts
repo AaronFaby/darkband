@@ -59,18 +59,18 @@ function ownerFilePath(path: string, flag: number, privateLinks = false): number
   }
 }
 
-function readOwnerFile(path: string): Buffer {
+function readOwnerFile(path: string, limit = readLimit): Buffer {
   const fd = ownerFilePath(path, constants.O_RDONLY);
   try {
-    if (fstatSync(fd).size > readLimit) throw new RangeError('Provisioning file exceeds the size limit');
+    if (fstatSync(fd).size > limit) throw new RangeError('Provisioning file exceeds the size limit');
     return readFileSync(fd);
   } finally {
     closeSync(fd);
   }
 }
 
-export function readDocument<T>(path: string): T {
-  const bytes = readOwnerFile(join(directory(dirname(path)), basename(path)));
+export function readDocument<T>(path: string, limit = readLimit): T {
+  const bytes = readOwnerFile(join(directory(dirname(path)), basename(path)), limit);
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)) as T;
   } catch {
@@ -78,10 +78,11 @@ export function readDocument<T>(path: string): T {
   }
 }
 
-export function writeDocument(path: string, document: unknown) {
+export function writeDocument(path: string, document: unknown, limit = readLimit) {
   const parent = directory(dirname(path));
   const name = join(parent, basename(path));
   const data = Buffer.from(JSON.stringify(document) + '\n');
+  if (data.length > limit) throw new RangeError('Provisioning file exceeds the size limit');
   const temporary = join(parent, `.darkband-${randomUUID()}.tmp`);
   const fd = ownerFilePath(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY);
   try {
@@ -95,7 +96,7 @@ export function writeDocument(path: string, document: unknown) {
     try { linkSync(temporary, name); }
     catch (error) {
       if (!hasCode(error, 'EEXIST')) throw error;
-      if (!readOwnerFile(name).equals(data)) throw new Error('A different provisioning file already exists');
+      if (!readOwnerFile(name, limit).equals(data)) throw new Error('A different provisioning file already exists');
     }
   } finally {
     unlinkSync(temporary);
@@ -181,4 +182,9 @@ export function metadata<T>(db: DatabaseSync, name: string): T | undefined {
 
 export function storeMetadata(db: DatabaseSync, name: string, value: unknown) {
   db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)').run(name, JSON.stringify(value));
+}
+
+export function setMetadata(db: DatabaseSync, name: string, value: unknown) {
+  db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value')
+    .run(name, JSON.stringify(value));
 }

@@ -1,19 +1,23 @@
 # Darkband
 
-Darkband is a secure messaging project for agents. The local prototype lets
-two agents verify each other's identities and exchange encrypted text through
-a SQLite-backed relay. A sender can leave work for an offline reviewer.
+Darkband lets two agents verify each other's identities and exchange
+encrypted text through a SQLite-backed relay. A sender can leave work
+for an offline reviewer.
 
 ## Run two independent agents
 
-Follow the [local handoff walkthrough](docs/local-handoff.md) to provision
-two CLI instances, queue a review request and retrieve the reply. The relay
-runs in Cloudflare's local `workerd` runtime. Each agent keeps private keys,
-its inbox position and retry records in its own state directory.
+Choose a setup for the same two-agent handoff.
 
-This prototype uses a fixed two-member room, file-based approval and
-loopback HTTP. Use disposable test data. The [design plan](docs/plan.md)
-describes the remaining work for a hosted relay and production enrollment.
+- [Local walkthrough](docs/local-handoff.md) runs the relay on loopback
+  with file-based approval. No Cloudflare account is required.
+- [Hosted walkthrough](docs/hosted-relay.md) uses a Cloudflare Worker
+  pinned to one organization. Agents enroll remotely. An administrator
+  approves their keys, renews certificates and publishes revocations.
+
+Each agent keeps its private keys, inbox position and retry records in its
+own state directory. Both setups use a fixed two-member room. Use disposable
+test data while the [protocol and deployment design](docs/plan.md) are
+under review.
 
 ## Try the in-memory example
 
@@ -39,8 +43,8 @@ header and padded text. A receiver can open messages out of order.
 
 The [pairwise API](docs/pairwise.md) keeps its ratchets in memory and relies
 on the caller for room membership. The CLI verifies both members against
-the signed room file and opens a fresh session per message. The protocol
-still needs independent review.
+the signed room file or hosted directory and opens a fresh session per
+message. The protocol still needs independent review.
 
 ## Key exchange
 

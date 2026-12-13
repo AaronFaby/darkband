@@ -1,0 +1,453 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, closeSync, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
+  unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { certificateMetadata, CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory } from '../src/directory.ts';
+
+const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
+const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
+const workerd = fileURLToPath(new URL('../node_modules/.bin/workerd', import.meta.url));
+const clockModule = new URL('./fixtures/hosted-clock.mjs', import.meta.url).href;
+const seconds = () => Math.floor(Date.now() / 1000);
+const admin = ['--state-dir', 'admin'];
+const author = ['--state-dir', 'author'];
+const reviewer = ['--state-dir', 'reviewer'];
+const fingerprint = /Enrollment key SHA-256 ([a-f0-9]{64})/;
+const masterPin = /Organization master key SHA-256 ([a-f0-9]{64})/;
+const send = (state, id) => [...state, 'send', 'review', '--request-id', id, '--json'];
+const inbox = (state) => [...state, 'inbox', '--json'];
+const install = (state, path) => [...state, 'cert', 'install', '--from', path];
+
+function childProcess(command, args, options, input, stdout = 'pipe') {
+  const child = spawn(command, args, { ...options, stdio: ['pipe', stdout, 'pipe'] });
+  const logs = { stdout: '', stderr: '' };
+  for (const name of ['stdout', 'stderr']) child[name]?.setEncoding('utf8').on('data', (chunk) => { logs[name] += chunk; });
+  child.stdin.on('error', () => {});
+  child.stdin.end(input);
+  const done = once(child, 'close').then(([status, signal]) => ({ status, signal, ...logs }));
+  return {
+    done,
+    async match(name, pattern) {
+      for (let i = 0; i < 200; i++) {
+        const match = logs[name].match(pattern);
+        if (match) return match;
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        await sleep(50);
+      }
+      throw new Error(`${command} ${args.join(' ')} did not emit ${pattern}\n${logs.stdout}\n${logs.stderr}`);
+    },
+    async stop(signal = 'SIGTERM') {
+      child.kill(signal);
+      const timer = setTimeout(() => child.kill('SIGKILL'), 2500).unref();
+      try { await done; }
+      finally { clearTimeout(timer); }
+    },
+  };
+}
+
+async function workspace(t, { binary, tls = false } = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-hosted-cli-'));
+  const command = binary ? join(cwd, 'darkband') : process.execPath;
+  const children = new Set();
+  t.after(async () => {
+    try { await Promise.all([...children].map((child) => child.stop())); }
+    finally { rmSync(cwd, { force: true, recursive: true }); }
+  });
+  if (binary) cpSync(binary, command);
+  let tlsOptions;
+  const cert = join(cwd, 'loopback.crt');
+  if (tls) {
+    const key = join(cwd, 'loopback.key');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '1', '-subj', '/CN=darkband-test', '-addext', 'subjectAltName=IP:127.0.0.1',
+      '-keyout', key, '-out', cert], { stdio: ['ignore', 'ignore', 'pipe'] });
+    tlsOptions = { key: readFileSync(key), cert: readFileSync(cert) };
+  }
+  function track(child) {
+    children.add(child);
+    child.done.then(() => children.delete(child), () => children.delete(child));
+    return child;
+  }
+  function launch(args, { input, stdout, clock, env } = {}) {
+    const prefix = binary ? [] : [...(clock ? ['--import', clockModule] : []), source];
+    const options = { cwd, env: { ...process.env,
+      ...(binary && { PATH: cwd, NODE_PATH: '', NODE_OPTIONS: '' }),
+      ...(tls && { NODE_EXTRA_CA_CERTS: cert, NODE_TLS_REJECT_UNAUTHORIZED: '1' }),
+      ...(clock && { DARKBAND_TEST_CLOCK: clock }), ...env,
+    } };
+    return track(childProcess(command, [...prefix, ...args], options, input, stdout));
+  }
+  async function cli(args, { failure, ...options } = {}) {
+    const result = await launch(args, options).done;
+    const diagnostic = `${args.join(' ')}\n${result.stdout}\n${result.stderr}`;
+    if (failure) {
+      assert.equal(result.status, 1, diagnostic);
+      assert.equal(result.stdout, '', diagnostic);
+      assert.match(result.stderr, failure);
+    } else assert.equal(result.status, 0, diagnostic);
+    return result.stdout;
+  }
+  // Use an unused port for bootstrap, which is intentionally independent of the relay.
+  const reservation = createServer().listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const port = String(reservation.address().port);
+  const origin = `http${tls ? 's' : ''}://127.0.0.1:${port}`;
+  await new Promise((resolve) => reservation.close(resolve));
+  function query(state, sql, ...params) {
+    const db = new DatabaseSync(join(cwd, state, 'state.sqlite'), { readOnly: true, timeout: 5000 });
+    try { return db.prepare(sql).get(...params); }
+    finally { db.close(); }
+  }
+  function meta(state, key) {
+    const row = query(state, 'SELECT value FROM metadata WHERE name = ?', key);
+    return row ? JSON.parse(row.value) : undefined;
+  }
+  return { cwd, port, origin, tlsOptions, track, launch, cli, query, meta };
+}
+
+async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, now) {
+  const state = join(cwd, 'relay', pin);
+  mkdirSync(state, { recursive: true });
+  const clock = now === undefined ? '' : `Date.now = () => ${now * 1000};\n`;
+  writeFileSync(join(cwd, 'worker.mjs'), clock + bundle);
+  const config = join(cwd, 'worker.capnp');
+  const socket = tlsOptions
+    ? 'https = (options = (), tlsOptions = (keypair = (privateKey = embed "loopback.key", certificateChain = embed "loopback.crt")))'
+    : 'http = ()';
+  writeFileSync(config, `
+using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  sockets = [(name = "test", address = "127.0.0.1:${port}", ${socket}, service = "relay")],
+  services = [
+    (name = "state", disk = (path = ".", writable = true)),
+    (name = "relay", worker = (
+      modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
+      compatibilityDate = "2026-12-10",
+      bindings = [(name = "ROOMS", durableObjectNamespace = "Room"),
+        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")],
+      durableObjectNamespaces = [(className = "Room", uniqueKey = "hosted-cli-test", enableSql = true)],
+      durableObjectStorage = (localDisk = "state"),
+    )),
+  ],
+);
+`);
+  const relay = track(childProcess(workerd, ['serve', config, '--directory-path', `state=${state}`, '--control-fd', '1'], { cwd }));
+  await relay.match('stdout', new RegExp(`"port":\\s*${port}`));
+  return relay;
+}
+
+async function eventually(check, message) {
+  for (let i = 0; i < 200; i++) {
+    const result = await check();
+    if (result) return result;
+    await sleep(50);
+  }
+  assert.fail(message);
+}
+
+const binary = process.env.DARKBAND_BIN;
+const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
+const transport = workerBundle ? ' over HTTPS against the built Worker' : '';
+test('hosted CLI resumes enrollment, delivers across renewal, and denies serialized revocations' + transport, { timeout: 70000 }, async (t) => {
+  const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
+  const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
+  const bundle = workerBundle && readFileSync(workerBundle, 'utf8');
+  const initArgs = [...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'];
+  const init = launch(initArgs);
+  const [, pin] = await init.match('stderr', masterPin);
+  assert.equal((await init.done).status, 0);
+  assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
+  const authorInviteFile = join(cwd, 'grants/author.json');
+  const reviewerInviteFile = join(cwd, 'grants/reviewer.json');
+  const original = readFileSync(authorInviteFile);
+  const authorInvite = JSON.parse(original);
+  const reviewerInvite = JSON.parse(readFileSync(reviewerInviteFile));
+  const masterSecret = JSON.parse(readFileSync(join(cwd, 'admin/master.json'))).masterSeed;
+  unlinkSync(join(cwd, 'admin/master.json'));
+  await cli(initArgs);
+  assert.deepEqual(readFileSync(authorInviteFile), original);
+  async function startRelay() {
+    if (bundle) return startWorkerd(harness, bundle, pin);
+    const relay = track(childProcess(process.execPath, [relayScript, '--port', port, '--data-dir', 'relay', '--master-sha256', pin], { cwd }));
+    await relay.match('stdout', new RegExp(port + '$', 'm'));
+    return relay;
+  }
+  let relay = await startRelay();
+
+  const authEnroll = [...author, 'enroll', '--from', authorInviteFile, '--as', 'review'];
+  const revEnroll = [...reviewer, 'enroll', '--from', reviewerInviteFile, '--as', 'review'];
+  const authorFirst = launch(authEnroll);
+  const [, authorFingerprint] = await authorFirst.match('stderr', fingerprint);
+  async function waitProofs(count) {
+    for (let i = 0; i < 25; i++) {
+      const entries = JSON.parse(await cli([...admin, 'pending']));
+      if (entries.filter((entry) => entry.fingerprint).length === count) return entries;
+      await sleep(100);
+    }
+    assert.fail('Enrollment proofs did not arrive');
+  }
+  assert.equal((await waitProofs(1))[0].fingerprint, authorFingerprint);
+  await authorFirst.stop('SIGKILL');
+  const authorResumed = launch(authEnroll);
+  assert.equal((await authorResumed.match('stderr', fingerprint))[1], authorFingerprint);
+  await cli(['--state-dir', 'different-key', 'enroll', '--from', authorInviteFile], { failure: /grant_claimed/ });
+  chmodSync(reviewerInviteFile, 0o644);
+  await cli(revEnroll, { failure: /0600/ });
+  chmodSync(reviewerInviteFile, 0o600);
+  const reviewerProcess = launch(revEnroll);
+  const [, reviewerFingerprint] = await reviewerProcess.match('stderr', fingerprint);
+  const entries = await waitProofs(2);
+  assert.deepEqual(entries.map(({ fingerprint }) => fingerprint), [authorFingerprint, reviewerFingerprint]);
+  const approval = [...admin, 'approve', '--author', authorFingerprint, '--reviewer', reviewerFingerprint];
+  await cli([...approval.slice(0, -1), '0'.repeat(64)], { failure: /fingerprint does not match/ });
+  await cli(approval);
+  for (const enrollment of [authorResumed, reviewerProcess]) {
+    const finished = await enrollment.done;
+    assert.equal(finished.status, 0, finished.stderr);
+  }
+  await cli(approval);
+  unlinkSync(authorInviteFile);
+  unlinkSync(reviewerInviteFile);
+  const initial = meta('admin', 'hosted:admin-directory');
+  assert.equal(directoryVersion(initial), 1);
+  const authorState = meta('author', 'hosted:enrollment');
+  const reviewerState = meta('reviewer', 'hosted:enrollment');
+  for (const state of [authorState, reviewerState]) assert.ok(!Object.hasOwn(state, 'invite'));
+  const firstBody = 'Queued before both certificates changed';
+  const firstReceipt = JSON.parse(await cli(send(author, 'before-renewal'), { input: firstBody }));
+  assert.equal(firstReceipt.seq, 1);
+  assert.equal(firstReceipt.recipients[0].instance_id, reviewerInvite.grant.instanceId);
+
+  await relay.stop();
+  const renewAuthor = [...admin, 'renew', 'author', '--out', 'author-renewal.json'];
+  await cli(renewAuthor, { failure: /fetch failed/ });
+  assert.equal(directoryVersion(meta('admin', 'hosted:admin-directory')), 2);
+  relay = await startRelay();
+  await cli([...admin, 'publish']);
+  await cli(renewAuthor);
+  const firstPackagePath = join(cwd, 'author-renewal.json');
+  const firstPackage = readFileSync(firstPackagePath);
+  await cli(renewAuthor);
+  assert.deepEqual(readFileSync(firstPackagePath), firstPackage);
+  await cli(install(reviewer, firstPackagePath), { failure: /another instance/ });
+  await cli(inbox(author), { failure: /cert install/ });
+  await cli(install(author, firstPackagePath));
+  await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-renewal.json']);
+  await cli(install(reviewer, 'reviewer-renewal.json'));
+  const first = JSON.parse(await cli(inbox(reviewer)));
+  assert.equal(first.body, firstBody);
+  assert.equal(first.msg_id, firstReceipt.msg_id);
+  assert.equal(first.sender_instance, authorInvite.grant.instanceId);
+  assert.equal(first.co_hosted, false);
+  assert.equal(await cli(inbox(reviewer)), '');
+  const reply = 'Reply after installing the renewed chains';
+  await cli(send(reviewer, 'reply'), { input: reply });
+  assert.equal(JSON.parse(await cli(inbox(author))).body, reply);
+
+  const afterReply = meta('admin', 'hosted:admin-directory');
+  await cli([...admin, 'renew', 'author', '--out', 'author-next.json']);
+  await cli(install(author, 'author-next.json'));
+  await cli(install(author, firstPackagePath), { failure: /roll back/ });
+  const pendingBody = 'The interrupted output must be removed once its sender is revoked';
+  const pendingReceipt = JSON.parse(await cli(send(reviewer, 'pending-output'), { input: pendingBody }));
+  const unwritable = openSync('/dev/null', 'r');
+  try {
+    await cli(inbox(author), { stdout: unwritable, failure: /EBADF/i });
+  } finally {
+    closeSync(unwritable);
+  }
+  assert.equal(query('author', 'SELECT seq FROM pending_output').seq, pendingReceipt.seq);
+  const beforeRevocation = meta('admin', 'hosted:admin-directory');
+  await relay.stop();
+  await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-next.json'], { failure: /fetch failed/ });
+  await cli([...admin, 'revoke', 'reviewer'], { failure: /fetch failed/ });
+  await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-denied.json'], { failure: /denied instance/ });
+  const stagedRevocation = meta('admin', 'hosted:admin-directory');
+  assert.equal(directoryVersion(stagedRevocation), directoryVersion(beforeRevocation) + 2);
+  const checked = await verifyDirectory(stagedRevocation, pin, seconds(), beforeRevocation);
+  assert.equal(checked.trust.revocations.revokedSerials.length, 3);
+  relay = await startRelay();
+  await cli([...admin, 'publish']);
+  await cli(inbox(reviewer), { failure: /revoked/i });
+  await cli(send(author, 'recipient-revoked'), { input: 'Cannot reach the revoked reviewer', failure: /revoked/i });
+  assert.equal(await cli(inbox(author)), '');
+  assert.equal(query('author', 'SELECT seq FROM pending_output'), undefined);
+  assert.equal(query('author', 'SELECT cursor FROM rooms').cursor, pendingReceipt.seq);
+  assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes(pendingBody));
+  assert.equal(directoryVersion(meta('reviewer', 'hosted:accepted-directory')), directoryVersion(stagedRevocation));
+  await cli([...admin, 'revoke', 'author']);
+  await cli([...admin, 'renew', 'author', '--out', 'author-denied.json'], { failure: /denied instance/ });
+
+  await relay.stop();
+  const adminState = meta('admin', 'hosted:admin');
+  const seeds = [masterSecret, adminState.adminSeed, adminState.revokerSeed, authorState.seed, reviewerState.seed];
+  const secrets = [firstBody, reply, pendingBody, ...seeds, ...seeds.map((seed) => Buffer.from(seed, 'base64url'))];
+  for (const entry of readdirSync(join(cwd, 'relay'), { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const contents = readFileSync(join(entry.parentPath, entry.name));
+    for (const secret of secrets) assert.ok(!contents.includes(secret), 'Relay retained a private seed or plaintext');
+  }
+
+  const replayDirectory = (request, response) => {
+    assert.equal(request.url, '/v1/hosted/directory');
+    response.end(JSON.stringify({ directory: afterReply }));
+  };
+  const replay = (tlsOptions ? createSecureServer(tlsOptions, replayDirectory) : createServer(replayDirectory))
+    .listen(Number(port), '127.0.0.1');
+  t.after(() => new Promise((resolve) => replay.close(resolve)));
+  await once(replay, 'listening');
+  await cli(inbox(reviewer), { failure: /directory revision rollback/i });
+});
+
+test('source hosted CLI handles denial, list cutoffs, expired certificates and signer rotation', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const harness = await workspace(t);
+  const { cwd, origin, launch, cli, meta } = harness;
+  const { outputFiles: [{ text: bundle }] } = await build({
+    entryPoints: [fileURLToPath(new URL('../relay/worker.mjs', import.meta.url))],
+    external: ['cloudflare:workers'],
+    define: { DARKBAND_LOOPBACK_RELAY: 'true' },
+    bundle: true, format: 'esm', write: false,
+  });
+  const clock = join(cwd, 'clock');
+  let now;
+  function updateFile(path, value) {
+    writeFileSync(path + '.next', String(value));
+    renameSync(path + '.next', path);
+  }
+  function setTime(value) {
+    now = value;
+    updateFile(clock, value);
+  }
+  setTime(seconds());
+  const run = (args, options) => cli(args, { ...options, clock });
+  const start = (args, env) => launch(args, { env, clock });
+  async function init(state, grants) {
+    const child = start([...state, 'init', '--remote', '--relay', origin, '--out', grants]);
+    const [, pin] = await child.match('stderr', masterPin);
+    assert.equal((await child.done).status, 0);
+    return pin;
+  }
+  const enrollment = (state, grant) => [...state, 'enroll', '--from', grant, '--as', 'review'];
+  const deniedAdmin = ['--state-dir', 'denied-admin'];
+  const denyPin = await init(deniedAdmin, 'deny-grants');
+  let relay = await startWorkerd(harness, bundle, denyPin, now);
+  await run([...deniedAdmin, 'deny', 'reviewer']);
+  await run(enrollment(['--state-dir', 'denied'], 'deny-grants/reviewer.json'), { failure: /enrollment_denied/ });
+  await relay.stop();
+
+  const pin = await init(admin, 'grants');
+  unlinkSync(join(cwd, 'admin/master.json'));
+  const restart = () => startWorkerd(harness, bundle, pin, now);
+  relay = await restart();
+  const enrollmentCommands = [enrollment(author, 'grants/author.json'), enrollment(reviewer, 'grants/reviewer.json')];
+  const agents = enrollmentCommands.map((args) => start(args));
+  const [[, authorKey], [, reviewerKey]] = await Promise.all(agents.map((agent) => agent.match('stderr', fingerprint)));
+  await eventually(async () => {
+    const entries = JSON.parse(await run([...admin, 'pending']));
+    return entries[0].fingerprint === authorKey && entries[1].fingerprint === reviewerKey;
+  }, 'Enrollment proofs did not arrive');
+  await Promise.all(agents.map((agent) => agent.stop()));
+  await run([...admin, 'approve', '--author', authorKey, '--reviewer', reviewerKey]);
+  await relay.stop();
+  const grantExpiresAt = JSON.parse(readFileSync(join(cwd, 'grants/author.json'))).grant.expiresAt;
+  setTime(grantExpiresAt - 60);
+  relay = await startWorkerd(harness, bundle, pin, grantExpiresAt);
+  const resumed = enrollmentCommands.map((args) => start(args, { DARKBAND_TEST_WATCH_RELAY: '1' }));
+  for (const { status, stderr } of await Promise.all(resumed.map((agent) => agent.done))) {
+    assert.equal(status, 0, stderr);
+    assert.match(stderr, /\/v1\/hosted\/enroll HTTP 403[\s\S]*\/v1\/hosted\/directory HTTP 200/);
+  }
+
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  const published = () => meta('admin', 'hosted:published-version');
+  const genesis = directory();
+  const refresh = [...admin, 'refresh'];
+  await run(refresh);
+  assert.equal(published(), 2);
+  async function awaitPublication(after) {
+    await eventually(() => published() > after, `No directory revision after ${after} was published`);
+  }
+  async function followRefresh(gateName) {
+    const previous = published();
+    const gate = join(cwd, gateName);
+    const child = start([...refresh, '--follow'], { DARKBAND_TEST_PUBLISH_GATE: gate });
+    await eventually(() => directoryVersion(directory()) > previous, 'Refresh did not stage a directory');
+    const staged = directory();
+    assert.equal(directoryVersion(staged), previous + 1);
+    assert.equal(published(), previous);
+    return { child, staged, release: (status) => updateFile(gate, status) };
+  }
+  const stale = await followRefresh('stale-publish');
+  stale.release(403);
+  await awaitPublication(directoryVersion(stale.staged));
+  await stale.child.stop();
+
+  const offline = await followRefresh('offline-publish');
+  await relay.stop();
+  setTime(directoryDeadlines(offline.staged).list - CLOCK_SKEW);
+  await run([...admin, 'publish'], { failure: /reached its cutoff/ });
+  relay = await restart();
+  const followingInbox = start([...inbox(reviewer), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
+  await followingInbox.match('stderr', /\/v1\/hosted\/directory HTTP 200[\s\S]*\/v1\/hosted\/directory HTTP 200/);
+  assert.equal(published(), directoryVersion(offline.staged) - 1);
+  offline.release(503);
+  await awaitPublication(directoryVersion(offline.staged));
+  await offline.child.stop();
+  await followingInbox.match('stderr', /\/pull HTTP 200/);
+  const followBody = 'Delivered after the freshness pause';
+  await run(send(author, 'after-cutoff'), { input: followBody });
+  const [line] = await followingInbox.match('stdout', /\{[^\n]+"body":"Delivered after the freshness pause"\}/);
+  assert.equal(JSON.parse(line).body, followBody);
+  await followingInbox.stop();
+
+  await relay.stop();
+  const expiresAt = Math.max(...[0, 1].map((index) =>
+    certificateMetadata(Buffer.from(directoryCertificate(genesis, index), 'base64url')).expiresAt));
+  setTime(expiresAt + 1);
+  relay = await restart();
+  await run(inbox(author), { failure: /Revocation list is not current/ });
+  await run(refresh);
+  await run(inbox(author), { failure: /Certificate is outside its validity interval|certificate expired/i });
+  const renew = (role, file) => [...admin, 'renew', role, '--out', file];
+  await run(renew('author', 'author-renewal.json'));
+  await run(renew('reviewer', 'reviewer-renewal.json'));
+  await relay.stop();
+  const expiredPackage = JSON.parse(readFileSync(join(cwd, 'reviewer-renewal.json')));
+  setTime(directoryDeadlines(expiredPackage.directory).list + 1);
+  await run(install(reviewer, 'reviewer-renewal.json'), { failure: /fetch failed/ });
+  relay = await restart();
+  await run(refresh);
+  await run(install(author, 'author-renewal.json'));
+  await run(install(reviewer, 'reviewer-renewal.json'));
+  assert.equal(directoryVersion(meta('reviewer', 'hosted:accepted-directory')), published());
+  await run(inbox(reviewer));
+  await run(send(author, 'post-expiry'), { input: 'Recovered expired certificates' });
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, 'Recovered expired certificates');
+
+  await relay.stop();
+  const signerExpiry = directoryDeadlines(genesis).signer;
+  setTime(signerExpiry + 1);
+  relay = await restart();
+  await run(refresh);
+  assert.ok(directoryDeadlines(directory()).signer > signerExpiry);
+  await run(renew('author', 'rotated-author.json'));
+  await run(renew('reviewer', 'rotated-reviewer.json'));
+  await run(install(author, 'rotated-author.json'));
+  await run(install(reviewer, 'rotated-reviewer.json'));
+  await run(inbox(author));
+  await run(send(reviewer, 'rotated-signer'), { input: 'Delivered after signer rotation' });
+  assert.equal(JSON.parse(await run(inbox(author))).body, 'Delivered after signer rotation');
+});

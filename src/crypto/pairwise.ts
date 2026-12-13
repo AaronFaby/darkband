@@ -13,6 +13,7 @@ export interface Peer {
   agentId: Uint8Array;
   instanceId: Uint8Array;
   chain: Chain;
+  historicalChain?: Chain;
 }
 
 export interface Pair {
@@ -54,11 +55,19 @@ function copyPeer(peer: Peer): Peer {
   requireBytes(peer.instanceId, 16, 'Instance ID');
   requireBytes(peer.chain.admin, undefined, 'Admin certificate');
   requireBytes(peer.chain.instance, undefined, 'Instance certificate');
-  return {
+  const result: Peer = {
     agentId: new Uint8Array(peer.agentId),
     instanceId: new Uint8Array(peer.instanceId),
     chain: { admin: new Uint8Array(peer.chain.admin), instance: new Uint8Array(peer.chain.instance) },
   };
+  if (peer.historicalChain) {
+    requireBytes(peer.historicalChain.admin, undefined, 'Historical admin certificate');
+    requireBytes(peer.historicalChain.instance, undefined, 'Historical instance certificate');
+    result.historicalChain = {
+      admin: new Uint8Array(peer.historicalChain.admin), instance: new Uint8Array(peer.historicalChain.instance),
+    };
+  }
+  return result;
 }
 
 function copyPair(pair: Pair): Pair {
@@ -357,7 +366,16 @@ export class Receiver {
     const n = message.n;
     if (n >= MAX_MESSAGES) throw new EnvelopeError('Pairwise session message limit exceeded');
     const trustSequence = this.#trust.sequence;
-    const credentials = await authorize(this.#trust, this.#pair, now);
+    const current = await authorize(this.#trust, this.#pair, now);
+    const credentials = await Promise.all([sender, recipient].map(async (peer, i) => {
+      if (!peer.historicalChain) return current[i];
+      const historical = await this.#trust.verifyHistorical(peer.historicalChain, peer.agentId, peer.instanceId, now, message.ts);
+      if (!equalBytes(historical.publicKey, current[i].publicKey) || historical.kind !== current[i].kind
+        || historical.coHosted !== current[i].coHosted) {
+        throw new EnvelopeError('Envelope certificate changed the peer identity');
+      }
+      return historical;
+    }));
     if (outsideCredentialValidity(credentials, message.openedAt, message.ts)) {
       throw new EnvelopeError('Envelope time is outside its certificate validity');
     }

@@ -45,3 +45,13 @@ Both lists use ascending byte order of the identifier or serial and contain each
 `Trust.update` accepts an exact replay of the current signed snapshot while it is fresh. It rejects older sequences, conflicting records at the same sequence, omitted previously denied instance IDs, and changes to known serial expiries. A later snapshot may omit a revoked serial once local time reaches the original certificate expiry plus 300 seconds. `Trust.verify` checks the expected agent and instance IDs, certificate validity and both serials against the installed snapshot. `Trust.sequence` exposes the accepted sequence to callers coordinating verification with other local state.
 
 This implementation keeps revocation history in memory for the lifetime of each `Trust` object. A new object starts with only the pinned master key and requires a fresh signed snapshot before it can verify an instance. Issuance and revocation distribution, clock synchronization, and durable sequence and revocation storage belong to the surrounding client and provisioning workflows.
+
+## Hosted identities
+
+The [hosted CLI and relay](hosted-relay.md) verify a master-signed invitation under `asm/v1/enrollment-grant` and an instance-signed proof under `asm/v1/enroll`. They persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, both certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
+
+For queued messages, the receiver verifies the current credentials and matches the envelope's hashes to the certificates valid at send time. It applies current revocations to both checks. Renewal preserves the enrolled key and instance ID. Revoking the instance permanently denies that ID across renewals.
+
+The hosted issuer retains revoked serials for ten minutes after certificate expiry. This lets a verifier running five minutes behind enforce its own five-minute retention rule when it receives the next list. Instance ID denials never expire.
+
+The hosted CLI signs each enrollment poll and directory read with the instance key. Listing and denying pending requests require the administrator key and its master-signed certificate. These signatures use `asm/v1/request` and cover the caller's role, HTTP method, path, SHA-256 digest of the exact body, timestamp and a random 16-byte nonce. The relay rejects requests outside the five-minute clock window and records accepted nonces in the same transaction as the operation.

@@ -128,7 +128,8 @@ message queued for retry.
   Keep the relay on a trusted test machine.
 - The initial revocation list expires in 24 hours. The clients stop five
   minutes before its deadline. Create a new test room for another run.
-  Automated list renewal and certificate rotation remain planned.
+  For signed list refresh, certificate renewal and revocation, use the
+  [hosted workflow](hosted-relay.md), which also runs on loopback.
 - The CLI currently accepts UTF-8 `text/plain` on stdin. The `--json`
   option controls the receipt format. The CLI starts a fresh one-message
   session with a claimed one-time prekey for each text handoff. This
