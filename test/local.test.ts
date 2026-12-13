@@ -104,6 +104,13 @@ test('signed requests bind the caller, operation, exact body, timestamp and nonc
   await assert.rejects(verifyRequest(path, body, { ...auth, ts: ts + 1 }, room, ts), /signature/);
   await assert.rejects(verifyRequest(path, body, { ...auth, instance: grants[1].instanceId }, room, ts), /signature/);
   await assert.rejects(verifyRequest(path, body, { ...auth, instance: id(0) }, room, ts), /outside the room/);
+  const ackPath = `/v1/${room.id}/session-ack`;
+  const resetPath = `/v1/${room.id}/session-reset`;
+  const ack = await authenticate(ackPath, body, grants[1].instanceId, seed(5), ts);
+  assert.equal(await verifyRequest(ackPath, body, ack, room, ts), 1);
+  await assert.rejects(verifyRequest(resetPath, body, ack, room, ts), /signature/);
+  const reset = await authenticate(resetPath, body, grants[1].instanceId, seed(5), ts);
+  assert.equal(await verifyRequest(resetPath, body, reset, room, ts), 1);
 });
 
 test('claimed message ID is copied before queueing and committed once per sender session', async () => {

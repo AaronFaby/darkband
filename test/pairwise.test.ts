@@ -222,7 +222,9 @@ test('pairwise treats a signed low-order KEM ciphertext as a permanent rejection
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
   const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
   const wire = await sender.seal('valid', now, now + 1800);
-  const { senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt } = parseEnvelope(wire);
+  const entry = parseEnvelope(wire);
+  assert.ok(entry.hasSetup);
+  const { senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt } = entry;
   kemCiphertext.fill(0, kemCiphertext.length - 32);
   const id = await sessionId(forward.pair, senderCertHash, recipientCertHash, prekeyId, kemCiphertext, openedAt);
   const altered = alterHeader(wire, (original) => {
@@ -321,13 +323,14 @@ test('authenticated malformed payloads consume their keys only under unchanged t
     (error: Error) => !(error instanceof EnvelopeError) && /Trust changed/.test(error.message));
   refreshTrust.mock.restore();
 
-  for (const malformed of [opening, delayed]) {
-    await assert.rejects(receiver.open(malformed, now),
-      (error: Error) => error instanceof PayloadError && /payload padding/.test(String(error.cause)));
-    await assert.rejects(receiver.open(malformed, now), { message: 'Replayed envelope' });
-  }
-  assert.equal(await receiver.open(valid, now), 'untouched skipped key');
-  assert.equal(await receiver.open(await sender.seal('next', now, exp), now), 'next');
+  const invalidPadding = (error: Error) => error instanceof PayloadError && /payload padding/.test(String(error.cause));
+  await assert.rejects(receiver.open(opening, now), invalidPadding);
+  const restored = new Receiver(trust, forward.pair, JSON.parse(JSON.stringify(receiver.snapshot())));
+  await assert.rejects(restored.open(opening, now), { message: 'Replayed envelope' });
+  await assert.rejects(restored.open(delayed, now), invalidPadding);
+  await assert.rejects(restored.open(delayed, now), { message: 'Replayed envelope' });
+  assert.equal(await restored.open(valid, now), 'untouched skipped key');
+  assert.equal(await restored.open(await sender.seal('next', now, exp), now), 'next');
 });
 
 test('authenticated invalid payload structures are rejected and consumed', async (t) => {

@@ -1,15 +1,17 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
-import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
-import { sealRoom, Sender } from '../src/crypto/pairwise.ts';
+import { encodePlaintext, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { sealSessions, type SendState } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { decode, encode, fields } from '../src/local.ts';
+import { verifyControl } from '../src/session-control.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { pairFor, positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   type PreparedRoom } from './relay.ts';
-import { transaction } from './state.ts';
+import { pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 
 interface SendRecord {
   request_id: string;
@@ -23,14 +25,15 @@ interface SendRecord {
 }
 
 type Recipient = { instance_id: string; status: 'queued' }
-  | { instance_id: string; status: 'skipped'; reason: 'revoked' | 'expired' };
+  | { instance_id: string; status: 'skipped'; reason: 'revoked' | 'expired' | 'no_prekey' };
 type Receipt = { request_id: string; msg_id: string; seq: number; status: 'accepted';
   recipients: Recipient[] };
 
 class ClaimedRecipientsChangedError extends Error {}
 
-function recipientsChanged(error: unknown): boolean {
-  return error instanceof RelayResponseError && error.status === 409 && error.code === 'recipients_changed';
+function claimChanged(error: unknown): boolean {
+  return error instanceof RelayResponseError && error.status === 409
+    && (error.code === 'recipients_changed' || error.code === 'session_changed');
 }
 
 function directoryChanged(error: unknown): boolean {
@@ -84,67 +87,117 @@ async function postSend(context: PreparedRoom, operation: 'claim' | 'send', inpu
   }
 }
 
-async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, payload: Payload,
-  replacing: string | null): Promise<string | undefined> {
-  const saved = currentSend(db, record);
-  if (saved.wire !== replacing || saved.receipt !== null) return saved.wire ?? undefined;
-  const { room, own } = context;
-  const { eligible, skipped } = await recipientEligibility(room, own, nowSeconds());
-  const paired = room.peers.length === 2;
-  if (!eligible.length) {
-    if (paired) throw skipped[0].error;
-    throw new NoEligibleRecipientsError();
-  }
-  encodePlaintext(payload, eligible.length).fill(0);
-  const response = await postSend(context, 'claim', { id: record.message_id });
-  if (response === undefined) return;
-  const claimed = paired ? [{ instance: encode(room.peers[eligible[0]].instanceId), record: response.record }] : response.records;
-  const pairs = claimedPairs(context, eligible, claimed);
-  const dispositions = room.peers.flatMap<Recipient>((peer, index) => {
-    if (index === own) return [];
-    const instance_id = encode(peer.instanceId);
-    const omitted = skipped.find((entry) => entry.index === index);
-    return [omitted ? { instance_id, status: 'skipped', reason: omitted.reason } : { instance_id, status: 'queued' }];
-  });
-  const seed = decode(context.enrollment.seed, ML_DSA_SEED_BYTES);
-  let proposed: string;
-  try {
-    const messageId = decode(record.message_id, 16);
-    const now = nowSeconds();
-    proposed = paired ? await new Sender(context.room.trust, pairs[0], seed).seal(payload, now, record.expires_at, messageId)
-      : await sealRoom(context.room.trust, pairs, seed, payload, now, record.expires_at, messageId);
-  } finally {
-    seed.fill(0);
-  }
-  return transaction(db, () => {
-    requireOperational(context);
-    const current = currentSend(db, record);
-    if (current.wire !== replacing || current.receipt !== null) return current.wire ?? undefined;
-    db.prepare('UPDATE sends SET wire = ?, recipients = ? WHERE request_id = ?')
-      .run(proposed, JSON.stringify(dispositions), record.request_id);
-    return proposed;
-  });
+function outgoing(db: DatabaseSync, room: string) {
+  return db.prepare('SELECT recipient_id, state, acknowledged FROM outgoing_sessions WHERE room_id = ? ORDER BY recipient_id')
+    .all(room) as unknown as { recipient_id: string; state: string; acknowledged: number }[];
 }
 
-function claimedPairs(context: PreparedRoom, recipients: number[], value: unknown) {
+async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, payload: Payload,
+  replacing: string | null): Promise<string | undefined> {
+  const { room, own } = context;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const saved = currentSend(db, record);
+    if (saved.wire !== replacing || saved.receipt !== null) return saved.wire ?? undefined;
+    const now = nowSeconds();
+    const { eligible, skipped } = await recipientEligibility(room, own, now);
+    if (!eligible.length) {
+      if (room.peers.length === 2) throw skipped[0].error;
+      throw new NoEligibleRecipientsError();
+    }
+    encodePlaintext(payload, eligible.length).fill(0);
+    const before = outgoing(db, room.id);
+    const sessions = new Map(before.flatMap(({ recipient_id, state, acknowledged }) => {
+      const value = JSON.parse(state) as SendState;
+      return value.next < MAX_SESSION_MESSAGES && value.openedAt <= now && now - value.openedAt < SESSION_AGE
+        && (acknowledged || record.expires_at <= value.prekeyExpiry + SESSION_AGE)
+        ? [[recipient_id, { state: value, acknowledged: acknowledged === 1 }] as const] : [];
+    }));
+    const claimed = await postSend(context, 'claim', {
+      id: record.message_id, exp: record.expires_at,
+      sessions: eligible.flatMap((index) => {
+        const instance = encode(room.peers[index].instanceId);
+        const saved = sessions.get(instance);
+        return saved ? [{ instance, session_id: saved.state.sessionId, next: saved.state.next }] : [];
+      }),
+    });
+    if (claimed === undefined) return;
+    const { targets, unavailable } = claimedTargets(context, eligible, claimed.records, sessions);
+    const dispositions = room.peers.flatMap<Recipient>((peer, index) => {
+      if (index === own) return [];
+      const instance_id = encode(peer.instanceId);
+      const reason = skipped.find((entry) => entry.index === index)?.reason ?? (unavailable.has(index) ? 'no_prekey' : undefined);
+      return [reason ? { instance_id, status: 'skipped', reason } : { instance_id, status: 'queued' }];
+    });
+    const seed = decode(context.enrollment.seed, ML_DSA_SEED_BYTES);
+    let proposed: Awaited<ReturnType<typeof sealSessions>>;
+    try {
+      proposed = await sealSessions(room.trust, targets, seed, payload, nowSeconds(), record.expires_at, decode(record.message_id, 16));
+    } finally {
+      seed.fill(0);
+    }
+    const acknowledged = new Set(targets.filter((target) => target.acknowledged)
+      .map(({ pair }) => encode(pair.recipient.instanceId)));
+    const staged = transaction(db, () => {
+      requireOperational(context);
+      const current = currentSend(db, record);
+      if (current.wire !== replacing || current.receipt !== null) return current.wire;
+      if (JSON.stringify(outgoing(db, room.id)) !== JSON.stringify(before)) return undefined;
+      const save = db.prepare(`INSERT INTO outgoing_sessions VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(room_id, recipient_id) DO UPDATE SET
+          state = excluded.state, opened_at = excluded.opened_at, acknowledged = excluded.acknowledged`);
+      for (const value of proposed.states) {
+        save.run(room.id, value.recipientInstance, JSON.stringify(value), value.openedAt, Number(acknowledged.has(value.recipientInstance)));
+      }
+      db.prepare('UPDATE sends SET wire = ?, recipients = ? WHERE request_id = ?')
+        .run(proposed.wire, JSON.stringify(dispositions), record.request_id);
+      return proposed.wire;
+    });
+    if (staged !== undefined) return staged ?? undefined;
+  }
+  throw new Error('Send state changed repeatedly. Retry with --retry ' + record.request_id);
+}
+
+function claimedTargets(context: PreparedRoom, recipients: number[], value: unknown,
+  sessions: ReadonlyMap<string, { state: SendState; acknowledged: boolean }>) {
   if (!Array.isArray(value) || value.length === 0 || value.length >= context.room.peers.length) {
     throw new Error('Invalid claimed prekey recipients');
   }
   const members = context.room.peers.map(({ instanceId }) => encode(instanceId));
   let previous = -1;
-  const claims = value.map((claim) => {
-    const { instance, record } = fields(claim, 'instance', 'record');
-    const index = members.indexOf(typeof instance === 'string' ? instance : '');
-    if (index <= previous || index === context.own || typeof record !== 'string') {
+  const indices = value.map((claim) => {
+    const index = members.indexOf(claim?.instance);
+    if (index <= previous || index === context.own) {
       throw new Error('Invalid claimed prekey recipient');
     }
     previous = index;
-    return { index, record: decode(record, 4575) };
+    return index;
   });
-  if (claims.length !== recipients.length || claims.some(({ index }, position) => index !== recipients[position])) {
+  if (indices.length !== recipients.length || indices.some((index, position) => index !== recipients[position])) {
     throw new ClaimedRecipientsChangedError('Invalid claimed prekey recipients');
   }
-  return claims.map(({ index, record }) => pairFor(context, context.own, index, record));
+  const unavailable = new Set<number>();
+  const targets = value.flatMap((claim, position) => {
+    const index = recipients[position];
+    if ('record' in claim) {
+      const { record } = fields(claim, 'instance', 'record');
+      if (typeof record !== 'string') throw new Error('Invalid claimed prekey recipient');
+      return [{ pair: pairFor(context, context.own, index, decode(record, 4575)), acknowledged: false }];
+    }
+    if ('pending' in claim) {
+      if (fields(claim, 'instance', 'pending').pending !== true) throw new Error('Invalid claimed prekey recipient');
+      unavailable.add(index);
+      return [];
+    }
+    const { instance, session_id, ack } = fields(claim, 'instance', 'session_id', ...('ack' in claim ? ['ack'] : []));
+    const saved = sessions.get(members[index]);
+    if (!saved || session_id !== saved.state.sessionId) throw new RelayResponseError('claim', 409, 'session_changed');
+    const acknowledged = saved.acknowledged || (verifyControl('ack', ack, context.room.keys[index], nowSeconds())
+      && ack.room === context.room.id && ack.sender === members[context.own] && ack.recipient === instance
+      && ack.session_id === session_id && ack.iat >= saved.state.openedAt - CLOCK_SKEW);
+    return [{ pair: pairFor(context, context.own, index, decode(saved.state.record, 4575)), state: saved.state, acknowledged }];
+  });
+  if (targets.length === 0) throw new Error('Invalid claimed prekey recipients');
+  return { targets, unavailable };
 }
 
 async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
@@ -152,7 +205,7 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
   const { eligible } = await recipientEligibility(room, own, nowSeconds());
   const instances = new Set(eligible.map((index) => encode(room.peers[index].instanceId)));
   const addressed = parseEnvelopes(wire);
-  if (addressed.length === instances.size && addressed.every(({ recipientInstance }) => instances.has(encode(recipientInstance)))) {
+  if (addressed.every(({ recipientInstance }) => instances.has(encode(recipientInstance)))) {
     return postSend(context, 'send', { wire });
   }
   // Recover an earlier acceptance without uploading a wrap for a now-ineligible recipient.
@@ -174,6 +227,7 @@ function writeReceipt(receipt: Receipt, json: boolean): void {
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain'): Promise<boolean> {
+  pruneSecrets(db, nowSeconds());
   const row = db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias) as unknown as PinnedRoom | undefined;
   if (!row) throw new Error('No room is pinned under that alias');
   const id = retry ?? requestId ?? randomId();
@@ -204,47 +258,53 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     return true;
   }
   let context = await resolveRoom(db, row, enrollment);
-  let wire = record.wire ?? await stageWire(db, context, record, input.payload, null).catch(async (error: unknown) => {
-    if (!context.directory || !(error instanceof ClaimedRecipientsChangedError
-      || recipientsChanged(error) || directoryChanged(error))) throw error;
-    context = await resolveRoom(db, row, enrollment);
-    return stageWire(db, context, record, input.payload, null);
-  });
-  if (wire === undefined) return writePending(record, json);
+  let wire = record.wire ?? undefined;
+  let replacing: string | null = null;
   let accepted;
-  try {
-    const initialWire = wire;
-    accepted = await submit(context, record, initialWire).catch(async (error: unknown) => {
-      if (!directoryChanged(error)) throw error;
-      context = await resolveRoom(db, row, enrollment);
-      return submit(context, record, initialWire);
-    });
-  } catch (error) {
-    if (!(error instanceof RelayResponseError)) throw error;
-    if ((error.status === 400 && error.code === 'stale_envelope_timestamp') || recipientsChanged(error)) {
-      if (context.directory) context = await resolveRoom(db, row, enrollment);
-      wire = await stageWire(db, context, record, input.payload, wire);
-    } else if (error.status === 409 && error.code === 'message_conflict') {
-      // A concurrent retry may have already committed the replacement wire.
-      const current = currentSend(db, record);
-      if (current.wire === null || current.wire === wire) throw error;
-      wire = current.wire;
-    } else {
-      throw error;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (wire === undefined || replacing !== null) {
+      try {
+        wire = await stageWire(db, context, record, input.payload, replacing);
+      } catch (error) {
+        if (!(error instanceof ClaimedRecipientsChangedError || claimChanged(error) || directoryChanged(error)) || attempt === 7) throw error;
+        if (context.directory) context = await resolveRoom(db, row, enrollment);
+        continue;
+      }
+      if (wire === undefined) return writePending(record, json);
+      replacing = null;
     }
-    if (wire === undefined) return writePending(record, json);
-    accepted = await submit(context, record, wire);
+    try {
+      accepted = await submit(context, record, wire);
+      break;
+    } catch (error) {
+      if (attempt === 7) throw error;
+      if (directoryChanged(error)) {
+        context = await resolveRoom(db, row, enrollment);
+      } else if (claimChanged(error)
+        || (error instanceof RelayResponseError && error.status === 400 && error.code === 'stale_envelope_timestamp')) {
+        if (context.directory) context = await resolveRoom(db, row, enrollment);
+        replacing = wire;
+      } else if (error instanceof RelayResponseError && error.status === 409 && error.code === 'message_conflict') {
+        // A concurrent retry may have already committed the replacement wire.
+        const current = currentSend(db, record);
+        if (current.wire === null || current.wire === wire) throw error;
+        wire = current.wire;
+      } else {
+        throw error;
+      }
+    }
   }
-  if (accepted?.msg_id !== record.message_id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay receipt');
+  if (wire === undefined || accepted?.msg_id !== record.message_id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay receipt');
+  const acceptedWire = wire;
   const sequence = accepted.seq;
   const receipt = transaction(db, (): Receipt => {
     requireOperational(context);
     const current = savedSend(db, id);
-    if (current?.message_id !== record.message_id || wire !== current.wire) throw new Error('Saved send changed');
+    if (current?.message_id !== record.message_id || acceptedWire !== current.wire) throw new Error('Saved send changed');
     const receipt: Receipt = {
       request_id: id, msg_id: record.message_id, seq: sequence, status: 'accepted',
       recipients: current.recipients ? JSON.parse(current.recipients) as Recipient[]
-        : parseEnvelopes(wire).map(({ recipientInstance }) => ({ instance_id: encode(recipientInstance), status: 'queued' })),
+        : parseEnvelopes(acceptedWire).map(({ recipientInstance }) => ({ instance_id: encode(recipientInstance), status: 'queued' })),
     };
     const encoded = JSON.stringify(receipt);
     if (current.receipt !== null && current.receipt !== encoded) throw new Error('Conflicting relay receipt');

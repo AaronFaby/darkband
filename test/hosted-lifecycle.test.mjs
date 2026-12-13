@@ -140,6 +140,7 @@ for (const scenario of ['renewed certificate', 'old certificate', 'temporary exp
         current = expiresAt;
         return Response.json({ ok: true });
       }
+      if (operation === 'session-ack') return Response.json({ ok: true });
       assert.equal(operation, 'publish');
       for (const record of input.records) {
         published.push(await verifyPrekey(decode(record), newRoom.keys[1], expiresAt - 300));
@@ -164,7 +165,7 @@ for (const scenario of ['renewed certificate', 'old certificate', 'temporary exp
     assert.deepEqual(acks, scenario === 'temporary expiry' ? [1, 1, 2] : [1, 2]);
     assert.equal(directories, scenario === 'temporary expiry' ? 3 : 2);
     assert.equal(directoryVersion(metadata(db, agentDirectory)), directoryVersion(renewed));
-    assert.equal(published.length, 8);
+    assert.equal(published.length, 100);
   });
 }
 
@@ -251,7 +252,7 @@ for (const closeDuring of ['pull', 'wait']) {
       }
       assert.equal(operation, 'publish');
       if (closeDuring === 'wait') setImmediate(disconnect);
-      return Response.json({ ok: true, available: 8 });
+      return Response.json({ ok: true, available: 100 });
     });
 
     await assert.rejects(inbox(db, workspace, enrollment, true), /test_finished/);
@@ -287,7 +288,7 @@ test('inbox confirms and reports an unaddressed relay delivery from another peer
       return Response.json({ ok: true });
     }
     assert.equal(operation, 'publish');
-    return Response.json({ ok: true, available: 8 });
+    return Response.json({ ok: true, available: 100 });
   });
   const messages = captureOutput(t);
   console.error.mock.resetCalls();

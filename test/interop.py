@@ -46,7 +46,7 @@ match operation:
     case "pairwiseSeal":
         result = seal_pairwise(data, data["messages"])
     case "pairwiseOpen":
-        result = open_pairwise(data, data["secretKey"])
+        result = open_pairwise(data, data.get("secretKey"))
     case "roomSeal":
         result = seal_room_transfer(data)
     case _:

@@ -8,13 +8,13 @@ import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import type { Directory } from '../src/directory.ts';
 import { authenticate, decode, encode, relayOrigin, type Manifest, type Room } from '../src/local.ts';
 import { loadRoom, nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { transaction } from './state.ts';
+import { pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 import { currentHostedRoom } from './hosted-agent.ts';
 import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
 
 export { RelayResponseError, RelayUnavailableError } from './http.ts';
 
-type Operation = 'publish' | 'claim' | 'send' | 'pull' | 'ack';
+type Operation = 'publish' | 'claim' | 'send' | 'pull' | 'ack' | 'session-ack' | 'session-reset';
 type RecordFields = Record<string, unknown>;
 export type PreparedRoom = {
   room: Room; manifest: Manifest; enrollment: Enrollment; own: number;
@@ -22,8 +22,7 @@ export type PreparedRoom = {
 };
 export type Prekey = { key_id: string; record: string; seed: Uint8Array };
 export type RoomEvents = { readonly connected: boolean; wait(timeout: number): Promise<void>; close(): void };
-const poolSize = 8;
-const maximumAge = 30 * 86400;
+const poolSize = 100;
 
 function requireFresh(room: Room, now = nowSeconds()): void {
   if (now >= room.cutoff) throw new Error('The signed revocation list is at its freshness cutoff');
@@ -165,13 +164,14 @@ export async function subscribeRoom(context: PreparedRoom): Promise<RoomEvents |
   };
 }
 
-export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ack', input: object): Promise<void> {
+export async function expectOK(context: PreparedRoom, operation: 'publish' | 'ack' | 'session-ack' | 'session-reset', input: object): Promise<void> {
   if ((await post(context, operation, input))?.ok !== true) throw new Error(`Invalid relay ${operation} response`);
 }
 
 export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<void> {
   const { room, manifest, enrollment } = context;
   const now = nowSeconds();
+  pruneSecrets(db, now);
   requireOperational(context);
   const revisionName = `prekeys-revision:${room.id}`;
   const revision = () => db.prepare('SELECT value FROM metadata WHERE name = ?').get(revisionName)?.value;
@@ -182,7 +182,7 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
     const response = await post(context, 'publish', { manifest, records: records.map(({ record }) => record) });
     const available = response?.available;
     if (response?.ok !== true || typeof available !== 'number' ||
-      !Number.isSafeInteger(available) || available < 0 || available > 100) {
+      !Number.isSafeInteger(available) || available < 0 || available > poolSize) {
       throw new Error('Invalid relay publish response');
     }
     transaction(db, () => {
@@ -193,17 +193,14 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
     return available;
   }
 
-  const snapshot = transaction(db, () => {
-    db.prepare('DELETE FROM prekeys WHERE room_id = ? AND expires_at <= ?').run(room.id, now - maximumAge);
-    return { revision: revision(), records: pending() };
-  });
+  const snapshot = transaction(db, () => ({ revision: revision(), records: pending() }));
   const available = await publish(snapshot.records);
-  const missing = Math.max(0, poolSize - available);
-  if (missing === 0) return;
+  if (available >= 20) return;
+  const missing = poolSize - available;
 
   const candidates: Prekey[] = [];
   const validFrom = Math.max(0, now - CLOCK_SKEW);
-  const expiresAt = context.directory ? validFrom + maximumAge : room.cutoff;
+  const expiresAt = context.directory ? validFrom + SESSION_AGE : room.cutoff;
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   try {
     for (let i = 0; i < missing; i++) {

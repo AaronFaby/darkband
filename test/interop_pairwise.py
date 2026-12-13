@@ -4,7 +4,7 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair
-from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, seal_room
+from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, SessionTarget, seal_room, seal_sessions
 
 NOW = 1
 
@@ -74,7 +74,7 @@ def seal_pairwise(recipient, messages):
 def open_pairwise(transfer, seed):
     now = transfer.get("now", NOW)
     trust, pair = _restore(transfer["context"], now)
-    receiver = Receiver(trust, pair, bytes.fromhex(seed))
+    receiver = Receiver(trust, pair, transfer["state"] if "state" in transfer else bytes.fromhex(seed))
     wires = transfer["wires"]
     if transfer.get("typed"):
         messages = [receiver.open_payload(wire, now)._asdict() for wire in reversed(wires)]
@@ -87,12 +87,24 @@ def open_pairwise(transfer, seed):
             raise
     else:
         raise AssertionError("Pairwise receiver accepted a replay")
-    return {"messages": messages}
+    result = {"messages": messages}
+    if transfer.get("persist"):
+        result["state"] = receiver.snapshot()
+    return result
 
 
 def seal_room_transfer(data):
     now = data.get("now", NOW)
     restored = [_restore(context, now) for context in data["contexts"]]
+    if data.get("persist"):
+        states = data.get("states", [None] * len(restored))
+        acknowledged = data.get("acknowledged", [False] * len(restored))
+        targets = [SessionTarget(pair, state, ack) for (_, pair), state, ack in zip(restored, states, acknowledged, strict=True)]
+        wire, states = seal_sessions(
+            restored[0][0], targets, bytes.fromhex(data["signingSeed"]), _payload(data["message"]),
+            now, now + 900, bytes.fromhex(data["messageId"]),
+        )
+        return {"wire": wire, "states": states}
     wire = seal_room(
         restored[0][0], [pair for _, pair in restored], bytes.fromhex(data["signingSeed"]),
         _payload(data["message"]), now, now + 900, bytes.fromhex(data["messageId"]),

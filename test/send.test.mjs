@@ -11,6 +11,7 @@ import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage } from '../cli/send.ts';
 import { openState, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
@@ -18,6 +19,7 @@ import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { decode, encode, issue, prove } from '../src/local.ts';
+import { makeControl } from '../src/session-control.ts';
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
 
@@ -26,7 +28,7 @@ function send(agent, flag, id, body) {
 }
 
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
-  const [author, reviewer] = await fixture(t);
+  const [author, reviewer] = await fixture(t, { publishReviewer: false });
   const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
   const sendWithType = (flag, id, type, body) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json'], body);
   const privateMarker = 'private-input-marker';
@@ -45,7 +47,7 @@ test('send preflights padded wire size and retries after recipient inbox refills
     assert.match(refused.stderr, error);
     assert.ok(!refused.stderr.includes(privateMarker));
     assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
-    assert.equal((await pool()).available, 8);
+    assert.equal((await pool()).available, 0);
   }
   const payloadOverhead = 4 + JSON.stringify({ type: 'text/plain', body: '', attachments: [] }).length;
   const maximumText = 'x'.repeat(186 * 1024 - payloadOverhead);
@@ -55,16 +57,8 @@ test('send preflights padded wire size and retries after recipient inbox refills
     assert.equal(refused.stdout, '');
     assert.match(refused.stderr, /wire size limit/);
     assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
-    assert.equal((await pool()).available, 8);
+    assert.equal((await pool()).available, 0);
   }
-  const limit = JSON.parse(successful(await sendWithType('--request-id', 'maximum', 'text/plain', maximumText)));
-  assert.equal(limit.status, 'accepted');
-  const { wire } = await post(reviewer.context, 'pull', { after: 0 });
-  assert.ok(wire.length <= MAX_WIRE_BYTES);
-  assert.equal(parseEnvelope(wire).ciphertext.length, 186 * 1024 + 16);
-  assert.equal((await pool()).available, 7);
-
-  for (let i = 0; i < 7; i++) assert.ok((await post(author.context, 'claim', { id: randomId() })).record);
   const request = 'pending-send';
   const body = ['Send after the recipient refills its pool.', true];
   const input = JSON.stringify(body) + '\n';
@@ -80,9 +74,8 @@ test('send preflights padded wire size and retries after recipient inbox refills
   assert.deepEqual(JSON.parse(pending.stdout), { status: 'pending', request_id: request, msg_id: messageId });
   assert.equal((await pool()).available, 0);
 
-  const first = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
-  assert.equal(first.body, maximumText);
-  assert.equal((await pool()).available, 8);
+  assert.equal(successful(await cli(reviewer.state, ['inbox'])), '');
+  assert.equal((await pool()).available, 100);
   const retried = JSON.parse(successful(await sendWithType('--retry', request, 'application/json', input)));
   assert.equal(retried.status, 'accepted');
   assert.equal(retried.msg_id, messageId);
@@ -91,13 +84,21 @@ test('send preflights padded wire size and retries after recipient inbox refills
   assert.equal(delivered.type, 'application/json');
   assert.deepEqual(delivered.body, body);
 
+  const limit = JSON.parse(successful(await sendWithType('--request-id', 'maximum', 'text/plain', maximumText)));
+  assert.equal(limit.status, 'accepted');
+  const { wire } = await post(reviewer.context, 'pull', { after: delivered.seq });
+  assert.ok(wire.length <= MAX_WIRE_BYTES);
+  assert.equal(parseEnvelope(wire).ciphertext.length, 186 * 1024 + 16);
+  assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, maximumText);
+  assert.equal((await pool()).available, 99);
+
   const plainReceipt = successful(await cli(author.state, ['send', alias, '--type', 'application/json'], 'false'));
   assert.match(plainReceipt, /^Accepted [\w-]+ at sequence 3\n$/);
   assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, false);
 });
 
 test('retries replace a stale wire once, recover a receipt, and stop on an expired claim', { timeout: 30000 }, async (t) => {
-  const [author, reviewer] = await fixture(t);
+  const [author, reviewer] = await fixture(t, { publishReviewer: false });
   const historical = nowSeconds() - 320;
   const expiresAt = nowSeconds() + 900;
   const publish = (records) => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records });
@@ -161,6 +162,135 @@ test('retries replace a stale wire once, recover a receipt, and stop on an expir
   assert.equal(author.db.prepare("SELECT wire FROM sends WHERE request_id = 'expired'").get().wire, expired.wire);
   assert.deepEqual(await publish([]), pool);
   assert.deepEqual(await post(reviewer.context, 'pull', { after: 2 }), {});
+});
+
+test('offline sends keep one ratchet across CLI restarts and recover from receiver state loss', { timeout: 60000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const submit = async (body) => JSON.parse(successful(await send(author, '--request-id', body, body)));
+  const open = async () => successful(await cli(reviewer.state, ['inbox']));
+  const stored = (request) => parseEnvelope(author.db.prepare('SELECT wire FROM sends WHERE request_id = ?').get(request).wire);
+  const cursor = () => reviewer.db.prepare('SELECT cursor FROM rooms').get().cursor;
+  const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
+  const queued = [];
+  for (let i = 0; i < 10; i++) queued.push(await submit('offline-' + i));
+  const first = stored('offline-0');
+  for (let i = 0; i < 10; i++) {
+    const entry = stored('offline-' + i);
+    assert.equal(entry.n, i);
+    assert.equal(entry.hasSetup, true);
+    assert.deepEqual(entry.sessionId, first.sessionId);
+    assert.deepEqual(entry.kemCiphertext, first.kemCiphertext);
+    assert.equal(entry.openedAt, first.openedAt);
+  }
+  queued.push(...await Promise.all([submit('concurrent-a'), submit('concurrent-b')]));
+  assert.deepEqual([stored('concurrent-a').n, stored('concurrent-b').n].sort((a, b) => a - b), [10, 11]);
+  assert.equal((await pool()).available, 99);
+  assert.equal(cursor(), 0);
+  const drained = (await open()).trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(drained.map(({ msg_id }) => msg_id), queued.sort((a, b) => a.seq - b.seq).map(({ msg_id }) => msg_id));
+  assert.equal(reviewer.db.prepare('SELECT 1 FROM prekeys WHERE key_id = ?').get(encode(first.prekeyId)), undefined);
+
+  const sessionId = encode(first.sessionId);
+  const tooEarly = makeControl('ack', {
+    room: author.context.room.id, sender: author.context.enrollment.proof.grant.instanceId,
+    recipient: reviewer.context.enrollment.proof.grant.instanceId, session_id: sessionId,
+    iat: first.openedAt - CLOCK_SKEW - 1, exp: first.openedAt + 1800,
+  }, reviewer.seed);
+  const originalFetch = globalThis.fetch;
+  const corruptAck = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const response = await originalFetch(url, init);
+    if (!url.endsWith('/claim')) return response;
+    const { records } = await response.json();
+    assert.ok(records[0].ack);
+    return Response.json({ records: [{ ...records[0], ack: tooEarly }] });
+  });
+  const input = t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('The ACK predates setup'); });
+  const log = t.mock.method(console, 'log', () => {});
+  try {
+    assert.equal(await sendMessage(author.db, author.context.enrollment, alias, 'early-ack', undefined, true), true);
+    assert.equal(stored('early-ack').hasSetup, true);
+  } finally {
+    corruptAck.mock.restore();
+    input.mock.restore();
+    log.mock.restore();
+  }
+  assert.equal(JSON.parse(await open()).body, 'The ACK predates setup');
+
+  await submit('acknowledged');
+  const acknowledged = stored('acknowledged');
+  assert.equal(acknowledged.n, 13);
+  assert.equal(acknowledged.hasSetup, false);
+  assert.deepEqual(acknowledged.sessionId, first.sessionId);
+  assert.equal(JSON.parse(await open()).body, 'acknowledged');
+  assert.equal(await open(), '');
+
+  reviewer.db.prepare('DELETE FROM incoming_sessions WHERE session_id = ?').run(sessionId);
+  await submit('lost');
+  const lost = await cli(reviewer.state, ['inbox']);
+  assert.equal(successful(lost), '');
+  assert.match(lost.stderr, /Session state missing/);
+  const reset = ['session-reset', alias, '--sender', author.context.enrollment.proof.grant.instanceId, '--session', sessionId];
+  successful(await cli(reviewer.state, reset));
+  successful(await cli(reviewer.state, reset));
+  await submit('rekeyed');
+  const rekeyed = stored('rekeyed');
+  assert.equal(rekeyed.n, 0);
+  assert.equal(rekeyed.hasSetup, true);
+  assert.notDeepEqual(rekeyed.sessionId, first.sessionId);
+  assert.equal(JSON.parse(await open()).body, 'rekeyed');
+});
+
+test('a group send skips an empty pool and includes the peer after refill', { timeout: 30000 }, async (t) => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  const instance = ({ context }) => context.enrollment.proof.grant.instanceId;
+  const first = JSON.parse(successful(await send(author, '--request-id', 'partial', 'The reviewer is available')));
+  assert.deepEqual(first.recipients, [
+    { instance_id: instance(reviewer), status: 'queued' },
+    { instance_id: instance(tester), status: 'skipped', reason: 'no_prekey' },
+  ]);
+  assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).msg_id, first.msg_id);
+  assert.equal(successful(await cli(tester.state, ['inbox'])), '');
+  const second = JSON.parse(successful(await send(author, '--request-id', 'full', 'Both peers are available')));
+  const { wire } = author.db.prepare("SELECT wire FROM sends WHERE request_id = 'full'").get();
+  assert.deepEqual(parseEnvelopes(wire).map(({ n, hasSetup }) => [n, hasSetup]), [[1, false], [0, true]]);
+  for (const agent of [reviewer, tester]) {
+    assert.equal(JSON.parse(successful(await cli(agent.state, ['inbox']))).msg_id, second.msg_id);
+  }
+});
+
+test('a new CLI process recovers the staged wire after the relay reply is lost', { timeout: 30000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const body = 'Relay accepted these bytes before the response was lost';
+  const request = 'response-lost';
+  const load = author.db.prepare('SELECT wire, receipt FROM sends WHERE request_id = ?');
+  const originalFetch = globalThis.fetch;
+  let committed;
+  const loss = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!url.endsWith('/send')) return originalFetch(url, init);
+    const staged = load.get(request);
+    assert.equal(JSON.parse(JSON.parse(init.body).body).wire, staged.wire);
+    assert.equal(staged.receipt, null);
+    const { state } = author.db.prepare('SELECT state FROM outgoing_sessions').get();
+    assert.equal(JSON.parse(state).next, 1);
+    const response = await originalFetch(url, init);
+    assert.equal(response.status, 200);
+    committed = await response.json();
+    return Response.json({}, { status: 503 });
+  });
+  const input = t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from(body); });
+  try {
+    await assert.rejects(sendMessage(author.db, author.context.enrollment, alias, request, undefined, true), /send.*503/);
+  } finally {
+    loss.mock.restore();
+    input.mock.restore();
+  }
+  const { wire } = load.get(request);
+  const recovered = JSON.parse(successful(await send(author, '--retry', request, body)));
+  assert.equal(recovered.seq, committed.seq);
+  assert.equal(recovered.msg_id, committed.msg_id);
+  assert.equal(load.get(request).wire, wire);
+  assert.equal(JSON.parse(author.db.prepare('SELECT state FROM outgoing_sessions').get().state).next, 1);
+  assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, body);
 });
 
 for (const [scenario, operation] of [

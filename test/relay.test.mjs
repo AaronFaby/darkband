@@ -10,17 +10,29 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
-import { Receiver, Sender } from "../src/crypto/pairwise.ts";
+import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
+import { Receiver, sealSessions, Sender } from "../src/crypto/pairwise.ts";
+import { envelopeSignatureInput, parseEnvelope, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { XWING_SUITE, generateKeyPair } from "../src/crypto/xwing.ts";
 import { authenticate, decode, encode, issue, prove, verifyRoom } from "../src/local.ts";
+import { makeControl } from "../src/session-control.ts";
 import { refill } from "../cli/relay.ts";
 import { openState } from "../cli/state.ts";
 
 const launcher = fileURLToPath(new URL("../relay/serve.mjs", import.meta.url));
 const now = () => Math.floor(Date.now() / 1000);
 const id = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+
+function resign(wire, seed, change) {
+  const envelope = JSON.parse(wire);
+  const header = JSON.parse(Buffer.from(envelope.h, "base64url").toString("utf8"));
+  change(header);
+  const bytes = utf8.encode(JSON.stringify(header));
+  envelope.h = encode(bytes);
+  envelope.s = encode(sign("asm/v1/envelope", envelopeSignatureInput(bytes, decode(envelope.c)), seed));
+  return JSON.stringify(envelope);
+}
 
 async function start(dataDir, port = 0) {
   const child = spawn(process.execPath, [launcher, "--port", String(port), "--data-dir", dataDir], {
@@ -48,8 +60,8 @@ async function start(dataDir, port = 0) {
   }
 }
 
-async function enrolled(relay) {
-  const [master, admin, revoker, ...peers] = Array.from({ length: 5 }, () => generateSigningKeyPair());
+async function enrolled(relay, peerCount = 2) {
+  const [master, admin, revoker, ...peers] = Array.from({ length: 3 + peerCount }, () => generateSigningKeyPair());
   const at = now() - 30;
   const grants = peers.map(() => ({
     master: encode(master.publicKey), relay, agentId: id(), instanceId: id(), nonce: id(), expiresAt: at + 500,
@@ -73,9 +85,9 @@ async function enrolled(relay) {
     const record = await signPrekey(publicKey, kind, now() - 30, expiresAt, peers[owner].privateSeed);
     return { record: encode(record), secretKey };
   }
-  function pairFor(sender, record) {
+  function pairFor(sender, record, recipient = 1 - sender) {
     return {
-      room: decode(room.id, 32), epoch: 1, sender: room.peers[sender], recipient: room.peers[1 - sender],
+      room: decode(room.id, 32), epoch: 1, sender: room.peers[sender], recipient: room.peers[recipient],
       prekey: decode(record, 4575), strict: true,
     };
   }
@@ -142,7 +154,7 @@ test("relay authenticates and preserves claims, queues and receipts across resta
       .seal("unclaimed", now(), now() + 500, decode(ids[1 - winner]));
     assert.deepEqual(await call(0, "send", { wire: unclaimed }), [409, { error: "invalid_claim" }]);
     const continuation = await sender.seal("continued", now(), now() + 500, decode(id()));
-    assert.deepEqual(await call(0, "send", { wire: continuation }), [400, { error: "invalid_envelope_time_or_setup" }]);
+    assert.deepEqual(await call(0, "send", { wire: continuation }), [409, { error: "session_changed" }]);
     assert.deepEqual(await call(1, "send", { wire }), [403, { error: "invalid_envelope_parties" }]);
     const envelope = JSON.parse(wire);
     const signature = decode(envelope.s);
@@ -200,6 +212,217 @@ test("relay authenticates and preserves claims, queues and receipts across resta
     await server?.stop();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("relay persists repeated openings, signed controls, replay indexes and receipts across restart", { timeout: 30000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "darkband-session-relay-"));
+  let server;
+  t.after(async () => {
+    await server?.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  server = await start(directory);
+  const port = Number(new URL(server.relay).port);
+  const { manifest, room, peers, prepare, post, call, prekey, pairFor } = await enrolled(server.relay);
+  const sender = encode(room.peers[0].instanceId);
+  const recipient = encode(room.peers[1].instanceId);
+  const firstKey = await prekey(1);
+  const claim = async (messageId, state) => post("claim", await prepare(0, "claim", { id: messageId, sessions: state ? [{
+    instance: recipient, session_id: state.sessionId, next: state.next,
+  }] : [] }, Math.max(state?.openedAt ?? 0, now())));
+  const seal = (messageId, state, acknowledged = false, record = firstKey.record, at = Math.max(state?.openedAt ?? 0, now())) =>
+    sealSessions(room.trust, [{ pair: pairFor(0, record), state, acknowledged }], peers[0].privateSeed,
+      "session message", at, now() + 500, decode(messageId));
+  const publish = (key) => call(1, "publish", { manifest, records: [key.record] });
+  const queued = (seq, msgId) => [200, { seq, msg_id: msgId, recipients: [{ instance: recipient, status: "queued" }] }];
+
+  assert.deepEqual(await publish(firstKey), [200, { ok: true, available: 1 }]);
+  const first = id();
+  const fresh = [200, { records: [{ instance: recipient, record: firstKey.record }] }];
+  assert.deepEqual(await claim(first), fresh);
+  assert.deepEqual(await claim(first), fresh);
+  const initial = await seal(first, undefined, false, firstKey.record, now() + 120);
+  const [state] = initial.states;
+  assert.deepEqual(await call(0, "send", { wire: initial.wire }), queued(1, first));
+
+  const second = id();
+  const reused = { instance: recipient, session_id: state.sessionId };
+  assert.deepEqual(await claim(second, state), [200, { records: [reused] }]);
+  const bare = await seal(second, state, true);
+  assert.equal(parseEnvelope(bare.wire).hasSetup, false);
+  assert.deepEqual(await call(0, "send", { wire: bare.wire }), [409, { error: "session_changed" }]);
+  const repeated = await seal(second, state);
+  const changed = resign(repeated.wire, peers[0].privateSeed, ({ recipients }) => { recipients[0].opened_at--; });
+  assert.deepEqual(await call(0, "send", { wire: changed }), [400, { error: "invalid_session_id" }]);
+  assert.deepEqual(await call(0, "send", { wire: repeated.wire }), queued(2, second));
+
+  const control = { room: room.id, sender, recipient, session_id: state.sessionId, iat: now(), exp: now() + 200 };
+  const ack = makeControl("ack", control, peers[1].privateSeed);
+  const valid = await prepare(1, "session-ack", ack);
+  assert.deepEqual(await call(1, "session-ack", makeControl("ack", control, peers[0].privateSeed)),
+    [400, { error: "invalid_session_control" }]);
+  assert.deepEqual(await call(1, "session-reset", ack), [400, { error: "invalid_session_control" }]);
+  assert.deepEqual(await post("session-ack", valid), [200, { ok: true }]);
+  assert.deepEqual(await call(1, "session-ack", ack), [200, { ok: true }]);
+
+  await server.stop();
+  server = await start(directory, port);
+  assert.deepEqual(await post("session-ack", valid), [409, { error: "replay" }]);
+  assert.deepEqual(await call(0, "send", { wire: repeated.wire }), queued(2, second));
+  const third = id();
+  const next = repeated.states[0];
+  assert.deepEqual(await claim(third, next), [200, { records: [{ ...reused, ack }] }]);
+  const clipReplay = resign(bare.wire, peers[0].privateSeed, (header) => { header.msg_id = third; });
+  assert.deepEqual(await call(0, "send", { wire: clipReplay }), [409, { error: "session_changed" }]);
+  const continued = await seal(third, next, true);
+  assert.deepEqual(await call(0, "send", { wire: continued.wire }), queued(3, third));
+
+  const fourth = id();
+  assert.deepEqual(await claim(fourth, continued.states[0]), [200, { records: [{ ...reused, ack }] }]);
+  const old = await seal(fourth, continued.states[0], true);
+  const overIndex = resign(old.wire, peers[0].privateSeed, ({ recipients }) => { recipients[0].n = 1000; });
+  assert.deepEqual(await call(0, "send", { wire: overIndex }), [400, { error: "invalid_envelope" }]);
+  const reset = makeControl("reset", control, peers[1].privateSeed);
+  assert.deepEqual(await call(1, "session-reset", reset), [200, { ok: true }]);
+  assert.deepEqual(await call(1, "session-reset", reset), [200, { ok: true }]);
+  assert.deepEqual(await call(0, "send", { wire: old.wire }), [409, { error: "session_changed" }]);
+  assert.deepEqual(await claim(fourth, continued.states[0]), [409, { error: "pending" }]);
+  const freshKey = await prekey(1);
+  assert.deepEqual(await publish(freshKey), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await claim(fourth, continued.states[0]),
+    [200, { records: [{ instance: recipient, record: freshKey.record }] }]);
+  const rotated = await seal(fourth, undefined, false, freshKey.record);
+  assert.notEqual(rotated.states[0].sessionId, state.sessionId);
+  assert.deepEqual(await call(0, "send", { wire: rotated.wire }), queued(4, fourth));
+  assert.deepEqual(await call(1, "session-reset", reset), [200, { ok: true }]);
+  const [rotatedState] = rotated.states;
+  const rotatedRecord = { instance: recipient, session_id: rotatedState.sessionId };
+  assert.deepEqual(await claim(id(), rotatedState), [200, { records: [rotatedRecord] }]);
+
+  const shortAck = makeControl("ack", { ...control, session_id: rotatedState.sessionId, iat: now(), exp: now() + 4 },
+    peers[1].privateSeed);
+  assert.deepEqual(await call(1, "session-ack", shortAck), [200, { ok: true }]);
+  async function restartWithOpening(openedAt) {
+    await server.stop();
+    const storage = join(directory, "darkband-room-v1");
+    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+    const db = new DatabaseSync(join(storage, shard));
+    try {
+      db.prepare("UPDATE sessions SET opened = ? WHERE sender = 0 AND recipient = 1").run(openedAt);
+    } finally {
+      db.close();
+    }
+    server = await start(directory, port);
+  }
+  // Advance the persisted opening age without advancing the room's certificate and list deadlines.
+  await restartWithOpening(now() - 25 * 3600);
+  await setTimeout(Math.max(0, shortAck.exp * 1000 - Date.now()) + 50);
+  const fifth = id();
+  assert.deepEqual(await claim(fifth, rotatedState), [200, { records: [rotatedRecord] }]);
+  const oldButAcknowledged = await seal(fifth, rotatedState, true, freshKey.record);
+  assert.deepEqual(await call(0, "send", { wire: oldButAcknowledged.wire }), queued(5, fifth));
+
+  const sixth = id();
+  const [agedState] = oldButAcknowledged.states;
+  assert.deepEqual(await claim(sixth, agedState), [200, { records: [rotatedRecord] }]);
+  const agedWire = await seal(sixth, agedState, true, freshKey.record);
+  const extra = await prekey(1);
+  assert.deepEqual(await publish(extra), [200, { ok: true, available: 1 }]);
+  const rekey = [200, { records: [{ instance: recipient, record: extra.record }] }];
+  const rekeyId = id();
+  assert.deepEqual(await claim(rekeyId, agedState), rekey);
+  assert.deepEqual(await claim(rekeyId, agedState), rekey);
+  await restartWithOpening(parseEnvelope(agedWire.wire).ts - 30 * 86400);
+  assert.deepEqual(await claim(sixth, agedState), [409, { error: "pending" }]);
+  assert.deepEqual(await call(0, "send", { wire: agedWire.wire }), [409, { error: "session_changed" }]);
+});
+
+test("relay delivers to available group peers and checks omissions at append", { timeout: 30000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "darkband-session-group-"));
+  let server;
+  t.after(async () => {
+    await server?.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  server = await start(directory);
+  const { manifest, room, peers, call, prekey, pairFor } = await enrolled(server.relay, 3);
+  const [one, two] = room.peers.slice(1).map(({ instanceId }) => encode(instanceId));
+  const firstExpiry = now() + 6;
+  const firstKey = await prekey(1, "one-time", firstExpiry);
+  const secondKey = await prekey(2);
+  const publish = (owner, key) => call(owner, "publish", { manifest, records: key ? [key.record] : [] });
+  const claim = (messageId, sessions = [], exp) => call(0, "claim", { id: messageId, sessions, exp });
+  const seal = (messageId, targets, exp = now() + 500) =>
+    sealSessions(room.trust, targets, peers[0].privateSeed, "group", now(), exp, decode(messageId));
+  const firstTarget = { pair: pairFor(0, firstKey.record, 1), acknowledged: false };
+  const secondTarget = { pair: pairFor(0, secondKey.record, 2), acknowledged: false };
+
+  assert.deepEqual(await publish(1), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await claim(id()), [409, { error: "pending" }]);
+  assert.deepEqual(await publish(1, firstKey), [200, { ok: true, available: 1 }]);
+  const first = id();
+  assert.deepEqual(await claim(first), [200, { records: [
+    { instance: one, record: firstKey.record }, { instance: two, pending: true },
+  ] }]);
+  const opening = await seal(first, [firstTarget]);
+  const partial = [200, { seq: 1, msg_id: first, recipients: [
+    { instance: one, status: "queued" }, { instance: two, status: "skipped", reason: "no_prekey" },
+  ] }];
+  assert.deepEqual(await call(0, "send", { wire: opening.wire }), partial);
+  assert.deepEqual(await call(2, "pull", { after: 0 }), [200, {}]);
+  const [state] = opening.states;
+  const hint = { instance: one, session_id: state.sessionId, next: state.next };
+  const continuedFirst = { ...firstTarget, state };
+  const second = id();
+  assert.deepEqual(await claim(second, [hint]), [200, { records: [
+    { instance: one, session_id: state.sessionId }, { instance: two, pending: true },
+  ] }]);
+  const omitted = await seal(second, [continuedFirst]);
+  assert.deepEqual(await publish(2, secondKey), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await call(0, "send", { wire: omitted.wire }), [409, { error: "recipients_changed" }]);
+  assert.deepEqual(await claim(second), [409, { error: "session_changed" }]);
+  assert.deepEqual(await claim(second, [hint]), [200, { records: [
+    { instance: one, session_id: state.sessionId }, { instance: two, record: secondKey.record },
+  ] }]);
+  const omitHealthy = await seal(second, [secondTarget]);
+  assert.deepEqual(await call(0, "send", { wire: omitHealthy.wire }), [409, { error: "recipients_changed" }]);
+  const full = await seal(second, [continuedFirst, secondTarget]);
+  assert.deepEqual(await call(0, "send", { wire: full.wire }), [200, { seq: 2, msg_id: second, recipients: [
+    { instance: one, status: "queued" }, { instance: two, status: "queued" },
+  ] }]);
+  assert.deepEqual(await call(0, "send", { wire: opening.wire }), partial);
+  assert.deepEqual(await call(2, "pull", { after: 0 }), [200, { seq: 2, wire: full.wire }]);
+
+  await setTimeout(Math.max(0, (firstExpiry + 1) * 1000 - Date.now()) + 50);
+  const [firstState, secondState] = full.states;
+  const firstHint = { instance: one, session_id: firstState.sessionId, next: firstState.next };
+  const secondHint = { instance: two, session_id: secondState.sessionId, next: secondState.next };
+  const third = id();
+  const exp = now() + 30 * 86400;
+  assert.deepEqual(await claim(third, [secondHint], exp), [200, { records: [
+    { instance: one, pending: true }, { instance: two, session_id: secondState.sessionId },
+  ] }]);
+  const onlySecond = { ...secondTarget, state: secondState };
+  const short = await seal(third, [onlySecond]);
+  assert.deepEqual(await call(0, "send", { wire: short.wire }), [409, { error: "recipients_changed" }]);
+  const long = await seal(third, [onlySecond], exp);
+  assert.deepEqual(await call(0, "send", { wire: long.wire }), [200, { seq: 3, msg_id: third, recipients: [
+    { instance: one, status: "skipped", reason: "no_prekey" }, { instance: two, status: "queued" },
+  ] }]);
+
+  const ack = makeControl("ack", {
+    room: room.id, sender: encode(room.peers[0].instanceId), recipient: one, session_id: firstState.sessionId,
+    iat: now(), exp: now() + 120,
+  }, peers[1].privateSeed);
+  assert.deepEqual(await call(1, "session-ack", ack), [200, { ok: true }]);
+  const fourth = id();
+  const nextSecond = { ...secondHint, next: long.states[0].next };
+  assert.deepEqual(await claim(fourth, [firstHint, nextSecond], exp), [200, { records: [
+    { instance: one, session_id: firstState.sessionId, ack }, { instance: two, session_id: secondState.sessionId },
+  ] }]);
+  const repeated = await seal(fourth, [{ ...firstTarget, state: firstState }, { ...onlySecond, state: long.states[0] }]);
+  const overSetupExpiry = resign(repeated.wire, peers[0].privateSeed, (header) => { header.exp = exp; });
+  assert.deepEqual(await call(0, "send", { wire: overSetupExpiry }), [409, { error: "session_changed" }]);
 });
 
 test("relay expires claims, delivers gaps and prunes expired receipts after newer ACKs", { timeout: 30000 }, async () => {
@@ -368,14 +591,17 @@ test("CLI refill retries a committed batch and replaces abandoned claims", { tim
       assert.equal(published, 0);
       return [key_id, record];
     }));
-    assert.equal(committed.size, 8);
-    const claims = await Promise.all(Array.from({ length: 8 }, () => call(0, "claim", { id: id() })));
+    assert.equal(committed.size, 100);
+    const claims = await Promise.all(Array.from({ length: 80 }, () => call(0, "claim", { id: id() })));
     for (const [status] of claims) assert.equal(status, 200);
-    assert.deepEqual(await call(1, "publish", { manifest, records: [] }), [200, { ok: true, available: 0 }]);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [] }), [200, { ok: true, available: 20 }]);
+    await refill(db, context);
+    assert.equal(rows().length, 100);
+    assert.equal((await call(0, "claim", { id: id() }))[0], 200);
 
     await Promise.all([refill(db, context), refill(concurrent, context)]);
-    assert.deepEqual(await call(1, "publish", { manifest, records: [] }), [200, { ok: true, available: 8 }]);
-    assert.equal(rows().length, 16);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [] }), [200, { ok: true, available: 100 }]);
+    assert.equal(rows().length, 181);
     for (const { key_id, record, published } of rows()) {
       assert.equal(published, 1);
       if (committed.has(key_id)) assert.equal(record, committed.get(key_id));

@@ -15,6 +15,7 @@ const contexts = new Set([
   'asm/v1/revocation',
   'asm/v1/revoke-instruction',
   'asm/v1/session-ack',
+  'asm/v1/session-reset',
   'asm/v1/room-invite',
   'asm/v1/enroll',
   'asm/v1/enrollment-grant',

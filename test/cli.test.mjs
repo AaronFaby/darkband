@@ -13,9 +13,11 @@ import { fileURLToPath } from 'node:url';
 import { openState, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
+import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+import { verifyControl } from '../src/session-control.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -333,7 +335,9 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const queues = new Map();
   const pulls = [];
   const acks = [];
+  const sessionAcks = [];
   let failPull;
+  let failSessionAck;
   let onPull;
   let follower;
   const server = createServer(async (request, response) => {
@@ -358,9 +362,19 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
         acks.push({ roomId, seq: input.seq });
         output = { ok: true };
         break;
+      case 'session-ack':
+        sessionAcks.push(input);
+        if (failSessionAck) {
+          failSessionAck = false;
+          response.statusCode = 503;
+          output = { error: 'temporarily_unavailable' };
+        } else {
+          output = { ok: true };
+        }
+        break;
       default:
         assert.equal(operation, 'publish');
-        output = { ok: true, available: 8 };
+        output = { ok: true, available: 100 };
     }
     response.end(JSON.stringify(output));
   });
@@ -522,6 +536,31 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   assert.equal(cursor.get(room.id).cursor, 8);
   assert.equal(prekey.get(room.id, future.keyId).key_id, future.keyId);
   assert.equal(seen.get(room.id, grants[0].instanceId, future.messageId), undefined);
+
+  const opening = await seal('Resume after session acknowledgment transport fails');
+  const sessionId = encode(parseEnvelope(opening.wire).sessionId);
+  queues.set(room.id, [{ seq: 9, wire: opening.wire }]);
+  failSessionAck = true;
+  const interrupted = await cli(['inbox']);
+  assert.equal(interrupted.status, 1);
+  assert.match(interrupted.stderr, /session-ack.*503/);
+  assert.equal(interrupted.stdout, '');
+  assert.equal(cursor.get(room.id).cursor, 8);
+  assert.equal(pending.get(room.id).seq, 9);
+  assert.equal(prekey.get(room.id, opening.keyId), undefined);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM incoming_sessions WHERE session_id = ?').get(sessionId).count, 1);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 0);
+  assert.equal(acks.some(({ seq }) => seq === 9), false);
+  const signed = sessionAcks.at(-1);
+  assert.equal(signed.session_id, sessionId);
+  assert.equal(verifyControl('ack', signed, reviewer.publicKey, now), true);
+
+  const resumed = await cli(['inbox']);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(JSON.parse(resumed.stdout).body, 'Resume after session acknowledgment transport fails');
+  assert.deepEqual(sessionAcks.at(-1), signed);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 1);
+  assert.equal(acks.at(-1).seq, 9);
 
   const following = new Promise((resolve) => { onPull = resolve; });
   follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });

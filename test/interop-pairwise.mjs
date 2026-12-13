@@ -1,6 +1,6 @@
 import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
-import { Receiver, sealRoom, Sender } from "../src/crypto/pairwise.ts";
+import { Receiver, sealRoom, sealSessions, Sender } from "../src/crypto/pairwise.ts";
 
 export const pairwiseMessages = [
   "Review café notes 🌌\n",
@@ -78,22 +78,25 @@ export async function prepareRoom(recipients) {
   return { contexts, signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[1] };
 }
 
-export async function sealRoomTransfer({ contexts, signingSeed, messageId, message }) {
+export async function sealRoomTransfer({ contexts, signingSeed, messageId, message, states, acknowledged, persist }) {
   const restored = await Promise.all(contexts.map(restore));
+  if (persist) return sealSessions(restored[0].trust, restored.map(({ pair }, index) => ({
+    pair, state: states?.[index], acknowledged: acknowledged?.[index] ?? false,
+  })), raw(signingSeed), message, now, 901, raw(messageId));
   const wire = await sealRoom(restored[0].trust, restored.map(({ pair }) => pair), raw(signingSeed), message, now, 901, raw(messageId));
   return { wire };
 }
 
-export async function openPairwise({ context, wires, typed = false }, seed) {
+export async function openPairwise({ context, wires, typed = false, state, persist }, seed) {
   const { trust, pair } = await restore(context);
-  const receiver = new Receiver(trust, pair, typeof seed === "string" ? raw(seed) : seed);
+  const receiver = new Receiver(trust, pair, state ?? (typeof seed === "string" ? raw(seed) : seed));
   const messages = [];
   const open = typed ? receiver.openPayload.bind(receiver) : receiver.open.bind(receiver);
   for (const wire of wires.toReversed()) messages.push(await open(wire, now));
   try {
     await receiver.open(wires.at(-1), now);
   } catch (error) {
-    if (/replay/i.test(error.message)) return { messages };
+    if (/replay/i.test(error.message)) return persist ? { messages, state: receiver.snapshot() } : { messages };
     throw error;
   }
   throw new Error("Pairwise receiver accepted a replay");

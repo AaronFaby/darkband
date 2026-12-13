@@ -141,6 +141,20 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       CREATE TABLE IF NOT EXISTS pending_output (
         room_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS outgoing_sessions (
+        room_id TEXT NOT NULL, recipient_id TEXT NOT NULL, state TEXT NOT NULL, opened_at INTEGER NOT NULL,
+        acknowledged INTEGER NOT NULL CHECK (acknowledged IN (0, 1)),
+        PRIMARY KEY (room_id, recipient_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS incoming_sessions (
+        room_id TEXT NOT NULL, sender_id TEXT NOT NULL, session_id TEXT NOT NULL, state TEXT NOT NULL,
+        opened_at INTEGER NOT NULL, PRIMARY KEY (room_id, sender_id, session_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS session_acks (
+        room_id TEXT NOT NULL, sender_id TEXT NOT NULL, session_id TEXT NOT NULL, statement TEXT NOT NULL,
+        expires_at INTEGER NOT NULL, posted INTEGER NOT NULL DEFAULT 0 CHECK (posted IN (0, 1)),
+        PRIMARY KEY (room_id, sender_id, session_id)
+      ) STRICT;
     `);
     transaction(db, () => {
       const current = metadata<string>(db, 'state:role');
@@ -187,6 +201,21 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
     if (db.isTransaction) db.exec('ROLLBACK');
     throw error;
   }
+}
+
+export const SESSION_AGE = 30 * 86400;
+
+export function pruneSecrets(db: DatabaseSync, now: number): void {
+  const cutoff = now - SESSION_AGE;
+  transaction(db, () => {
+    db.prepare('DELETE FROM prekeys WHERE expires_at <= ?').run(cutoff);
+    db.prepare('DELETE FROM outgoing_sessions WHERE opened_at <= ?').run(cutoff);
+    // An entry sealed just before the session limit can live for another 30 days.
+    db.prepare('DELETE FROM incoming_sessions WHERE opened_at <= ?').run(cutoff - SESSION_AGE);
+    db.prepare('DELETE FROM session_acks WHERE expires_at <= ?').run(now);
+    db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
+    db.prepare('DELETE FROM seen WHERE expires_at <= ?').run(now);
+  });
 }
 
 export function metadata<T>(db: DatabaseSync, name: string): T | undefined {

@@ -8,13 +8,14 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { CLOCK_SKEW, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
-import { envelopeSignatureInput, utf8 } from "../src/crypto/pairwise-wire.ts";
+import { envelopeSignatureInput, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { makeControl } from "../src/session-control.ts";
 import { post, start } from "./fixtures/hosted-relay.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -171,6 +172,14 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
     assert.deepEqual(await call(member, "ack", { seq: 1 }), [200, { ok: true }]);
     assert.deepEqual(await call(member, "pull", { after: 0 }), [200, {}]);
   }
+  const sessionId = encode(parseEnvelopes(wire)[0].sessionId);
+  const ack = makeControl("ack", {
+    room: room.id, sender: author.grant.instanceId, recipient: reviewer.grant.instanceId, session_id: sessionId,
+    iat: now(), exp: now() + 600,
+  }, reviewer.key.privateSeed);
+  const ackWake = awaitEvent(authorSocket, "message");
+  assert.deepEqual(await call(reviewer, "session-ack", ack), [200, { ok: true }]);
+  assert.equal((await ackWake).data, "wake");
 
   const renewClose = awaitEvent(reviewSocket, "close");
   const renewed = await reviseDirectory(directory, authority, "renew", 1, now());
@@ -187,6 +196,12 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   assert.deepEqual(await call(author, "send", { id: id(), digest }), [200, {}]);
   assert.deepEqual(await call(observer, "send", { id: msgId, digest }), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await call(author, "claim", { id: msgId }), [200, { records: claim[1].records.slice(0, 2) }]);
+  const [reviewSession, editSession] = parseEnvelopes(wire).map(({ recipientInstance, sessionId }) => ({
+    instance: encode(recipientInstance), session_id: encode(sessionId),
+  }));
+  assert.deepEqual(await call(author, "claim", { id: id(), sessions: [
+    { ...reviewSession, next: 1 }, { ...editSession, next: 1 },
+  ] }), [200, { records: [{ ...reviewSession, ack }, editSession] }]);
 
   const cutoffClose = Promise.all([reopened, authorSocket].map((socket) => awaitEvent(socket, "close", 25000)));
   const shortened = await reviseDirectory(revoked, authority, "refresh", undefined, now());

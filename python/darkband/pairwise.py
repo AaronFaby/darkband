@@ -1,4 +1,4 @@
-"""In-memory Darkband pairwise sessions and strict-room envelopes."""
+"""Darkband pairwise sessions and strict-room envelopes."""
 
 import base64
 import hmac
@@ -20,6 +20,7 @@ from .prekey import verify_prekey
 from .xwing import XWING_SUITE, decapsulate, encapsulate, generate_keypair
 
 _CONTEXT = "asm/v1/envelope"
+_ACK_CONTEXT = "asm/v1/session-ack"
 _MAX_INTEGER = 2**53 - 1
 _MAX_AGE = 30 * 86400
 _MAX_MESSAGES = 1000
@@ -36,10 +37,16 @@ class Payload(NamedTuple):
     body: JSONValue
 
 
+class PayloadError(ValueError):
+    """The receiver already consumed this authenticated envelope's keys."""
+
+
 class Peer(NamedTuple):
     agent_id: bytes
     instance_id: bytes
     chain: Chain
+    historical_chains: tuple[Chain, ...] = ()
+    message_chain: Chain | None = None
 
 
 class Pair(NamedTuple):
@@ -49,6 +56,12 @@ class Pair(NamedTuple):
     recipient: Peer
     prekey: bytes
     strict: bool
+
+
+class SessionTarget(NamedTuple):
+    pair: Pair
+    state: dict | None = None
+    acknowledged: bool = False
 
 
 class _Opening(NamedTuple):
@@ -61,6 +74,10 @@ class _Session(NamedTuple):
     opening: _Opening
     session_id: bytes
     prekey_expiry: int
+    sender_cert_hash: bytes
+    recipient_cert_hash: bytes
+    sender_key_hash: bytes
+    recipient_key_hash: bytes
 
 
 def _uint(value, field: str, limit: int = _MAX_INTEGER) -> int:
@@ -139,6 +156,21 @@ def _certificates(trust: Trust, pair: Pair, now: int) -> tuple[VerifiedInstance,
     )
 
 
+def _same_peer(current: VerifiedInstance, other: VerifiedInstance) -> bool:
+    return (current.public_key, current.kind, current.co_hosted) == (other.public_key, other.kind, other.co_hosted)
+
+
+def _opening_certificate(trust: Trust, peer: Peer, current: VerifiedInstance, cert_hash: bytes, at: int, now: int):
+    if current.cert_hash == cert_hash and current.valid_from <= at < current.expires_at:
+        return current
+    for chain in peer.historical_chains:
+        if sha256(chain.instance).digest() == cert_hash:
+            original = trust.verify_historical(chain, peer.agent_id, peer.instance_id, now, at)
+            if _same_peer(current, original):
+                return original
+    raise ValueError("Session transcript or certificate mismatch")
+
+
 def _prekey(pair: Pair, public_key: bytes, opened_at: int):
     prekey = verify_prekey(pair.prekey, public_key, opened_at)
     if pair.strict and prekey.kind != "one-time":
@@ -147,18 +179,14 @@ def _prekey(pair: Pair, public_key: bytes, opened_at: int):
 
 
 def _check_times(
-    ts: int, exp: int, now: int, session: _Session,
-    sender_cert: VerifiedInstance, recipient_cert: VerifiedInstance,
+    ts: int, exp: int, now: int, session: _Session, repeat_setup: bool,
 ) -> None:
     opened_at = session.opening.opened_at
     if not opened_at <= ts < opened_at + _MAX_AGE:
         raise ValueError("Message falls outside the session lifetime")
-    for cert in (sender_cert, recipient_cert):
-        if not cert.valid_from <= opened_at <= ts < cert.expires_at:
-            raise ValueError("Message or opening falls outside the certificate lifetime")
     if (
         ts > now + 300 or exp <= max(ts, now) or exp - ts > _MAX_AGE
-        or exp > session.prekey_expiry + _MAX_AGE
+        or (repeat_setup and exp > session.prekey_expiry + _MAX_AGE)
     ):
         raise ValueError("Invalid message timestamp or expiry")
 
@@ -172,6 +200,69 @@ def _session_id(
         + opening.opened_at.to_bytes(8, "big")
     )
     return sha256(transcript).digest()
+
+
+def _new_session(pair: Pair, opening: _Opening, expiry: int, sender: VerifiedInstance, recipient: VerifiedInstance):
+    return _Session(
+        opening, _session_id(pair, opening, sender.cert_hash, recipient.cert_hash), expiry,
+        sender.cert_hash, recipient.cert_hash, sha256(sender.public_key).digest(), sha256(recipient.public_key).digest(),
+    )
+
+
+def _binding(pair: Pair) -> dict:
+    return {
+        "room": _b64(pair.room), "epoch": pair.epoch, "strict": pair.strict, "record": _b64(pair.prekey),
+        "senderAgent": _b64(pair.sender.agent_id), "senderInstance": _b64(pair.sender.instance_id),
+        "recipientAgent": _b64(pair.recipient.agent_id), "recipientInstance": _b64(pair.recipient.instance_id),
+    }
+
+
+def _snapshot(pair: Pair, session: _Session, index: int, chain: bytes | None) -> dict:
+    opening = session.opening
+    return {
+        **_binding(pair), "sessionId": _b64(session.session_id), "next": index,
+        "chainKey": None if chain is None else _b64(chain), "openedAt": opening.opened_at,
+        "prekeyExpiry": session.prekey_expiry, "prekeyId": _b64(opening.prekey_id), "kemCiphertext": _b64(opening.kem_ct),
+        "senderCertHash": _b64(session.sender_cert_hash), "recipientCertHash": _b64(session.recipient_cert_hash),
+        "senderKeyHash": _b64(session.sender_key_hash), "recipientKeyHash": _b64(session.recipient_key_hash),
+    }
+
+
+def _restore(pair: Pair, state: dict) -> tuple[_Session, int, bytes | None]:
+    if type(state) is not dict or any(
+        type(state.get(key)) is not type(value) or state[key] != value for key, value in _binding(pair).items()
+    ):
+        raise ValueError("Saved session does not match the pair")
+    index = _uint(state.get("next"), "saved message index", _MAX_MESSAGES)
+    opened = _uint(state.get("openedAt"), "saved opening time")
+    expiry = _uint(state.get("prekeyExpiry"), "saved prekey expiry")
+    sid = _decode(state.get("sessionId"), 32)
+    chain = state.get("chainKey", "")
+    if index < 1 or expiry <= opened or (index == _MAX_MESSAGES) != (chain is None):
+        raise ValueError("Invalid saved session bounds")
+    opening = _Opening(opened, _decode(state.get("prekeyId"), 32), _decode(state.get("kemCiphertext"), 1120))
+    sender_hash, recipient_hash = _decode(state.get("senderCertHash"), 32), _decode(state.get("recipientCertHash"), 32)
+    sender_pin, recipient_pin = _decode(state.get("senderKeyHash"), 32), _decode(state.get("recipientKeyHash"), 32)
+    if _session_id(pair, opening, sender_hash, recipient_hash) != sid:
+        raise ValueError("Invalid saved session transcript")
+    return _Session(opening, sid, expiry, sender_hash, recipient_hash, sender_pin, recipient_pin), index, (
+        None if chain is None else _decode(chain, 32)
+    )
+
+
+def _check_pins(session: _Session, sender: VerifiedInstance, recipient: VerifiedInstance):
+    if (
+        session.sender_key_hash != sha256(sender.public_key).digest()
+        or session.recipient_key_hash != sha256(recipient.public_key).digest()
+    ):
+        raise ValueError("Saved session does not match the current peer keys")
+
+
+def _validate_restored(pair: Pair, session: _Session, sender: VerifiedInstance, recipient: VerifiedInstance):
+    _check_pins(session, sender, recipient)
+    prekey = _prekey(pair, recipient.public_key, session.opening.opened_at)
+    if prekey.key_id != session.opening.prekey_id or prekey.expires_at != session.prekey_expiry:
+        raise ValueError("Invalid saved session prekey")
 
 
 def _chain_key(secret: bytes, session_id: bytes) -> bytes:
@@ -270,23 +361,28 @@ def _start_sender(pair: Pair, sender: VerifiedInstance, recipient: VerifiedInsta
     prekey = _prekey(pair, recipient.public_key, now)
     secret, kem_ct = encapsulate(XWING_SUITE, prekey.public_key)
     opening = _Opening(now, prekey.key_id, kem_ct)
-    session_id = _session_id(pair, opening, sender.cert_hash, recipient.cert_hash)
-    return _Session(opening, session_id, prekey.expires_at), _chain_key(secret, session_id)
+    session = _new_session(pair, opening, prekey.expires_at, sender, recipient)
+    return session, _chain_key(secret, session.session_id)
 
 
 def _wrap_recipient(
     pair: Pair, session: _Session, index: int, message_id: bytes, content_key: bytes,
-    wrap_key: bytes, sender: VerifiedInstance, recipient: VerifiedInstance,
+    wrap_key: bytes, acknowledged: bool,
 ) -> dict:
     nonce = token_bytes(12)
     aad = _wrap_aad(session.session_id, index, message_id, pair)
     wrapped = nonce + AESGCM(wrap_key).encrypt(nonce, content_key, aad)
-    return {
+    entry = {
         "instance": _b64(pair.recipient.instance_id), "session_id": _b64(session.session_id),
-        "n": index, "wrapped_key": _b64(wrapped), "prekey_id": _b64(session.opening.prekey_id),
-        "kem_ct": _b64(session.opening.kem_ct), "opened_at": session.opening.opened_at,
-        "sender_cert_hash": _b64(sender.cert_hash), "recipient_cert_hash": _b64(recipient.cert_hash),
+        "n": index, "wrapped_key": _b64(wrapped),
     }
+    if not acknowledged:
+        entry.update(
+            prekey_id=_b64(session.opening.prekey_id), kem_ct=_b64(session.opening.kem_ct),
+            opened_at=session.opening.opened_at, sender_cert_hash=_b64(session.sender_cert_hash),
+            recipient_cert_hash=_b64(session.recipient_cert_hash),
+        )
+    return entry
 
 
 def _seal_envelope(
@@ -312,30 +408,40 @@ def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
     recipients = header["recipients"]
     if not isinstance(recipients, list) or not 1 <= len(recipients) <= _MAX_RECIPIENTS:
         raise ValueError("Envelope requires one to three recipients")
-    binary_fields = {
-        "instance": 16, "session_id": 32, "wrapped_key": 60, "prekey_id": 32, "kem_ct": 1120,
-        "sender_cert_hash": 32, "recipient_cert_hash": 32,
-    }
+    fixed = {"instance": 16, "session_id": 32, "wrapped_key": 60}
+    setup = {"prekey_id": 32, "kem_ct": 1120, "sender_cert_hash": 32, "recipient_cert_hash": 32}
     entries = []
     for fields in recipients:
-        if type(fields) is not dict or fields.keys() != {*binary_fields, "n", "opened_at"}:
+        if type(fields) is not dict:
             raise ValueError("Invalid recipient fields")
-        entries.append({
+        has_setup = bool(fields.keys() & {*setup, "opened_at"})
+        binary_fields = fixed | setup if has_setup else fixed
+        expected = {*binary_fields, "n"}
+        if has_setup:
+            expected.add("opened_at")
+        if fields.keys() != expected:
+            raise ValueError("Invalid recipient fields")
+        index = _uint(fields["n"], "message index", _MAX_MESSAGES - 1)
+        entry = {
             **{name: _decode(fields[name], size) for name, size in binary_fields.items()},
-            "n": _uint(fields["n"], "message index", _MAX_MESSAGES - 1),
-            "opened_at": _uint(fields["opened_at"], "opening time"),
-        })
-    if len(entries) > 1:
-        instances = {entry["instance"] for entry in entries}
-        if len(instances) != len(entries) or pair.sender.instance_id in instances:
-            raise ValueError("Room envelope requires distinct recipients")
-        if len({entry["prekey_id"] for entry in entries}) != len(entries):
-            raise ValueError("Room envelope requires distinct prekeys")
-        if not pair.strict or pair.epoch != 1 or any(
-            entry["n"] != 0 or entry["opened_at"] != ts or entry["sender_cert_hash"] != entries[0]["sender_cert_hash"]
-            for entry in entries
-        ):
-            raise ValueError("Room envelope requires strict epoch 1, one-shot sessions and one sender certificate")
+            "n": index,
+        }
+        if has_setup:
+            opened = _uint(fields["opened_at"], "opening time")
+            if opened > ts or (index == 0 and opened != ts):
+                raise ValueError("Invalid session opening time")
+            entry["opened_at"] = opened
+        elif index == 0:
+            raise ValueError("Opening entry requires session setup")
+        entries.append(entry)
+    instances = {entry["instance"] for entry in entries}
+    prekeys = [entry["prekey_id"] for entry in entries if "prekey_id" in entry]
+    if len(instances) != len(entries) or pair.sender.instance_id in instances or len(set(prekeys)) != len(prekeys):
+        raise ValueError("Room envelope requires distinct recipients and prekeys")
+    if len(entries) > 1 and (not pair.strict or pair.epoch != 1 or len({
+        entry["sender_cert_hash"] for entry in entries if entry["n"] == 0
+    }) > 1):
+        raise ValueError("Room envelope requires strict epoch 1 and one sender certificate for new sessions")
     for entry in entries:
         if entry["instance"] == pair.recipient.instance_id:
             return entry
@@ -347,51 +453,90 @@ def seal_room(
     body: str | Payload, now: int, expires_at: int, message_id: bytes,
 ) -> str:
     """Seal one payload with an independent one-time key wrap per strict room recipient."""
+    if not isinstance(pairs, (list, tuple)):
+        raise ValueError("Room envelope requires one to three recipients")
+    return seal_sessions(trust, tuple(SessionTarget(pair) for pair in pairs), signing_seed, body, now, expires_at, message_id)[0]
+
+
+def seal_sessions(
+    trust: Trust, targets: list[SessionTarget] | tuple[SessionTarget, ...], signing_seed: bytes,
+    body: str | Payload, now: int, expires_at: int, message_id: bytes,
+) -> tuple[str, list[dict]]:
+    """Seal independently by recipient, returning the wire and the advanced states in target order."""
     _uint(now, "current time")
     _uint(expires_at, "expiry")
     _bytes(signing_seed, 32, "signing seed")
     _bytes(message_id, 16, "message ID")
     if not now < expires_at <= now + _MAX_AGE:
         raise ValueError("Invalid message timestamp or expiry")
-    if not isinstance(pairs, (list, tuple)) or not 1 <= len(pairs) <= _MAX_RECIPIENTS:
+    if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= _MAX_RECIPIENTS:
         raise ValueError("Room envelope requires one to three recipients")
-    pairs = tuple(pairs)
-    first = pairs[0]
-    for pair in pairs:
+    targets = tuple(targets)
+    first = targets[0].pair
+    for pair, state, acknowledged in targets:
         _validate_pair(pair)
-        if not pair.strict or pair.epoch != 1 or pair.room != first.room or pair.sender != first.sender:
+        if type(acknowledged) is not bool or (acknowledged and state is None):
+            raise ValueError("Invalid acknowledgment")
+        if not pair.strict or pair.epoch != 1 or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
             raise ValueError("Room envelope requires the same sender and strict epoch 1 room")
-    if len({pair.recipient.instance_id for pair in pairs}) != len(pairs):
+    if len({target.pair.recipient.instance_id for target in targets}) != len(targets):
         raise ValueError("Room envelope requires distinct recipients")
 
     sequence = trust.sequence
     sender = trust.verify(first.sender.chain, first.sender.agent_id, first.sender.instance_id, now)
     if generate_signing_keypair(signing_seed).public_key != sender.public_key:
         raise ValueError("Signing seed does not match the sender certificate")
-    plaintext = _encode_body(body, len(pairs))
+    plaintext = _encode_body(body, len(targets))
     content_key = token_bytes(32)
     recipients = []
-    for pair in pairs:
+    states = []
+    for pair, saved, acknowledged in targets:
         peer = pair.recipient
         recipient = trust.verify(peer.chain, peer.agent_id, peer.instance_id, now)
         if any(cert.kind != "agent" or cert.co_hosted for cert in (sender, recipient)):
             raise ValueError("Room membership does not match the strict room policy")
-        session, chain = _start_sender(pair, sender, recipient, now)
-        _check_times(now, expires_at, now, session, sender, recipient)
-        wrap_key, _ = _ratchet(chain)
-        recipients.append(_wrap_recipient(pair, session, 0, message_id, content_key, wrap_key, sender, recipient))
-    if len({entry["prekey_id"] for entry in recipients}) != len(recipients):
+        if saved is None:
+            session, chain = _start_sender(pair, sender, recipient, now)
+            index = 0
+        else:
+            session, index, chain = _restore(pair, saved)
+            _uint(index, "message index", _MAX_MESSAGES - 1)
+            _validate_restored(pair, session, sender, recipient)
+        _check_times(now, expires_at, now, session, not acknowledged)
+        wrap_key, next_chain = _ratchet(chain)
+        recipients.append(_wrap_recipient(pair, session, index, message_id, content_key, wrap_key, acknowledged))
+        states.append(_snapshot(pair, session, index + 1, next_chain if index + 1 < _MAX_MESSAGES else None))
+    prekeys = [entry["prekey_id"] for entry in recipients if "prekey_id" in entry]
+    if len(set(prekeys)) != len(prekeys):
         raise ValueError("Room envelope requires distinct prekeys")
     wire = _seal_envelope(first, recipients, signing_seed, message_id, content_key, plaintext, now, expires_at)
     if trust.sequence != sequence:
         raise ValueError("Revocation list changed during sealing")
-    return wire
+    return wire, states
+
+
+def _ack_fields(pair: Pair, session: _Session, iat: int, exp: int) -> dict:
+    _uint(iat, "acknowledgment issue time")
+    _uint(exp, "acknowledgment expiry")
+    if iat < session.opening.opened_at - 300 or not iat < exp <= iat + 86400:
+        raise ValueError("Invalid acknowledgment expiry")
+    return {
+        "room": _b64(pair.room), "sender": _b64(pair.sender.instance_id), "recipient": _b64(pair.recipient.instance_id),
+        "session_id": _b64(session.session_id), "iat": iat, "exp": exp,
+    }
+
+
+def _ack_bytes(pair: Pair, session: _Session, iat: int, exp: int) -> bytes:
+    return (
+        pair.room + pair.sender.instance_id + pair.recipient.instance_id + session.session_id
+        + iat.to_bytes(8, "big") + exp.to_bytes(8, "big")
+    )
 
 
 class Sender:
     """Seal payloads to the verified recipient in a single pairwise session."""
 
-    def __init__(self, trust: Trust, pair: Pair, signing_seed: bytes):
+    def __init__(self, trust: Trust, pair: Pair, signing_seed: bytes, state: dict | None = None):
         _validate_pair(pair)
         _bytes(signing_seed, 32, "signing seed")
         self._trust, self._pair = trust, pair
@@ -401,6 +546,52 @@ class Sender:
         self._session: _Session | None = None
         self._chain_key: bytes | None = None
         self._index = 0
+        self._acknowledged = False
+        self._restored = state is not None
+        if state is not None:
+            self._session, self._index, self._chain_key = _restore(pair, state)
+            flag = state.get("acknowledged", False)
+            if type(flag) is not bool:
+                raise ValueError("Invalid saved acknowledgment flag")
+            self._acknowledged = flag
+
+    def snapshot(self) -> dict | None:
+        """Return the current ratchet state for serialization in protected storage."""
+        with self._lock:
+            if self._session is None:
+                return None
+            return {
+                **_snapshot(self._pair, self._session, self._index, self._chain_key),
+                "acknowledged": self._acknowledged,
+            }
+
+    def acknowledge(self, statement: dict, now: int) -> bool:
+        """Verify the recipient's signed acknowledgment and stop repeating setup on future sends."""
+        _uint(now, "current time")
+        with self._lock:
+            session, pair = self._session, self._pair
+            if session is None or self._acknowledged or self._index >= _MAX_MESSAGES or type(statement) is not dict:
+                return False
+            try:
+                iat, exp = statement.get("iat"), statement.get("exp")
+                bound = _ack_fields(pair, session, iat, exp)
+                if (
+                    statement.keys() != {*bound, "sig"} or any(statement[key] != value for key, value in bound.items())
+                    or iat > now + 300 or exp <= now or now - session.opening.opened_at >= _MAX_AGE
+                ):
+                    return False
+                signature = _decode(statement["sig"], MLDSA_SIGNATURE_SIZE)
+            except ValueError:
+                return False
+            sequence = self._trust.sequence
+            sender, recipient = _certificates(self._trust, pair, now)
+            _check_pins(session, sender, recipient)
+            if not verify(_ACK_CONTEXT, _ack_bytes(pair, session, iat, exp), signature, recipient.public_key):
+                return False
+            if self._trust.sequence != sequence:
+                raise ValueError("Revocation list changed during acknowledgment")
+            self._acknowledged = True
+            return True
 
     def seal(self, body: str | Payload, now: int, expires_at: int) -> str:
         """Seal a payload and advance the sending ratchet on success."""
@@ -421,12 +612,14 @@ class Sender:
         session, chain_key = self._session, self._chain_key
         if session is None:
             session, chain_key = _start_sender(pair, sender_cert, recipient_cert, now)
-        _check_times(now, expires_at, now, session, sender_cert, recipient_cert)
+        elif self._restored:
+            _validate_restored(pair, session, sender_cert, recipient_cert)
+        _check_times(now, expires_at, now, session, not self._acknowledged)
 
         wrap_key, next_chain = _ratchet(chain_key)
         content_key, message_id = token_bytes(32), token_bytes(16)
         recipient = _wrap_recipient(
-            pair, session, self._index, message_id, content_key, wrap_key, sender_cert, recipient_cert,
+            pair, session, self._index, message_id, content_key, wrap_key, self._acknowledged,
         )
         wire = _seal_envelope(
             pair, [recipient], self._signing_seed, message_id, content_key, plaintext, now, expires_at,
@@ -437,30 +630,81 @@ class Sender:
         self._index += 1
         self._chain_key = next_chain if self._index < _MAX_MESSAGES else None
         self._session = session
+        self._restored = False
         return wire
 
 
 class Receiver:
     """Verify and open payloads from the pinned sender in a single pairwise session."""
 
-    def __init__(self, trust: Trust, pair: Pair, prekey_seed: bytes):
+    def __init__(self, trust: Trust, pair: Pair, prekey_seed: bytes | dict):
         _validate_pair(pair)
-        _bytes(prekey_seed, 32, "prekey seed")
         self._trust, self._pair = trust, pair
-        self._prekey_seed: bytes | None = prekey_seed
-        self._prekey_public = generate_keypair(XWING_SUITE, seed=prekey_seed).public_key
+        self._prekey_seed: bytes | None = None
+        self._prekey_public: bytes | None = None
         self._lock = Lock()
         self._session: _Session | None = None
         self._chain_key: bytes | None = None
         self._index = 0
         self._skipped: dict[int, bytes] = {}
         self._seen_ids: set[bytes] = set()
+        self._restored = type(prekey_seed) is dict
+        if not self._restored:
+            _bytes(prekey_seed, 32, "prekey seed")
+            self._prekey_seed = prekey_seed
+            self._prekey_public = generate_keypair(XWING_SUITE, seed=prekey_seed).public_key
+            return
+        self._session, self._index, self._chain_key = _restore(pair, prekey_seed)
+        skipped, received = prekey_seed.get("skipped"), prekey_seed.get("received")
+        if (
+            type(skipped) is not list or type(received) is not list or not received
+            or len(skipped) + len(received) != self._index
+        ):
+            raise ValueError("Invalid saved receive state")
+        for item in skipped:
+            if type(item) is not list or len(item) != 2:
+                raise ValueError("Invalid saved skipped key")
+            index = _uint(item[0], "saved skipped key index", self._index - 1)
+            self._skipped[index] = _decode(item[1], 32)
+        self._seen_ids = {_decode(message_id, 16) for message_id in received}
+        if len(self._skipped) + len(self._seen_ids) != self._index:
+            raise ValueError("Duplicate saved skipped key index or message ID")
+
+    def snapshot(self) -> dict | None:
+        """Return the current ratchet state, including after an authenticated payload error."""
+        with self._lock:
+            if self._session is None:
+                return None
+            return {
+                **_snapshot(self._pair, self._session, self._index, self._chain_key),
+                "skipped": [[index, _b64(key)] for index, key in self._skipped.items()],
+                "received": sorted(map(_b64, self._seen_ids)),
+            }
+
+    def acknowledgment(self, signing_seed: bytes, now: int, expires_at: int | None = None) -> dict:
+        """Sign an acknowledgment after storing this receiver's snapshot durably."""
+        _uint(now, "current time")
+        with self._lock:
+            pair, session = self._pair, self._session
+            if session is None:
+                raise ValueError("Acknowledgment requires an established session")
+            exp = now + 86400 if expires_at is None else expires_at
+            fields = _ack_fields(pair, session, now, exp)
+            sequence = self._trust.sequence
+            sender, recipient = _certificates(self._trust, pair, now)
+            _check_pins(session, sender, recipient)
+            if generate_signing_keypair(signing_seed).public_key != recipient.public_key:
+                raise ValueError("Signing seed does not match the recipient certificate")
+            signature = sign(_ACK_CONTEXT, _ack_bytes(pair, session, now, exp), signing_seed)
+            if sequence != self._trust.sequence:
+                raise ValueError("Revocation list changed during acknowledgment")
+            return {**fields, "sig": _b64(signature)}
 
     def open(self, wire: str, now: int) -> str:
         """Open a text payload, consuming the keys for any authenticated payload."""
         payload = self.open_payload(wire, now)
         if payload.type != "text/plain":
-            raise ValueError("Payload type must be text/plain; use open_payload for JSON")
+            raise PayloadError("Payload type must be text/plain; use open_payload for JSON")
         return payload.body
 
     def open_payload(self, wire: str, now: int) -> Payload:
@@ -500,16 +744,15 @@ class Receiver:
         nonce = _decode(header["nonce"], 12)
         commitment = _decode(header["key_commitment"], 32)
         wrapped = entry["wrapped_key"]
-        opening = _Opening(entry["opened_at"], entry["prekey_id"], entry["kem_ct"])
+        opening = _Opening(entry["opened_at"], entry["prekey_id"], entry["kem_ct"]) if "opened_at" in entry else None
         sid = entry["session_id"]
         trust_sequence = self._trust.sequence
         sender_cert, recipient_cert = _certificates(self._trust, pair, now)
-        if (
-            entry["sender_cert_hash"] != sender_cert.cert_hash
-            or entry["recipient_cert_hash"] != recipient_cert.cert_hash
-            or _session_id(pair, opening, sender_cert.cert_hash, recipient_cert.cert_hash) != sid
-        ):
-            raise ValueError("Session transcript or certificate mismatch")
+        for peer, current in ((pair.sender, sender_cert), (pair.recipient, recipient_cert)):
+            if peer.message_chain is not None or not current.valid_from <= ts < current.expires_at:
+                signed = self._trust.verify_historical(peer.message_chain or peer.chain, peer.agent_id, peer.instance_id, now, ts)
+                if not _same_peer(current, signed):
+                    raise ValueError("Envelope certificate changed the peer identity")
         if not verify(
             _CONTEXT, _signature_input(header_bytes, ciphertext), signature, sender_cert.public_key
         ):
@@ -519,13 +762,31 @@ class Receiver:
 
         session, chain_key = self._session, self._chain_key
         if session is None:
-            prekey = _prekey(pair, recipient_cert.public_key, opening.opened_at)
+            if opening is None:
+                raise ValueError("Envelope requires an established pairwise session")
+            original_sender = _opening_certificate(
+                self._trust, pair.sender, sender_cert, entry["sender_cert_hash"], opening.opened_at, now,
+            )
+            original_recipient = _opening_certificate(
+                self._trust, pair.recipient, recipient_cert, entry["recipient_cert_hash"], opening.opened_at, now,
+            )
+            prekey = _prekey(pair, original_recipient.public_key, opening.opened_at)
             if prekey.key_id != opening.prekey_id or prekey.public_key != self._prekey_public:
                 raise ValueError("Prekey ID or private seed mismatch")
-            session = _Session(opening, sid, prekey.expires_at)
-        elif session.opening != opening or session.session_id != sid:
-            raise ValueError("Session setup changed")
-        _check_times(ts, exp, now, session, sender_cert, recipient_cert)
+            session = _new_session(pair, opening, prekey.expires_at, original_sender, original_recipient)
+            if session.session_id != sid:
+                raise ValueError("Session transcript or certificate mismatch")
+        else:
+            if session.session_id != sid or (opening is not None and (
+                session.opening != opening or session.sender_cert_hash != entry["sender_cert_hash"]
+                or session.recipient_cert_hash != entry["recipient_cert_hash"]
+            )):
+                raise ValueError("Session setup changed")
+            if self._restored:
+                _validate_restored(pair, session, sender_cert, recipient_cert)
+            else:
+                _check_pins(session, sender_cert, recipient_cert)
+        _check_times(ts, exp, now, session, opening is not None)
         if self._session is None:
             chain_key = _chain_key(decapsulate(XWING_SUITE, opening.kem_ct, self._prekey_seed), sid)
 
@@ -563,6 +824,7 @@ class Receiver:
         self._seen_ids.add(msg_id)
         self._session = session
         self._prekey_seed = None
+        self._restored = False
         if isinstance(payload, ValueError):
-            raise payload
+            raise PayloadError(str(payload)) from payload
         return payload

@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build } from "esbuild";
+import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
 import pairwiseFixture from "../test-vectors/pairwise-v1.json" with { type: "json" };
 import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
@@ -96,12 +97,12 @@ async function run(adapter, operation, input) {
   if (operation === "pairwiseOpen") {
     const messages = result?.messages;
     assert.ok(Array.isArray(messages) && messages.length === input.wires.length, "Invalid pairwise plaintext response");
-    return { messages };
+    return input.persist ? { messages, state: result.state } : { messages };
   }
   if (operation === "roomSeal") {
     const { wire } = result ?? {};
     assert.ok(typeof wire === "string" && wire.length > 0 && wire.length <= 262144, "Invalid room wire response");
-    return { wire };
+    return input.persist ? { wire, states: result.states } : { wire };
   }
   return checkedHex(result, outputLengths[operation], `${adapter.name} ${operation} returned`);
 }
@@ -154,6 +155,29 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
     }
   });
 }
+
+test("Node and Python can resume each other's ratchets with mixed setup and setup-free wraps", async () => {
+  const keys = await Promise.all([run(python, "generateSigned"), run(node, "generateSigned")]);
+  const room = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })));
+  const input = { ...room, persist: true };
+  const first = await run(node, "roomSeal", input);
+  const id = () => Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const second = await run(python, "roomSeal", { ...input, states: first.states, messageId: id() });
+  const [savedPython, savedNode] = await Promise.all([python, node].map((adapter, index) => run(adapter, "pairwiseOpen", {
+    context: input.contexts[index], wires: [second.wire], secretKey: keys[index].secretKey, typed: true, persist: true,
+  })));
+  // Ship a TS send snapshot through Python and both receive snapshots back through the opposite runtime.
+  const third = await run(node, "roomSeal", {
+    ...input, states: second.states, acknowledged: [true, false], messageId: id(), message: "resumed",
+  });
+  assert.deepEqual(parseEnvelopes(third.wire).map(({ hasSetup, n }) => [hasSetup, n]), [[false, 2], [true, 2]]);
+  for (const [index, [adapter, saved]] of [[node, savedPython], [python, savedNode]].entries()) {
+    const received = await run(adapter, "pairwiseOpen", {
+      context: input.contexts[index], wires: [first.wire, third.wire], state: saved.state, typed: true,
+    });
+    assert.deepEqual(received.messages, [{ type: "text/plain", body: "resumed" }, input.message]);
+  }
+});
 
 for (const adapter of [node, python]) {
   test(`${adapter.name} opens the fixed pairwise wire vector`, async () => {

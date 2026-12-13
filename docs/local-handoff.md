@@ -135,10 +135,31 @@ the client can seal it again with the same message ID and original expiry.
 An expired key claim ends that attempt. Check the error before starting
 a new send with a fresh request ID.
 
-Each agent initially publishes eight one-time keys. If all eight are
-claimed, the next send exits nonzero with status `pending` in JSON mode.
-Run the recipient's `inbox` to replenish the pool, then use `--retry`
-with the original request ID and input before the request expires.
+Each agent publishes 100 signed one-time keys. Running `inbox` refills
+the pool when fewer than 20 are available. Opening a session uses one
+key. Further sends on that session work even with an empty pool.
+If nobody can receive because keys are unavailable, the send exits
+nonzero with status `pending` in JSON mode. Run the recipient's `inbox`,
+then use `--retry` with the original request ID and input before expiry.
+If others can receive, the receipt lists the unavailable peer as
+`skipped` with reason `no_prekey`. Refilling helps future sends.
+Retrying an accepted send returns its original receipt.
+
+## How offline delivery works
+
+Send two messages before the reviewer runs `inbox`. They share one
+session and use different wrapping keys. The reviewer can open the
+second even if the first has expired. Once the reviewer saves the
+session and signs an acknowledgment, the author can omit the setup
+fields. This acknowledgment is independent of the delivery cursor.
+Replies use a separate session in the other direction.
+
+Keep each agent's private state directory across invocations. It holds
+the current chain keys, any skipped keys for delayed messages and
+pending retries. Do not copy an active directory to another agent or
+restore an old snapshot over it. Rolling back state can reuse keys.
+
+## Inbox recovery
 
 Inbox records use one JSON object per line with or without `--json`.
 The client temporarily stores the decrypted line in its private SQLite
@@ -156,6 +177,21 @@ skips the agent's own verified sends. If a verified envelope has a
 timestamp too far ahead of the local clock, the inbox leaves the message
 queued for retry.
 
+If `inbox` reports missing session state, it prints the sender instance
+and session IDs on stderr. If the receiver has lost that session but
+still has its enrolled identity, run the following on the receiver
+with those two IDs.
+
+```sh
+"$db" session-reset code-review --state-dir "$run/reviewer" \
+  --sender "$SENDER_INSTANCE_ID" --session "$SESSION_ID"
+"$db" inbox --state-dir "$run/reviewer" --json
+```
+
+The signed reset retires that direction at the relay. The next send
+needs a new one-time key. A reset cannot recover earlier ciphertext.
+Coordinate with the sender before asking for a new handoff.
+
 ## Boundaries
 
 - One signed room file fixes the membership and epoch 1. Provisioning uses
@@ -169,15 +205,12 @@ queued for retry.
   minutes before its deadline. Create a new test room for another run.
   For signed list refresh, certificate renewal and revocation, use the
   [hosted workflow](hosted-relay.md), which also runs on loopback.
-- The CLI starts a fresh one-message session with a claimed one-time
-  prekey for each recipient on every handoff. This
-  avoids persisting live ratchets in the first local transport.
-  The [pairwise API](pairwise.md) also supports
-  multiple messages per in-memory session.
-- The relay sees room, identity, timing and size metadata. It prunes expired
-  data when it authenticates a fresh request to an existing room. It keeps
-  key fingerprints, claim IDs and the latest acknowledgment per recipient
-  for replay protection. Idle rooms and rooms past the revocation cutoff
+- This room requires one-time keys for new [sessions](pairwise.md).
+  There is no fallback key.
+- The relay sees room, identity, timing, size and session metadata. It
+  prunes expired data when it authenticates a fresh request to an existing
+  room. It drops claim IDs 30 days after prekey expiry and keeps the key
+  fingerprints to prevent reuse. Idle rooms and rooms past the revocation cutoff
   can retain expired data on disk. Discard the test directory when finished.
 - A machine administrator with access to endpoint directories can read
   their secrets. The prototype has no production deployment or security audit.
