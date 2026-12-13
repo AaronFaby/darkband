@@ -181,6 +181,15 @@ async function generatePrekey(kind: PrekeyKind, validFrom: number, expiresAt: nu
   }
 }
 
+function markPublished(db: DatabaseSync, context: PreparedRoom, records: Pick<Prekey, 'key_id'>[], withdraw: string[]): void {
+  transaction(db, () => {
+    requireOperational(context);
+    const mark = db.prepare('UPDATE prekeys SET published = 1 WHERE room_id = ? AND key_id = ? AND retired = ? AND published = 0');
+    for (const { key_id } of records) mark.run(context.room.id, key_id, 0);
+    for (const keyId of withdraw) mark.run(context.room.id, keyId, 1);
+  });
+}
+
 async function publishPrekeys(db: DatabaseSync, context: PreparedRoom,
   records: Pick<Prekey, 'key_id' | 'record'>[], withdraw: string[] = []): Promise<number> {
   const response = await post(context, 'publish', {
@@ -191,12 +200,7 @@ async function publishPrekeys(db: DatabaseSync, context: PreparedRoom,
     !Number.isSafeInteger(available) || available < 0 || available > poolSize) {
     throw new Error('Invalid relay publish response');
   }
-  transaction(db, () => {
-    requireOperational(context);
-    const mark = db.prepare('UPDATE prekeys SET published = 1 WHERE room_id = ? AND key_id = ? AND retired = ?');
-    for (const { key_id } of records) mark.run(context.room.id, key_id, 0);
-    for (const keyId of withdraw) mark.run(context.room.id, keyId, 1);
-  });
+  markPublished(db, context, records, withdraw);
   return available;
 }
 
@@ -248,10 +252,11 @@ export async function refillFallback(db: DatabaseSync, context: PreparedRoom): P
     const records = batch.filter(({ retired }) => retired === 0);
     const withdrawals = batch.filter(({ retired }) => retired === 1);
     if (batch.length > 0) {
+      const withdraw = withdrawals.map(({ key_id }) => key_id);
       try {
-        await publishPrekeys(db, context, records, withdrawals.map(({ key_id }) => key_id));
+        await publishPrekeys(db, context, records, withdraw);
       } catch (error) {
-        if (!(error instanceof RelayResponseError && error.code === 'expired_prekey')) throw error;
+        if (!(error instanceof RelayResponseError && error.status === 400 && error.code === 'expired_prekey')) throw error;
         const currentTime = nowSeconds();
         if (records.some(({ expires_at }) => expires_at <= currentTime)) continue;
         // A faster relay may already have let an expiring window lapse.
@@ -263,6 +268,8 @@ export async function refillFallback(db: DatabaseSync, context: PreparedRoom): P
         if (currentRecords.length > 0 || currentWithdrawals.length > 0) {
           await publishPrekeys(db, context, currentRecords, currentWithdrawals.map(({ key_id }) => key_id));
         }
+        // Settle the skipped window while retaining its secrets for queued setups.
+        markPublished(db, context, records, withdraw);
       }
     }
     return;

@@ -13,6 +13,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { SESSION_AGE } from '../cli/state.ts';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
 import { sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
@@ -569,6 +570,33 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   assert.equal(live.status, 1, live.stderr);
   const listWarning = { ...signals.list, status: 'warning', issued_at: issued, next_update: deadline, cutoff_at: deadline - CLOCK_SKEW };
   assert.deepEqual(jsonSignals(live.stdout), [signals.transport, listWarning, signals.chain]);
+
+  await t.test('inbox follow schedules fallback expiry and secret pruning', { skip: Boolean(binary) }, async () => {
+    const now = seconds();
+    const clock = join(cwd, 'clock');
+    writeFileSync(clock, String(now));
+    using db = new DatabaseSync(join(cwd, 'reviewer', 'state.sqlite'));
+    const next = db.prepare(`SELECT key_id, expires_at FROM prekeys WHERE fallback_from IS NOT NULL AND retired = 0
+      ORDER BY expires_at LIMIT 1`).get();
+    const expires = db.prepare('UPDATE prekeys SET expires_at = ? WHERE key_id = ?');
+    async function checkWait(delay) {
+      const child = launch([...inbox(reviewer), '--follow'], {
+        clock, env: { DARKBAND_TEST_WATCH_RELAY: '1', DARKBAND_TEST_WATCH_TIMERS: '1' },
+      });
+      try {
+        await child.match('stderr', new RegExp(`WebSocket connected 1\\n[\\s\\S]*Timer scheduled ${delay * 1000}ms\\n`));
+      } finally {
+        await child.stop();
+      }
+    }
+    expires.run(now + 17, next.key_id);
+    await checkWait(17);
+    expires.run(next.expires_at, next.key_id);
+    db.prepare(`INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, fallback_from, published)
+      SELECT room_id, 'historical-fallback', record, seed, ?, ?, 1 FROM prekeys WHERE key_id = ?`)
+      .run(now - SESSION_AGE + 23, now - SESSION_AGE, next.key_id);
+    await checkWait(23);
+  });
 
   await relay.stop();
   const offline = await launch(monitorJson, options).done;

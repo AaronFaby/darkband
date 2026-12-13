@@ -124,22 +124,28 @@ test('a relay ahead of the recipient can refuse an expiring fallback without blo
 
   const fetchRelay = globalThis.fetch;
   const calls = [];
+  const keys = db.prepare('SELECT key_id, record, fallback_from, retired, published, seed FROM prekeys ORDER BY fallback_from, retired DESC');
+  let staged;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const { records, withdraw } = JSON.parse(JSON.parse(init.body).body);
     calls.push({ records, withdraw });
-    if (calls.length === 1) return Response.json({ error: 'expired_prekey' }, { status: 400 });
+    if (calls.length === 1) {
+      staged = keys.all();
+      return Response.json({ error: 'expired_prekey' }, { status: 400 });
+    }
     return fetchRelay(url, init);
   });
   await refillFallback(db, context);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].records.length, 2);
   assert.deepEqual(calls[0].withdraw, [encode(keyId)]);
-  assert.equal(calls[1].records.length, 1);
+  assert.deepEqual(calls[1].records, [staged.at(-1).record]);
   assert.equal(calls[1].withdraw, undefined);
-  const published = db.prepare('SELECT fallback_from AS start FROM prekeys WHERE published = 1').all();
-  assert.equal(published.length, 1);
-  assert.equal(published[0].start, expires);
-  assert.equal(db.prepare('SELECT retired FROM prekeys WHERE key_id = ?').get(encode(keyId)).retired, 1);
+  assert.deepEqual(staged.map(({ fallback_from, retired, published }) => [fallback_from, retired, published]),
+    [[now - 120, 1, 0], [now - 120, 0, 0], [expires, 0, 0]]);
+  await refillFallback(db, context);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(keys.all(), staged.map((row) => Object.assign(row, { published: 1 })));
 });
 
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
@@ -644,5 +650,35 @@ for (const [scenario, operation] of [
     }]);
     assert.deepEqual(parseEnvelopes(wire).map(({ recipientInstance }) => encode(recipientInstance)),
       alreadyAccepted ? [reviewer, tester] : [reviewer]);
+  });
+}
+
+for (const remaining of [true, false]) {
+  test(`fallback rollover on a slower relay ${remaining ? 'with one slot remaining' : 'after all slots expire'}`, { timeout: 30000 }, async (t) => {
+    const [, { db, context, seed }] = await fixture(t, { publishReviewer: false, fallbackDays: remaining ? 2 : 1 });
+    const now = nowSeconds();
+    const rollover = now + CLOCK_SKEW / 2;
+    const previous = [[rollover - 86400, rollover]];
+    if (remaining) previous.push([rollover, rollover + 120]);
+    const insert = db.prepare(`INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, fallback_from, published)
+      VALUES (?, ?, ?, ?, ?, ?, 1)`);
+    const records = [];
+    for (const [start, end] of previous) {
+      const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+      const signed = await signPrekey(publicKey, 'fallback', start, end, seed);
+      const { keyId } = await verifyPrekey(signed, context.room.keys[context.own], start);
+      const record = encode(signed);
+      insert.run(context.room.id, encode(keyId), record, secretKey, end, start);
+      secretKey.fill(0);
+      records.push(record);
+    }
+    assert.deepEqual(await post(context, 'publish', { manifest: context.manifest, records }), { ok: true, available: 0 });
+
+    t.mock.method(Date, 'now', () => (rollover + 1) * 1000);
+    await refillFallback(db, context);
+    const windows = db.prepare('SELECT fallback_from, expires_at, published FROM prekeys ORDER BY fallback_from').all();
+    const expected = [...previous, [previous.at(-1)[1], context.room.cutoff]];
+    assert.deepEqual(windows.map(({ fallback_from, expires_at, published }) => [fallback_from, expires_at, published]),
+      expected.map(([start, end]) => [start, end, 1]));
   });
 }

@@ -338,9 +338,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
           let context = await resolveRoom(db, room, enrollment);
           // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
           if (follow && context.directory && !events) events = await subscribeRoom(context);
-          if (!context.room.strict && db.prepare('SELECT 1 FROM prekeys WHERE room_id = ? AND fallback_from IS NOT NULL LIMIT 1').get(room.id)) {
-            await refillFallback(db, context);
-          }
+          await refillFallback(db, context);
           context = await flush(db, context, room, !resumed.has(room.id));
           resumed.add(room.id);
           let handled = false;
