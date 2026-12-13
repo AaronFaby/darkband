@@ -177,6 +177,11 @@ skips the agent's own verified sends. If a verified envelope has a
 timestamp too far ahead of the local clock, the inbox leaves the message
 queued for retry.
 
+If the CLI reports an invalid saved session or a mismatch with the
+current peer keys, it leaves the delivery queued. Check the agent's
+local state before retrying. Never roll back a live database to
+work around a session error.
+
 If `inbox` reports missing session state, it prints the sender instance
 and session IDs on stderr. If the receiver has lost that session but
 still has its enrolled identity, run the following on the receiver

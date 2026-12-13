@@ -93,6 +93,15 @@ def open_pairwise(transfer, seed):
     return result
 
 
+def acknowledge_pairwise(data):
+    trust, pair = _restore(data["context"])
+    signing_seed = bytes.fromhex(data["signingSeed"])
+    if "ack" in data:
+        return Sender(trust, pair, signing_seed, data["state"]).acknowledge(data["ack"], NOW)
+    receiver = Receiver(trust, pair, data["state"])
+    return receiver.acknowledgment(signing_seed, NOW, 901)
+
+
 def seal_room_transfer(data):
     now = data.get("now", NOW)
     restored = [_restore(context, now) for context in data["contexts"]]

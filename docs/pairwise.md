@@ -137,6 +137,13 @@ epoch 1 and sender. Save the returned `wire` and replacement `states`
 in one transaction before submitting the wire. Serialize concurrent
 updates and retry an uncertain send with its exact saved bytes.
 
+The CLI advances an existing chain when it saves the envelope. A lost
+send can leave a gap in the indices, and the sender must never reuse
+the skipped key. For a rekey, keep the original chain alongside the
+proposed replacement until the relay confirms which session it accepted.
+An interrupted send can then resume on the original session even if
+the replacement consumed the last prekey.
+
 In Python, `seal_sessions` takes a list of `SessionTarget(pair, state,
 acknowledged)` values and returns `(wire, states)` in target order.
 The caller manages key availability and rekeying. Supply a fresh signed
@@ -173,7 +180,10 @@ issue time and expiry (8 bytes each) in that order. They use separate
 contexts `asm/v1/session-ack` and `asm/v1/session-reset`. Each statement
 lasts at most 24 hours and travels in an authenticated request.
 
-The relay checks the complete recipient set before accepting the message.
+The relay requires index zero and an opening time equal to the send
+time for a new session. A receiver can still start at a later index
+if an earlier message expired. The relay checks the complete recipient
+set before accepting the message.
 Each receiver selects its own entry by instance ID. The hosted
 client checks the sender's and its own current authorization and resolves
 both certificate hashes at the signed opening time. A later revocation

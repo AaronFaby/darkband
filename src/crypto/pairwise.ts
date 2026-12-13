@@ -273,7 +273,7 @@ function snapshotSession({ next, setup, chain }: { next: number } & SendSetup): 
 async function checkPins(setup: SetupState, sender: Credentials, recipient: Credentials) {
   if (setup.senderKeyHash !== base64url(await digest(sender.publicKey))
     || setup.recipientKeyHash !== base64url(await digest(recipient.publicKey))) {
-    throw new EnvelopeError('Saved session does not match the current peer keys');
+    throw new Error('Saved session does not match the current peer keys');
   }
 }
 
@@ -285,7 +285,7 @@ async function validateRestored(pair: Pair, session: SendSetup, sender: Credenti
   if ((pair.strict && prekey.kind !== 'one-time') || prekeyExpiry !== prekey.expiresAt || prekeyId !== base64url(prekey.keyId)
     || !equalBytes(id, await sessionId(pair, decodeField(senderCertHash, 32), decodeField(recipientCertHash, 32),
       prekey.keyId, decodeField(kemCiphertext, 1120), openedAt))) {
-    throw new EnvelopeError('Invalid saved session setup');
+    throw new Error('Invalid saved session setup');
   }
 }
 
@@ -506,7 +506,9 @@ export class Receiver {
         if (received.has(id)) throw new TypeError('Duplicate saved message ID');
         received.add(id);
       }
-      for (const [index, key] of source.skipped) {
+      for (const entry of source.skipped) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new TypeError('Invalid saved skipped key');
+        const [index, key] = entry;
         requireInteger(index);
         if (index >= session.next || skipped.has(index)) throw new RangeError('Invalid saved skipped key index');
         skipped.set(index, decodeField(key, 32));
@@ -607,7 +609,7 @@ export class Receiver {
     const n = message.n;
     const previous = this.#session;
     if (!message.hasSetup && !previous) throw new EnvelopeError('Envelope requires an established pairwise session');
-    const openedAt = previous?.setup.openedAt ?? message.openedAt!;
+    const openedAt = message.openedAt ?? message.ts;
     if (outsideValidityWindow(message.ts, message.exp, openedAt, now)) {
       throw new EnvelopeError('Envelope is outside its validity window');
     }
@@ -628,13 +630,16 @@ export class Receiver {
     let opening: [Credentials, Credentials] | undefined;
     if (previous) {
       const { setup } = previous;
-      if (!equalBytes(message.sessionId, previous.id) || (message.hasSetup && (openedAt !== message.openedAt
+      if (this.#restored) await validateRestored(this.#pair, previous, ...current);
+      else await checkPins(setup, ...current);
+      if (!equalBytes(message.sessionId, previous.id) || (message.hasSetup && (setup.openedAt !== openedAt
         || base64url(message.prekeyId) !== setup.prekeyId || base64url(message.kemCiphertext) !== setup.kemCiphertext
         || base64url(message.senderCertHash) !== setup.senderCertHash || base64url(message.recipientCertHash) !== setup.recipientCertHash))) {
         throw new EnvelopeError('Envelope does not match the pairwise session');
       }
-      if (this.#restored) await validateRestored(this.#pair, previous, ...current);
-      else await checkPins(setup, ...current);
+      if (!message.hasSetup && outsideValidityWindow(message.ts, message.exp, setup.openedAt, now)) {
+        throw new EnvelopeError('Envelope is outside its validity window');
+      }
     } else if (message.hasSetup) {
       const id = await sessionId(this.#pair, message.senderCertHash, message.recipientCertHash,
         message.prekeyId, message.kemCiphertext, message.openedAt);

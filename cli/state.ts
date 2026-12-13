@@ -143,8 +143,14 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       ) STRICT;
       CREATE TABLE IF NOT EXISTS outgoing_sessions (
         room_id TEXT NOT NULL, recipient_id TEXT NOT NULL, state TEXT NOT NULL, opened_at INTEGER NOT NULL,
-        acknowledged INTEGER NOT NULL CHECK (acknowledged IN (0, 1)),
+        acknowledged INTEGER NOT NULL CHECK (acknowledged IN (0, 1)), accepted_seq INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (room_id, recipient_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS outgoing_openings (
+        room_id TEXT NOT NULL, recipient_id TEXT NOT NULL, session_id TEXT NOT NULL, state TEXT NOT NULL,
+        opened_at INTEGER NOT NULL, send_expires_at INTEGER NOT NULL,
+        acknowledged INTEGER NOT NULL CHECK (acknowledged IN (0, 1)),
+        PRIMARY KEY (room_id, recipient_id, session_id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS incoming_sessions (
         room_id TEXT NOT NULL, sender_id TEXT NOT NULL, session_id TEXT NOT NULL, state TEXT NOT NULL,
@@ -163,13 +169,12 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
         throw new Error('Monitor requires a dedicated state directory');
       }
       if (current === undefined) storeMetadata(db, 'state:role', role);
+      const has = (table: string, column: string) => db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
+      if (!has('sends', 'recipients')) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
+      if (!has('outgoing_sessions', 'accepted_seq')) {
+        db.exec('ALTER TABLE outgoing_sessions ADD COLUMN accepted_seq INTEGER NOT NULL DEFAULT 0');
+      }
     });
-    const hasRecipients = () => db.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'recipients');
-    if (!hasRecipients()) {
-      transaction(db, () => {
-        if (!hasRecipients()) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
-      });
-    }
     return db;
   } catch (error) {
     db.close();
@@ -210,6 +215,7 @@ export function pruneSecrets(db: DatabaseSync, now: number): void {
   transaction(db, () => {
     db.prepare('DELETE FROM prekeys WHERE expires_at <= ?').run(cutoff);
     db.prepare('DELETE FROM outgoing_sessions WHERE opened_at <= ?').run(cutoff);
+    db.prepare('DELETE FROM outgoing_openings WHERE opened_at <= ?').run(cutoff);
     // An entry sealed just before the session limit can live for another 30 days.
     db.prepare('DELETE FROM incoming_sessions WHERE opened_at <= ?').run(cutoff - SESSION_AGE);
     db.prepare('DELETE FROM session_acks WHERE expires_at <= ?').run(now);

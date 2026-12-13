@@ -73,7 +73,7 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
-test('paired CLI agents recover a legacy send and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
+test('paired CLI agents recover sends across schema upgrades and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
   let relay;
   let follower;
@@ -159,6 +159,41 @@ test('paired CLI agents recover a legacy send and hand off a PR with JSON', { ti
   assert.deepEqual(receipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
   cli(send, { input: message, failure: /request/i });
   cli(retry, { input: 'Different review\n', failure: /content changed/i });
+
+  // The first send uses the same opening wire as PR #9. Keep its queue and the sender's pre-receipt row.
+  await relay.stop();
+  const storage = join(cwd, 'relay/darkband-room-v1');
+  const shard = readdirSync(storage).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+  assert.ok(shard);
+  {
+    using relayDb = new DatabaseSync(join(storage, shard));
+    assert.deepEqual(relayDb.prepare('SELECT seq, recipient, delivered, acked FROM deliveries').all().map(
+      ({ seq, recipient, delivered, acked }) => [seq, recipient, delivered, acked],
+    ), [[receipt.seq, 1, 0, 0]]);
+    relayDb.exec(`
+      DROP TABLE session_indices;
+      DROP TABLE sessions;
+      DROP TABLE send_plans;
+      DROP TABLE claim_rates;
+      DROP TABLE reset_rates;
+      DROP TABLE send_results;
+      DROP INDEX prekey_claim_expiry;
+    `);
+  }
+  for (const path of [authorStatePath, join(cwd, 'reviewer/state.sqlite')]) {
+    using agentDb = new DatabaseSync(path);
+    agentDb.exec('DROP TABLE outgoing_sessions; DROP TABLE incoming_sessions; DROP TABLE session_acks; DROP TABLE IF EXISTS outgoing_openings;');
+  }
+  {
+    using agentDb = new DatabaseSync(authorStatePath);
+    const saved = agentDb.prepare('SELECT wire, recipients FROM sends WHERE request_id = ?');
+    const staged = saved.get(receipt.request_id);
+    assert.deepEqual(JSON.parse(staged.recipients), receipt.recipients);
+    agentDb.prepare('UPDATE sends SET receipt = NULL WHERE request_id = ?').run(receipt.request_id);
+    assert.equal(await startRelay(port), listening);
+    assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
+    assert.deepEqual(saved.get(receipt.request_id), staged);
+  }
 
   const legacy = new DatabaseSync(authorStatePath);
   let savedWire;
@@ -437,8 +472,9 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
       db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, keyId, encode(record), secretKey, now + 3600);
     }
     const pair = { room: decode(room.id), epoch: 1, sender: room.peers[0], recipient: room.peers[1], prekey: record, strict: true };
-    const wire = await new Sender(room.trust, pair, author.privateSeed).seal(body, ts, now + 1800, decode(messageId));
-    return { wire, keyId, messageId };
+    const sender = new Sender(room.trust, pair, author.privateSeed);
+    const wire = await sender.seal(body, ts, now + 1800, decode(messageId));
+    return { wire, keyId, messageId, sender };
   }
   const missing = await seal('Unusable key', { missing: true });
   const live = await seal('Continue past the rejected delivery');
@@ -561,6 +597,27 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   assert.deepEqual(sessionAcks.at(-1), signed);
   assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 1);
   assert.equal(acks.at(-1).seq, 9);
+
+  const next = await opening.sender.seal('Retry after repairing the saved session', now, now + 1800);
+  queues.set(room.id, [{ seq: 10, wire: next }]);
+  const { state } = db.prepare('SELECT state FROM incoming_sessions WHERE session_id = ?').get(sessionId);
+  const saved = JSON.parse(state);
+  const updateState = db.prepare('UPDATE incoming_sessions SET state = ? WHERE session_id = ?');
+  updateState.run(JSON.stringify({ ...saved, prekeyExpiry: saved.prekeyExpiry + 1 }), sessionId);
+  const damaged = await cli(['inbox']);
+  assert.equal(damaged.status, 1);
+  assert.equal(damaged.stdout, '');
+  assert.match(damaged.stderr, /Invalid saved session setup/);
+  assert.equal(cursor.get(room.id).cursor, 9);
+  assert.equal(pending.get(room.id), undefined);
+  assert.equal(acks.at(-1).seq, 9);
+
+  updateState.run(state, sessionId);
+  const repaired = await cli(['inbox']);
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.equal(JSON.parse(repaired.stdout).body, 'Retry after repairing the saved session');
+  assert.equal(cursor.get(room.id).cursor, 10);
+  assert.equal(acks.at(-1).seq, 10);
 
   const following = new Promise((resolve) => { onPull = resolve; });
   follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });

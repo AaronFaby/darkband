@@ -446,4 +446,13 @@ class PairwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "message index"):
             self.sender.seal("overflow", _NOW, _NOW + 500)
         self.assertEqual(self.receiver.open(last, _NOW), "999")
-        self.assertEqual(self.receiver.open(first, _NOW), "first")
+        saved = json.loads(json.dumps(self.receiver.snapshot()))
+        self.assertEqual(saved["next"], 1000)
+        self.assertIsNone(saved["chainKey"])
+        self.assertEqual(len(saved["skipped"]), 999)
+        receiver = Receiver(self.trust, self.pair, saved)
+        self.assertEqual(receiver.open(first, _NOW), "first")
+        self.assertIsNone(receiver.snapshot()["chainKey"])
+        self.assertEqual(len(receiver.snapshot()["skipped"]), 998)
+        with self.assertRaisesRegex(ValueError, "Replay"):
+            receiver.open(last, _NOW)

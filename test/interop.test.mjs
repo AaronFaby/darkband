@@ -10,8 +10,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build } from "esbuild";
+import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
+import { makeControl, verifyControl } from "../src/session-control.ts";
 import pairwiseFixture from "../test-vectors/pairwise-v1.json" with { type: "json" };
 import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
 import { python } from "./fixtures/python.mjs";
@@ -177,6 +179,29 @@ test("Node and Python can resume each other's ratchets with mixed setup and setu
     });
     assert.deepEqual(received.messages, [{ type: "text/plain", body: "resumed" }, input.message]);
   }
+});
+
+test("Node and Python verify each other's signed session acknowledgments", async () => {
+  const signer = generateSigningKeyPair();
+  const hex = (bytes) => Buffer.from(bytes).toString("hex");
+  const { record, secretKey } = await generateSignedPrekey(signer.privateSeed);
+  const room = await prepareRoom([{ record: hex(record), signerPublicKey: hex(signer.publicKey) }]);
+  const [context] = room.contexts;
+  const { wire, states: [state] } = await run(node, "roomSeal", { ...room, persist: true });
+  const received = await run(python, "pairwiseOpen", {
+    context, wires: [wire], secretKey: hex(secretKey), typed: true, persist: true,
+  });
+  const { sig, ...pythonFields } = await python("pairwiseAck", {
+    context, state: received.state, signingSeed: hex(signer.privateSeed),
+  });
+  const fields = {
+    room: state.room, sender: state.senderInstance, recipient: state.recipientInstance,
+    session_id: state.sessionId, iat: 1, exp: 901,
+  };
+  assert.deepEqual(pythonFields, fields);
+  assert.equal(verifyControl("ack", { ...pythonFields, sig }, signer.publicKey, 1), true);
+  const signed = makeControl("ack", fields, signer.privateSeed);
+  assert.equal(await python("pairwiseAck", { context, state, signingSeed: room.signingSeed, ack: signed }), true);
 });
 
 for (const adapter of [node, python]) {

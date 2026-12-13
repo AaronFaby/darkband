@@ -695,28 +695,38 @@ export class Room extends DurableObject {
       (session.ack_iat !== null || exp - session.prekey_expiry <= MAX_MESSAGE_AGE);
   }
 
-  #hasNextIndex(caller, recipient) {
-    return !this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n = ?",
-      caller, recipient, MAX_SESSION_MESSAGES - 1);
+  #validAck(session, ts, now) {
+    return session?.ack_exp > Math.max(ts, now) && session.ack_iat <= Math.min(ts, now) + CLOCK_SKEW && session.ack;
+  }
+
+  #hasNextIndex(caller, recipient, next = MAX_SESSION_MESSAGES - 1) {
+    return !this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n IN (?, ?) LIMIT 1",
+      caller, recipient, next, MAX_SESSION_MESSAGES - 1);
   }
 
   claim(input, room, caller, ts, { recipients, check }, checkAccess) {
     const persistent = Object.hasOwn(input ?? {}, "sessions");
     const hasExpiry = persistent && Object.hasOwn(input, "exp");
-    const { id, sessions, exp } = fields(input, persistent ? ["id", "sessions", ...(hasExpiry ? ["exp"] : [])] : ["id"]);
+    const hasReconcile = persistent && Object.hasOwn(input, "reconcile");
+    const { id, sessions, exp, reconcile } = fields(input, persistent
+      ? ["id", "sessions", ...(hasExpiry ? ["exp"] : []), ...(hasReconcile ? ["reconcile"] : [])] : ["id"]);
     decodeInput(id, 16);
     const offered = new Map();
     if (persistent) {
-      require(Array.isArray(sessions) && sessions.length < room.peers.length, 400, "invalid_sessions");
+      require(Array.isArray(sessions) && (!hasReconcile || reconcile === true), 400, "invalid_sessions");
       const members = new Set(room.peers.map(({ instanceId }) => encode(instanceId)));
       members.delete(encode(room.peers[caller].instanceId));
       for (const entry of sessions) {
-        const { instance, session_id: sessionId, next } = fields(entry, ["instance", "session_id", "next"]);
+        const hasAck = Object.hasOwn(entry ?? {}, "acknowledged");
+        const { instance, session_id: sessionId, next, acknowledged } = fields(entry,
+          ["instance", "session_id", "next", ...(hasAck ? ["acknowledged"] : [])]);
         decodeInput(instance, 16);
         decodeInput(sessionId, 32);
-        require(members.has(instance) && !offered.has(instance) && Number.isSafeInteger(next) &&
-          next >= 0 && next < MAX_SESSION_MESSAGES, 400, "invalid_sessions");
-        offered.set(instance, { sessionId, next });
+        const binding = `${instance}:${sessionId}`;
+        const validNext = next === null ? reconcile : Number.isSafeInteger(next) && next >= 0 && next <= MAX_SESSION_MESSAGES;
+        require(members.has(instance) && !offered.has(binding) && validNext && (!hasAck || acknowledged === true),
+          400, "invalid_sessions");
+        offered.set(binding, { next, acknowledged });
       }
     }
     return this.ctx.storage.transactionSync(() => {
@@ -726,10 +736,14 @@ export class Room extends DurableObject {
       require(!hasExpiry || Number.isSafeInteger(exp) && exp > now && exp - now <= MAX_MESSAGE_AGE + CLOCK_SKEW,
         400, "invalid_message_expiry");
       const openings = {};
+      const live = {};
+      const unavailable = {};
+      const claims = [];
       let planExpiry = now + 2 * CLOCK_SKEW;
       const records = recipients.map((recipient) => {
         const instance = encode(room.peers[recipient].instanceId);
         const active = persistent && this.#activeSession(caller, recipient);
+        if (reconcile && active && !active.retired) live[instance] = active.session_id;
         const claimed = this.#claimedKey(caller, id, recipient);
         if (claimed) {
           require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
@@ -739,15 +753,16 @@ export class Room extends DurableObject {
           }
           return { instance, record: claimed.record };
         }
-        const proposal = offered.get(instance);
+        const proposal = active && offered.get(`${instance}:${active.session_id}`);
+        const ack = this.#validAck(active, ts, now);
         const usable = this.#usableSession(active, ts, exp);
-        const reusable = active?.session_id === proposal?.sessionId && usable &&
-          !this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n = ?",
-            caller, recipient, proposal.next);
+        const cannotContinue = proposal?.next === MAX_SESSION_MESSAGES || proposal?.next === null;
+        const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
+        const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
         const rotate = reusable && active.ack_iat !== null && ts - active.opened >= SESSION_REKEY_AGE;
         const key = (!reusable || rotate) && this.#availableKey(recipient, now);
         if (key) {
-          this.#consumeKey(caller, id, recipient, key, now);
+          claims.push([recipient, key]);
           if (persistent) {
             openings[recipient] = { key: key.key_id, prior: active?.session_id ?? null };
             planExpiry = Math.max(planExpiry, key.expires);
@@ -755,17 +770,24 @@ export class Room extends DurableObject {
           return { instance, record: key.record };
         }
         if (reusable) {
-          return { instance, session_id: active.session_id, ...(active.ack && active.ack_exp > now ? { ack: json(active.ack) } : {}) };
+          return { instance, session_id: active.session_id, ...(ack ? { ack: json(ack) } : {}) };
         }
         require(persistent, 409, "pending");
-        require(!usable || !this.#hasNextIndex(caller, recipient), 409, "session_changed");
+        if (usable && cannotContinue) openings[recipient] = { unusable: active.session_id };
+        else if (needsAck) openings[recipient] = { needsAck: active.session_id };
+        else if (usable && this.#hasNextIndex(caller, recipient)) {
+          require(reconcile, 409, "session_changed");
+          unavailable[instance] = active.session_id;
+        }
         return { instance, pending: true };
       });
+      if (Object.keys(unavailable).length) return { active: live, unavailable };
       require(records.some(({ pending }) => !pending), 409, "pending");
+      for (const [recipient, key] of claims) this.#consumeKey(caller, id, recipient, key, now);
       if (!persistent) return room.peers.length === 2 ? { record: records[0].record } : { records };
       this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
         "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
-      return { records };
+      return { records, ...(reconcile ? { active: live } : {}) };
     });
   }
 
@@ -888,8 +910,11 @@ export class Room extends DurableObject {
         const active = this.#activeSession(caller, recipient);
         const instance = encode(room.peers[recipient].instanceId);
         if (!envelope) {
+          const opening = openings?.[recipient];
           const usable = this.#usableSession(active, Math.max(ts, active?.opened ?? ts), exp) &&
-            this.#hasNextIndex(caller, recipient);
+            opening?.unusable !== active.session_id &&
+            !(opening?.needsAck === active.session_id && exp - active.prekey_expiry > MAX_MESSAGE_AGE &&
+              !this.#validAck(active, ts, acceptedAt)) && this.#hasNextIndex(caller, recipient);
           require(!usable && !(key?.record && key.expires > acceptedAt) &&
             !this.#availableKey(recipient, acceptedAt), 409, "recipients_changed");
           results.push({ instance, status: "skipped", reason: "no_prekey" });
@@ -928,7 +953,7 @@ export class Room extends DurableObject {
     } else {
       require(!openings || opening && opening.key === key?.key_id && opening.prior === (active?.session_id ?? null),
         409, "session_changed");
-      require(hasSetup && ts >= openedAt && ts - openedAt < MAX_MESSAGE_AGE &&
+      require(hasSetup && n === 0 && openedAt === ts &&
         key?.key_id === encode(envelope.prekeyId) && openedAt >= key.valid_from &&
         openedAt < key.expires && exp - key.expires <= MAX_MESSAGE_AGE, 409, "invalid_claim");
       require(key.record && key.expires > acceptedAt, 409, "expired_claim");
