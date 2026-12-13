@@ -4,7 +4,8 @@ import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
-import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex } from './hosted-admin.ts';
+import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex,
+  setSenderQuarantine } from './hosted-admin.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
@@ -21,6 +22,8 @@ const usage: Record<string, string> = {
   renew: 'renew {author|reviewer|tester|operator} --out RENEWAL_FILE',
   cert: 'cert install --from RENEWAL_FILE',
   revoke: 'revoke {author|reviewer|tester|operator}',
+  quarantine: 'quarantine {author|reviewer|tester|operator}',
+  release: 'release {author|reviewer|tester|operator}',
   refresh: 'refresh [--follow]',
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
@@ -33,7 +36,7 @@ const usage: Record<string, string> = {
 
 const allowed: Record<string, string[]> = {
   init: ['remote', 'members', 'fallback-days', 'retention', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
-  pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
+  pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
@@ -90,6 +93,10 @@ function help(command?: string) {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
     console.log('Run refresh at least every 12 hours to keep revocations current, and publish to retry a staged revision.');
   }
+  if (!command || command === 'quarantine' || command === 'release') {
+    console.log('\nHosted administrators can pause new sends with quarantine and resume them with release.');
+    console.log('Quarantined members can receive messages and recover accepted sends. Use publish to retry a staged revision.');
+  }
   if (command === 'monitor' || !command) {
     console.log('\nMonitor reads DARKBAND_MONITOR_TOKEN and requires a dedicated --state-dir.');
     console.log('It reports list freshness, signer-chain expiry and transport separately.');
@@ -139,7 +146,7 @@ async function main() {
     }
     options.add(token.name);
   }
-  const hasRole = command === 'deny' || command === 'renew' || command === 'revoke';
+  const hasRole = command === 'deny' || command === 'renew' || command === 'revoke' || command === 'quarantine' || command === 'release';
   const subcommand = command === 'room' ? 'accept' : command === 'cert' ? 'install' : undefined;
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasRole;
   if (extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
@@ -194,6 +201,8 @@ async function main() {
       await renewHosted(db, roleIndex(operand), required(values.out, 'out'));
     } else if (command === 'revoke') {
       await revokeHosted(db, roleIndex(operand));
+    } else if (command === 'quarantine' || command === 'release') {
+      await setSenderQuarantine(db, roleIndex(operand), command);
     } else if (command === 'refresh') {
       await refreshHosted(db, values.follow === true);
     } else if (command === 'monitor') {

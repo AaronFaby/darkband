@@ -203,8 +203,52 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   }, reviewer.key.privateSeed);
   assert.deepEqual(await roomCall(reviewer, "session-ack", acknowledgment), [200, { ok: true }]);
 
-  const revoked = await reviseDirectory(renewed, authority, "revoke", 1, now());
-  assert.deepEqual(await hosted("publish", { directory: revoked }), [200, { ok: true, version: 3 }]);
+  const stagedId = randomId();
+  const [stagedFrom] = continued.states;
+  assert.deepEqual(await roomCall(author, "claim", {
+    id: stagedId, sessions: [{ instance, session_id: stagedFrom.sessionId, next: stagedFrom.next }],
+  }), [200, { records: [{ instance, session_id: stagedFrom.sessionId, ack: acknowledgment }] }]);
+  const staged = await sealSessions(refreshed.trust, [{
+    pair: { ...pair, sender: refreshed.peers[0], recipient: refreshed.peers[1] }, state: stagedFrom, acknowledged: false,
+  }], author.key.privateSeed, "staged before quarantine", now(), now() + 600, decode(stagedId));
+  const quarantined = await reviseDirectory(renewed, authority, "quarantine", 0, now());
+  assert.deepEqual(await hosted("publish", { directory: quarantined }), [200, { ok: true, version: 3 }]);
+  const blocked = [403, { error: "sender_quarantined" }];
+  assert.deepEqual(await roomCall(author, "claim", { id: randomId() }), blocked);
+  assert.deepEqual(await roomCall(author, "send", { wire: staged.wire }), blocked);
+  assert.deepEqual(await roomCall(author, "send", { wire: continued.wire }), renewedReceipt);
+  assert.deepEqual(await roomCall(author, "send", lookup), [200, { seq: 1, msg_id: msgId }]);
+  assert.deepEqual(await roomCall(author, "status", lookup), [200, {
+    seq: 1, msg_id: msgId, expires_at, recipients: [{ instance_id: instance, status: "pulled" }],
+  }]);
+  assert.deepEqual(await roomCall(reviewer, "pull", { after: 2 }), [200, {}]);
+
+  const inboundKey = generateKeyPair(XWING_SUITE);
+  const inboundRecord = await signPrekey(inboundKey.publicKey, "one-time", enrolledAt, enrolledAt + 1200, author.key.privateSeed);
+  assert.deepEqual(await roomCall(author, "publish", { ...publication, records: [encode(inboundRecord)] }),
+    [200, { ok: true, available: 1 }]);
+  const replyId = randomId();
+  assert.deepEqual(await roomCall(reviewer, "claim", { id: replyId }), [200, { record: encode(inboundRecord) }]);
+  const inbound = await sealSessions(refreshed.trust, [{
+    pair: { ...pair, sender: refreshed.peers[1], recipient: refreshed.peers[0], prekey: inboundRecord }, acknowledged: false,
+  }], reviewer.key.privateSeed, "inbound while quarantined", now(), now() + 600, decode(replyId));
+  assert.deepEqual(await roomCall(reviewer, "send", { wire: inbound.wire }), [200, { seq: 3, msg_id: replyId }]);
+  assert.deepEqual(await roomCall(author, "pull", { after: 0 }), [200, { seq: 3, wire: inbound.wire }]);
+  assert.deepEqual(await roomCall(author, "ack", { seq: 3 }), [200, { ok: true }]);
+  const inboundAck = makeControl("ack", {
+    room: initial.id, sender: instance, recipient: author.grant.instanceId, session_id: inbound.states[0].sessionId,
+    iat: now(), exp: now() + 600,
+  }, author.key.privateSeed);
+  assert.deepEqual(await roomCall(author, "session-ack", inboundAck), [200, { ok: true }]);
+
+  const released = await reviseDirectory(quarantined, authority, "release", 0, now());
+  assert.deepEqual(await hosted("publish", { directory: released }), [200, { ok: true, version: 4 }]);
+  assert.deepEqual(await roomCall(author, "send", { wire: staged.wire }), [200, {
+    seq: 4, msg_id: stagedId, recipients: [{ instance, status: "queued" }],
+  }]);
+  assert.deepEqual(await roomCall(reviewer, "pull", { after: 2 }), [200, { seq: 4, wire: staged.wire }]);
+  const revoked = await reviseDirectory(released, authority, "revoke", 1, now());
+  assert.deepEqual(await hosted("publish", { directory: revoked }), [200, { ok: true, version: 5 }]);
   assert.deepEqual(await roomCall(reviewer, "ack", { seq: 1 }), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "status", lookup), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await roomCall(reviewer, "publish", publication), [401, { error: "invalid_auth" }]);
@@ -220,10 +264,10 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   await assert.rejects(reviseDirectory(revoked, authority, "renew", 1, now()), /denied instance/);
 
   const refresh = (directory) => reviseDirectory(directory, authority, "refresh", undefined, now());
-  const fork = await refresh(await refresh(renewed));
+  const fork = await refresh(await refresh(released));
   assert.deepEqual(await hosted("publish", { directory: fork }), [400, { error: "invalid_directory" }]);
   const latest = await refresh(await refresh(revoked));
-  assert.deepEqual(await hosted("publish", { directory: latest }), [200, { ok: true, version: 5 }]);
+  assert.deepEqual(await hosted("publish", { directory: latest }), [200, { ok: true, version: 7 }]);
 
   await server.stop();
   server = await start(profile, pin, port);
@@ -265,7 +309,15 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     },
     transactionSync(callback) {
       beforeTransaction?.();
-      return callback();
+      db.exec("BEGIN");
+      try {
+        const result = callback();
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
     },
   } });
   const roomEnv = { DARKBAND_MASTER_SHA256: pin };
@@ -283,7 +335,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
 
   clock = activeAt;
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(latest.manifest));
-  db.prepare("INSERT INTO directory VALUES (1, 5, ?, ?)").run(origin, JSON.stringify(latest));
+  db.prepare("INSERT INTO directory VALUES (1, 7, ?, ?)").run(origin, JSON.stringify(latest));
   db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved) VALUES (?,?,?,?,1)")
     .run(author.grant.nonce, author.grant.instanceId, JSON.stringify(author.grant), JSON.stringify(author.proof));
   const current = await verifyDirectory(latest, pin, clock);
@@ -293,6 +345,21 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     const auth = await authenticate(path, body, author.grant.instanceId, author.key.privateSeed, now());
     return room.request(path, origin, { auth, body });
   }
+  const rate = db.prepare("INSERT INTO request_rates VALUES (?,?,?) ON CONFLICT (scope) DO UPDATE SET count = excluded.count");
+  const window = Math.floor(clock / 60);
+  const initialDirectoryScope = `directory:${author.grant.instanceId}`;
+  rate.run(initialDirectoryScope, window, 239);
+  const enrollAgain = await signed("enroll", { invite: author.invite, proof: author.proof }, author.key);
+  const memberLookup = await signed("directory", { proof: author.proof }, author.key);
+  assert.deepEqual(await room.directoryRequest("enroll", origin, enrollAgain),
+    { status: 200, result: { status: "approved", directory: latest } });
+  assert.deepEqual(await room.directoryRequest("enroll", origin, enrollAgain), { status: 401, result: { error: "replay" } });
+  assert.deepEqual(await room.directoryRequest("directory", origin, memberLookup),
+    { status: 429, result: { error: "instance_rate_limited" } });
+  assert.deepEqual(await room.directoryRequest("enroll", origin, await signed("enroll", {
+    invite: author.invite, proof: author.proof,
+  }, author.key)), { status: 429, result: { error: "instance_rate_limited" } });
+  rate.run(author.grant.instanceId, window, 239);
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 200, result: {} });
   clock = neverClaimed.grant.expiresAt;
   const behind = clock - 60;
@@ -306,20 +373,29 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const unusedLookup = await signed("directory", { proof: neverClaimed.proof }, neverClaimed.key, behind);
   assert.deepEqual(await room.directoryRequest("directory", origin, unusedLookup), { status: 404, result: { error: "unknown_enrollment" } });
 
-  clock = current.cutoff;
-  assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
-  const path = `/v1/${initial.id}/events`;
-  const auth = await authenticate(path, "", author.grant.instanceId, author.key.privateSeed, clock);
-  const handshake = new Request(origin + path, { headers: {
+  const events = `/v1/${initial.id}/events`;
+  const handshake = (auth) => new Request(origin + events, { headers: {
     upgrade: "websocket",
     "sec-websocket-protocol": `darkband.v1, ${encode(Buffer.from(JSON.stringify(auth)))}`,
   } });
+  clock = activeAt;
+  const socketAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
+  const limited = await room.fetch(handshake(socketAuth));
+  assert.deepEqual([limited.status, await limited.json()], [429, { error: "instance_rate_limited" }]);
+  rate.run(author.grant.instanceId, window, 239);
+  rate.run(initial.id, window, 720);
+  const limitedRoom = await room.fetch(handshake(socketAuth));
+  assert.deepEqual([limitedRoom.status, await limitedRoom.json()], [429, { error: "room_rate_limited" }]);
+  clock = current.cutoff;
+  assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
+  const staleAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
   for (const instance of [room, new Room(roomContext(db), roomEnv)]) {
-    const response = await instance.fetch(handshake);
+    const response = await instance.fetch(handshake(staleAuth));
     assert.deepEqual([response.status, await response.json()], [403, { error: "stale_directory" }]);
   }
 
   clock = activeAt;
+  db.prepare("DELETE FROM request_rates WHERE scope = ?").run(initial.id);
   const revokedAuthor = await reviseDirectory(latest, authority, "revoke", 0, clock);
   const future = await reviseDirectory(latest, authority, "refresh", undefined, clock + 301);
   const directPublish = (directory) => room.directoryRequest("publish", origin, { directory });
@@ -335,12 +411,33 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const authorRecord = await signPrekey(authorKey.publicKey, "one-time", clock, clock + 600, author.key.privateSeed);
   let transactions = 0;
   beforeTransaction = () => {
-    if (++transactions === 2) db.prepare("UPDATE directory SET version = 6, snapshot = ?").run(JSON.stringify(revokedAuthor));
+    if (++transactions === 2) db.prepare("UPDATE directory SET version = 8, snapshot = ?").run(JSON.stringify(revokedAuthor));
   };
   const guarded = await authenticatedRequest("publish", { ...publication, records: [encode(authorRecord)] });
   assert.deepEqual(guarded, { status: 409, result: { error: "directory_changed" } });
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM prekeys").get().count, 0);
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 401, result: { error: "invalid_auth" } });
+
+  await t.test("a quarantine published during send authorization prevents append", async (t) => {
+    beforeTransaction = undefined;
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const inFlight = new Room(roomContext(db), roomEnv);
+    db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(renewed.manifest));
+    db.prepare("INSERT INTO directory VALUES (1, 2, ?, ?)").run(origin, JSON.stringify(renewed));
+    let transactions = 0;
+    beforeTransaction = () => {
+      if (++transactions === 2) db.prepare("UPDATE directory SET version = 3, snapshot = ?").run(JSON.stringify(quarantined));
+    };
+    const path = `/v1/${initial.id}/send`;
+    const body = JSON.stringify({ wire: staged.wire });
+    const send = async () => inFlight.request(path, origin, {
+      body, auth: await authenticate(path, body, author.grant.instanceId, author.key.privateSeed, clock),
+    });
+    assert.deepEqual(await send(), { status: 409, result: { error: "directory_changed" } });
+    assert.deepEqual(await send(), { status: 403, result: { error: "sender_quarantined" } });
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages").get().count, 0);
+  });
 
   await t.test("expiry prunes denied deliveries and preserves gaps for renewable recipients", async (t) => {
     beforeTransaction = undefined;

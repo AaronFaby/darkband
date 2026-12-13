@@ -220,7 +220,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
   await publishHosted(db);
 }
 
-async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', target?: number, output?: string): Promise<Revision> {
+async function revise(db: DatabaseSync, action: Parameters<typeof reviseDirectory>[2], target?: number, output?: string): Promise<Revision> {
   const admin = requireAdmin(db);
   if (target !== undefined) requireRole(admin, target);
   const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}` : undefined;
@@ -282,6 +282,11 @@ export async function renewHosted(db: DatabaseSync, target: number, output: stri
 
 export async function revokeHosted(db: DatabaseSync, target: number): Promise<void> {
   await revise(db, 'revoke', target);
+  await publishHosted(db);
+}
+
+export async function setSenderQuarantine(db: DatabaseSync, target: number, action: 'quarantine' | 'release'): Promise<void> {
+  await revise(db, action, target);
   await publishHosted(db);
 }
 

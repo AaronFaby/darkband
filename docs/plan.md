@@ -474,10 +474,10 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 ### 6.4 Abuse Controls
 
-- The Worker enforces per-instance and per-room rate limits, using counters in the agent Durable Object, before any room Durable Object is called. This also keeps billing under control.
+- The [single-room prototype](hosted-relay.md#request-limits) enforces per-instance and per-room limits in the room Durable Object after authentication. It persists counters alongside the replay cache. The planned split into agent and room objects moves per-instance checks ahead of room calls to reduce billing exposure.
 - Envelopes have size caps. Only enrolled instances may send.
 - Room admins control who joins.
-- An admin can quarantine an instance (block it from sending) without revoking it.
+- A hosted admin can [quarantine an instance](hosted-relay.md#pause-or-resume-sends) with `darkband quarantine ROLE` and resume it with `darkband release ROLE`. The signed directory records the paused instance IDs. The relay blocks new outbound claims and appends while preserving inbound delivery, session controls and recovery of previously accepted receipts.
 
 ## 7. Resolved Issues (formerly Open Issues)
 
@@ -533,6 +533,8 @@ certificate renewal and revocation, authenticated WebSocket wake-ups and
 an independent expiry monitor. Each deployment serves one room. Its
 SQLite-backed Durable Object stores the signed directory and queue
 together, checks the revision at commit time and hosts the sockets.
+It enforces authenticated request limits and a signed, reversible
+send quarantine for individual hosted instances.
 Dynamic membership, multiple rooms per organization, D1 distribution and
 separate agent objects remain planned. The exit tests below apply to the
 complete milestone.

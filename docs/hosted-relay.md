@@ -14,16 +14,16 @@ disposable file-based handoff.
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
 | Agent host | Instance signing key, private prekeys, session and skipped keys, pinned room, directory, send retries and inbox checkpoint |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
-| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, signed public prekeys, encrypted queue, session IDs, indices and acknowledgments |
+| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, request counters, signed public prekeys, encrypted queue, session IDs, indices and acknowledgments |
 
 For an existing room, pause sends, upgrade the relay first and upgrade
 all clients before resuming. Older clients cannot process messages that
 omit session setup. Keep each agent's existing private state directory
 so it can open messages queued before the upgrade.
 
-Use one administrator database for every issuance, renewal, revocation
-and refresh. Copying it to a second active administrator can fork the
-sequence of signed changes. Protect the backup and keep it separate from
+Use one administrator database for every issuance, renewal, quarantine,
+release, revocation and refresh. Copying it to a second active administrator
+can fork the sequence of signed changes. Protect the backup and keep it separate from
 the invitations. Never send a state directory to an agent or upload it
 to Cloudflare.
 
@@ -47,7 +47,7 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 The default room has an author and a reviewer. Include `--members 3` in
 the initial command for a tester or `--members 4` for a tester and an
 operator. The names identify invitation files and administrative targets.
-All members have the same messaging permissions. Changing the roster
+All members start with the same messaging permissions. Changing the roster
 requires a new setup. To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
@@ -314,6 +314,66 @@ It rejects rollback and conflicting revisions and continues tracking
 the last verified deadlines during outages. With no verified snapshot
 the expiry signals are `unknown`. A stale list cannot clear a prior chain
 warning. The monitor reports problems and leaves renewal to the administrator.
+
+## Request limits
+
+The relay counts authenticated requests in fixed one-minute windows
+using the relay clock. Counters live in the room's SQLite database and
+survive restarts.
+
+| Traffic | Requests per instance per minute | Requests per room per minute |
+| --- | ---: | ---: |
+| Room operations and WebSocket connections combined | 240 | 720 |
+| Hosted directory reads, including approved enrollment retries | 240 | Separate from room traffic |
+
+A send can involve several requests, including a prekey claim. Pulls,
+acknowledgments and status checks also count. Idle sockets do not use
+request slots. Invalid signatures and replays do not count. Once the relay
+admits an authenticated request, it counts even if the operation fails.
+The administrator can still publish changes and the independent monitor
+can still check expiry when a room reaches its limit.
+
+On HTTP 429, slow down and retry after the window resets. For sends, use
+the original request ID with `--retry=ID` and the original input. The
+separate limits on new prekey claims (120 per sender and recipient per
+ten-minute window) and session resets (one per pair per minute) still
+apply.
+
+These limits apply inside the room object after authentication. They
+bound accepted traffic but do not prevent unauthenticated requests from
+reaching the Worker or incurring verification costs.
+
+## Pause or resume sends
+
+If a reviewer keeps sending duplicate tasks, pause its outgoing messages
+while you investigate. Run this on the administrator host.
+
+```sh
+darkband quarantine reviewer --state-dir "$admin"
+```
+
+The change takes effect when the relay accepts the signed directory.
+The reviewer can still receive and acknowledge messages, publish prekeys,
+check delivery status and recover receipts for messages already accepted.
+The relay blocks new prekey claims and new messages from that instance.
+Previously queued messages remain available under the room's delivery
+and expiry rules. Renewal and list refresh preserve the pause.
+
+Once the reviewer is ready to send again, run
+
+```sh
+darkband release reviewer --state-dir "$admin"
+```
+
+Release does not resend blocked work. If the task is still needed and the
+original request has not expired, retry it with `--retry=ID`, the same
+room, input and attachments. A release cannot restore a revoked instance.
+Use [revocation](#renew-or-revoke) for a compromised key. A quarantined
+instance retains its credentials and can still read incoming messages.
+
+These controls require hosted enrollment. Upgrade the relay, all agents,
+the administrator and the monitor before the first quarantine. Older
+builds reject a directory that contains the new field.
 
 ## Renew or revoke
 

@@ -282,9 +282,57 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   assert.equal(first.co_hosted, false);
   assert.equal(await cli(inbox(reviewer)), '');
   assert.deepEqual(await readStatus(), { ...queued, recipients: [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }] });
+
+  assert.match(await cli(['quarantine', '--help']), /pause new sends.*resume them with release/i);
+  await cli([...admin, 'quarantine', 'operator'], { failure: /operator role is not configured/i });
+  const adminDirectory = () => meta('admin', 'hosted:admin-directory');
+  const beforeQuarantine = adminDirectory();
+  const quarantine = [...admin, 'quarantine', 'author'];
+  await relay.stop();
+  await cli(quarantine, { failure: /fetch failed/ });
+  const stagedQuarantine = adminDirectory();
+  assert.equal(directoryVersion(stagedQuarantine), directoryVersion(beforeQuarantine) + 1);
+  await cli(quarantine, { failure: /fetch failed/ });
+  assert.deepEqual(adminDirectory(), stagedQuarantine);
+  relay = await startRelay();
+  await Promise.all([cli(quarantine), cli([...admin, 'refresh'])]);
+  const quarantined = adminDirectory();
+  assert.equal(directoryVersion(quarantined), directoryVersion(stagedQuarantine) + 1);
+  assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(quarantined));
+  assert.deepEqual((await verifyDirectory(quarantined, pin, seconds(), stagedQuarantine)).quarantined, [authorInvite.grant.instanceId]);
+
+  const readWhileQuarantined = await readStatus();
+  assert.deepEqual(readWhileQuarantined.recipients, [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }]);
+  const retry = (id) => [...author, 'send', 'review', `--retry=${id}`, '--json'];
+  const firstWire = query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'before-renewal').wire;
+  {
+    using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
+    db.prepare('UPDATE sends SET receipt = NULL WHERE request_id = ?').run('before-renewal');
+  }
+  assert.deepEqual(JSON.parse(await cli(retry('before-renewal'), { input: firstBody })), firstReceipt);
+  assert.equal(query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'before-renewal').wire, firstWire);
+  const blockedBody = 'Send after the administrator releases the author';
+  await cli(send(author, 'quarantined-send'), { input: blockedBody, failure: /sending is quarantined.*--retry=quarantined-send/i });
+  const blocked = query('author', 'SELECT message_id, expires_at, wire, receipt FROM sends WHERE request_id = ?', 'quarantined-send');
+  assert.equal(blocked.wire, null);
+  assert.equal(blocked.receipt, null);
   const reply = 'Reply after installing the renewed chains';
   await cli(send(reviewer, 'reply'), { input: reply });
   assert.equal(JSON.parse(await cli(inbox(author))).body, reply);
+
+  const release = [...admin, 'release', 'author'];
+  await cli(release);
+  const released = adminDirectory();
+  assert.equal(directoryVersion(released), directoryVersion(quarantined) + 1);
+  assert.deepEqual((await verifyDirectory(released, pin, seconds(), quarantined)).quarantined ?? [], []);
+  await cli(release);
+  assert.deepEqual(adminDirectory(), released);
+  const recovered = JSON.parse(await cli(retry('quarantined-send'), { input: blockedBody }));
+  assert.equal(recovered.msg_id, blocked.message_id);
+  assert.equal(parseEnvelopes(query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'quarantined-send').wire)[0].exp, blocked.expires_at);
+  const afterRelease = JSON.parse(await cli(inbox(reviewer)));
+  assert.equal(afterRelease.msg_id, recovered.msg_id);
+  assert.equal(afterRelease.body, blockedBody);
 
   const afterReply = meta('admin', 'hosted:admin-directory');
   await cli([...admin, 'renew', 'author', '--out', 'author-next.json']);
@@ -317,13 +365,14 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   assert.equal(query('author', 'SELECT cursor FROM rooms').cursor, pendingReceipt.seq);
   assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes(pendingBody));
   assert.equal(directoryVersion(meta('reviewer', 'hosted:accepted-directory')), directoryVersion(stagedRevocation));
+  await cli([...admin, 'release', 'reviewer'], { failure: /denied instance/i });
   await cli([...admin, 'revoke', 'author']);
   await cli([...admin, 'renew', 'author', '--out', 'author-denied.json'], { failure: /denied instance/ });
 
   await relay.stop();
   const adminState = meta('admin', 'hosted:admin');
   const seeds = [masterSecret, adminState.adminSeed, adminState.revokerSeed, authorState.seed, reviewerState.seed];
-  const secrets = [firstBody, reply, pendingBody, ...seeds, ...seeds.map((seed) => Buffer.from(seed, 'base64url'))];
+  const secrets = [firstBody, reply, blockedBody, pendingBody, ...seeds, ...seeds.map((seed) => Buffer.from(seed, 'base64url'))];
   for (const entry of readdirSync(join(cwd, 'relay'), { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const contents = readFileSync(join(entry.parentPath, entry.name));

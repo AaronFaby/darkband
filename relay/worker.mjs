@@ -13,6 +13,8 @@ const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
+const INSTANCE_REQUESTS_PER_MINUTE = 240;
+const ROOM_REQUESTS_PER_MINUTE = 720;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
@@ -122,6 +124,9 @@ export class Room extends DurableObject {
         caller INTEGER NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (caller, nonce)
       );
       CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces (expires);
+      CREATE TABLE IF NOT EXISTS request_rates (
+        scope TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS directory (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL,
         origin TEXT NOT NULL, snapshot TEXT NOT NULL
@@ -290,7 +295,7 @@ export class Room extends DurableObject {
       this.ctx.storage.transactionSync(() => {
         const current = nowSeconds();
         checkAccess(current);
-        this.#acceptNonce(caller, auth, current, 409);
+        this.#acceptRoomRequest(room, caller, auth, current);
       });
       const { serial } = certificateMetadata(room.peers[caller].chain.instance);
       const { 0: client, 1: server } = new WebSocketPair();
@@ -355,6 +360,25 @@ export class Room extends DurableObject {
     const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, nonce);
     require(!replay, replayStatus, "replay");
     this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, nonce, ts + CLOCK_SKEW);
+  }
+
+  #limitRequest(scope, now, limit, error) {
+    const { count } = this.first(
+      "INSERT INTO request_rates VALUES (?,?,1) ON CONFLICT (scope) DO UPDATE SET " +
+      "count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END, window = excluded.window RETURNING count",
+      scope, Math.floor(now / 60),
+    );
+    require(count <= limit, 429, error);
+  }
+
+  #acceptRoomRequest(room, caller, auth, now) {
+    this.#acceptNonce(caller, auth, now, 409);
+    this.#limitRequest(encode(room.peers[caller].instanceId), now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
+    this.#limitRequest(room.id, now, ROOM_REQUESTS_PER_MINUTE, "room_rate_limited");
+  }
+
+  #checkSender(room, caller) {
+    require(!room.quarantined?.includes(encode(room.peers[caller].instanceId)), 403, "sender_quarantined");
   }
 
   async #invite(invite, origin) {
@@ -452,15 +476,21 @@ export class Room extends DurableObject {
       require(!row?.denied, 403, "enrollment_denied");
       if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
       this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
-      if (!enrolling) return { directory: json(directory.snapshot) };
-      require(!directory || row?.approved, 403, "enrollment_closed");
-      if (!row) {
-        this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof) VALUES (?,?,?,?)",
-          grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof));
-      } else {
-        require(json(row.proof).publicKey === publicKey, 409, "grant_claimed");
+      if (enrolling) {
+        require(!directory || row?.approved, 403, "enrollment_closed");
+        if (!row) {
+          this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof) VALUES (?,?,?,?)",
+            grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof));
+        } else {
+          require(json(row.proof).publicKey === publicKey, 409, "grant_claimed");
+        }
       }
-      return directory ? { status: "approved", directory: json(directory.snapshot) } : { status: "pending" };
+      if (directory) {
+        this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
+        const snapshot = json(directory.snapshot);
+        return enrolling ? { status: "approved", directory: snapshot } : { directory: snapshot };
+      }
+      return { status: "pending" };
     });
   }
 
@@ -588,14 +618,11 @@ export class Room extends DurableObject {
       require(!directory || now < room.cutoff, 403, "stale_directory");
       const caller = await verified(() => verifyRequest(path, body, auth, room, now), 401, "invalid_auth");
       const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
-      const eligibility = operation === "claim" || operation.startsWith("session-")
-        ? await this.#recipientAccess(room, caller, now) : undefined;
 
       const authenticatedAt = this.ctx.storage.transactionSync(() => {
         const current = nowSeconds();
         checkAccess(current);
-        eligibility?.check(current);
-        this.#acceptNonce(caller, auth, current, 409);
+        this.#acceptRoomRequest(room, caller, auth, current);
         if (saved) this.#pruneExpired(current, room);
         return current;
       });
@@ -606,7 +633,8 @@ export class Room extends DurableObject {
           result = await this.publish(input, candidate, room, caller, checkAccess);
           break;
         case "claim":
-          result = this.claim(input, room, caller, auth.ts, eligibility, checkAccess);
+          this.#checkSender(room, caller);
+          result = this.claim(input, room, caller, auth.ts, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
           break;
         case "send":
         case "status":
@@ -632,7 +660,7 @@ export class Room extends DurableObject {
         case "session-ack":
         case "session-reset":
           result = await this.sessionControl(operation === "session-ack" ? "ack" : "reset", input,
-            room, caller, hosted, eligibility, checkAccess);
+            room, caller, hosted, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
           break;
       }
       return { status: 200, result };
@@ -924,6 +952,7 @@ export class Room extends DurableObject {
     checkAccess(receivedAt);
     const previous = this.receipt(caller, id, digest, receivedAt);
     if (previous) return previous;
+    this.#checkSender(room, caller);
 
     const group = room.peers.length > 2;
     const { recipients, check } = await this.#recipientAccess(room, caller, now);

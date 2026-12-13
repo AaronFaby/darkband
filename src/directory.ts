@@ -16,7 +16,7 @@ const DAY = 86400;
 // shortcut: retain all 80 certificates below the relay's 1 MiB limit until signed history can be compacted.
 const MAX_CERTIFICATES = 80;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-type Body = { room: string; version: number; signer: string; list: string; certificates: string[][] };
+type Body = { room: string; version: number; signer: string; list: string; certificates: string[][]; quarantined?: string[] };
 type HistoricalCertificate = ReturnType<typeof certificateMetadata> & { record: Uint8Array<ArrayBuffer> };
 const verified = new WeakMap<Room, { body: string; version: number; history: Map<string, HistoricalCertificate>[] }>();
 
@@ -28,8 +28,10 @@ function copyDirectory(directory: Directory): Directory {
 function directoryBody(directory: Directory): Body {
   fields(directory, 'manifest', 'body', 'signature');
   const bytes = decode(directory.body);
-  const { room, version, signer, list, certificates } = fields(JSON.parse(decoder.decode(bytes)),
-    'room', 'version', 'signer', 'list', 'certificates');
+  const parsed = JSON.parse(decoder.decode(bytes));
+  const hasQuarantine = Object.hasOwn(parsed ?? {}, 'quarantined');
+  const { room, version, signer, list, certificates, quarantined } = fields(parsed,
+    'room', 'version', 'signer', 'list', 'certificates', ...(hasQuarantine ? ['quarantined'] : []));
   decodeField(room, 32);
   decodeField(signer, CERTIFICATE_BYTES);
   decodeField(list);
@@ -41,8 +43,15 @@ function directoryBody(directory: Directory): Body {
   if (certificateCount(certificates) > MAX_CERTIFICATES) {
     throw new Error('Directory certificate history exceeds 80 records');
   }
+  if (hasQuarantine) {
+    if (version === 1) throw new Error('Directory revision 1 cannot quarantine instances');
+    if (!Array.isArray(quarantined) || !quarantined.length || quarantined.length > certificates.length) {
+      throw new Error('Invalid directory quarantine list');
+    }
+    for (const id of quarantined) decodeField(id, 16);
+  }
   for (const history of certificates) for (const record of history) decodeField(record, CERTIFICATE_BYTES);
-  const data = { room, version, signer, list, certificates } as Body;
+  const data = { room, version, signer, list, certificates, ...(hasQuarantine ? { quarantined } : {}) } as Body;
   if (!equalBytes(bytes, utf8.encode(JSON.stringify(data)))) throw new Error('Noncanonical directory');
   return data;
 }
@@ -168,6 +177,15 @@ export async function verifyDirectory(
   const revocations = room.trust.revocations!;
   const revoked = new Map(revocations.revokedSerials.map(({ serial, expiresAt }) => [encode(serial), expiresAt]));
   const denied = new Set(revocations.deniedInstanceIds.map(encode));
+  const { quarantined } = data;
+  if (quarantined) {
+    if (quarantined.some((id) => denied.has(id))) throw new Error('Directory quarantines a denied instance');
+    const ordered = genesis.members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.includes(id));
+    if (ordered.length !== quarantined.length || ordered.some((id, i) => id !== quarantined[i])) {
+      throw new Error('Invalid directory quarantine membership or order');
+    }
+    room.quarantined = Object.freeze(quarantined);
+  }
   const serials = new Set([encode(certificateMetadata(admin).serial), encode(certificateMetadata(decode(genesis.signer)).serial)]);
   if (data.signer !== genesis.signer) {
     const serial = encode(certificateMetadata(signer).serial);
@@ -216,10 +234,10 @@ function signedDirectory(manifest: Manifest, body: Body, seed: Uint8Array): Dire
   return { manifest, body: encode(bytes), signature: encode(sign(CONTEXT, bytes, seed)) };
 }
 
-function requireSignerSeed(seed: Uint8Array, cert: Uint8Array) {
+function requireSignerSeed(seed: Uint8Array, cert: Uint8Array, role = 'Revocation') {
   const key = generateSigningKeyPair(seed);
   key.privateSeed.fill(0);
-  if (!equalBytes(readCertificatePublicKey(cert), key.publicKey)) throw new Error('Revocation seed does not match the certified signer');
+  if (!equalBytes(readCertificatePublicKey(cert), key.publicKey)) throw new Error(`${role} seed does not match the certified signer`);
 }
 
 export async function createDirectory(manifest: Manifest, authority: Authority, now: number): Promise<Directory> {
@@ -251,16 +269,16 @@ function nextSerial(previous: Uint8Array, used: Set<string>) {
 }
 
 export async function reviseDirectory(
-  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh', target: number | undefined, now: number,
+  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh' | 'quarantine' | 'release',
+  target: number | undefined, now: number,
 ): Promise<Directory> {
   requireInteger(now);
   previous = copyDirectory(previous);
   authority = { ...authority };
   const body = directoryBody(previous);
-  if ((action === 'refresh' && target !== undefined)
-    || ((action === 'renew' || action === 'revoke') && (target === undefined
-      || !Number.isInteger(target) || target < 0 || target >= body.certificates.length))
-    || (action !== 'renew' && action !== 'revoke' && action !== 'refresh')) {
+  const targeted = action === 'renew' || action === 'revoke' || action === 'quarantine' || action === 'release';
+  if (targeted ? target === undefined || !Number.isInteger(target) || target < 0 || target >= body.certificates.length
+    : action !== 'refresh' || target !== undefined) {
     throw new TypeError('Invalid directory revision action or member');
   }
   if (action === 'renew' && certificateCount(body.certificates) === MAX_CERTIFICATES) {
@@ -277,6 +295,7 @@ export async function reviseDirectory(
   const revoked = new Map(revokedSerials.filter(({ expiresAt }) => retainAfter < expiresAt)
     .map((entry) => [encode(entry.serial), entry]));
   const denied = new Set(deniedInstanceIds.map(encode));
+  const quarantined = new Set(body.quarantined);
   const admin = decode(genesis.admin);
   const adminMeta = certificateMetadata(admin);
   const earliest = Math.max(0, now - CLOCK_SKEW, adminMeta.validFrom);
@@ -301,10 +320,23 @@ export async function reviseDirectory(
         });
         body.certificates[target].push(encode(instance));
         used.add(encode(serial));
-      } else {
+      } else if (action === 'revoke') {
         denied.add(id);
+        quarantined.delete(id);
+      } else {
+        if (denied.has(id)) throw new Error('Cannot change quarantine for a denied instance');
+        const block = action === 'quarantine';
+        if (quarantined.has(id) === block) {
+          requireSignerSeed(adminSeed, admin, 'Admin');
+          requireSignerSeed(revokerSeed, signer);
+          return previous;
+        }
+        if (block) quarantined.add(id);
+        else quarantined.delete(id);
       }
     }
+    if (quarantined.size) body.quarantined = genesis.members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.has(id));
+    else delete body.quarantined;
     for (const [index, history] of verified.get(room)!.history.entries()) {
       if (!denied.has(encode(room.peers[index].instanceId))) continue;
       for (const { serial, expiresAt } of history.values()) {

@@ -6,7 +6,7 @@ import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
+import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion, eligibleRecipients, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
 import { decode, encode, issue, prove, readRoomManifest, relayOrigin } from '../src/local.ts';
 
 const day = 86400;
@@ -28,7 +28,7 @@ const fixture = (async () => {
   return createDirectory(manifest, authority, now);
 })();
 
-function resign(directory: Directory, change: (body: { list: string; certificates: [string[], string[]] }) => void) {
+function resign(directory: Directory, change: (body: { list: string; certificates: [string[], string[]]; quarantined?: unknown }) => void) {
   const data = JSON.parse(new TextDecoder().decode(decode(directory.body)));
   change(data);
   const bytes = new TextEncoder().encode(JSON.stringify(data));
@@ -230,6 +230,58 @@ test('signed same-version forks and certificates changing the enrolled identity 
   });
   const substitution = resign(renewal, (body) => { body.certificates[0][1] = encode(certificate); });
   await assert.rejects(verifyDirectory(substitution, masterHash, now + 1, initial), /changed the certified instance identity/);
+});
+
+test('signed quarantine preserves receiving, survives renewal and refresh, and yields to permanent revocation', async () => {
+  const initial = await fixture;
+  const [author, reviewer] = grants.map(({ instanceId }) => instanceId);
+  assert.equal(Object.hasOwn(await verifyDirectory(initial, masterHash, now), 'quarantined'), false);
+  assert.deepEqual(await reviseDirectory(initial, authority, 'release', 1, now), initial);
+  const first = await reviseDirectory(initial, authority, 'quarantine', 1, now + 1);
+  assert.equal(directoryVersion(first), 2);
+  assert.deepEqual((await verifyDirectory(first, masterHash, now + 1, initial)).quarantined, [reviewer]);
+  assert.deepEqual(await reviseDirectory(first, authority, 'quarantine', 1, now + 1), first);
+  await assert.rejects(reviseDirectory(first, { ...authority, adminSeed: encode(seed(99)) }, 'quarantine', 1, now + 1), /Admin seed/);
+  await assert.rejects(reviseDirectory(first, { ...authority, revokerSeed: encode(seed(99)) }, 'quarantine', 1, now + 1), /Revocation seed/);
+
+  const both = await reviseDirectory(first, authority, 'quarantine', 0, now + 2);
+  const room = await verifyDirectory(both, masterHash, now + 2, first);
+  assert.deepEqual(room.quarantined, [author, reviewer]);
+  assert.deepEqual(await eligibleRecipients(room, 0, now + 2), [1]);
+  assert.deepEqual(room.trust.revocations!.deniedInstanceIds, []);
+  const released = await reviseDirectory(first, authority, 'release', 1, now + 2);
+  assert.equal(Object.hasOwn(await verifyDirectory(released, masterHash, now + 2, first), 'quarantined'), false);
+  assert.equal(Object.hasOwn(JSON.parse(new TextDecoder().decode(decode(released.body))), 'quarantined'), false);
+  await assert.rejects(verifyDirectory(released, masterHash, now + 2, both), /same revision/);
+  await assert.rejects(verifyDirectory(first, masterHash, now + 2, both), /rollback/);
+
+  const renewed = await reviseDirectory(both, authority, 'renew', 0, now + 3);
+  assert.deepEqual((await verifyDirectory(renewed, masterHash, now + 3, both)).quarantined, [author, reviewer]);
+  const refreshed = await reviseDirectory(renewed, authority, 'refresh', undefined, now + 4);
+  assert.deepEqual((await verifyDirectory(refreshed, masterHash, now + 4, renewed)).quarantined, [author, reviewer]);
+  const revoked = await reviseDirectory(refreshed, authority, 'revoke', 0, now + 5);
+  const remaining = await verifyDirectory(revoked, masterHash, now + 5, refreshed);
+  assert.deepEqual(remaining.quarantined, [reviewer]);
+  assert.deepEqual(remaining.trust.revocations!.deniedInstanceIds.map(encode), [author]);
+  for (const action of ['quarantine', 'release'] as const) {
+    await assert.rejects(reviseDirectory(revoked, authority, action, 0, now + 5), /denied instance/);
+    await assert.rejects(reviseDirectory(revoked, authority, action, 2, now + 5), /action or member/);
+  }
+  const reintroduced = resign(revoked, (body) => { body.quarantined = [author, reviewer]; });
+  await assert.rejects(verifyDirectory(reintroduced, masterHash, now + 5, refreshed), /quarantines a denied instance/);
+});
+
+test('directory quarantine requires a signed, canonical list of enrolled instance IDs after genesis', async () => {
+  const initial = await fixture;
+  const [author, reviewer] = grants.map(({ instanceId }) => instanceId);
+  const quarantine = (directory: Directory, value: unknown) => resign(directory, (body) => { body.quarantined = value; });
+  await assert.rejects(verifyDirectory(quarantine(initial, [reviewer]), masterHash, now), /revision 1 cannot quarantine/);
+  const next = await reviseDirectory(initial, authority, 'quarantine', 1, now + 1);
+  for (const value of [null, {}, [], [42], ['AA'], [`${reviewer}=`], [encode(id(99))], [reviewer, reviewer], [reviewer, author]]) {
+    await assert.rejects(verifyDirectory(quarantine(next, value), masterHash, now + 1, initial), /quarantine|base64url|size/);
+  }
+  await assert.rejects(verifyDirectory({ ...quarantine(next, [author]), signature: next.signature }, masterHash, now + 1, initial),
+    /directory signature/);
 });
 
 test('certificate history has a bound that leaves room for revocation and refresh snapshots', async () => {

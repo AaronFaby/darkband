@@ -11,7 +11,7 @@ export type Manifest = { body: string; signature: string };
 export type Retention = 'ephemeral' | 'persistent';
 export type Room = {
   id: string; strict: boolean; fallbackDays: number; retention: Retention; relay: string; cutoff: number;
-  trust: Trust; peers: Peer[]; keys: Uint8Array[];
+  trust: Trust; peers: Peer[]; keys: Uint8Array[]; quarantined?: readonly string[];
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
