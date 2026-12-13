@@ -140,13 +140,13 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
       assert.ok(received.sharedSecret === sharedSecret, "Shared secret mismatch");
     });
   }
-  test(`${sender.name} → ${recipient.name} encrypted text and JSON pairwise interoperability`, async () => {
+  test(`${sender.name} → ${recipient.name} encrypted text, JSON and inline attachment interoperability`, async () => {
     const { secretKey, ...prekey } = await run(recipient, "generateSigned");
     const transfer = await run(sender, "pairwiseSeal", { ...prekey, messages: pairwiseMessages });
     expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey, typed: true }));
   });
   for (const strict of [true, false]) {
-    test(`${sender.name} → ${recipient.name} one JSON ciphertext for three ${strict ? "strict" : "fallback"} room recipients`, async () => {
+    test(`${sender.name} → ${recipient.name} one JSON ciphertext with attachments for three ${strict ? "strict" : "fallback"} room recipients`, async () => {
       const keys = await Promise.all(["one-time", "one-time", strict ? "one-time" : "fallback"].map((kind) =>
         run(recipient, "generateSigned", { kind })));
       const { contexts, ...input } = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })), strict);

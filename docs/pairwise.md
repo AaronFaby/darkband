@@ -82,8 +82,9 @@ payload = receiver.open_payload(wire, now)
 
 Read `payload.type` and `payload.body` for either format. Validate the body
 against your application's schema. The original `open` method only returns
-text. Calling it on a JSON message rejects the payload and consumes the
-authenticated message, so choose the typed method before opening.
+text without attachments. Calling it on a JSON message or a message with
+attachments rejects the payload and consumes the authenticated message.
+Choose the typed method before opening.
 
 JSON bodies can be objects, arrays, strings, numbers, booleans or null.
 Use unique string keys, valid Unicode and at most 64 nested containers.
@@ -93,8 +94,41 @@ also applies to scientific notation. Encode larger values such as `"1.5e20"`
 and exact decimals as strings. Serializing a value again can change
 whitespace, numeric spelling and key order.
 
-The encrypted payload has an empty `attachments` array. Other media types,
-including the reserved `application/a2a+json`, are unsupported.
+Other media types, including the reserved `application/a2a+json`, are unsupported.
+
+## Inline attachments
+
+Text and JSON messages can include an ordered `attachments` array.
+Each entry has exactly two fields. For example, this entry carries the
+three bytes `00 ff 80` in hexadecimal.
+
+```json
+{"name":"sample.bin","data":"AP-A"}
+```
+
+- `name` is a unique, nonempty Unicode filename. Names are compared
+  exactly. Reject `.`, `..`, slashes, backslashes, ASCII control characters
+  and DEL. Treat the name as an untrusted label.
+- `data` is canonical unpadded base64url. An empty string represents a
+  zero-byte file. Treat the decoded bytes as untrusted.
+
+Use the typed payload methods above. In TypeScript, pass
+`{ type: 'text/plain', body: 'Sample', attachments: [{ name: 'sample.bin', data: 'AP-A' }] }`.
+In Python, pass
+`Payload("text/plain", "Sample", attachments=[{"name": "sample.bin", "data": "AP-A"}])`.
+Read `payload.attachments` on receipt. With no files, TypeScript omits the
+property and Python returns `None`. Python callers that unpacked the old
+two-field tuple should use named fields instead.
+
+The whole array is encrypted and authenticated with the body. Its order,
+names and bytes are covered by the same message and expiry. The wire
+payload still carries `[]` when no files are attached. Upgrade receivers
+before sending files. Older clients reject the entire payload.
+
+The 262,144-byte limit applies to the **encoded envelope**. File encoding,
+the body, padding, recipient key wraps and the signature all consume space.
+An oversized message fails before claiming prekeys in the CLI. There is
+no automatic upload or external download.
 
 ## Encoding and derivation
 

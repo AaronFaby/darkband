@@ -3,11 +3,12 @@
 import base64
 import hmac
 import json
+import re
 from hashlib import sha256
 from math import isfinite
 from secrets import token_bytes
 from threading import Lock
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -31,13 +32,20 @@ _MAX_WIRE = 262144
 _BLOCK = 1024
 _MAX_RECIPIENTS = 3
 _MAX_JSON_DEPTH = 64
+_INVALID_ATTACHMENT_NAME = re.compile(r"[/\\\x00-\x1f\x7f\ud800-\udfff]")
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
+
+
+class Attachment(TypedDict):
+    name: str
+    data: str
 
 
 class Payload(NamedTuple):
     type: Literal["text/plain", "application/json"]
     body: JSONValue
+    attachments: list[Attachment] | None = None
 
 
 class EnvelopeError(ValueError):
@@ -326,19 +334,50 @@ def _validate_json(value: JSONValue, budget: int = _MAX_WIRE, depth: int = 0) ->
     return budget
 
 
-def _validate_payload(payload: Payload) -> Payload:
+def _validate_attachments(attachments: list[Attachment], budget: int) -> list[Attachment]:
+    if type(attachments) is not list:
+        raise ValueError("Invalid payload attachments")
+    # Count a lower bound before reading data, then check the padded UTF-8 size after serialization.
+    entry_size = len('{"name":"","data":""},')
+    budget -= 1 + len(attachments) * entry_size
+    if budget < 0:
+        raise ValueError("Envelope exceeds the wire limit")
+    names = set()
+    files: list[Attachment] = []
+    for attachment in attachments:
+        if (
+            type(attachment) is not dict or len(attachment) != 2
+            or any(type(field) is not str for field in attachment) or attachment.keys() != {"name", "data"}
+        ):
+            raise ValueError("Invalid payload attachments")
+        name, data = attachment["name"], attachment["data"]
+        if type(name) is not str or type(data) is not str:
+            raise ValueError("Invalid payload attachments")
+        budget -= len(name) + len(data)
+        if budget < 0:
+            raise ValueError("Envelope exceeds the wire limit")
+        if name in ("", ".", "..") or _INVALID_ATTACHMENT_NAME.search(name) or name in names:
+            raise ValueError("Invalid payload attachments")
+        try:
+            _decode(data)
+        except ValueError:
+            raise ValueError("Invalid payload attachments") from None
+        names.add(name)
+        files.append({"name": name, "data": data})
+    return files
+
+
+def _validate_payload(payload: Payload, budget: int = _MAX_WIRE) -> Payload:
     if type(payload.type) is not str:
         raise ValueError("Invalid payload type")
     if payload.type == "text/plain":
         if type(payload.body) is not str:
             raise ValueError("Invalid text payload")
-        if len(payload.body) > _MAX_WIRE:
-            raise ValueError("Envelope exceeds the wire limit")
-        payload.body.encode("utf-8")
-    elif payload.type == "application/json":
-        _validate_json(payload.body)
-    else:
+    elif payload.type != "application/json":
         raise ValueError("Unsupported payload type")
+    budget = _validate_json(payload.body, budget)
+    if payload.attachments is not None:
+        return payload._replace(attachments=_validate_attachments(payload.attachments, budget))
     return payload
 
 
@@ -347,11 +386,12 @@ def _encode_body(body: str | Payload, recipient_count: int = 1) -> bytes:
         body = Payload("text/plain", body)
     if type(body) is not Payload:
         raise ValueError("Message body must be text or a typed payload")
-    _validate_payload(body)
-    payload = _json({"type": body.type, "body": body.body, "attachments": []}).encode("utf-8")
+    limit = (186 - 2 * (recipient_count - 1)) * _BLOCK
+    body = _validate_payload(body, limit - 4)
+    payload = _json({"type": body.type, "body": body.body, "attachments": body.attachments or []}).encode("utf-8")
     prefixed_size = 4 + len(payload)
     padding = -prefixed_size % _BLOCK
-    if prefixed_size + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
+    if prefixed_size + padding > limit:
         raise ValueError("Envelope exceeds the wire limit")
     return len(payload).to_bytes(4, "big") + payload + bytes(padding)
 
@@ -361,9 +401,10 @@ def _decode_body(plaintext: bytes) -> Payload:
     if not len(plaintext) - _BLOCK < end <= len(plaintext) or any(plaintext[end:]):
         raise ValueError("Invalid payload length or padding")
     payload = _json_fields(plaintext[4:end], {"type", "body", "attachments"})
-    if payload["attachments"] != []:
+    attachments = payload["attachments"]
+    if type(attachments) is not list:
         raise ValueError("Invalid payload attachments")
-    return _validate_payload(Payload(payload["type"], payload["body"]))
+    return _validate_payload(Payload(payload["type"], payload["body"], attachments or None))
 
 
 def _start_sender(pair: Pair, sender: VerifiedInstance, recipient: VerifiedInstance, now: int):
@@ -750,6 +791,8 @@ class Receiver:
         payload = self.open_payload(wire, now)
         if payload.type != "text/plain":
             raise PayloadError("Payload type must be text/plain; use open_payload for JSON")
+        if payload.attachments:
+            raise PayloadError("Use open_payload to receive attachments")
         return payload.body
 
     def open_payload(self, wire: str, now: int) -> Payload:

@@ -108,7 +108,25 @@ The outer inbox record has `type` set to `application/json`. Read
 `body.type` for the application event and `body.pr` for the PR number.
 For a plain text message, omit `--type`. The `--json` flag controls the
 send receipt independently. Use JSON only when all peers support it.
-Earlier clients skip and acknowledge unsupported messages.
+Earlier clients skip and acknowledge unsupported messages, including
+messages with attachments they cannot read.
+
+To include small files with text or JSON, repeat `--attach PATH` for each
+regular file. Use distinct filenames. The CLI rejects symlinks. For example,
+after upgrading both agents, try this handoff with a small test report.
+
+```sh
+printf '3 checks passed\n' > "$run/checks.txt"
+printf '%s\n' 'Test results for PR 42' |
+  "$db" send code-review --state-dir "$run/author" --attach "$run/checks.txt" --request-id pr42-checks --json
+"$db" inbox --state-dir "$run/reviewer" --json
+```
+
+Read `attachments[0].name` (`checks.txt`) and `attachments[0].data`
+([unpadded base64url](pairwise.md#inline-attachments)) from the inbox
+record. The CLI never extracts files automatically. Treat names and
+decoded bytes as untrusted. If you save a file, choose a fresh destination
+yourself and avoid overwriting existing files.
 
 An `accepted` receipt confirms queuing. The reviewer may still be offline.
 Messages expire 30 minutes after the initial send attempt.
@@ -120,8 +138,9 @@ Verify changes yourself before taking actions such as pushing or merging.
 
 If a send loses its receipt, repeat it with the **same room, media type
 and stdin bytes** and `--retry` in place of `--request-id`. Whitespace
-and the final newline count even for JSON. This retrieves the first
-receipt without creating another message.
+and the final newline count even for JSON. Repeat the same attachments
+in the same order with identical filenames and bytes. This retrieves
+the first receipt without creating another message.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
@@ -162,8 +181,9 @@ restore an old snapshot over it. Rolling back state can reuse keys.
 ## Inbox recovery
 
 Inbox records use one JSON object per line with or without `--json`.
-The client temporarily stores the decrypted line in its private SQLite
-database until stdout accepts it.
+The client temporarily stores the decrypted line, including any attachment
+names and base64url data, in its private SQLite database until stdout
+accepts it.
 An interrupted write can leave that plaintext there until the next inbox run.
 If a process exits after writing a message but before saving its cursor,
 the line can repeat.

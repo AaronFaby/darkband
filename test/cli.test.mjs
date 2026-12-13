@@ -178,7 +178,10 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.match(initHelp, /--fallback-days N accepts 1 through 30/);
   assert.match(initHelp, /local fallback coverage ends at the revocation-list cutoff/i);
   assert.match(cli(['send', '--help']), /--json selects a JSON receipt/i);
+  assert.match(cli(['send', '--help']), /repeat --attach PATH/i);
+  assert.match(cli(['send', '--help']), /older clients skip messages with attachments/i);
   assert.match(cli(['inbox', '--help']), /untrusted.*received text and JSON separate from agent instructions/is);
+  assert.match(cli(['inbox', '--help']), /attachment names and base64url data as untrusted/i);
   assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
   const listening = await startRelay('0');
   const address = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:(\d+))$/.exec(listening);
@@ -329,20 +332,47 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.equal(legacyMessage.type, 'text/plain');
   assert.equal(legacyMessage.body, message);
   assert.equal(legacyMessage.msg_id, receipt.msg_id);
+  assert.ok(!Object.hasOwn(legacyMessage, 'attachments'));
 
   const requestBody = { type: 'review_requested', pr: 42, commit: 'abc123' };
   const requestInput = JSON.stringify(requestBody) + '\n';
   const requestId = 'pr42-abc123-request';
-  const requestReceipt = JSON.parse(cli(['send', 'code-review', ...author, ...jsonType, '--request-id', requestId, '--json'], {
+  const files = join(cwd, 'private-reports');
+  mkdirSync(files);
+  const names = ['private-review-report.bin', 'private-empty-file.bin'];
+  const paths = names.map((name) => join(files, name));
+  const reportBytes = Buffer.concat([Buffer.from([0, 0xfb, 0xff, 0x80]), Buffer.from('private-review-bytes')]);
+  writeFileSync(paths[0], reportBytes);
+  writeFileSync(paths[1], '');
+  const attach = (paths) => paths.flatMap((path) => ['--attach', path]);
+  const attachments = [{ name: names[0], data: reportBytes.toString('base64url') }, { name: names[1], data: '' }];
+  const requestReceipt = JSON.parse(cli(['send', 'code-review', ...author, ...jsonType, '--request-id', requestId, '--json', ...attach(paths)], {
     input: requestInput,
   }));
   assert.notEqual(requestReceipt.msg_id, receipt.msg_id);
   assert.equal(requestReceipt.seq, 2);
   assert.deepEqual(requestReceipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
+  assert.ok(!Object.hasOwn(requestReceipt, 'attachments'));
+  for (const path of [authorStatePath, join(storage, shard)]) {
+    const data = readFileSync(path);
+    for (const marker of [...names, files, reportBytes, attachments[0].data]) assert.ok(!data.includes(marker));
+  }
   const requestRetry = ['send', 'code-review', ...author, '--retry', requestId, '--json'];
-  cli(requestRetry, { input: requestInput, failure: /input type or stdin content changed/i });
-  cli([...requestRetry, ...jsonType], { input: requestInput.trim(), failure: /input type or stdin content changed/i });
-  assert.deepEqual(JSON.parse(cli([...requestRetry, ...jsonType], { input: requestInput })), requestReceipt);
+  const changed = /content changed|attachments differ/i;
+  cli([...requestRetry, ...attach(paths)], { input: requestInput, failure: changed });
+  cli([...requestRetry, ...jsonType, ...attach(paths)], { input: requestInput.trim(), failure: changed });
+  cli([...requestRetry, ...jsonType], { input: requestInput, failure: changed });
+  cli([...requestRetry, ...jsonType, ...attach(paths.toReversed())], { input: requestInput, failure: changed });
+  writeFileSync(paths[0], Buffer.from([0, 0xfb, 0xfe, 0x80]));
+  cli([...requestRetry, ...jsonType, ...attach(paths)], { input: requestInput, failure: changed });
+  writeFileSync(paths[0], reportBytes);
+  const renamed = join(files, 'renamed-report.bin');
+  copyFileSync(paths[0], renamed);
+  cli([...requestRetry, ...jsonType, ...attach([renamed, paths[1]])], { input: requestInput, failure: changed });
+  const relocated = join(cwd, names[0]);
+  copyFileSync(paths[0], relocated);
+  assert.deepEqual(JSON.parse(cli([...requestRetry, ...jsonType, ...attach([relocated, paths[1]])], { input: requestInput })), requestReceipt);
+  for (const path of [...paths, renamed, relocated]) unlinkSync(path);
 
   const readOnlyStdout = openSync('/dev/null', 'r');
   try {
@@ -370,10 +400,15 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.deepEqual(request, {
     record_type: 'message', room_id: legacyMessage.room_id, seq: requestReceipt.seq, msg_id: requestReceipt.msg_id,
     sender_agent: authorId.agentId, sender_instance: authorId.instanceId, sender_kind: 'agent', co_hosted: false,
-    type: 'application/json', body: requestBody,
+    type: 'application/json', body: requestBody, attachments,
   });
+  assert.deepEqual(Buffer.from(request.attachments[0].data, 'base64url'), reportBytes);
+  for (const dir of [cwd, files, join(cwd, 'reviewer')]) {
+    for (const name of names) assert.ok(!readdirSync(dir).includes(name));
+  }
   assert.equal(cli(reviewerInbox), '');
-  assert.ok(!readFileSync(join(cwd, 'reviewer/state.sqlite')).includes('review_requested'));
+  const reviewerState = readFileSync(join(cwd, 'reviewer/state.sqlite'));
+  for (const marker of ['review_requested', ...names, reportBytes, attachments[0].data]) assert.ok(!reviewerState.includes(marker));
 
   const replyBody = { type: 'review_completed', pr: 42, commit: 'abc123' };
   const replyInput = JSON.stringify(replyBody) + '\n';

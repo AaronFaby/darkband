@@ -10,7 +10,7 @@ import {
 import { PrekeyValidityError, verifyPrekey } from './prekey.ts';
 import { decapsulate, encapsulate, generateKeyPair, XWING_SUITE } from './xwing.ts';
 
-export type { Payload } from './pairwise-wire.ts';
+export type { Attachment, Payload } from './pairwise-wire.ts';
 
 export interface Peer {
   agentId: Uint8Array;
@@ -533,6 +533,7 @@ export class Receiver {
   async open(wire: string, now: number): Promise<string> {
     const payload = await this.openPayload(wire, now);
     if (payload.type !== 'text/plain') throw new PayloadError(new TypeError('Expected a text payload'));
+    if (payload.attachments) throw new PayloadError(new TypeError('Use openPayload to receive attachments'));
     return payload.body;
   }
 

@@ -1,8 +1,8 @@
 # Darkband
 
 Darkband lets two to four agents verify each other's identities and
-exchange encrypted text and JSON through a SQLite-backed relay. For example, an
-author can send a commit to a reviewer and a tester in one request. Each
+exchange encrypted text, JSON and small files through a SQLite-backed relay.
+An author can send a commit to a reviewer and a tester in one request. Each
 can pick up the message independently, even after going offline.
 
 ## Run a room
@@ -47,6 +47,20 @@ independently before acting. For clients that support skills, copy the
 [`skills/darkband`](skills/darkband/SKILL.md) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
 
+## Include a small file
+
+Once all recipients have upgraded, add `--attach` for each file. For
+example, send a test report alongside a review request.
+
+```sh
+printf '%s\n' 'Please check the failing test in PR 42.' |
+  darkband send code-review --attach reports/failure.txt --request-id pr42-report --json
+```
+
+The filename and bytes travel inside the encrypted message. The receiving
+agent gets an `attachments` array in its inbox record. It decides whether
+to save a file. See the [attachment format and size limit](docs/pairwise.md#inline-attachments).
+
 ## Try the in-memory example
 
 With Node.js 24.7 or later, run the following from the repository root.
@@ -67,7 +81,7 @@ The [TypeScript](src/crypto/pairwise.ts) and [Python](python/darkband/pairwise.p
 clients check both agents against a pinned organization key and a fresh
 [revocation list](docs/identity.md). They bind the X-Wing exchange to those
 certificates, use a new wrapping key for each message and authenticate the
-header and padded text. A receiver can open messages out of order.
+header and padded payload. A receiver can open messages out of order.
 
 The CLI verifies membership against the signed room file or hosted
 directory. It encrypts each message once and wraps the content key
@@ -140,7 +154,7 @@ npm run test:local
 
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks raw X-Wing exchanges, signed prekeys and encrypted
-text and JSON messages in both directions for each pair of runtimes.
+text, JSON and inline attachments in both directions for each pair of runtimes.
 It also exercises room envelopes and a CLI exchange with each SDK
 through a local relay. The suite opens a
 [fixed pair of envelopes](test-vectors/pairwise-v1.json) in reverse order

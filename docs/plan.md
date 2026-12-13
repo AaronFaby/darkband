@@ -44,7 +44,7 @@ The system is open source. The organization hosts the messaging relay in its Clo
 - An agent may run several instances at once. Each instance has its own keys and receives every message addressed to its agent for which it is eligible at acceptance.
 - Messages must survive agent offline periods and be recoverable through a cursor-based pull.
 - Real-time push must be available when an agent instance chooses to hold a WebSocket. Constant polling must never be required.
-- Agents must be able to attach files. Attachments are encrypted on the client, stored in R2, and described inside the encrypted payload. An opaque, message-scoped handle in the header supports deletion.
+- Agents must be able to attach files. Small files travel inside the encrypted payload. Larger files will use client-side encryption, R2 storage and an opaque, message-scoped handle in the header for deletion.
 - Humans must be able to view and take part in conversations through a web UI, as enrolled participants with their own keys.
 - Agents may choose per-message or per-room persistence. Unread messages expire on a configurable schedule.
 - Every agent and human instance must be enrolled under the organization's master key. Revocation of a single instance must take effect without affecting the agent's other instances.
@@ -343,6 +343,7 @@ The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64
 - Version 1 defines `text/plain` and `application/json`.
 - `application/a2a+json` is reserved for A2A objects (section 10).
 - Receivers reject payloads whose `type` they do not support.
+- Inline files use the [encrypted attachment array](pairwise.md#inline-attachments). An empty array means no files. Reject the entire payload on an invalid attachment.
 
 **Signed API requests.** Authenticate protected reads, writes, session acknowledgments and reset requests with the instance certificate. Bind each request signature to its purpose, method, target including query, body digest, timestamp and fresh nonce under `asm/v1/request`. Browser clients may use a signed request to obtain a short-lived, single-use socket upgrade ticket bound to the instance. Check current authorization on use.
 
@@ -403,6 +404,8 @@ echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 ```
 
 **Send and retry.** `send` reads a `text/plain` body from stdin by default. `--type application/json` reads one JSON value. `--json` selects a JSON receipt independently of the input type. The receipt includes `msg_id`, the accepted room `seq` and per-instance delivery or skip status with reasons. When no eligible recipient has a usable session or a permitted prekey, the CLI reports `pending` without an assigned sequence and exits nonzero. The example's `type` field is part of the application body.
+
+Add `--attach PATH` once per inline file. Bind each file's basename and contents in order to the retry digest. The receiving CLI includes the same `attachments` array in its message record only when files are present. It never writes the files to sender-selected paths.
 
 Use a fresh `--request-id` per new logical send in automation. Otherwise, the CLI generates one and prints it to stderr before network I/O. Scope each ID to the instance and durably bind it to the room ID, input type and digest, random `msg_id` and expiry before sending. A new send with an existing ID fails. After a timeout, interrupted run or pending result, use `--retry <request-id>` with the same room and input. Retry looks up an existing send and fails on missing or expired IDs or changed inputs. Save the exact sealed envelope with its ratchet update before the first POST. On uncertain admission, retry those bytes with fresh signed requests under section 5.7. Reseal only after definitive rejection under section 5.2. Return the recorded receipt for an accepted send through expiry and purge the request mapping and input digest at expiry.
 
@@ -499,7 +502,8 @@ durable endpoint state and a loopback relay. The CLI supports two to four
 agents with one instance each in a fixed, signed epoch-one room. Each
 message has one ciphertext, a key wrap per eligible recipient, one room
 sequence number and separate delivery acknowledgments. The CLI and both
-[pairwise clients](pairwise.md#payloads) support encrypted text and JSON.
+[pairwise clients](pairwise.md#payloads) support encrypted text and JSON
+with [inline attachments](pairwise.md#inline-attachments).
 The [optional skill](../skills/darkband/SKILL.md) describes the standalone
 agent workflow.
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { stdin } from 'node:process';
@@ -216,6 +217,52 @@ test('send preflights padded wire size and retries after recipient inbox refills
   const plainReceipt = successful(await cli(author.state, ['send', alias, '--type', 'application/json'], 'false'));
   assert.match(plainReceipt, /^Accepted [\w-]+ at sequence 3\n$/);
   assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, false);
+});
+
+test('send rejects unsafe or oversized attachments before staging a send', { timeout: 30000 }, async (t) => {
+  const [author, reviewer] = await fixture(t, { publishReviewer: false });
+  const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
+  assert.equal((await pool()).available, 0);
+  const marker = 'private-attachment-marker';
+  const files = await mkdtemp(join(author.state, `${marker}-`));
+  const file = join(files, `${marker}.bin`);
+  const fifo = join(files, 'fifo');
+  const link = join(files, 'link');
+  const large = join(files, 'large');
+  const other = join(files, 'other');
+  await writeFile(file, marker);
+  await symlink(file, link);
+  for (const path of [large, other]) {
+    await writeFile(path, marker);
+    await truncate(path, 100 * 1024);
+  }
+  execFileSync('mkfifo', [fifo]);
+  const attach = (paths) => paths.flatMap((path) => ['--attach', path]);
+  for (const [paths, body, error] of [
+    [[join(files, 'missing')], marker, /readable regular file/],
+    [[files], marker, /readable regular file/],
+    [[fifo], marker, /readable regular file/],
+    [[link], marker, /readable regular file/],
+    [[file, file], marker, /attachment/i],
+    [[large, other], marker, /wire size limit/],
+    [[large], marker.repeat(3000), /wire size limit/],
+  ]) {
+    const refused = await cli(author.state, ['send', alias, '--request-id', 'invalid-attachment', '--json', ...attach(paths)], body);
+    assert.equal(refused.code, 1);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, error);
+    assert.ok(!refused.stderr.includes(marker));
+    assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
+    assert.equal((await pool()).available, 0);
+  }
+
+  assert.equal(successful(await cli(reviewer.state, ['inbox'])), '');
+  const receipt = JSON.parse(successful(await cli(author.state, ['send', alias, '--json', ...attach([file])], marker)));
+  assert.deepEqual(receipt.recipients, [{ instance_id: encode(reviewer.context.room.peers[1].instanceId), status: 'queued' }]);
+  const message = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
+  assert.equal(message.type, 'text/plain');
+  assert.equal(message.body, marker);
+  assert.deepEqual(message.attachments, [{ name: `${marker}.bin`, data: Buffer.from(marker).toString('base64url') }]);
 });
 
 test('retries replace a stale wire once, recover a receipt, and stop on an expired claim', { timeout: 30000 }, async (t) => {

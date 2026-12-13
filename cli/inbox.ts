@@ -302,6 +302,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
     sender_agent: encode(parsed.senderAgent), sender_instance: senderId,
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
+    ...(payload.attachments && { attachments: payload.attachments }),
   });
   stage(db, context, after, { seq: delivery.seq, line }, consumed);
   if (usedPrekey?.kind === 'fallback') await refillFallback(db, context);

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { expectOK, pairFor, post, refill } from '../cli/relay.ts';
@@ -7,6 +9,7 @@ import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { decode, encode, readRoomManifest } from '../src/local.ts';
 import { python } from './fixtures/python.mjs';
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
+import { inlineAttachments } from './interop-pairwise.mjs';
 
 const type = 'application/json';
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
@@ -24,13 +27,18 @@ function transferContext(context, pair) {
 }
 
 for (const sdk of ['TypeScript', 'Python']) {
-  test(`CLI exchanges a JSON PR request and reply with the ${sdk} SDK`, { timeout: 60000 }, async (t) => {
+  test(`CLI and the ${sdk} SDK exchange JSON PR messages with attachments`, { timeout: 60000 }, async (t) => {
     const [author, reviewer] = await fixture(t);
     await refill(author.db, author.context);
     const { room } = reviewer.context;
     const request = { type: 'review_requested', pr: 42, commit: 'abc123' };
+    const attach = [];
+    for (const { name, data } of inlineAttachments) {
+      await writeFile(join(author.state, name), Buffer.from(data, 'base64url'));
+      attach.push('--attach', name);
+    }
     const receipt = JSON.parse(successful(await cli(author.state,
-      ['send', alias, '--type', type, '--request-id', 'pr42-abc123-request', '--json'], JSON.stringify(request))));
+      ['send', alias, '--type', type, '--request-id', 'pr42-abc123-request', '--json', ...attach], JSON.stringify(request))));
     const delivery = await post(reviewer.context, 'pull', { after: 0 });
     const envelope = parseEnvelope(delivery.wire);
     assert.equal(receipt.seq, delivery.seq);
@@ -52,14 +60,14 @@ for (const sdk of ['TypeScript', 'Python']) {
     } finally {
       prekey.seed.fill(0);
     }
-    assert.deepEqual(opened, { type, body: request });
+    assert.deepEqual(opened, { type, body: request, attachments: inlineAttachments });
     await expectOK(reviewer.context, 'ack', { seq: delivery.seq });
 
     const msg_id = randomId();
     const claim = await post(reviewer.context, 'claim', { id: msg_id });
     const outbound = pairFor(reviewer.context, 1, 0, decode(claim.record));
     const reply = { type: 'review_completed', pr: 42, commit: 'abc123', checks: [true, 1.5, null] };
-    const payload = { type, body: reply };
+    const payload = { type, body: reply, attachments: inlineAttachments };
     const messageId = decode(msg_id);
     const now = nowSeconds();
     const wire = sdk === 'Python'
@@ -74,7 +82,7 @@ for (const sdk of ['TypeScript', 'Python']) {
     assert.deepEqual(JSON.parse(successful(await cli(author.state, ['inbox', '--json']))), {
       record_type: 'message', room_id: room.id, seq: accepted.seq, msg_id,
       sender_agent: encode(room.peers[1].agentId), sender_instance: encode(room.peers[1].instanceId),
-      sender_kind: 'agent', co_hosted: false, type, body: reply,
+      sender_kind: 'agent', co_hosted: false, ...payload,
     });
     assert.equal(successful(await cli(author.state, ['inbox', '--json'])), '');
   });
