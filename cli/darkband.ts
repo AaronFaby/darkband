@@ -62,7 +62,7 @@ function normalizeDashValues(args: string[]): string[] {
     const dashValue = option === '--ttl' ? /^-(?:\d|\.\d)/ : dashIdOptions.has(option) ? /^-[\w.-]*$/ : undefined;
     // parseArgs requires equals syntax for values it could mistake for options.
     if (value !== undefined && dashValue?.test(value) && value !== '--' && value !== '-h'
-      && !(value.startsWith('--') && Object.hasOwn(optionDefinitions, value.slice(2).split('=', 1)[0]))) {
+      && !(value.startsWith('--') && Object.hasOwn(optionDefinitions, value.slice(2)))) {
       normalized.push(`${option}=${value}`);
       i++;
     } else {
