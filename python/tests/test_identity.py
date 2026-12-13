@@ -142,7 +142,7 @@ class IdentityTest(TestCase):
         drop_serial = self.make_list(sequence=43, revoked_serials=[])
         with self.assertRaisesRegex(ValueError, "dropped a revoked serial"):
             self.trust.update(self.chain.admin, self.signer_cert, drop_serial, NOW + 309)
-        self.trust.update(self.chain.admin, self.signer_cert, drop_serial, NOW + 310)
+        self.trust.update(self.chain.admin, self.signer_cert, self.make_list(sequence=43), NOW + 310)
 
         new_admin = sign_admin(self.master.private_seed, **(self.admin_fields | {"serial": identifier(20)}))
         new_signer = keypair(9)
@@ -151,7 +151,7 @@ class IdentityTest(TestCase):
         }))
         old_chain_serials = [(fields["serial"], fields["expires_at"]) for fields in (self.admin_fields, self.signer_fields)]
         rotated = sign_revocations(new_signer_cert, new_signer.private_seed, **(self.snapshot_fields | {
-            "sequence": 44, "revoked_serials": old_chain_serials,
+            "sequence": 44, "revoked_serials": self.snapshot_fields["revoked_serials"] + old_chain_serials,
         }))
         self.trust.update(new_admin, new_signer_cert, rotated, NOW + 310)
         with self.assertRaisesRegex(ValueError, "Revoked"):
@@ -159,6 +159,42 @@ class IdentityTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Revoked list signer chain"):
             denied_publisher = self.make_list(sequence=45, revoked_serials=old_chain_serials)
             self.trust.update(self.chain.admin, self.signer_cert, denied_publisher, NOW + 310)
+
+    def test_historical_verification_retains_serial_denials_through_lookback_and_skew(self):
+        expires_at = START + DAY
+        signed_at = expires_at - 1
+        serial = identifier(56)
+        revoked = Chain(self.chain.admin, sign_instance(
+            self.chain.admin, self.admin.private_seed, **(self.instance_fields | {"serial": serial, "expires_at": expires_at}),
+        ))
+
+        def snapshot(sequence, issued_at, revoked_serials):
+            return self.make_list(sequence=sequence, issued_at=issued_at, next_update=issued_at + 3600,
+                                  denied_instance_ids=[], revoked_serials=revoked_serials)
+
+        self.trust.update(self.chain.admin, self.signer_cert, snapshot(42, NOW, [(serial, expires_at)]), NOW)
+        old_prune_time = expires_at + 600
+        with self.assertRaisesRegex(ValueError, "dropped a revoked serial"):
+            self.trust.update(self.chain.admin, self.signer_cert, snapshot(43, old_prune_time, []), old_prune_time)
+
+        last_supported_time = signed_at + 60 * DAY
+        retained = snapshot(43, last_supported_time, [(serial, expires_at)])
+        for verifier in (self.trust, Trust(self.master.public_key)):
+            verifier.update(self.chain.admin, self.signer_cert, retained, last_supported_time)
+            with self.assertRaisesRegex(ValueError, "Revoked instance or certificate"):
+                verifier.verify_historical(revoked, self.agent_id, self.instance_id, last_supported_time, signed_at)
+            verifier.verify_historical(self.chain, self.agent_id, self.instance_id, last_supported_time, signed_at)
+            with self.assertRaisesRegex(ValueError, "historical verification window"):
+                verifier.verify_historical(self.chain, self.agent_id, self.instance_id, last_supported_time + 1, signed_at)
+
+        prune_time = expires_at + 60 * DAY + 300
+        pruned = snapshot(44, prune_time, [])
+        with self.assertRaisesRegex(ValueError, "dropped a revoked serial"):
+            self.trust.update(self.chain.admin, self.signer_cert, pruned, prune_time - 1)
+        for verifier in (self.trust, Trust(self.master.public_key)):
+            verifier.update(self.chain.admin, self.signer_cert, pruned, prune_time)
+            with self.assertRaisesRegex(ValueError, "historical verification window"):
+                verifier.verify_historical(revoked, self.agent_id, self.instance_id, prune_time, signed_at)
 
     def test_instance_denial_remains_after_serial_changes(self):
         entries = [(self.instance_fields["serial"], self.instance_fields["expires_at"])]

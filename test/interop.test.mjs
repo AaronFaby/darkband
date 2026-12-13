@@ -204,6 +204,46 @@ test("Node and Python verify each other's signed session acknowledgments", async
   assert.equal(await python("pairwiseAck", { context, state, signingSeed: room.signingSeed, ack: signed }), true);
 });
 
+test("Node and Python verify each other's signed session resets without ratchet state", async () => {
+  const { privateSeed, publicKey } = generateSigningKeyPair();
+  const signingSeed = Buffer.from(privateSeed).toString("hex");
+  const id = (size, byte) => Buffer.alloc(size, byte).toString("base64url");
+  const body = {
+    room: id(32, 1), sender: id(16, 2), recipient: id(16, 3), session_id: id(32, 4),
+    iat: 1_000, exp: 87_400,
+  };
+  const fromPython = await python("makeSessionControl", { kind: "reset", body, signingSeed });
+  const { sig, ...fields } = fromPython;
+  assert.deepEqual(fields, body);
+  assert.equal(verifyControl("reset", fromPython, publicKey, body.iat), true);
+
+  const reset = makeControl("reset", body, privateSeed);
+  const ack = makeControl("ack", body, privateSeed);
+  const wrongKey = generateSigningKeyPair().publicKey;
+  const checks = [
+    ["reset", reset, publicKey, body.iat - 300, true],
+    ["reset", reset, publicKey, body.iat - 301, false],
+    ["reset", reset, publicKey, body.exp, false],
+    ["ack", reset, publicKey, body.iat, false],
+    ["reset", ack, publicKey, body.iat, false],
+    ["reset", reset, wrongKey, body.iat, false],
+    ["reset", { ...reset, session_id: id(32, 5) }, publicKey, body.iat, false],
+    ["reset", { ...reset, room: `${reset.room}=` }, publicKey, body.iat, false],
+    ["reset", { ...reset, sig: reset.sig.slice(1) }, publicKey, body.iat, false],
+    ["reset", { ...reset, extra: true }, publicKey, body.iat, false],
+  ];
+  const expected = checks.map(([, , , , accepted]) => accepted);
+  assert.deepEqual(checks.map(([kind, statement, key, now]) => verifyControl(kind, statement, key, now)), expected);
+  assert.deepEqual(await python("verifySessionControls", checks.map(([kind, statement, key, now]) => (
+    [kind, statement, Buffer.from(key).toString("hex"), now]
+  ))), expected);
+
+  for (const invalid of [{ ...body, recipient: body.sender }, { ...body, exp: body.exp + 1 }]) {
+    assert.throws(() => makeControl("reset", invalid, privateSeed));
+    await assert.rejects(python("makeSessionControl", { kind: "reset", body: invalid, signingSeed }));
+  }
+});
+
 for (const adapter of [node, python]) {
   test(`${adapter.name} opens the fixed pairwise wire vector`, async () => {
     const transfer = checkedTransfer(pairwiseFixture);

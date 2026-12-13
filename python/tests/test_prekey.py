@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from darkband.mldsa import generate_signing_keypair, sign
-from darkband.prekey import encapsulate_prekey, sign_prekey, verify_prekey
+from darkband.prekey import PrekeyValidityError, encapsulate_prekey, sign_prekey, verify_prekey
 from darkband.xwing import XWING_SUITE, decapsulate, generate_keypair
 
 _VECTOR_PATH = Path(__file__).resolve().parents[2] / "test-vectors" / "signed-prekey-v1.json"
@@ -45,9 +45,20 @@ class SignedPrekeyTest(unittest.TestCase):
         record = _BODY + _SIGNATURE
         self.assertEqual(verify_prekey(record, _SIGNER_KEY, _START).valid_from, _START)
         self.assertEqual(verify_prekey(record, _SIGNER_KEY, _EXPIRY - 1).expires_at, _EXPIRY)
-        for now in (_START - 1, _EXPIRY, True, float(_START), 2**53, -1):
+        for now in (_START - 1, _EXPIRY):
+            with self.subTest(now=now), self.assertRaises(PrekeyValidityError):
+                verify_prekey(record, _SIGNER_KEY, now)
+        for now in (True, float(_START), 2**53, -1):
             with self.subTest(now=now), self.assertRaises(ValueError):
                 verify_prekey(record, _SIGNER_KEY, now)
+
+    def test_signature_and_key_id_are_verified_before_checking_the_window(self):
+        wrong_id = _BODY[:18] + bytes([_BODY[18] ^ 1]) + _BODY[19:]
+        with self.assertRaisesRegex(ValueError, "Invalid prekey signature"):
+            verify_prekey(wrong_id + _SIGNATURE, _SIGNER_KEY, _EXPIRY)
+        signature = sign("asm/v1/prekey", wrong_id, _SIGNER_SEED)
+        with self.assertRaisesRegex(ValueError, "Prekey ID"):
+            verify_prekey(wrong_id + signature, _SIGNER_KEY, _EXPIRY)
 
     def test_signing_rejects_invalid_fields(self):
         for start, expiry in (

@@ -2,6 +2,7 @@ import json
 import sys
 
 from darkband.mldsa import generate_signing_keypair
+from darkband.pairwise import make_control, verify_control
 from darkband.prekey import encapsulate_prekey, sign_prekey
 from darkband.xwing import XWING_SUITE, decapsulate, encapsulate, generate_keypair
 
@@ -49,6 +50,13 @@ match operation:
         result = open_pairwise(data, data.get("secretKey"))
     case "pairwiseAck":
         result = acknowledge_pairwise(data)
+    case "makeSessionControl":
+        result = make_control(data["kind"], data["body"], bytes.fromhex(data["signingSeed"]))
+    case "verifySessionControls":
+        result = [
+            verify_control(kind, statement, bytes.fromhex(public_key), now)
+            for kind, statement, public_key, now in data
+        ]
     case "roomSeal":
         result = seal_room_transfer(data)
     case _:

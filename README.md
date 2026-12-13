@@ -83,6 +83,10 @@ ciphertext. Both wire values put the ML-KEM component first, followed by the
 32-byte X25519 component. The 32-byte shared secret is input to session key
 derivation.
 
+Darkband v1 relies on ML-DSA-65 alone to authenticate peers. A relay
+that could forge these signatures could substitute a prekey and read
+messages in the resulting session. See the [threat model](docs/plan.md#61-threat-model).
+
 ## Signed prekeys
 
 Use [`encapsulatePrekey`](src/crypto/prekey.ts) or

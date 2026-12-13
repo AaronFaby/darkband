@@ -14,6 +14,7 @@ _INSTANCE = 2
 _REVOCATION_SIGNER = 3
 _DAY = 86400
 _CLOCK_SKEW = 300
+_MAX_HISTORICAL_AGE = 60 * _DAY
 _MAX_U53 = 2**53 - 1
 _ID_SIZE = 16
 _KEY_SIZE = 1952
@@ -284,7 +285,7 @@ class Trust:
                     if serial in candidate.serials:
                         if candidate.serials[serial] != expires_at:
                             raise ValueError("Revocation list changed a revoked serial expiry")
-                    elif now - _CLOCK_SKEW < expires_at:
+                    elif now - _MAX_HISTORICAL_AGE - _CLOCK_SKEW < expires_at:
                         raise ValueError("Revocation list dropped a revoked serial")
             self._current = candidate
 
@@ -309,5 +310,7 @@ class Trust:
             _require_fresh_list(current.issued_at, current.next_update, now)
             if expected_instance_id in current.instances or admin.serial in current.serials or child.serial in current.serials:
                 raise ValueError("Revoked instance or certificate")
+        if now - signed_at > _MAX_HISTORICAL_AGE:
+            raise ValueError("Certificate time is outside the historical verification window")
         kind = "agent" if child.kind == 1 else "human"
         return VerifiedInstance(child.public_key, cert_hash, kind, bool(child.co_hosted), child.valid_from, child.expires_at)

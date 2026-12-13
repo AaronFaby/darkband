@@ -617,7 +617,7 @@ export class Receiver {
     const current = await authorize(this.#trust, this.#pair, now);
     await Promise.all([sender, recipient].map(async (peer, i) => {
       if (!peer.messageChain && current[i].validFrom <= message.ts && message.ts < current[i].expiresAt) return;
-      const chain = peer.messageChain ?? peer.historicalChain ?? peer.chain;
+      const chain = peer.messageChain ?? peer.chain;
       const historical = await this.#trust.verifyHistorical(chain, peer.agentId, peer.instanceId, now, message.ts);
       if (!sameCredential(historical, current[i])) {
         throw new EnvelopeError('Envelope certificate changed the peer identity');
