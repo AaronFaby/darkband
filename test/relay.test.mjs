@@ -254,6 +254,15 @@ test("relay persists repeated openings, signed controls, replay indexes and rece
   assert.deepEqual(await call(0, "send", { wire: skippedOpening }), [409, { error: "invalid_claim" }]);
   assert.deepEqual(await call(0, "send", { wire: initial.wire }), queued(1, first));
 
+  const offered = { instance: recipient, session_id: state.sessionId, next: state.next };
+  const extras = Array.from({ length: 64 }, (_, index) => ({ ...offered, session_id: encode(Buffer.alloc(32, index)) }));
+  const boundedClaim = async (hints) => post("claim", await prepare(0, "claim",
+    { id: id(), reconcile: true, sessions: [offered, ...hints] }, Math.max(state.openedAt, now())));
+  assert.deepEqual(await boundedClaim(extras), [400, { error: "invalid_sessions" }]);
+  assert.deepEqual(await boundedClaim(extras.slice(1)), [200, {
+    records: [{ instance: recipient, session_id: state.sessionId }], active: { [recipient]: state.sessionId },
+  }]);
+
   const second = id();
   const reused = { instance: recipient, session_id: state.sessionId };
   assert.deepEqual(await claim(second, state), [200, { records: [reused] }]);

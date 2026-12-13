@@ -11,13 +11,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openState, storeMetadata } from '../cli/state.ts';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
-import { verifyControl } from '../src/session-control.ts';
+import { makeControl, verifyControl } from '../src/session-control.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -400,9 +401,9 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
       case 'session-ack':
         sessionAcks.push(input);
         if (failSessionAck) {
-          failSessionAck = false;
-          response.statusCode = 503;
-          output = { error: 'temporarily_unavailable' };
+          response.statusCode = failSessionAck.status;
+          output = { error: failSessionAck.code };
+          failSessionAck = undefined;
         } else {
           output = { ok: true };
         }
@@ -576,7 +577,7 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const opening = await seal('Resume after session acknowledgment transport fails');
   const sessionId = encode(parseEnvelope(opening.wire).sessionId);
   queues.set(room.id, [{ seq: 9, wire: opening.wire }]);
-  failSessionAck = true;
+  failSessionAck = { status: 503, code: 'temporarily_unavailable' };
   const interrupted = await cli(['inbox']);
   assert.equal(interrupted.status, 1);
   assert.match(interrupted.stderr, /session-ack.*503/);
@@ -590,6 +591,14 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const signed = sessionAcks.at(-1);
   assert.equal(signed.session_id, sessionId);
   assert.equal(verifyControl('ack', signed, reviewer.publicKey, now), true);
+
+  failSessionAck = { status: 400, code: 'invalid_session_control' };
+  const rejected = await cli(['inbox']);
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, '');
+  assert.match(rejected.stderr, /session-ack.*400.*invalid_session_control/);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(sessionId).posted, 0);
+  assert.equal(acks.at(-1).seq, 8);
 
   const resumed = await cli(['inbox']);
   assert.equal(resumed.status, 0, resumed.stderr);
@@ -618,6 +627,33 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   assert.equal(JSON.parse(repaired.stdout).body, 'Retry after repairing the saved session');
   assert.equal(cursor.get(room.id).cursor, 10);
   assert.equal(acks.at(-1).seq, 10);
+
+  const expiring = await seal('Deliver even when the relay clock has expired the session acknowledgment');
+  const expiringId = encode(parseEnvelope(expiring.wire).sessionId);
+  queues.set(room.id, [{ seq: 11, wire: expiring.wire }]);
+  failSessionAck = { status: 503, code: 'temporarily_unavailable' };
+  assert.equal((await cli(['inbox'])).status, 1);
+  assert.equal(pending.get(room.id).seq, 11);
+  const localNow = Math.floor(Date.now() / 1000);
+  const nearExpiry = makeControl('ack', { ...sessionAcks.at(-1), exp: localNow + CLOCK_SKEW / 2 }, reviewer.privateSeed);
+  assert.equal(verifyControl('ack', nearExpiry, reviewer.publicKey, localNow), true);
+  assert.equal(verifyControl('ack', nearExpiry, reviewer.publicKey, localNow + CLOCK_SKEW), false);
+  db.prepare('UPDATE session_acks SET statement = ?, expires_at = ? WHERE session_id = ?')
+    .run(JSON.stringify(nearExpiry), nearExpiry.exp, expiringId);
+  failSessionAck = { status: 400, code: 'invalid_request' };
+  const otherRejection = await cli(['inbox']);
+  assert.equal(otherRejection.status, 1);
+  assert.match(otherRejection.stderr, /session-ack.*400.*invalid_request/);
+  assert.equal(pending.get(room.id).seq, 11);
+  assert.equal(acks.at(-1).seq, 10);
+  failSessionAck = { status: 400, code: 'invalid_session_control' };
+  const deliveredDespiteSkew = await cli(['inbox']);
+  assert.equal(deliveredDespiteSkew.status, 0, deliveredDespiteSkew.stderr);
+  assert.equal(JSON.parse(deliveredDespiteSkew.stdout).body, 'Deliver even when the relay clock has expired the session acknowledgment');
+  assert.deepEqual(sessionAcks.at(-1), nearExpiry);
+  assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(expiringId), undefined);
+  assert.equal(cursor.get(room.id).cursor, 11);
+  assert.equal(acks.at(-1).seq, 11);
 
   const following = new Promise((resolve) => { onPull = resolve; });
   follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });

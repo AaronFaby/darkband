@@ -7,7 +7,7 @@ import { sealSessions, type SendState } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { decode, encode, fields } from '../src/local.ts';
-import { verifyControl } from '../src/session-control.ts';
+import { MAX_SESSION_OFFERS, verifyControl } from '../src/session-control.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { pairFor, positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   type PreparedRoom } from './relay.ts';
@@ -117,29 +117,36 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
       return instances.includes(recipient_id) && value.openedAt <= now && now - value.openedAt < SESSION_AGE
         ? [[value.sessionId, { state: value, acknowledged: acknowledged === 1, opening: session_id !== null }] as const] : [];
     }));
-    const offers = [...sessions.values()].map<SessionOffer>(({ state, acknowledged }) => ({
+    const offers = new Map<string, SessionOffer>([...sessions].map(([id, { state, acknowledged }]) => [id, {
       instance: state.recipientInstance, session_id: state.sessionId, next: state.next,
       ...(acknowledged ? { acknowledged: true } : {}),
-    }));
+    }]));
     const claim = (sessions: SessionOffer[]) => postSend(context, 'claim', {
       id: record.message_id, exp: record.expires_at, reconcile: true, sessions,
     });
-    let claimed = await claim(offers);
-    if (claimed === undefined) return;
-    if (Object.hasOwn(claimed, 'unavailable')) {
+    let offered = offers.size <= MAX_SESSION_OFFERS ? [...offers.values()] : [];
+    let claimed = await claim(offered);
+    // The first reconciliation reveals the active IDs. The next can confirm a saved index is spent.
+    for (let round = 0; round < 2 && claimed && Object.hasOwn(claimed, 'unavailable'); round++) {
       const active = activeClaims(claimed.active, instances);
       const unavailable = activeClaims(claimed.unavailable, instances);
       if (!unavailable.size || [...unavailable].some(([instance, id]) => active.get(instance) !== id)) {
         throw new Error('Invalid unavailable sessions');
       }
-      if (JSON.stringify(outgoing(db, room.id)) !== JSON.stringify(before)) continue;
-      claimed = await claim([
-        ...offers.filter(({ instance, session_id }) => unavailable.get(instance) !== session_id),
-        ...[...unavailable].map(([instance, session_id]) => ({ instance, session_id, next: null })),
-      ]);
-      if (claimed === undefined) return;
-      if (Object.hasOwn(claimed, 'unavailable')) continue;
+      if (JSON.stringify(outgoing(db, room.id)) !== JSON.stringify(before)) break;
+      offered = [...active].flatMap<SessionOffer>(([instance, session_id]) => {
+        const stored = offers.get(session_id);
+        if (stored && stored.instance !== instance) throw new Error('Invalid active session');
+        const previous = offered.find((offer) => offer.session_id === session_id);
+        if (previous?.next === null || (unavailable.has(instance) && (!stored || previous))) {
+          return [{ instance, session_id, next: null }];
+        }
+        return stored ? [stored] : [];
+      });
+      claimed = await claim(offered);
     }
+    if (claimed === undefined) return;
+    if (Object.hasOwn(claimed, 'unavailable')) continue;
     const active = activeClaims(claimed.active, instances);
     const { targets, unavailable } = claimedTargets(context, eligible, claimed.records, sessions, active, record.expires_at);
     const dispositions = room.peers.flatMap<Recipient>((peer, index) => {

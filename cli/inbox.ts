@@ -3,7 +3,7 @@ import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { envelopeSignatureInput, parseEnvelopes, type Payload } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, type ReceiveState } from '../src/crypto/pairwise.ts';
-import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CertificateValidityError, CLOCK_SKEW, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { ML_DSA_SEED_BYTES, verify } from '../src/crypto/mldsa.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { deliveryRoom, recipientEligibility } from '../src/directory.ts';
@@ -150,8 +150,11 @@ async function postSessionAcks(db: DatabaseSync, context: PreparedRoom): Promise
     try {
       await expectOK(context, 'session-ack', statement);
     } catch (error) {
-      if (!(error instanceof RelayResponseError) || (nowSeconds() < statement.exp
-        && !(error.status === 403 && (error.code === 'invalid_recipient' || error.code === 'invalid_session_parties')))) throw error;
+      if (!(error instanceof RelayResponseError)) throw error;
+      const now = nowSeconds();
+      const invalidParties = error.status === 403 && (error.code === 'invalid_recipient' || error.code === 'invalid_session_parties');
+      const expiredAtRelay = error.status === 400 && error.code === 'invalid_session_control' && statement.exp <= now + CLOCK_SKEW;
+      if (now < statement.exp && !invalidParties && !expiredAtRelay) throw error;
       remove();
       continue;
     }

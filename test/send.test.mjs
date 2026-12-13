@@ -20,7 +20,7 @@ import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { decode, encode, issue, prove } from '../src/local.ts';
-import { makeControl, verifyControl } from '../src/session-control.ts';
+import { makeControl, MAX_SESSION_OFFERS, verifyControl } from '../src/session-control.ts';
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
 
@@ -351,6 +351,29 @@ test('a new CLI process recovers the staged wire after the relay reply is lost',
   assert.deepEqual([state.next, state.sessionId], [1, encode(replacement.sessionId)]);
   const inbox = successful(await cli(reviewer.state, ['inbox'])).trimEnd().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(inbox.map(({ body }) => body), [body, 'A newer receipt confirms the rekey']);
+});
+
+test('the CLI recovers a relay-active opening among more than 64 staged candidates', { timeout: 30000 }, async (t) => {
+  const [author, reviewer] = await fixture(t, { publishReviewer: false });
+  await publishOne(reviewer);
+  await loseSend(t, author, 'overflow-opening', 'Lose the opening receipt', async (submit) => {
+    assert.equal((await submit()).status, 200);
+  });
+  const pending = author.db.prepare('SELECT * FROM outgoing_openings').get();
+  const active = JSON.parse(pending.state);
+  const insert = author.db.prepare('INSERT INTO outgoing_openings VALUES (?, ?, ?, ?, ?, ?, 0)');
+  for (let index = 0; index < MAX_SESSION_OFFERS; index++) {
+    const sessionId = encode(Buffer.alloc(32, index));
+    insert.run(pending.room_id, pending.recipient_id, sessionId, JSON.stringify({ ...active, sessionId }),
+      pending.opened_at, pending.send_expires_at);
+  }
+  await publishOne(reviewer);
+
+  successful(await send(author, '--request-id', 'overflow-continued', 'Continue the opening accepted by the relay'));
+  const [continued] = savedEntries(author, 'overflow-continued');
+  assert.deepEqual([encode(continued.sessionId), continued.n], [active.sessionId, 1]);
+  assert.deepEqual(await post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] }),
+    { ok: true, available: 1 });
 });
 
 test('an expired opening with a lost receipt is recovered by its next message', { timeout: 30000 }, async (t) => {

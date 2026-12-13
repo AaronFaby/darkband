@@ -3,6 +3,8 @@ import { CLOCK_SKEW } from './crypto/identity.ts';
 import { ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { base64url, decodeField, requireInteger, uint64 } from './crypto/pairwise-wire.ts';
 
+export const MAX_SESSION_OFFERS = 64;
+
 type Kind = 'ack' | 'reset';
 type UnsignedControl = {
   room: string;

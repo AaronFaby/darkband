@@ -7,7 +7,7 @@ import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
-import { verifyControl } from "../src/session-control.ts";
+import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 
 const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
@@ -713,7 +713,8 @@ export class Room extends DurableObject {
     decodeInput(id, 16);
     const offered = new Map();
     if (persistent) {
-      require(Array.isArray(sessions) && (!hasReconcile || reconcile === true), 400, "invalid_sessions");
+      require(Array.isArray(sessions) && sessions.length <= MAX_SESSION_OFFERS && (!hasReconcile || reconcile === true),
+        400, "invalid_sessions");
       const members = new Set(room.peers.map(({ instanceId }) => encode(instanceId)));
       members.delete(encode(room.peers[caller].instanceId));
       for (const entry of sessions) {
@@ -756,6 +757,10 @@ export class Room extends DurableObject {
         const proposal = active && offered.get(`${instance}:${active.session_id}`);
         const ack = this.#validAck(active, ts, now);
         const usable = this.#usableSession(active, ts, exp);
+        if (reconcile && usable && !proposal && this.#hasNextIndex(caller, recipient)) {
+          unavailable[instance] = active.session_id;
+          return { instance, pending: true };
+        }
         const cannotContinue = proposal?.next === MAX_SESSION_MESSAGES || proposal?.next === null;
         const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
         const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
