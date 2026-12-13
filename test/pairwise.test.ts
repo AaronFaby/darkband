@@ -77,6 +77,67 @@ test('pairwise payloads preserve the media type and take a snapshot before seali
   const text = { type: 'text/plain', body: '{"pr":42}' } as const;
   assert.deepEqual(await receiver.openPayload(await sender.seal(text, now, now + 1800), now), text);
   assert.deepEqual(encodePlaintext(text), encodePlaintext(text.body));
+  assert.deepEqual(encodePlaintext({ ...text, attachments: [] }), encodePlaintext(text));
+  assert.deepEqual(decodePayload(encodePlaintext({ ...text, attachments: [] })), text);
+});
+
+test('pairwise inline attachments encrypt binary data and are consumed by text-only open', async () => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const bytes = Uint8Array.of(0x00, 0xfb, 0xff, 0x42, 0xd8);
+  const attachments = [{ name: '🔐 draft.bin', data: base64url(bytes) }, { name: 'empty.txt', data: '' }];
+  const expected = structuredClone(attachments);
+  const message = { type: 'text/plain', body: 'Review these files', attachments } as const;
+  const id = new Uint8Array(16);
+  await assert.rejects(sender.seal({ ...message, attachments: [{ name: 'private.bin', data: 'AB' }] }, now, now + 1800, id),
+    { name: 'TypeError', message: 'Invalid payload attachments' });
+  const first = sender.seal(message, now, now + 1800, id);
+  attachments[0].name = 'changed.bin';
+  attachments[0].data = '';
+  attachments.pop();
+  const wire = await first;
+  assert.equal(parseEnvelope(wire).n, 0);
+  const { h } = JSON.parse(wire);
+  const header = Buffer.from(h, 'base64url').toString('utf8');
+  for (const secret of [message.body, expected[0].name, expected[0].data, expected[1].name]) {
+    assert.equal(header.includes(secret), false);
+  }
+  const opened = await receiver.openPayload(wire, now);
+  assert.deepEqual(opened, { ...message, attachments: expected });
+  assert.deepEqual(Uint8Array.from(Buffer.from(opened.attachments![0].data, 'base64url')), bytes);
+
+  const attached = await sender.seal(message, now, now + 1800);
+  await assert.rejects(receiver.open(attached, now), PayloadError);
+  await assert.rejects(receiver.openPayload(attached, now), /Replayed envelope/);
+  assert.equal(await receiver.open(await sender.seal('plain text', now, now + 1800), now), 'plain text');
+});
+
+test('inline attachment inputs reject malformed values without calling accessors or disclosing contents', () => {
+  const attachment = { name: 'file.bin', data: 'AA' };
+  const text = { type: 'text/plain', body: 'private text' } as const;
+  let called = false;
+  const accessor = () => { called = true; return attachment; };
+  const indexAccessor = Object.defineProperty([], '0', { enumerable: true, get: accessor });
+  const inherited = Object.assign(Object.create({ attachments: [attachment] }), text);
+  for (const payload of [inherited, { ...text, get attachments() { return accessor(); } }, { ...text, extra: true }]) {
+    assert.throws(() => encodePlaintext(payload as Payload), { name: 'TypeError', message: 'Invalid payload fields' });
+  }
+  for (const attachments of [
+    undefined, null, {}, Array(1), indexAccessor, Object.assign([attachment], { extra: true }),
+    Object.assign([attachment], { [Symbol()]: true }), [null], ['file.bin'], [{ name: 'file.bin' }],
+    [{ ...attachment, extra: true }], [Object.defineProperty({ ...attachment }, 'hidden', { value: true })],
+    [{ name: 'file.bin', get data() { return accessor(); } }], [{ name: 'file.bin', data: 42 }],
+    [new Proxy(attachment, { ownKeys() { throw new Error('private details'); } })],
+    [attachment, { ...attachment, data: '' }],
+    ...['', '.', '..', 'folder/file', 'folder\\file', 'file\0', 'file\n', 'file\u007f', '\ud800']
+      .map((name) => [{ ...attachment, name }]),
+    ...['A', 'AB', 'AAB', 'AA=', 'AA\n', 'A/A', 'A+A'].map((data) => [{ ...attachment, data }]),
+  ]) {
+    assert.throws(() => encodePlaintext({ ...text, attachments } as Payload),
+      { name: 'TypeError', message: 'Invalid payload attachments' });
+  }
+  assert.equal(called, false);
 });
 
 test('JSON payloads accept one interoperable value and reject ambiguous or lossy inputs', () => {
@@ -112,7 +173,6 @@ test('JSON payloads accept one interoperable value and reject ambiguous or lossy
       { name: 'TypeError', message: 'Invalid JSON payload value' });
   }
   assert.equal(called, false);
-  assert.throws(() => encodePlaintext({ type: 'application/json', body: null, attachments: [] } as Payload), /payload fields/);
 });
 
 test('a failed seal erases its plaintext and leaves the ratchet reusable', async (t) => {
@@ -417,6 +477,13 @@ test('authenticated invalid payload structures are rejected and consumed', async
     ['{"type":"text/plain","body":[0.5],"attachments":[]}', 'Invalid text payload'],
     ['{"type":"application/json","body":false,"attachments":[],"extra":true}', 'Unexpected JSON fields'],
     ['{"type":"application/json","body":false,"attachments":["unexpected"]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[0,0,0]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":{}}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[{"name":"private.bin","data":"AB"}]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[{"name":"../private.bin","data":""}]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[{"name":"x","data":"","extra":true}]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[{"name":"x","data":"","data":"AA"}]}', 'Duplicate JSON field'],
+    ['{"type":"text/plain","body":"","attachments":[{"name":"x","data":""},{"name":"x","data":"AA"}]}', 'Invalid payload attachments'],
     ['{"type":"application/json","body":{"a":1,"\\u0061":2},"attachments":[]}', 'Duplicate JSON field'],
     ['{"type":"application/json","body":9007199254740992e0,"attachments":[]}', 'Invalid JSON payload number'],
     [`{"type":"application/json","body":${depth65},"attachments":[]}`, 'JSON payload is nested too deeply'],

@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
 import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex } from './hosted-admin.ts';
@@ -24,7 +25,7 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
-  send: 'send ALIAS [--type {text/plain|application/json}] [--request-id ID | --retry ID] [--json]',
+  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--request-id ID | --retry ID] [--json]',
   'session-reset': 'session-reset ALIAS --sender INSTANCE_ID --session SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
 };
@@ -33,7 +34,7 @@ const allowed: Record<string, string[]> = {
   init: ['remote', 'members', 'fallback-days', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
-  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type'], 'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach'], 'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
 };
 
 function help(command?: string) {
@@ -60,7 +61,9 @@ function help(command?: string) {
   }
   if (command === 'send' || !command) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
-    console.log('--json selects a JSON receipt. Retrying requires the same room, input type and stdin bytes.');
+    console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
+    console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit. Older clients skip messages with attachments.`);
+    console.log('--json selects a JSON receipt. Retrying requires the same room, input type, stdin bytes and ordered attachment names and bytes.');
   }
   if (command === 'session-reset') {
     console.log('\nRequest a new session from a sender after losing the saved receive state.');
@@ -68,6 +71,7 @@ function help(command?: string) {
   if (command === 'inbox' || !command) {
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
+    console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
   }
 }
 
@@ -84,7 +88,7 @@ async function main() {
     'master-sha256': { type: 'string' },
     author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
     as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
-    'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' },
+    'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
     sender: { type: 'string' }, session: { type: 'string' },
     json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   } });
@@ -97,7 +101,7 @@ async function main() {
   const options = new Set<string>();
   for (const token of tokens) {
     if (token.kind !== 'option') continue;
-    if (options.has(token.name) || (token.name !== 'state-dir' && !allowed[command].includes(token.name))) {
+    if ((options.has(token.name) && token.name !== 'attach') || (token.name !== 'state-dir' && !allowed[command].includes(token.name))) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
     options.add(token.name);
@@ -167,7 +171,8 @@ async function main() {
         const pinned = await acceptRoom(db, enrollment, required(values.from, 'from'), required(values.as, 'as'));
         await publishRoom(db, pinned.room, pinned.manifest, enrollment);
       } else if (command === 'send') {
-        const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true, type);
+        const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true, type,
+          values.attach);
         if (!accepted) process.exitCode = 1;
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));

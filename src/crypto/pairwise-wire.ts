@@ -9,7 +9,9 @@ const TAG_BYTES = 16;
 const PAIR_PADDED_BLOCKS = 186;
 const MAX_JSON_DEPTH = 64;
 
-export type Payload = { type: 'text/plain'; body: string } | { type: 'application/json'; body: unknown };
+export type Attachment = { name: string; data: string };
+export type Payload = ({ type: 'text/plain'; body: string } | { type: 'application/json'; body: unknown })
+  & { attachments?: readonly Attachment[] };
 
 export const utf8 = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -259,18 +261,66 @@ function serializeJsonBody(body: unknown): string {
   return parts.join('');
 }
 
+function readAttachments(value: unknown, maxLength = Infinity): Attachment[] {
+  const invalid = new TypeError('Invalid payload attachments');
+  const oversized = new RangeError('Payload exceeds the wire size limit');
+  try {
+    if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) throw invalid;
+    const count = Object.getOwnPropertyDescriptor(value, 'length')?.value;
+    if (!Number.isSafeInteger(count) || count < 0) throw invalid;
+    // On send, reject inputs whose minimum JSON size already exceeds the available space.
+    let remaining = maxLength - count * '{"name":"","data":""},'.length - 1;
+    if (remaining < 0) throw oversized;
+    if (Reflect.ownKeys(value).length !== count + 1) throw invalid;
+    const attachments: Attachment[] = [];
+    const names = new Set<string>();
+    for (let i = 0; i < count; i++) {
+      const entry = Object.getOwnPropertyDescriptor(value, String(i));
+      if (!entry?.enumerable || !Object.hasOwn(entry, 'value')) throw invalid;
+      const item: unknown = entry.value;
+      if (typeof item !== 'object' || item === null || Reflect.ownKeys(item).length !== 2) throw invalid;
+      const prototype: unknown = Object.getPrototypeOf(item);
+      if (prototype !== Object.prototype && prototype !== null) throw invalid;
+      const nameField = Object.getOwnPropertyDescriptor(item, 'name');
+      const dataField = Object.getOwnPropertyDescriptor(item, 'data');
+      if (!nameField?.enumerable || !Object.hasOwn(nameField, 'value')
+        || !dataField?.enumerable || !Object.hasOwn(dataField, 'value')) throw invalid;
+      const name: unknown = nameField.value;
+      const data: unknown = dataField.value;
+      if (typeof name !== 'string' || typeof data !== 'string') throw invalid;
+      remaining -= name.length + data.length;
+      if (remaining < 0) throw oversized;
+      if (!name || name === '.' || name === '..' || !name.isWellFormed()
+        || /[/\\\u0000-\u001f\u007f]/.test(name) || names.has(name)) throw invalid;
+      if (data !== '') decodeField(data).fill(0);
+      names.add(name);
+      attachments.push({ name, data });
+    }
+    return attachments;
+  } catch (error) {
+    throw error === oversized ? oversized : invalid;
+  }
+}
+
 export function encodePlaintext(input: string | Payload, recipientCount = 1) {
   if (!Number.isInteger(recipientCount) || recipientCount < 1 || recipientCount > MAX_RECIPIENTS) {
     throw new RangeError('Invalid envelope recipient count');
   }
   let type: unknown = 'text/plain';
   let body: unknown = input;
+  let attachmentsField: PropertyDescriptor | undefined;
   if (typeof input !== 'string') {
     try {
-      if (typeof input !== 'object' || input === null || Reflect.ownKeys(input).length !== 2) throw new TypeError();
+      if (typeof input !== 'object' || input === null) throw new TypeError();
       const typeField = Object.getOwnPropertyDescriptor(input, 'type');
       const bodyField = Object.getOwnPropertyDescriptor(input, 'body');
+      attachmentsField = Object.getOwnPropertyDescriptor(input, 'attachments');
       if (!typeField || !Object.hasOwn(typeField, 'value') || !bodyField || !Object.hasOwn(bodyField, 'value')) {
+        throw new TypeError();
+      }
+      if (Reflect.ownKeys(input).length !== (attachmentsField ? 3 : 2)
+        || (!attachmentsField && 'attachments' in input)
+        || (attachmentsField && (!attachmentsField.enumerable || !Object.hasOwn(attachmentsField, 'value')))) {
         throw new TypeError();
       }
       type = typeField.value;
@@ -290,10 +340,15 @@ export function encodePlaintext(input: string | Payload, recipientCount = 1) {
   } else {
     throw new TypeError('Unsupported payload type');
   }
-  const json = utf8.encode(`{"type":"${type}","body":${encodedBody},"attachments":[]}`);
+  const limit = (PAIR_PADDED_BLOCKS - 2 * (recipientCount - 1)) * PADDING_BLOCK;
+  const prefix = `{"type":"${type}","body":${encodedBody},"attachments":`;
+  const attachments = attachmentsField
+    ? JSON.stringify(readAttachments(attachmentsField.value, limit - 4 - prefix.length - 1))
+    : '[]';
+  const json = utf8.encode(`${prefix}${attachments}}`);
   try {
     const size = paddedLength(json.length);
-    if (size > (PAIR_PADDED_BLOCKS - 2 * (recipientCount - 1)) * PADDING_BLOCK) {
+    if (size > limit) {
       throw new RangeError('Payload exceeds the wire size limit');
     }
     const plaintext = new Uint8Array(size);
@@ -315,9 +370,10 @@ export function decodePayload(plaintext: Uint8Array<ArrayBuffer>): Payload {
     'type', 'body', 'attachments',
   ]);
   const { type, body, attachments } = payload;
-  if (!Array.isArray(attachments) || attachments.length !== 0) throw new TypeError('Invalid payload attachments');
-  if (type === 'application/json') return { type, body };
+  const files = readAttachments(attachments);
+  const fields = files.length ? { attachments: files } : {};
+  if (type === 'application/json') return { type, body, ...fields };
   if (type !== 'text/plain') throw new TypeError('Unsupported payload type');
   if (typeof body !== 'string') throw new TypeError('Invalid text payload');
-  return { type, body };
+  return { type, body, ...fields };
 }

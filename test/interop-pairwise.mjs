@@ -2,10 +2,15 @@ import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations }
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealRoom, sealSessions, Sender } from "../src/crypto/pairwise.ts";
 
+export const inlineAttachments = [
+  { name: "café 🌌.bin", data: "AP8K" },
+  { name: "empty.bin", data: "" },
+];
 export const pairwiseMessages = [
   "Review café notes 🌌\n",
   { type: "application/json", body: { type: "review.completed", checks: [true, 0.25, "café 🌌", 9007199254740991] } },
   { type: "application/json", body: null },
+  { type: "text/plain", body: "See attached", attachments: inlineAttachments },
 ];
 const now = 1;
 const random = (length) => crypto.getRandomValues(new Uint8Array(length));
@@ -77,7 +82,8 @@ export async function prepareRoom(recipients, strict = true) {
   const { contexts, signingSeed } = await transferContexts(recipients);
   return {
     contexts: contexts.map((context) => ({ ...context, strict })),
-    signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[1],
+    signingSeed: hex(signingSeed), messageId: hex(random(16)),
+    message: { ...pairwiseMessages[1], attachments: inlineAttachments },
   };
 }
 

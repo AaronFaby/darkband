@@ -119,6 +119,62 @@ class PairwiseTest(unittest.TestCase):
                 payload = Payload("application/json", value)
                 self.assertEqual(self.receiver.open_payload(self.sender.seal(payload, _NOW, exp), _NOW), payload)
 
+    def test_inline_attachments_and_legacy_open_preserve_ratchet(self):
+        exp = _NOW + 500
+        attachments = [{"name": "café 🌌.bin", "data": "AP8K"}, {"name": "empty", "data": ""}]
+        text = Payload("text/plain", "notes", attachments)
+        typed = Payload("application/json", {"review": True}, attachments)
+        first = self.sender.seal(typed, _NOW, exp)
+        skipped = self.sender.seal(text, _NOW, exp)
+        with self.assertRaisesRegex(PayloadError, "open_payload"):
+            self.receiver.open(skipped, _NOW)
+        self.assertEqual(self.receiver.open_payload(first, _NOW), typed)
+        last = self.sender.seal(text, _NOW, exp)
+        self.assertEqual(self.receiver.open_payload(last, _NOW), text)
+        self.assertEqual(
+            _encode_body(Payload("text/plain", "legacy", [])),
+            _encode_body("legacy"),
+        )
+        self.assertIsNone(_decode_body(_encode_body("legacy")).attachments)
+        for wire in (first, skipped, last):
+            with self.assertRaisesRegex(EnvelopeError, "Replayed envelope"):
+                self.receiver.open_payload(wire, _NOW)
+
+    def test_invalid_inline_attachments_leave_sender_unchanged(self):
+        exp = _NOW + 500
+        for invalid in (
+            {}, (), [{"name": "missing"}],
+            [{"name": "ok", "data": "", "media_type": "text/plain"}],
+            [{"name": "dup", "data": ""}, {"name": "dup", "data": "AA"}],
+            *(
+                [{"name": name, "data": ""}]
+                for name in ("", ".", "..", "a/b", "a\\b", "a\x00", "a\x1f", "a\x7f", "\ud800", 42)
+            ),
+            *([{"name": "ok", "data": data}] for data in ("=", "AA==", "_x", "+/8", "A", "AA\n", "é", b"")),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "^Invalid payload attachments$"):
+                    self.sender.seal(Payload("text/plain", "", invalid), _NOW, exp)
+        wire = self.sender.seal("valid", _NOW, exp)
+        header = json.loads(_raw(json.loads(wire)["h"]))
+        self.assertEqual(header["recipients"][0]["n"], 0)
+
+    def test_inline_attachments_share_the_padded_room_limit(self):
+        limit = 182 * 1024
+        empty = {"type": "text/plain", "body": "", "attachments": [{"name": "full.bin", "data": ""}]}
+        size = limit - 4 - len(json.dumps(empty, separators=(",", ":")))
+        blocks, remainder = divmod(size, 4)
+        attachments = [{"name": "full.bin", "data": "A" * (blocks * 4)}]
+        payload = Payload("text/plain", "x" * remainder, attachments)
+        self.assertEqual(len(_encode_body(payload, 3)), limit)
+        self.assertEqual(_decode_body(_encode_body(payload, 3)), payload)
+        with self.assertRaisesRegex(ValueError, "wire limit"):
+            _encode_body(payload._replace(body=payload.body + "x"), 3)
+        with patch("darkband.pairwise._json") as serialize:
+            with self.assertRaisesRegex(ValueError, "wire limit"):
+                _encode_body(payload._replace(body="x" * limit), 3)
+            serialize.assert_not_called()
+
     def test_invalid_payload_inputs_leave_ratchet_unchanged(self):
         exp = _NOW + 500
         nested = None
@@ -502,15 +558,32 @@ class PairwiseTest(unittest.TestCase):
                 self._assert_invalid_encrypted_payload(
                     b'{"type":"application/json","body":' + body + b',"attachments":[]}', reason,
                 )
+        for attachments, reason in (
+            (b'null', "Invalid payload attachments"),
+            (b'[{"name":"private/file","data":"secret contents"}]', "^Invalid payload attachments$"),
+            (b'[{"name":"file","data":"_x"}]', "^Invalid payload attachments$"),
+            (b'[{"name":"file","data":"","data":"AA"}]', "^Duplicate JSON field$"),
+            (b'[{"name":"\\ud800","data":""}]', "^Invalid payload attachments$"),
+            (b'[{"name":"file","data":""},{"name":"file","data":"AA"}]', "^Invalid payload attachments$"),
+        ):
+            with self.subTest(attachments=attachments):
+                self._assert_invalid_encrypted_payload(
+                    b'{"type":"text/plain","body":"","attachments":' + attachments + b'}', reason,
+                )
+        self._assert_invalid_encrypted_payload(
+            b'{"type":"text/plain","body":"","attachments":[' + b'0,' * 12000 + b'0]}',
+            "^Invalid payload attachments$",
+        )
         self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, _NOW + 500), _NOW), "next")
 
     def _assert_invalid_encrypted_payload(self, payload, reason):
-        plaintext = (len(payload).to_bytes(4, "big") + payload).ljust(1024, b"\x00")
+        plaintext = len(payload).to_bytes(4, "big") + payload
+        plaintext += bytes(-len(plaintext) % 1024)
         with patch("darkband.pairwise._encode_body", return_value=plaintext):
             wire = self.sender.seal("text", _NOW, _NOW + 500)
-        with self.assertRaisesRegex(ValueError, reason):
+        with self.assertRaisesRegex(PayloadError, reason):
             self.receiver.open_payload(wire, _NOW)
-        with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+        with self.assertRaisesRegex(EnvelopeError, "Replayed envelope"):
             self.receiver.open_payload(wire, _NOW)
 
     def test_concurrent_operations_keep_unique_indices_and_allow_one_open(self):

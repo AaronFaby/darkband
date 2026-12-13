@@ -55,10 +55,12 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
     return { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient, prekey };
   }));
   const messageId = decode(id(90));
-  const handoff = { type: 'application/json' as const, body: { pr: 42, ready: true, notes: null } };
+  const handoff = { type: 'application/json' as const, body: { pr: 42, ready: true, notes: null },
+    attachments: [{ name: 'résumé.bin', data: encode(Uint8Array.of(0, 1, 0xfb, 0xff)) }] };
   const mutable = structuredClone(handoff);
   const pending = sealRoom(room.trust, pairs, seed(4), mutable, now, now + 120, messageId);
   mutable.body.pr = 99;
+  mutable.attachments[0].data = '';
   const wire = await pending;
   const entries = parseEnvelopes(wire);
   assert.equal(entries.length, 3);
@@ -195,14 +197,19 @@ test('recipient eligibility distinguishes expiry and revocation and enforces the
   for (let count = 1; count <= 3; count++) {
     const capacity = (186 - 2 * (count - 1)) * 1024;
     for (const type of ['text/plain', 'application/json'] as const) {
-      const overhead = 4 + utf8.encode(JSON.stringify({ type, body: '', attachments: [] })).length;
-      const bytes = capacity - overhead;
-      const body = 'é'.repeat(Math.floor(bytes / 2)) + 'x'.repeat(bytes % 2);
-      const payload: Payload = { type, body };
-      assert.equal(encodePlaintext(payload, count).length, capacity);
-      assert.throws(() => encodePlaintext({ ...payload, body: body + 'x' }, count), /wire size limit/);
+      for (const attachments of [[], [{ name: 'résumé".bin', data: 'AA'.repeat(64000) }]]) {
+        const overhead = 4 + utf8.encode(JSON.stringify({ type, body: '', attachments })).length;
+        const bytes = capacity - overhead;
+        const body = 'é'.repeat(Math.floor(bytes / 2)) + 'x'.repeat(bytes % 2);
+        const payload: Payload = { type, body, ...(attachments.length ? { attachments } : {}) };
+        assert.equal(encodePlaintext(payload, count).length, capacity);
+        assert.throws(() => encodePlaintext({ ...payload, body: body + 'x' }, count), /wire size limit/);
+      }
     }
   }
+  const data = 'AA'.repeat(50000);
+  assert.throws(() => encodePlaintext({ type: 'text/plain', body: '', attachments: [{ name: 'one', data }, { name: 'two', data }] }),
+    { name: 'RangeError', message: 'Payload exceeds the wire size limit' });
 });
 
 test('a paired recipient retains the revocation error after its certificate expires', async () => {

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
 import { encodePlaintext, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
@@ -44,7 +46,55 @@ function directoryChanged(error: unknown): boolean {
     && error.cause.status === 409 && error.cause.code === 'directory_changed';
 }
 
-async function readInput(type: Payload['type']): Promise<{ payload: Payload; digest: string }> {
+function readAttachment(path: string, bytes: Buffer, limit: number): number | undefined {
+  try {
+    if (!lstatSync(path).isFile()) return;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile()) return;
+      if (info.size > limit) return info.size;
+      let length = 0;
+      while (length <= limit) {
+        const read = readSync(fd, bytes, length, limit + 1 - length, null);
+        if (read === 0) break;
+        length += read;
+      }
+      return length;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Filesystem errors may include the original path.
+    return;
+  }
+}
+
+function readAttachments(paths: readonly string[]): NonNullable<Payload['attachments']> {
+  const bytes = Buffer.alloc(Math.floor(MAX_WIRE_BYTES * 3 / 4) + 1);
+  const attachments = [];
+  let remaining = MAX_WIRE_BYTES;
+  try {
+    for (const path of paths) {
+      const name = basename(path);
+      remaining -= Buffer.byteLength(JSON.stringify({ name, data: '' })) + 1;
+      if (remaining < 0) throw new RangeError('Attachments exceed the wire size limit');
+      const limit = Math.floor(remaining * 3 / 4);
+      const length = readAttachment(path, bytes, limit);
+      if (length === undefined) throw new Error('Attachment must be a readable regular file');
+      if (length > limit) throw new RangeError('Attachments exceed the wire size limit');
+      const data = bytes.toString('base64url', 0, length);
+      bytes.fill(0, 0, length);
+      remaining -= data.length;
+      attachments.push({ name, data });
+    }
+    return attachments;
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+async function readInput(type: Payload['type'], paths: readonly string[]): Promise<{ payload: Payload; digest: string }> {
   const chunks: Buffer[] = [];
   let length = 0;
   try {
@@ -58,8 +108,13 @@ async function readInput(type: Payload['type']): Promise<{ payload: Payload; dig
     try {
       const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
       const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
+      if (paths.length > 0) payload.attachments = readAttachments(paths);
       encodePlaintext(payload).fill(0);
-      const digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
+      let digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
+      if (payload.attachments) {
+        digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
+          .update(JSON.stringify(payload.attachments)).digest('hex');
+      }
       return { payload, digest };
     } finally {
       input.fill(0);
@@ -302,20 +357,22 @@ function writeReceipt(receipt: Receipt, json: boolean): void {
 }
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
-  retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain'): Promise<boolean> {
+  retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = []): Promise<boolean> {
   pruneSecrets(db, nowSeconds());
   const row = db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias) as unknown as PinnedRoom | undefined;
   if (!row) throw new Error('No room is pinned under that alias');
   const id = retry ?? requestId ?? randomId();
   if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error('Invalid request ID');
-  const input = await readInput(type);
+  const input = await readInput(type, paths);
   const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
     db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
     const existing = savedSend(db, id);
     if (retry !== undefined) {
       if (!existing) return;
-      if (existing.room_id !== row.id || existing.digest !== input.digest) throw new Error('Retry room, input type or stdin content changed');
+      if (existing.room_id !== row.id || existing.digest !== input.digest) {
+        throw new Error('Retry room, input type or stdin content changed, or attachments differ');
+      }
       return existing;
     }
     if (existing) throw new Error('Request ID already exists. Use --retry with the original input');

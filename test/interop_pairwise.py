@@ -77,7 +77,13 @@ def open_pairwise(transfer, seed):
     receiver = Receiver(trust, pair, transfer["state"] if "state" in transfer else bytes.fromhex(seed))
     wires = transfer["wires"]
     if transfer.get("typed"):
-        messages = [receiver.open_payload(wire, now)._asdict() for wire in reversed(wires)]
+        messages = []
+        for wire in reversed(wires):
+            payload = receiver.open_payload(wire, now)
+            message = payload._asdict()
+            if payload.attachments is None:
+                del message["attachments"]
+            messages.append(message)
     else:
         messages = [receiver.open(wire, now) for wire in reversed(wires)]
     try:

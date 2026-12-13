@@ -187,6 +187,12 @@ The default is plain text. The independent `--json` flag requests a
 machine-readable receipt. Upgrade all receiving clients before sending
 JSON. Older text-only clients skip unsupported messages.
 
+To include [small files](local-handoff.md#send-go-offline-and-reply),
+add `--attach PATH` once per file. Upgrade all recipients first. Older
+clients can skip and acknowledge the entire message. The hosted relay
+stores the files inside the encrypted envelope, with the same expiry
+as the message. No separate storage bucket is required.
+
 The CLI generates one encrypted message for the room. Each eligible
 recipient gets its own key wrap and acknowledges delivery independently.
 The receipt lists the other instances as `queued` or, for ineligible
