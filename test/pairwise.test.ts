@@ -477,6 +477,7 @@ test('authenticated invalid payload structures are rejected and consumed', async
     ['{"type":"text/plain","body":[0.5],"attachments":[]}', 'Invalid text payload'],
     ['{"type":"application/json","body":false,"attachments":[],"extra":true}', 'Unexpected JSON fields'],
     ['{"type":"application/json","body":false,"attachments":["unexpected"]}', 'Invalid payload attachments'],
+    ['{"type":"text/plain","body":"","attachments":[0,0,0]}', 'Invalid payload attachments'],
     ['{"type":"text/plain","body":"","attachments":{}}', 'Invalid payload attachments'],
     ['{"type":"text/plain","body":"","attachments":[{"name":"private.bin","data":"AB"}]}', 'Invalid payload attachments'],
     ['{"type":"text/plain","body":"","attachments":[{"name":"../private.bin","data":""}]}', 'Invalid payload attachments'],

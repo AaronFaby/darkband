@@ -261,14 +261,14 @@ function serializeJsonBody(body: unknown): string {
   return parts.join('');
 }
 
-function readAttachments(value: unknown, maxLength: number): Attachment[] {
+function readAttachments(value: unknown, maxLength = Infinity): Attachment[] {
   const invalid = new TypeError('Invalid payload attachments');
   const oversized = new RangeError('Payload exceeds the wire size limit');
   try {
     if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) throw invalid;
     const count = Object.getOwnPropertyDescriptor(value, 'length')?.value;
     if (!Number.isSafeInteger(count) || count < 0) throw invalid;
-    // Reject inputs whose minimum JSON size already exceeds the available space.
+    // On send, reject inputs whose minimum JSON size already exceeds the available space.
     let remaining = maxLength - count * '{"name":"","data":""},'.length - 1;
     if (remaining < 0) throw oversized;
     if (Reflect.ownKeys(value).length !== count + 1) throw invalid;
@@ -370,7 +370,7 @@ export function decodePayload(plaintext: Uint8Array<ArrayBuffer>): Payload {
     'type', 'body', 'attachments',
   ]);
   const { type, body, attachments } = payload;
-  const files = readAttachments(attachments, length);
+  const files = readAttachments(attachments);
   const fields = files.length ? { attachments: files } : {};
   if (type === 'application/json') return { type, body, ...fields };
   if (type !== 'text/plain') throw new TypeError('Unsupported payload type');

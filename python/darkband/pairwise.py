@@ -334,14 +334,14 @@ def _validate_json(value: JSONValue, budget: int = _MAX_WIRE, depth: int = 0) ->
     return budget
 
 
-def _validate_attachments(attachments: list[Attachment], budget: int) -> list[Attachment]:
+def _validate_attachments(attachments: list[Attachment], budget: int | None) -> list[Attachment]:
     if type(attachments) is not list:
         raise ValueError("Invalid payload attachments")
-    # Count a lower bound before reading data, then check the padded UTF-8 size after serialization.
-    entry_size = len('{"name":"","data":""},')
-    budget -= 1 + len(attachments) * entry_size
-    if budget < 0:
-        raise ValueError("Envelope exceeds the wire limit")
+    if budget is not None:
+        # Bound the cost of serializing SDK inputs. Received payloads are already wire-bounded.
+        budget -= 1 + len(attachments) * len('{"name":"","data":""},')
+        if budget < 0:
+            raise ValueError("Envelope exceeds the wire limit")
     names = set()
     files: list[Attachment] = []
     for attachment in attachments:
@@ -353,9 +353,10 @@ def _validate_attachments(attachments: list[Attachment], budget: int) -> list[At
         name, data = attachment["name"], attachment["data"]
         if type(name) is not str or type(data) is not str:
             raise ValueError("Invalid payload attachments")
-        budget -= len(name) + len(data)
-        if budget < 0:
-            raise ValueError("Envelope exceeds the wire limit")
+        if budget is not None:
+            budget -= len(name) + len(data)
+            if budget < 0:
+                raise ValueError("Envelope exceeds the wire limit")
         if name in ("", ".", "..") or _INVALID_ATTACHMENT_NAME.search(name) or name in names:
             raise ValueError("Invalid payload attachments")
         try:
@@ -367,7 +368,7 @@ def _validate_attachments(attachments: list[Attachment], budget: int) -> list[At
     return files
 
 
-def _validate_payload(payload: Payload, budget: int = _MAX_WIRE) -> Payload:
+def _validate_payload(payload: Payload, budget: int | None = None) -> Payload:
     if type(payload.type) is not str:
         raise ValueError("Invalid payload type")
     if payload.type == "text/plain":
@@ -375,9 +376,10 @@ def _validate_payload(payload: Payload, budget: int = _MAX_WIRE) -> Payload:
             raise ValueError("Invalid text payload")
     elif payload.type != "application/json":
         raise ValueError("Unsupported payload type")
-    budget = _validate_json(payload.body, budget)
+    remaining = _validate_json(payload.body, _MAX_WIRE if budget is None else budget)
     if payload.attachments is not None:
-        return payload._replace(attachments=_validate_attachments(payload.attachments, budget))
+        attachments = _validate_attachments(payload.attachments, None if budget is None else remaining)
+        return payload._replace(attachments=attachments)
     return payload
 
 

@@ -570,15 +570,20 @@ class PairwiseTest(unittest.TestCase):
                 self._assert_invalid_encrypted_payload(
                     b'{"type":"text/plain","body":"","attachments":' + attachments + b'}', reason,
                 )
+        self._assert_invalid_encrypted_payload(
+            b'{"type":"text/plain","body":"","attachments":[' + b'0,' * 12000 + b'0]}',
+            "^Invalid payload attachments$",
+        )
         self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, _NOW + 500), _NOW), "next")
 
     def _assert_invalid_encrypted_payload(self, payload, reason):
-        plaintext = (len(payload).to_bytes(4, "big") + payload).ljust(1024, b"\x00")
+        plaintext = len(payload).to_bytes(4, "big") + payload
+        plaintext += bytes(-len(plaintext) % 1024)
         with patch("darkband.pairwise._encode_body", return_value=plaintext):
             wire = self.sender.seal("text", _NOW, _NOW + 500)
-        with self.assertRaisesRegex(ValueError, reason):
+        with self.assertRaisesRegex(PayloadError, reason):
             self.receiver.open_payload(wire, _NOW)
-        with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+        with self.assertRaisesRegex(EnvelopeError, "Replayed envelope"):
             self.receiver.open_payload(wire, _NOW)
 
     def test_concurrent_operations_keep_unique_indices_and_allow_one_open(self):

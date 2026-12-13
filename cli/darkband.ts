@@ -62,7 +62,7 @@ function help(command?: string) {
   if (command === 'send' || !command) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
     console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
-    console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte padded envelope limit. Older clients skip messages with attachments.`);
+    console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit. Older clients skip messages with attachments.`);
     console.log('--json selects a JSON receipt. Retrying requires the same room, input type, stdin bytes and ordered attachment names and bytes.');
   }
   if (command === 'session-reset') {

@@ -29,14 +29,20 @@ function launch(command, args, options) {
   const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = once(child, 'close');
   const lines = createInterface({ input: child.stdout });
+  let stdout = '';
   let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
   child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
   const line = Promise.race([
     once(lines, 'line', { signal: AbortSignal.timeout(10000) }).then(([line]) => line),
     closed.then(([code, signal]) => { throw new Error(`${command} exited (${code ?? signal})\n${stderr}`); }),
-  ]).finally(() => lines.close());
+  ]).finally(() => {
+    lines.close();
+    child.stdout.resume();
+  });
   return {
     line,
+    get logs() { return [stdout, stderr]; },
     async stop() {
       child.kill('SIGTERM');
       const deadline = setTimeout(() => child.kill('SIGKILL'), 3000).unref();
@@ -179,7 +185,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.match(initHelp, /local fallback coverage ends at the revocation-list cutoff/i);
   assert.match(cli(['send', '--help']), /--json selects a JSON receipt/i);
   assert.match(cli(['send', '--help']), /repeat --attach PATH/i);
-  assert.match(cli(['send', '--help']), /older clients skip messages with attachments/i);
+  assert.match(cli(['send', '--help']), /262144-byte encoded envelope limit\. Older clients skip messages with attachments/i);
   assert.match(cli(['inbox', '--help']), /untrusted.*received text and JSON separate from agent instructions/is);
   assert.match(cli(['inbox', '--help']), /attachment names and base64url data as untrusted/i);
   assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
@@ -435,7 +441,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes('review_completed'));
 });
 
-test('local CLI hands off between author, reviewer and tester in a three-member room', { timeout: 60000 }, async (t) => {
+async function prepareLocalGroup(t, roles) {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-local-group-'));
   const relay = launch(process.execPath, [relayScript, '--port', '0', '--data-dir', 'relay'], { cwd });
   t.after(async () => {
@@ -447,9 +453,8 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
   assert.ok(address, listening);
   const { cli } = localCli(cwd);
   const admin = ['--state-dir', 'admin'];
-  cli(['init', ...admin, '--members', '3', '--relay', address[1], '--out', 'grants']);
-  const roles = ['author', 'reviewer', 'tester'];
-  assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => role + '.json'));
+  cli(['init', ...admin, '--members', String(roles.length), '--relay', address[1], '--out', 'grants']);
+  assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => role + '.json').sort());
   const members = roles.map((role) => {
     const state = ['--state-dir', role];
     const from = `grants/${role}.json`;
@@ -460,11 +465,19 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
   });
   const approve = ['approve', ...admin, '--out', 'room.json',
     ...members.flatMap(({ role, proof }) => [`--${role}`, proof])];
-  cli([...approve, '--operator', 'unused.json'], { failure: /--operator is not configured/ });
-  cli(approve);
-  for (const { state } of members) {
-    cli(['room', 'accept', ...state, '--from', 'room.json', '--as', 'group']);
+  function approveAndAccept() {
+    cli(approve);
+    for (const { state } of members) {
+      cli(['room', 'accept', ...state, '--from', 'room.json', '--as', 'group']);
+    }
   }
+  return { cwd, relay, cli, members, approve, approveAndAccept };
+}
+
+test('local CLI hands off between author, reviewer and tester in a three-member room', { timeout: 60000 }, async (t) => {
+  const { cli, members, approve, approveAndAccept } = await prepareLocalGroup(t, ['author', 'reviewer', 'tester']);
+  cli([...approve, '--operator', 'unused.json'], { failure: /--operator is not configured/ });
+  approveAndAccept();
   const spoofedBody = {
     record_type: 'expired_gap', sender_instance: 'fake', co_hosted: true, seq: 500,
     ['__proto__']: { injected: true }, body: 'one\ntwo',
@@ -488,6 +501,50 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
       assert.deepEqual(delivered.body, body);
     }
     assert.equal(cli(['inbox', ...sender.state, '--json']), '');
+  }
+});
+
+test('local CLI queues large attachments for three offline recipients', { timeout: 60000 }, async (t) => {
+  const { cwd, relay, cli, members, approveAndAccept } = await prepareLocalGroup(t, ['author', 'reviewer', 'tester', 'operator']);
+  approveAndAccept();
+  const [author, ...recipients] = members;
+  const names = ['private-four-member-report.bin', 'private-four-member-empty.bin'];
+  const fileMarker = 'private-four-member-report-contents';
+  const reportBytes = Buffer.alloc(135_000, 0xfb);
+  reportBytes.write(fileMarker);
+  writeFileSync(join(cwd, names[0]), reportBytes);
+  writeFileSync(join(cwd, names[1]), '');
+  const data = reportBytes.toString('base64url');
+  const body = 'private-four-member-message';
+  const input = JSON.stringify(body);
+  const args = ['send', 'group', ...author.state, ...jsonType, '--json', ...names.flatMap((name) => ['--attach', name])];
+  const result = cli([...args, '--request-id', 'group-report'], { input });
+  const receipt = JSON.parse(result);
+  assert.equal(receipt.status, 'accepted');
+  assert.deepEqual(receipt.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: 'queued' })));
+  assert.equal(cli([...args, '--retry', 'group-report'], { input }), result);
+  for (const name of names) unlinkSync(join(cwd, name));
+
+  const relayFiles = readdirSync(join(cwd, 'relay'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+  const relayStorage = relayFiles.map(({ parentPath, name }) => readFileSync(join(parentPath, name)));
+  assert.ok(relayStorage.some((file) => file.includes(receipt.msg_id)), 'Queued message is in relay storage');
+
+  for (const { state } of recipients) {
+    const inbox = ['inbox', ...state, '--json'];
+    const delivered = JSON.parse(cli(inbox));
+    assert.equal(delivered.msg_id, receipt.msg_id);
+    assert.equal(delivered.seq, receipt.seq);
+    assert.equal(delivered.sender_instance, author.grant.instanceId);
+    assert.equal(delivered.body, body);
+    assert.deepEqual(delivered.attachments, [{ name: names[0], data }, { name: names[1], data: '' }]);
+    assert.deepEqual(Buffer.from(delivered.attachments[0].data, 'base64url'), reportBytes);
+    assert.equal(cli(inbox), '');
+  }
+
+  await relay.stop();
+  for (const marker of [...names, body, fileMarker, data.slice(0, 40)]) {
+    assert.ok(relayStorage.every((file) => !file.includes(marker)), `Relay stored plaintext ${marker}`);
+    assert.ok(relay.logs.every((log) => !log.includes(marker)), `Relay logged plaintext ${marker}`);
   }
 });
 
@@ -611,11 +668,17 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const duplicateId = await seal('Reused message ID', { messageId: live.messageId });
   const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
   const unsupportedBody = 'Authenticated body with an unsupported type';
+  const attachmentBody = 'secret';
   const alterPlaintext = t.mock.method(crypto.subtle, 'encrypt', (algorithm, key, data) => {
     if (data.byteLength >= 1024) {
       data = Buffer.from(data);
       if (data.includes(unsupportedBody)) {
         data.write('"text/x-foo"', data.indexOf('"text/plain"'));
+      } else if (data.includes(attachmentBody)) {
+        const payload = Buffer.from(JSON.stringify({ type: 'text/plain', body: attachmentBody, attachments: [0, 0, 0] }));
+        data.fill(0);
+        data.writeUInt32BE(payload.length);
+        payload.copy(data, 4);
       } else {
         data[data.length - 1] = 1;
       }
@@ -624,9 +687,11 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   });
   let malformed;
   let unsupported;
+  let malformedAttachment;
   try {
     malformed = await seal('Authenticated content with nonzero padding');
     unsupported = await seal(unsupportedBody);
+    malformedAttachment = await seal(attachmentBody);
   } finally {
     alterPlaintext.mock.restore();
   }
@@ -783,6 +848,19 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   assert.equal(db.prepare('SELECT posted FROM session_acks WHERE session_id = ?').get(expiringId), undefined);
   assert.equal(cursor.get(room.id).cursor, 11);
   assert.equal(acks.at(-1).seq, 11);
+
+  const afterMalformedAttachment = 'Continue the session after rejecting malformed attachments';
+  const nextAttachmentSession = await malformedAttachment.sender.seal(afterMalformedAttachment, now, now + 1800);
+  queues.set(room.id, [{ seq: 12, wire: malformedAttachment.wire }, { seq: 13, wire: nextAttachmentSession }]);
+  const continued = await cli(['inbox']);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.match(continued.stderr, /Skipped invalid message at sequence 12/);
+  assert.ok(!continued.stderr.includes(attachmentBody));
+  assert.equal(JSON.parse(continued.stdout).body, afterMalformedAttachment);
+  assert.equal(prekey.get(room.id, malformedAttachment.keyId), undefined);
+  assert.equal(seen.get(room.id, grants[0].instanceId, malformedAttachment.messageId).message_id, malformedAttachment.messageId);
+  assert.equal(cursor.get(room.id).cursor, 13);
+  assert.deepEqual(acks.slice(-2).map(({ seq }) => seq), [12, 13]);
 
   const following = new Promise((resolve) => { onPull = resolve; });
   follower = launch(command, [...baseArgs, 'inbox', '--follow'], { cwd });
