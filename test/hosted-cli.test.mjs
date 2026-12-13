@@ -16,6 +16,7 @@ import { build } from 'esbuild';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
 import { sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 
@@ -463,12 +464,12 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   assert.equal(JSON.parse(await run(inbox(author))).body, 'Delivered after signer rotation');
 });
 
-test('hosted three-member CLI delivers to each role and monitors a live and offline relay' + transport, { timeout: 40000 }, async (t) => {
+test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitors outages' + transport, { timeout: 40000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, origin, launch, cli, meta } = harness;
   const roles = ['author', 'reviewer', 'tester'];
   const states = roles.map((role) => ['--state-dir', role]);
-  const init = launch([...admin, 'init', '--remote', '--members', '3', '--relay', origin, '--out', 'grants']);
+  const init = launch([...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants']);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
   const instances = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))).grant.instanceId);
@@ -488,6 +489,28 @@ test('hosted three-member CLI delivers to each role and monitors a live and offl
   await cli(approve);
   for (const { status, stderr } of await Promise.all(enrollments.map(({ done }) => done))) assert.equal(status, 0, stderr);
   await cli([...admin, 'revoke', 'operator'], { failure: /operator role is not configured/ });
+  const initial = meta('admin', 'hosted:admin-directory');
+  const hostedRoom = await verifyDirectory(initial, pin, seconds());
+  assert.equal(hostedRoom.strict, false);
+  assert.equal(hostedRoom.fallbackDays, 3);
+  for (const [index, role] of roles.entries()) {
+    using db = new DatabaseSync(join(cwd, role, 'state.sqlite'), { readOnly: true });
+    const keys = db.prepare('SELECT * FROM prekeys WHERE fallback_from IS NOT NULL ORDER BY fallback_from').all();
+    assert.equal(keys.length, 3);
+    let next = keys[0].fallback_from;
+    assert.ok(next <= seconds());
+    assert.ok(keys.at(-1).expires_at > hostedRoom.cutoff);
+    for (const { fallback_from, expires_at, published, record } of keys) {
+      const verified = await verifyPrekey(decode(record), hostedRoom.keys[index], next);
+      assert.equal(published, 1);
+      assert.equal(verified.kind, 'fallback');
+      assert.equal(verified.validFrom, fallback_from);
+      assert.equal(verified.expiresAt, expires_at);
+      assert.equal(fallback_from, next);
+      assert.equal(expires_at - fallback_from, 86400);
+      next = expires_at;
+    }
+  }
 
   for (const index of [0, 2]) {
     const body = `Message from ${roles[index]}`;
@@ -511,7 +534,6 @@ test('hosted three-member CLI delivers to each role and monitors a live and offl
   const options = { env: { DARKBAND_MONITOR_TOKEN: monitorToken } };
   await cli(monitor, { ...options, failure: /Missing required option --state-dir/ });
   await cli([...monitor, ...author], { ...options, failure: /dedicated state directory/ });
-  const initial = meta('admin', 'hosted:admin-directory');
   const { issuedAt, list, signer } = directoryDeadlines(initial);
   const signals = {
     transport: { record_type: 'monitor_transport', status: 'ok' },

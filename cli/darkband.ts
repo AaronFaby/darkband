@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
 import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex } from './hosted-admin.ts';
 import { inbox, resetSession } from './inbox.ts';
@@ -11,7 +12,7 @@ import { sendMessage } from './send.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote] [--members {2|3|4}] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote] [--members {2|3|4}] [--fallback-days N] --relay ORIGIN --out GRANT_DIR',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
@@ -29,7 +30,7 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'members', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
+  init: ['remote', 'members', 'fallback-days', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type'], 'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
@@ -41,6 +42,12 @@ function help(command?: string) {
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
     console.log('Confirm each fingerprint over the provisioning channel and supply it to approve.');
+  }
+  if (!command || command === 'init') {
+    console.log('\nRooms are strict by default and require one-time prekeys for new sessions.');
+    console.log(`--fallback-days N accepts 1 through ${MAX_FALLBACK_DAYS} to enable daily fallback prekeys in a new room.`);
+    console.log('Local fallback coverage ends at the revocation-list cutoff, less than 24 hours after approval.');
+    console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
@@ -76,7 +83,7 @@ async function main() {
     relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
     'master-sha256': { type: 'string' },
     author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
-    as: { type: 'string' }, members: { type: 'string' },
+    as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
     'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' },
     sender: { type: 'string' }, session: { type: 'string' },
     json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
@@ -113,8 +120,13 @@ async function main() {
       const output = required(values.out, 'out');
       if (values.members !== undefined && !/^[234]$/.test(values.members)) throw new Error('Choose 2, 3 or 4 room members');
       const members = values.members === undefined ? undefined : Number(values.members);
-      if (values.remote) await initializeHosted(db, workspace, origin, output, members);
-      else initialize(db, origin, output, members);
+      const fallbackDays = values['fallback-days'] === undefined ? undefined : Number(values['fallback-days']);
+      if (fallbackDays !== undefined && (!Number.isInteger(fallbackDays) || fallbackDays < 1 || fallbackDays > MAX_FALLBACK_DAYS
+        || String(fallbackDays) !== values['fallback-days'])) {
+        throw new Error(`--fallback-days requires an integer from 1 through ${MAX_FALLBACK_DAYS}`);
+      }
+      if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays);
+      else initialize(db, origin, output, members, fallbackDays);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');
       if (values.out !== undefined) {

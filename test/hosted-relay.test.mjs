@@ -357,7 +357,8 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     db.exec(`INSERT INTO deliveries VALUES
       (1,1,0,0),(1,2,1,1), (2,1,0,0),(2,2,1,1), (3,1,0,0),(3,2,1,1),
       (4,1,0,0),(4,2,0,0), (5,1,0,0),(5,2,0,0)`);
-    db.prepare("INSERT INTO prekeys VALUES (1,'key','record',?,?,0,?)").run(clock - 600, clock + 1, messageIds[0]);
+    db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id) " +
+      "VALUES (1,'key','record',?,?,0,?)").run(clock - 600, clock + 1, messageIds[0]);
 
     // Reopen with pending rows written before the patched relay loaded the revoked directory.
     const restarted = new Room(context, roomEnv);

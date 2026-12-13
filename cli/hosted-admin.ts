@@ -16,6 +16,7 @@ interface Admin extends Authority {
   masterHash: string;
   adminCert: string;
   invites: Invite[];
+  fallbackDays?: number;
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
@@ -49,7 +50,9 @@ function requireUnused(db: DatabaseSync): void {
   }
 }
 
-export async function initializeHosted(db: DatabaseSync, workspace: string, origin: string, output: string, members?: number): Promise<void> {
+export async function initializeHosted(
+  db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number,
+): Promise<void> {
   const relay = relayOrigin(origin);
   const destination = directory(output, true, true);
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
@@ -87,6 +90,7 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
       const created: Admin = {
         relay, masterHash, adminCert: encode(adminCert), adminSeed: encode(administrator.privateSeed),
         revokerSeed: encode(revoker.privateSeed), invites: Array.from({ length: members ?? 2 }, makeInvite),
+        ...(fallbackDays === undefined ? {} : { fallbackDays }),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -101,6 +105,7 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
   }
   if (admin.relay !== relay) throw new Error('This state directory already has a different relay');
   if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
+  if (fallbackDays !== undefined && admin.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(`Keep ${masterPath} offline after initialization`);
@@ -196,7 +201,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     try {
       const now = nowSeconds();
       const manifest = await issueWithAdmin(decode(admin.adminCert), adminSeed, revokerSeed,
-        admin.invites.map(({ grant }) => grant), approved, now);
+        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
         const concurrent = metadata<Directory>(db, directoryKey);

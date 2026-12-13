@@ -29,7 +29,7 @@ export function cli(state, args, input = '') {
   });
 }
 
-export async function fixture(t, { members = 2, publishReviewer = true } = {}) {
+export async function fixture(t, { members = 2, publishReviewer = true, fallbackDays = 0 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'darkband-send-'));
   const child = spawn(process.execPath, [relayScript, '--port', '0', '--data-dir', join(root, 'relay')], {
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -64,7 +64,7 @@ export async function fixture(t, { members = 2, publishReviewer = true } = {}) {
     expiresAt: issuedAt + 3600,
   }));
   const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, issuedAt));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, issuedAt);
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, issuedAt, fallbackDays);
   const room = await verifyRoom(manifest, nowSeconds());
   const agents = peers.map(({ privateSeed: seed }, own) => {
     const state = directory(join(root, String(own)), true, true);

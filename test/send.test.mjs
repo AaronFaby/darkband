@@ -7,7 +7,7 @@ import { stdin } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { pairFor, post } from '../cli/relay.ts';
+import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage } from '../cli/send.ts';
 import { openState, SESSION_AGE, storeMetadata } from '../cli/state.ts';
@@ -15,7 +15,7 @@ import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
-import { signPrekey } from '../src/crypto/prekey.ts';
+import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
@@ -87,6 +87,60 @@ async function ageRelaySession(author) {
     relayDb.close();
   }
 }
+
+test('concurrent fallback refills replay a committed publication after losing its response', async (t) => {
+  const [, reviewer] = await fixture(t, { publishReviewer: false, fallbackDays: 2 });
+  const { db, context } = reviewer;
+  const fetchRelay = globalThis.fetch;
+  const loss = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const response = await fetchRelay(url, init);
+    assert.equal(response.status, 200);
+    await response.body.cancel();
+    throw new Error('Interrupted after fallback publication');
+  });
+  await assert.rejects(refillFallback(db, context), /Interrupted after fallback publication/);
+  loss.mock.restore();
+  const keys = db.prepare('SELECT key_id, record, published FROM prekeys ORDER BY fallback_from');
+  const staged = keys.all();
+  assert.ok(staged.length > 0);
+  assert.ok(staged.every(({ published }) => published === 0));
+  using concurrent = openState(reviewer.state);
+  await Promise.all([refillFallback(db, context), refillFallback(concurrent, context)]);
+  assert.deepEqual(keys.all(), staged.map((row) => Object.assign(row, { published: 1 })));
+});
+
+test('a relay ahead of the recipient can refuse an expiring fallback without blocking the next window', async (t) => {
+  const [, reviewer] = await fixture(t, { publishReviewer: false, fallbackDays: 2 });
+  const { context, db, seed } = reviewer;
+  const now = nowSeconds();
+  const expires = now + 120;
+  const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+  const record = await signPrekey(publicKey, 'fallback', now - 120, expires, seed);
+  const { keyId } = await verifyPrekey(record, context.room.keys[context.own], now);
+  await post(context, 'publish', { manifest: context.manifest, records: [encode(record)] });
+  db.prepare(`INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, fallback_from, retired)
+    VALUES (?, ?, ?, ?, ?, ?, 1)`).run(context.room.id, encode(keyId), encode(record), secretKey, expires, now - 120);
+  secretKey.fill(0);
+
+  const fetchRelay = globalThis.fetch;
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { records, withdraw } = JSON.parse(JSON.parse(init.body).body);
+    calls.push({ records, withdraw });
+    if (calls.length === 1) return Response.json({ error: 'expired_prekey' }, { status: 400 });
+    return fetchRelay(url, init);
+  });
+  await refillFallback(db, context);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].records.length, 2);
+  assert.deepEqual(calls[0].withdraw, [encode(keyId)]);
+  assert.equal(calls[1].records.length, 1);
+  assert.equal(calls[1].withdraw, undefined);
+  const published = db.prepare('SELECT fallback_from AS start FROM prekeys WHERE published = 1').all();
+  assert.equal(published.length, 1);
+  assert.equal(published[0].start, expires);
+  assert.equal(db.prepare('SELECT retired FROM prekeys WHERE key_id = ?').get(encode(keyId)).retired, 1);
+});
 
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
   const [author, reviewer] = await fixture(t, { publishReviewer: false });

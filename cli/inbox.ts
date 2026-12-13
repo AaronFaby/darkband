@@ -5,19 +5,20 @@ import { envelopeSignatureInput, parseEnvelopes, type Payload } from '../src/cry
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, type ReceiveState } from '../src/crypto/pairwise.ts';
 import { certificateMetadata, CertificateValidityError, CLOCK_SKEW, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { ML_DSA_SEED_BYTES, verify } from '../src/crypto/mldsa.ts';
-import { verifyPrekey } from '../src/crypto/prekey.ts';
+import { verifyPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { deliveryRoom, recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { makeControl, type SessionControl } from '../src/session-control.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { expectOK, pairFor, positiveSequence, post, refill, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
+import { expectOK, pairFor, positiveSequence, post, refill, refillFallback, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   subscribeRoom, type Prekey, type PreparedRoom, type RoomEvents } from './relay.ts';
-import { lockInbox, pruneSecrets, transaction } from './state.ts';
+import { lockInbox, pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 
 type Delivery = { seq: number; wire: string } | { seq: number; expired: true };
 type PendingOutput = { seq: number; line: string };
 type Consumed = {
-  state: ReceiveState; keyId?: string; senderId: string; messageId: string; expiresAt: number; ack?: SessionControl;
+  state: ReceiveState; prekey?: { id: string; kind: PrekeyKind }; senderId: string; messageId: string;
+  expiresAt: number; ack?: SessionControl;
 };
 
 async function pull(context: PreparedRoom, after: number): Promise<Delivery | undefined> {
@@ -103,9 +104,12 @@ async function flush(db: DatabaseSync, context: PreparedRoom, row: PinnedRoom, r
 }
 
 function consume(db: DatabaseSync, roomId: string, key: Consumed): void {
-  if (key.keyId !== undefined) {
-    const removed = db.prepare('DELETE FROM prekeys WHERE room_id = ? AND key_id = ?').run(roomId, key.keyId);
-    if (removed.changes !== 1) throw new Error('Inbox prekey changed');
+  if (key.prekey) {
+    const sql = key.prekey.kind === 'one-time'
+      ? 'DELETE FROM prekeys WHERE room_id = ? AND key_id = ? AND fallback_from IS NULL'
+      : `UPDATE prekeys SET retired = 1, published = CASE WHEN retired = 0 THEN 0 ELSE published END
+         WHERE room_id = ? AND key_id = ? AND fallback_from IS NOT NULL`;
+    if (db.prepare(sql).run(roomId, key.prekey.id).changes !== 1) throw new Error('Inbox prekey changed');
   }
   db.prepare(`INSERT INTO incoming_sessions VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(room_id, sender_id, session_id) DO UPDATE SET state = excluded.state`)
@@ -177,6 +181,7 @@ async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: num
   });
   if (diagnostic === 'invalid') console.error('Skipped invalid message at sequence ' + delivery.seq);
   if (diagnostic === 'unaddressed') console.error('Relay delivered an unaddressed message at sequence ' + delivery.seq);
+  if (consumed?.prekey?.kind === 'fallback') await refillFallback(db, context);
   await postSessionAcks(db, context);
   await expectOK(context, 'ack', { seq: delivery.seq });
 }
@@ -250,20 +255,22 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const state = saved ? JSON.parse(String(saved.state)) as ReceiveState : undefined;
   if (saved && state?.sessionId !== sessionId) throw new Error('Stored session does not match its session ID');
   const prekey = !state && parsed.hasSetup
-    ? db.prepare('SELECT key_id,record,seed FROM prekeys WHERE room_id = ? AND key_id = ?')
-      .get(room.id, encode(parsed.prekeyId)) as unknown as Prekey | undefined : undefined;
+    ? db.prepare('SELECT key_id,record,seed FROM prekeys WHERE room_id = ? AND key_id = ? AND expires_at > ?')
+      .get(room.id, encode(parsed.prekeyId), now - SESSION_AGE) as unknown as Prekey | undefined : undefined;
   if (!state && !prekey) {
     console.error(`Session state missing for sender ${senderId}, session ${sessionId}`);
     await skipConfirmed(db, context, after, delivery);
     return;
   }
   let receiver: Receiver;
+  let usedPrekey: Consumed['prekey'];
   try {
     const record = decode(state?.record ?? prekey!.record, 4575);
     if (prekey) {
       const validFrom = Number(new DataView(record.buffer).getBigUint64(2));
       const signed = await verifyPrekey(record, room.keys[context.own], validFrom);
       if (encode(signed.keyId) !== prekey.key_id) throw new Error('Stored prekey does not match its signed record');
+      usedPrekey = { id: prekey.key_id, kind: signed.kind };
     }
     receiver = new Receiver(room.trust, pairFor({ ...context, room: verifiedRoom }, senderIndex, context.own, record), state ?? prekey!.seed);
   } finally {
@@ -284,7 +291,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const ack = parsed.hasSetup && !db.prepare(`SELECT 1 FROM session_acks
     WHERE room_id = ? AND sender_id = ? AND session_id = ? AND expires_at > ?`)
     .get(room.id, senderId, sessionId, nowSeconds()) ? signControl(context, 'ack', senderId, sessionId) : undefined;
-  const consumed = { state: snapshot, keyId: prekey?.key_id, senderId, messageId, expiresAt: parsed.exp, ack };
+  const consumed = { state: snapshot, prekey: usedPrekey, senderId, messageId, expiresAt: parsed.exp, ack };
   if (!payload) {
     await skipConfirmed(db, context, after, delivery, consumed);
     return;
@@ -297,6 +304,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
   });
   stage(db, context, after, { seq: delivery.seq, line }, consumed);
+  if (usedPrekey?.kind === 'fallback') await refillFallback(db, context);
 }
 
 export async function resetSession(db: DatabaseSync, enrollment: Enrollment, alias: string, sender: string, sessionId: string) {
@@ -330,6 +338,9 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
           let context = await resolveRoom(db, room, enrollment);
           // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
           if (follow && context.directory && !events) events = await subscribeRoom(context);
+          if (!context.room.strict && db.prepare('SELECT 1 FROM prekeys WHERE room_id = ? AND fallback_from IS NOT NULL LIMIT 1').get(room.id)) {
+            await refillFallback(db, context);
+          }
           context = await flush(db, context, room, !resumed.has(room.id));
           resumed.add(room.id);
           let handled = false;
@@ -355,6 +366,13 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
           if (events?.connected) {
             const { expiresAt } = certificateMetadata(context.room.peers[context.own].chain.instance);
             recheckAt = Math.min(expiresAt, context.room.cutoff, context.refreshedAt + 3600);
+            if (!context.room.strict) {
+              const now = nowSeconds();
+              const fallbackDeadline = db.prepare(`SELECT MIN(CASE WHEN retired = 0 AND expires_at > ? THEN expires_at
+                ELSE expires_at + ? END) AS deadline FROM prekeys WHERE room_id = ? AND fallback_from IS NOT NULL`)
+                .get(now, SESSION_AGE, room.id)?.deadline;
+              if (typeof fallbackDeadline === 'number') recheckAt = Math.min(recheckAt, fallbackDeadline);
+            }
           }
         } catch (error) {
           const retry = error instanceof RelayUnavailableError || (enrollment.hosted && error instanceof RevocationListFreshnessError);

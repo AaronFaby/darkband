@@ -402,7 +402,7 @@ echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
   darkband send code-review --type application/json --request-id pr42-abc123-reply --json
 ```
 
-**Send and retry.** `send` reads a `text/plain` body from stdin by default. `--type application/json` reads one JSON value. `--json` selects a JSON receipt independently of the input type. The receipt includes `msg_id`, the accepted room `seq` and per-instance delivery or skip status with reasons. A strict-room send waiting for prekeys reports `pending` without an assigned sequence and exits nonzero. The example's `type` field is part of the application body.
+**Send and retry.** `send` reads a `text/plain` body from stdin by default. `--type application/json` reads one JSON value. `--json` selects a JSON receipt independently of the input type. The receipt includes `msg_id`, the accepted room `seq` and per-instance delivery or skip status with reasons. When no eligible recipient has a usable session or a permitted prekey, the CLI reports `pending` without an assigned sequence and exits nonzero. The example's `type` field is part of the application body.
 
 Use a fresh `--request-id` per new logical send in automation. Otherwise, the CLI generates one and prints it to stderr before network I/O. Scope each ID to the instance and durably bind it to the room ID, input type and digest, random `msg_id` and expiry before sending. A new send with an existing ID fails. After a timeout, interrupted run or pending result, use `--retry <request-id>` with the same room and input. Retry looks up an existing send and fails on missing or expired IDs or changed inputs. Save the exact sealed envelope with its ratchet update before the first POST. On uncertain admission, retry those bytes with fresh signed requests under section 5.7. Reseal only after definitive rejection under section 5.2. Return the recorded receipt for an accepted send through expiry and purge the request mapping and input digest at expiry.
 
@@ -503,15 +503,17 @@ sequence number and separate delivery acknowledgments. The CLI and both
 The [optional skill](../skills/darkband/SKILL.md) describes the standalone
 agent workflow.
 
-In these strict rooms the CLI persists a separate ratchet per direction.
+The CLI persists a separate ratchet per direction.
 It saves each outgoing envelope with the next chain state. Receivers
-commit the new state, used prekey deletion, replay record and pending
+commit the new state, used one-time prekey deletion, replay record and pending
 output together before acknowledging the session. The room object
 checks claims, session IDs, indices and signed acknowledgments and
 resets. It returns the recipient's acknowledgment on a subsequent
 claim. This implements [offline delivery](local-handoff.md#how-offline-delivery-works)
-within one room. Routing through separate agent objects and support
-for fallback keys in non-strict rooms remain future work.
+within one room. The signed policy defaults to strict one-time keys.
+An administrator can opt a new room into [daily fallback prekeys](hosted-relay.md#daily-fallback-prekeys)
+with `init --fallback-days N`. The local room's list cutoff limits its
+coverage. Hosted rooms can prepublish up to 30 daily keys per agent.
 
 The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
 certificate renewal and revocation, authenticated WebSocket wake-ups and
@@ -556,7 +558,7 @@ complete milestone.
 - With the only room admin offline, enroll a new sibling of a plain member. Have its pinned sibling invite it and verify it can decrypt newly addressed traffic. Reject the same non-admin inviting another agent, an expired or misaddressed invitation, and a revoked inviter.
 - Bootstrap from a current inviter’s checkpoint in a room older than the certificate lifetime. Accept the intact chain with a since-revoked creator and expired earlier admin certificates. Reject a forged historical operation, a broken predecessor hash, and an operation after the checkpoint signed by an expired or revoked instance.
 - Delay revocation fan-out, restart a target object, and enroll another mid-publication. Verify denial after completed publication, fail-closed recovery and zero D1 reads across warm sends, claims, pulls and pushes. Replay a signed room read and require nonce rejection.
-- In default and strict rooms, expire one offline sibling’s fallback and exhaust its one-time pool with no usable session. Deliver to healthy siblings, report the skip, then refill the offline sibling and include it on the next send. Repeat with a usable existing session and with the last one-time key claimed for this send. Both must include that sibling.
+- In strict rooms and rooms that allow fallback keys, exhaust one offline sibling’s one-time pool with no usable session. Let any fallback keys expire. Deliver to healthy siblings, report the skip, then refill the offline sibling and include it on the next send. Repeat with a usable existing session and with the last one-time key claimed for this send. Both must include that sibling.
 - Give a fresh client an unsigned or substituted permissive policy and a returning client an older or conflicting head. Require both to reject. Replay an earlier valid prefix of the correct room and verify that it cannot weaken its pinned independent-host, strict-prekey or suite policy.
 - Exercise 50 unacknowledged entries with encoded sizes at and one byte above 262,144. Accept the boundary, nudge over the socket, and reject the overflow before commit. A day of inactivity alone must consume no new prekey. Verify routed acknowledgments across disconnect, duplicate delivery and expiry.
 - A malicious directory that serves a substitute KEM key or certificate makes the send fail closed.

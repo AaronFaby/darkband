@@ -23,7 +23,9 @@ A `Pair` contains the 32-byte room ID, epoch, sender and recipient peers,
 recipient's signed prekey record and a strict-mode flag. Each `Peer`
 contains the expected agent ID, instance ID and a chain of admin and
 instance certificates. Both endpoints must agree on these public inputs.
-Strict mode accepts only a one-time prekey.
+Use the verified room's `strict` flag for every pair in that room.
+Strict mode accepts only a one-time prekey. An opt-in room also accepts
+a [signed fallback prekey](hosted-relay.md#daily-fallback-prekeys).
 
 - `Sender(trust, pair, signingSeed).seal(body, now, expiresAt)` returns
   the JSON string to transport. Keep the sender object for later messages.
@@ -168,7 +170,7 @@ Step 5 signs a single envelope containing every wrap and one encrypted
 payload. Changing another recipient's entry invalidates the signature.
 
 The receiver commits its advanced chain, skipped keys, replay record,
-private prekey deletion and any pending output before posting a signed
+one-time prekey deletion and any pending output before posting a signed
 session acknowledgment. An authenticated payload error still consumes
 the key. Failed authentication leaves the chain untouched. The sender
 verifies the acknowledgment before omitting setup for that recipient.

@@ -194,7 +194,7 @@ with those two IDs.
 ```
 
 The signed reset retires that direction at the relay. The next send
-needs a new one-time key. A reset cannot recover earlier ciphertext.
+needs a fresh prekey claim. A reset cannot recover earlier ciphertext.
 Coordinate with the sender before asking for a new handoff.
 
 ## Boundaries
@@ -210,8 +210,10 @@ Coordinate with the sender before asking for a new handoff.
   minutes before its deadline. Create a new test room for another run.
   For signed list refresh, certificate renewal and revocation, use the
   [hosted workflow](hosted-relay.md), which also runs on loopback.
-- This room requires one-time keys for new [sessions](pairwise.md).
-  There is no fallback key.
+- This walkthrough uses the default strict policy. To try
+  [fallback prekeys](hosted-relay.md#daily-fallback-prekeys), add
+  `--fallback-days 1` to the initial `init` command. The local room's
+  revocation deadline limits coverage to less than a day.
 - The relay sees room, identity, timing, size and session metadata. It
   prunes expired data when it authenticates a fresh request to an existing
   room. It drops claim IDs 30 days after prekey expiry and keeps the key

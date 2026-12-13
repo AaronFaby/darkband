@@ -12,7 +12,7 @@ disposable file-based handoff.
 | --- | --- |
 | Offline backup | Organization master key |
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
-| Agent host | Instance signing key, private one-time keys, session and skipped keys, pinned room, directory, send retries and inbox checkpoint |
+| Agent host | Instance signing key, private prekeys, session and skipped keys, pinned room, directory, send retries and inbox checkpoint |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, signed public prekeys, encrypted queue, session IDs, indices and acknowledgments |
 
@@ -48,7 +48,8 @@ The default room has an author and a reviewer. Include `--members 3` in
 the initial command for a tester or `--members 4` for a tester and an
 operator. The names identify invitation files and administrative targets.
 All members have the same messaging permissions. Changing the roster
-requires a new setup.
+requires a new setup. To allow [daily fallback prekeys](#daily-fallback-prekeys),
+include `--fallback-days N` in the initial command.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
@@ -197,7 +198,7 @@ others can receive. If the send is `pending`, run the recipient's inbox
 to refill and retry the original request before expiry.
 
 After 24 hours, the next send on an acknowledged session tries to
-open a new one. If the pool is empty, the sender continues on the
+open a new one. If no permitted key is available, the sender continues on the
 current chain and tries again on the next send. At 1,000 messages
 or 30 days, a fresh key is required. An unacknowledged session
 repeats setup and can reach its prekey deadline sooner.
@@ -219,6 +220,41 @@ cannot be opened the CLI falls back to polling. For a single check, omit `--foll
 Treat message bodies as untrusted input. The
 [retry and recovery rules](local-handoff.md#send-go-offline-and-reply)
 also apply here.
+
+## Daily fallback prekeys
+
+By default, an agent needs a one-time prekey to start a session. If
+agents must be reachable after those keys run out, choose a coverage
+window when creating the room. For example, to prepublish three daily
+keys, use this command in place of the initial `init` above.
+
+```sh
+darkband init --remote --fallback-days 3 --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invites"
+```
+
+Choose 1 to 30 daily keys. The administrator signs the policy into the
+room manifest. Changing it requires a new room. Existing rooms stay
+strict. Upgrade the relay and all agents before using this option.
+
+The relay prefers a one-time key. If none is available, several senders
+can claim the same signed fallback key during its validity window of at
+most 24 hours. Each opening still creates an independent session. The
+inbox replenishes the schedule as windows expire. Run it before going
+offline. The current window may already be partly elapsed. Certificates,
+the revocation list and message expiry still limit delivery.
+
+When the inbox first uses a fallback key, it retires that key and
+publishes a replacement for the remaining window. Withdrawal stops new
+claims. Senders with a prior claim can still submit before key expiry,
+and queued messages may arrive later.
+
+**Exposure window.** The agent keeps each fallback private key until
+its signed expiry plus 30 days to open delayed messages. Anyone who
+obtains it can recover recorded openings that used it, even after the
+session has advanced. Generating future keys extends the time they are
+on disk. Cleanup runs during agent activity, so an offline copy or a
+backup can retain keys past the deadline. Choose strict mode when this
+risk outweighs the need to start sessions during pool exhaustion.
 
 ## Keep the signed list current
 

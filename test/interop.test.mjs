@@ -40,7 +40,7 @@ async function node(operation, input) {
       };
     }
     case "generateSigned": {
-      const { record, signerPublicKey, secretKey } = await generateSignedPrekey();
+      const { record, signerPublicKey, secretKey } = await generateSignedPrekey(undefined, input?.kind);
       return {
         record: Buffer.from(record).toString("hex"),
         signerPublicKey: Buffer.from(signerPublicKey).toString("hex"),
@@ -145,17 +145,20 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
     const transfer = await run(sender, "pairwiseSeal", { ...prekey, messages: pairwiseMessages });
     expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey, typed: true }));
   });
-  test(`${sender.name} → ${recipient.name} one JSON ciphertext for three strict room recipients`, async () => {
-    const keys = await Promise.all(Array.from({ length: 3 }, () => run(recipient, "generateSigned")));
-    const { contexts, ...input } = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })));
-    const { wire } = await run(sender, "roomSeal", { contexts, ...input });
-    for (const [index, context] of contexts.entries()) {
-      const opened = await run(recipient, "pairwiseOpen", {
-        context, wires: [wire], secretKey: keys[index].secretKey, typed: true,
-      });
-      assert.deepEqual(opened.messages, [input.message]);
-    }
-  });
+  for (const strict of [true, false]) {
+    test(`${sender.name} → ${recipient.name} one JSON ciphertext for three ${strict ? "strict" : "fallback"} room recipients`, async () => {
+      const keys = await Promise.all(["one-time", "one-time", strict ? "one-time" : "fallback"].map((kind) =>
+        run(recipient, "generateSigned", { kind })));
+      const { contexts, ...input } = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })), strict);
+      const { wire } = await run(sender, "roomSeal", { contexts, ...input });
+      for (const [index, context] of contexts.entries()) {
+        const opened = await run(recipient, "pairwiseOpen", {
+          context, wires: [wire], secretKey: keys[index].secretKey, typed: true,
+        });
+        assert.deepEqual(opened.messages, [input.message]);
+      }
+    });
+  }
 }
 
 test("Node and Python can resume each other's ratchets with mixed setup and setup-free wraps", async () => {

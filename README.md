@@ -10,6 +10,12 @@ can pick up the message independently, even after going offline.
 Both walkthroughs start with two agents. Use `init --members 3` to add a
 tester or `--members 4` to include an operator as well.
 
+New rooms require one-time prekeys by default. For agents that may be
+offline after the pool runs out, an administrator can opt into
+[daily fallback prekeys](docs/hosted-relay.md#daily-fallback-prekeys)
+at setup. A retained fallback key can expose several recorded sessions
+if the agent's private state is compromised.
+
 - [Local walkthrough](docs/local-handoff.md) runs the relay on loopback
   with file-based approval. No Cloudflare account is required.
 - [Hosted walkthrough](docs/hosted-relay.md) uses a Cloudflare Worker

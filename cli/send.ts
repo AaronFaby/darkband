@@ -79,12 +79,13 @@ function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
   return current;
 }
 
-async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object) {
+async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object, at?: number) {
   try {
-    return await post(context, operation, input);
+    return await post(context, operation, input, at);
   } catch (error) {
     if (error instanceof RelayResponseError && error.status === 409 && error.code === 'expired_claim') {
-      throw new Error('The one-time prekey claim expired. Send again with a new request ID', { cause: error });
+      const kind = context.room.strict ? 'one-time prekey' : 'prekey';
+      throw new Error(`The ${kind} claim expired. Send again with a new request ID`, { cause: error });
     }
     throw error;
   }
@@ -121,11 +122,15 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
       instance: state.recipientInstance, session_id: state.sessionId, next: state.next,
       ...(acknowledged ? { acknowledged: true } : {}),
     }]));
-    const claim = (sessions: SessionOffer[]) => postSend(context, 'claim', {
-      id: record.message_id, exp: record.expires_at, reconcile: true, sessions,
-    });
+    const claim = async (sessions: SessionOffer[]) => {
+      const at = nowSeconds();
+      const result = await postSend(context, 'claim', {
+        id: record.message_id, exp: record.expires_at, reconcile: true, sessions,
+      }, at);
+      return { at, result };
+    };
     let offered = offers.size <= MAX_SESSION_OFFERS ? [...offers.values()] : [];
-    let claimed = await claim(offered);
+    let { at: claimAt, result: claimed } = await claim(offered);
     // The first reconciliation reveals the active IDs. The next can confirm a saved index is spent.
     for (let round = 0; round < 2 && claimed && Object.hasOwn(claimed, 'unavailable'); round++) {
       const active = activeClaims(claimed.active, instances);
@@ -143,7 +148,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
         }
         return stored ? [stored] : [];
       });
-      claimed = await claim(offered);
+      ({ at: claimAt, result: claimed } = await claim(offered));
     }
     if (claimed === undefined) return;
     if (Object.hasOwn(claimed, 'unavailable')) continue;
@@ -158,7 +163,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     const seed = decode(context.enrollment.seed, ML_DSA_SEED_BYTES);
     let proposed: Awaited<ReturnType<typeof sealSessions>>;
     try {
-      proposed = await sealSessions(room.trust, targets, seed, payload, nowSeconds(), record.expires_at, decode(record.message_id, 16));
+      proposed = await sealSessions(room.trust, targets, seed, payload, claimAt, record.expires_at, decode(record.message_id, 16));
     } finally {
       seed.fill(0);
     }
@@ -286,8 +291,8 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
   return previous;
 }
 
-function writePending(record: SendRecord, json: boolean): false {
-  console.error(`Waiting for a one-time prekey. Retry with --retry ${record.request_id}`);
+function writePending(record: SendRecord, json: boolean, strict: boolean): false {
+  console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry ${record.request_id}`);
   if (json) console.log(JSON.stringify({ status: 'pending', request_id: record.request_id, msg_id: record.message_id }));
   return false;
 }
@@ -341,7 +346,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
         if (context.directory) context = await resolveRoom(db, row, enrollment);
         continue;
       }
-      if (wire === undefined) return writePending(record, json);
+      if (wire === undefined) return writePending(record, json, context.room.strict);
       replacing = null;
     }
     try {

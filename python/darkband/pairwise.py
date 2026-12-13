@@ -1,4 +1,4 @@
-"""Darkband pairwise sessions and strict-room envelopes."""
+"""Darkband pairwise sessions and room envelopes."""
 
 import base64
 import hmac
@@ -447,10 +447,10 @@ def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
     prekeys = [entry["prekey_id"] for entry in entries if "prekey_id" in entry]
     if len(instances) != len(entries) or pair.sender.instance_id in instances or len(set(prekeys)) != len(prekeys):
         raise ValueError("Room envelope requires distinct recipients and prekeys")
-    if len(entries) > 1 and (not pair.strict or pair.epoch != 1 or len({
+    if len(entries) > 1 and (pair.epoch != 1 or len({
         entry["sender_cert_hash"] for entry in entries if entry["n"] == 0
     }) > 1):
-        raise ValueError("Room envelope requires strict epoch 1 and one sender certificate for new sessions")
+        raise ValueError("Room envelope requires epoch 1 and one sender certificate for new sessions")
     for entry in entries:
         if entry["instance"] == pair.recipient.instance_id:
             return entry
@@ -461,7 +461,7 @@ def seal_room(
     trust: Trust, pairs: list[Pair] | tuple[Pair, ...], signing_seed: bytes,
     body: str | Payload, now: int, expires_at: int, message_id: bytes,
 ) -> str:
-    """Seal one payload with an independent one-time key wrap per strict room recipient."""
+    """Seal one payload with an independent key wrap per room recipient."""
     if not isinstance(pairs, (list, tuple)):
         raise ValueError("Room envelope requires one to three recipients")
     return seal_sessions(trust, tuple(SessionTarget(pair) for pair in pairs), signing_seed, body, now, expires_at, message_id)[0]
@@ -486,8 +486,8 @@ def seal_sessions(
         _validate_pair(pair)
         if type(acknowledged) is not bool or (acknowledged and state is None):
             raise ValueError("Invalid acknowledgment")
-        if not pair.strict or pair.epoch != 1 or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
-            raise ValueError("Room envelope requires the same sender and strict epoch 1 room")
+        if pair.strict != first.strict or pair.epoch != 1 or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
+            raise ValueError("Room envelope requires the same sender, policy and epoch 1 room")
     if len({target.pair.recipient.instance_id for target in targets}) != len(targets):
         raise ValueError("Room envelope requires distinct recipients")
 
@@ -503,7 +503,7 @@ def seal_sessions(
         peer = pair.recipient
         recipient = trust.verify(peer.chain, peer.agent_id, peer.instance_id, now)
         if any(cert.kind != "agent" or cert.co_hosted for cert in (sender, recipient)):
-            raise ValueError("Room membership does not match the strict room policy")
+            raise ValueError("Room membership requires independently hosted agents")
         if saved is None:
             session, chain = _start_sender(pair, sender, recipient, now)
             index = 0

@@ -19,8 +19,8 @@ const grants = [1, 2].map((index) => ({
 }));
 const proofs = grants.map((grant, index) => prove(grant, seed(index + 4), now));
 
-function provision(grantBatch = grants, proofBatch = proofs, time = now) {
-  return issue(root.privateSeed, seed(2), seed(3), grantBatch, proofBatch, time);
+function provision(grantBatch = grants, proofBatch = proofs, time = now, fallbackDays = 0) {
+  return issue(root.privateSeed, seed(2), seed(3), grantBatch, proofBatch, time, fallbackDays);
 }
 
 const fixture = provision();
@@ -34,6 +34,8 @@ test('offline enrollment binds proofs to the issuing grant and the pinned local 
   const manifest = await fixture;
   const room = await verifyRoom(manifest, now + 60, proofs[0]);
   assert.equal(room.id, createHash('sha256').update(decode(manifest.body)).digest('base64url'));
+  assert.equal(room.strict, true);
+  assert.equal(room.fallbackDays, 0);
   assert.equal(room.relay, relay);
   assert.equal(room.cutoff, now + 86400 - 300);
   assert.equal((await verifyRoom(manifest, now + 60, proofs[1])).id, room.id);
@@ -61,6 +63,7 @@ test('room manifest requires the certified admin signature and canonical strict 
   const manifest = await fixture;
   const bytes = decode(manifest.body);
   const text = new TextDecoder().decode(bytes);
+  assert.deepEqual(Object.keys(JSON.parse(text)), ['epoch', 'strict', 'admin', 'signer', 'list', 'members']);
   assert.throws(() => decode('AA=='), /base64url/);
   assert.throws(() => decode('AB'), /base64url/);
   assert.throws(() => decode('AA\n'), /base64url/);
@@ -69,12 +72,36 @@ test('room manifest requires the certified admin signature and canonical strict 
   const wrongSigner = encode(sign('asm/v1/membership', bytes, seed(3)));
   await assert.rejects(verifyRoom({ ...manifest, signature: wrongSigner }, now), /manifest signature/);
   await assert.rejects(verifyRoom(signedManifest(text.replace('"epoch":1', '"epoch":2')), now), /epoch 1/);
-  await assert.rejects(verifyRoom(signedManifest(text.replace('"strict":true', '"strict":false')), now), /strict/);
+  await assert.rejects(verifyRoom(signedManifest(text.replace('"strict":true', '"strict":false')), now), /record fields/);
   await assert.rejects(verifyRoom(signedManifest(`{"epoch":1,${text.slice(1)}`), now), /Noncanonical/);
   const altered = JSON.parse(text);
   altered.members[0].publicKey = encode(generateSigningKeyPair(seed(6)).publicKey);
   await assert.rejects(verifyRoom(signedManifest(JSON.stringify(altered)), now), /certified key/);
   await assert.rejects(verifyRoom(manifest, now + 86400 - 300), /not current/);
+});
+
+test('fallback duration is canonical, bounded and signed in the room manifest', async () => {
+  for (const days of [1, 30]) {
+    const manifest = await provision(grants, proofs, now, days);
+    const room = await verifyRoom(manifest, now, proofs[1]);
+    assert.equal(room.strict, false);
+    assert.equal(room.fallbackDays, days);
+    const text = new TextDecoder().decode(decode(manifest.body));
+    assert.ok(text.startsWith(`{"epoch":1,"strict":false,"fallbackDays":${days},`));
+    const otherDays = days === 1 ? 2 : 29;
+    const tampered = encode(new TextEncoder().encode(text.replace(`"fallbackDays":${days}`, `"fallbackDays":${otherDays}`)));
+    await assert.rejects(verifyRoom({ ...manifest, body: tampered }, now, proofs[1]), /manifest signature/);
+  }
+  const strict = JSON.parse(new TextDecoder().decode(decode((await fixture).body)));
+  const { epoch, strict: _, ...rest } = strict;
+  for (const policy of [
+    { strict: true, fallbackDays: 1 }, { strict: false, fallbackDays: 0 }, { strict: false, fallbackDays: -1 },
+    { strict: false, fallbackDays: 31 }, { strict: false, fallbackDays: 1.5 }, { strict: false, fallbackDays: '1' },
+    { strict: false, fallbackDays: 2, extra: true },
+  ]) {
+    await assert.rejects(verifyRoom(signedManifest(JSON.stringify({ epoch, ...policy, ...rest })), now, proofs[0]));
+  }
+  await assert.rejects(provision(grants, proofs, now, 31), /fallback prekey policy/);
 });
 
 test('signed requests bind the caller, operation, exact body, timestamp and nonce', async () => {

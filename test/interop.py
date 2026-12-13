@@ -17,7 +17,7 @@ match operation:
     case "generateSigned":
         secret_key, public_key = generate_keypair(XWING_SUITE)
         signing_seed, signer_public_key = generate_signing_keypair()
-        record = sign_prekey(public_key, "one-time", 0, 2, signing_seed)
+        record = sign_prekey(public_key, data.get("kind", "one-time"), 0, 2, signing_seed)
         result = {
             "record": record.hex(),
             "signerPublicKey": signer_public_key.hex(),
