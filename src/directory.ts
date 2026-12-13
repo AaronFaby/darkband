@@ -355,9 +355,14 @@ export async function recipientEligibility(room: Room, sender: number, now: numb
       await room.trust.verify(chain, agentId, instanceId, now);
       eligible.push(index);
     } catch (error) {
-      if (error instanceof RevokedCertificateError) skipped.push({ index, reason: 'revoked', error });
-      else if (error instanceof CertificateValidityError) skipped.push({ index, reason: 'expired', error });
-      else throw error;
+      if (error instanceof RevokedCertificateError) {
+        skipped.push({ index, reason: 'revoked', error });
+      } else if (error instanceof CertificateValidityError) {
+        const denied = room.trust.revocations?.deniedInstanceIds.some((id) => equalBytes(id, instanceId));
+        skipped.push(denied
+          ? { index, reason: 'revoked', error: new RevokedCertificateError('Revoked instance or certificate') }
+          : { index, reason: 'expired', error });
+      } else throw error;
     }
   }
   if (room.trust.sequence !== sequence) throw new Error('Trust changed during recipient selection');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { certificateMetadata } from '../src/crypto/identity.ts';
+import { certificateMetadata, CertificateValidityError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { encodePlaintext, parseEnvelope, parseEnvelopes, utf8 } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, Receiver, sealRoom } from '../src/crypto/pairwise.ts';
@@ -106,12 +106,12 @@ test('recipient eligibility distinguishes expiry and revocation and enforces the
   const { eligible, skipped } = await recipientEligibility(room, 0, expiresAt);
   assert.deepEqual(eligible, [1]);
   assert.deepEqual(skipped.map(({ index, reason }) => ({ index, reason })), [
-    { index: 2, reason: 'expired' }, { index: 3, reason: 'expired' },
+    { index: 2, reason: 'expired' }, { index: 3, reason: 'revoked' },
   ]);
   const lastRevoked = await reviseDirectory(renewed, authority, 'revoke', 1, expiresAt);
   const none = await verifyDirectory(lastRevoked, pin, expiresAt, renewed);
   assert.deepEqual((await recipientEligibility(none, 0, expiresAt)).skipped.map(({ reason }) => reason),
-    ['revoked', 'expired', 'expired']);
+    ['revoked', 'expired', 'revoked']);
   await assert.rejects(eligibleRecipients(none, 0, expiresAt), NoEligibleRecipientsError);
 
   for (let count = 1; count <= 3; count++) {
@@ -120,5 +120,19 @@ test('recipient eligibility distinguishes expiry and revocation and enforces the
     const full = 'x'.repeat(capacity - overhead);
     assert.equal(encodePlaintext(full, count).length, capacity);
     assert.throws(() => encodePlaintext(full + 'x', count), /wire size limit/);
+  }
+});
+
+test('a paired recipient retains the revocation error after its certificate expires', async () => {
+  const initial = await createDirectory(await issueRoom(grants.slice(0, 2), proofs.slice(0, 2)), authority, now);
+  const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 1)));
+  const renewed = await reviseDirectory(initial, authority, 'renew', 0, expiresAt - 120);
+  const expired = await verifyDirectory(renewed, pin, expiresAt, initial);
+  await assert.rejects(eligibleRecipients(expired, 0, expiresAt), CertificateValidityError);
+
+  const revoked = await reviseDirectory(renewed, authority, 'revoke', 1, expiresAt - 60);
+  for (const at of [expiresAt - 1, expiresAt]) {
+    const room = await verifyDirectory(revoked, pin, at, renewed);
+    await assert.rejects(eligibleRecipients(room, 0, at), RevokedCertificateError);
   }
 });
