@@ -1,3 +1,7 @@
+import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import { signHostedRequest, type HostedOperation } from '../src/enrollment.ts';
+import { decode } from '../src/local.ts';
+
 type Fields = Record<string, unknown>;
 export const relayResponseLimit = 1024 * 1024;
 
@@ -60,4 +64,15 @@ export async function request(origin: string, path: string, input: object): Prom
 
 export function hostedRequest(origin: string, operation: string, input: object): Promise<Fields> {
   return request(origin, `/v1/hosted/${operation}`, input);
+}
+
+export async function authenticatedHostedRequest(origin: string, operation: HostedOperation, input: object, seed: string, now: number) {
+  const body = JSON.stringify(input);
+  const signingSeed = decode(seed, ML_DSA_SEED_BYTES);
+  try {
+    const auth = await signHostedRequest(operation, body, signingSeed, now);
+    return hostedRequest(origin, operation, { auth, body });
+  } finally {
+    signingSeed.fill(0);
+  }
 }

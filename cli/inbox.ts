@@ -3,7 +3,7 @@ import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { envelopeSignatureInput, parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver } from '../src/crypto/pairwise.ts';
-import { RevokedCertificateError } from '../src/crypto/identity.ts';
+import { RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { verify } from '../src/crypto/mldsa.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
@@ -40,6 +40,7 @@ function advance(db: DatabaseSync, roomId: string, after: number, seq: number): 
 }
 
 async function flush(db: DatabaseSync, context: PreparedRoom, replayAck: boolean): Promise<void> {
+  requireOperational(context);
   const roomId = context.room.id;
   let pending = db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?').get(roomId) as unknown as PendingOutput | undefined;
   const cursor = currentCursor(db, roomId);
@@ -109,7 +110,7 @@ function stage(db: DatabaseSync, context: PreparedRoom, after: number, next: Pen
   });
 }
 
-async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: number, delivery: Delivery, row: PinnedRoom): Promise<void> {
+async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: number, delivery: Delivery, row: PinnedRoom): Promise<PreparedRoom | undefined> {
   const { room } = context;
   if ('expired' in delivery) {
     const line = JSON.stringify({ record_type: 'expired_gap', room_id: room.id, from_seq: delivery.seq, to_seq: delivery.seq });
@@ -166,9 +167,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
       } catch (error) {
         if (!(error instanceof EnvelopeError)) throw error;
         const refreshed = await resolveRoom(db, row, context.enrollment);
-        if (refreshed.directory?.body !== context.directory.body) {
-          throw new RelayUnavailableError(new Error('Directory updated during delivery. Retry with current trust'));
-        }
+        if (refreshed.directory?.body !== context.directory.body) return refreshed;
         await skipConfirmed(db, context, after, delivery);
         return;
       }
@@ -223,7 +222,13 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
             const after = currentCursor(db, room.id);
             const next = await pull(context, after);
             if (next === undefined) break;
-            await recordDelivery(db, context, after, next, room);
+            const refreshed = await recordDelivery(db, context, after, next, room);
+            if (refreshed) {
+              context = refreshed;
+              if (await recordDelivery(db, context, after, next, room)) {
+                throw new RelayUnavailableError(new Error('Directory updated during delivery. Retry with current trust'));
+              }
+            }
             if (currentCursor(db, room.id) === after) await flush(db, context, false);
             handled = true;
           }
@@ -232,8 +237,9 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
             lastRefill.set(room.id, nowSeconds());
           }
         } catch (error) {
-          if (!follow || !(error instanceof RelayUnavailableError || error instanceof FutureEnvelopeError)) throw error;
-          if (error instanceof RelayUnavailableError) resumed.delete(room.id);
+          const retry = error instanceof RelayUnavailableError || (enrollment.hosted && error instanceof RevocationListFreshnessError);
+          if (!follow || !(retry || error instanceof FutureEnvelopeError)) throw error;
+          if (retry) resumed.delete(room.id);
         }
       }
       if (!follow) break;

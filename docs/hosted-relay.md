@@ -13,7 +13,7 @@ disposable file-based handoff.
 | Offline backup | Organization master key |
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
 | Agent host | Instance signing key, private one-time keys, pinned room, directory, send retries and inbox checkpoint |
-| Cloudflare | Master public key fingerprint, public grants and proofs, signed certificates and revocation data, encrypted queue and delivery metadata |
+| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates and revocation data, encrypted queue and delivery metadata |
 
 Use one administrator database for every issuance, renewal, revocation
 and refresh. Copying it to a second active administrator can fork the
@@ -66,6 +66,8 @@ the account with `cf auth whoami` and review the dry run. Running
 storage. This can incur charges. Check `curl -fsS "$RELAY_ORIGIN/health"`
 before enrolling. Keep the same origin and pin across upgrades. Changing
 the pin selects a different Durable Object and leaves the old data behind.
+Use the same release of the hosted CLI and Worker. Earlier development
+builds that omit request signatures cannot use the enrollment endpoints.
 
 For a local rehearsal, use `RELAY_ORIGIN=http://127.0.0.1:8787` at
 initialization and run this command instead of deploying. Use separate
@@ -75,10 +77,33 @@ initialization and run this command instead of deploying. Use separate
 npm run relay -- --port 8787 --master-sha256 "$DARKBAND_MASTER_SHA256"
 ```
 
+### Run the hosted tests
+
+`npm run test:local` exercises the source CLI with a controlled clock,
+including expired certificates and revocation lists. To run the packaged
+CLI against the built Worker over local HTTPS, use a self-contained Node.js
+26 distribution and OpenSSL with `-addext` support. In a separate test
+checkout, run
+
+```sh
+npm ci
+DARKBAND_MASTER_SHA256=$(printf '%064d' 0) npx --no-install vite build
+npm run build:cli
+DARKBAND_BIN="$PWD/dist/darkband" \
+  DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js" \
+  node --test test/cli.test.mjs test/hosted-cli.test.mjs
+```
+
+The all-zero build pin is for tests only. The local runtime binds a fresh
+test organization and trusts a temporary certificate for the test processes.
+Always rebuild with the real organization pin before deploying.
+
 ## Enroll both agents
 
 Deliver only `author.json` to the author and only `reviewer.json` to the
-reviewer, through a trusted channel. Treat the invitation as a secret.
+reviewer, through a trusted channel. Keep each invitation secret during
+enrollment. Whoever uses it first can claim that slot with their own key.
+The administrator must still confirm the key before the agent gains access.
 Check the relay origin and the organization's identity with the administrator
 before using it. Keep the file owner-only (mode `0600`).
 
@@ -95,7 +120,8 @@ If interrupted, rerun with the same state directory and invitation.
 The relay binds the grant to the first verified key.
 
 On the administrator host, compare both fingerprints with the pending
-requests. Use the values confirmed by the agents for approval.
+requests. Use the values confirmed by the agents for approval. The relay
+requires a fresh administrator signature to list or deny requests.
 
 ```sh
 darkband pending --state-dir "$admin"
@@ -188,7 +214,17 @@ If the saved list has gone stale, run `refresh` first. A failed publication
 does not confirm a revocation on the relay.
 
 The relay learns the membership, request times and message sizes.
+The Worker enables Cloudflare logs and traces with query string
+redaction. Paths can still identify rooms. Restrict access to telemetry
+and account for its cost when deploying.
+
+Directory reads require a fresh signature from the enrolled key.
+Expired or revoked instances can still check their status. A status
+check grants no access to the queue.
+
 An untrusted relay can withhold messages or a newer revocation list.
 Clients stop protected operations five minutes before the current list
-expires. Use a synchronized system clock. This prototype has not been
-independently audited.
+expires. Keep clocks synchronized within five minutes of each other.
+Certificate validity begins up to five minutes before issuance to allow
+for a slower peer. Renew before the certificate's recorded expiry.
+This prototype has not been independently audited.

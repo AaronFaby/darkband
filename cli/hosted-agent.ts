@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
-import { hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
+import { authenticatedHostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, pinRoom, requireAlias } from './provision.ts';
 import { metadata, readDocument, setMetadata, storeMetadata, transaction } from './state.ts';
 
@@ -42,16 +43,18 @@ function checkOrigin(room: Room, enrollment: HostedEnrollment): 0 | 1 {
   return own;
 }
 
+function retryStaleList(error: unknown): never {
+  if (error instanceof RevocationListFreshnessError) throw new RelayUnavailableError(error);
+  throw error;
+}
+
 async function applyDirectory(
   db: DatabaseSync, enrollment: HostedEnrollment, candidate: Directory, install?: 'bootstrap' | 'renewal' | 'observe',
 ): Promise<{ room: Room; directory: Directory; assertCurrent: () => void }> {
   for (;;) {
     const previous = metadata<Directory>(db, directoryKey);
     const now = nowSeconds();
-    const room = await verifyDirectory(candidate, enrollment.masterHash, now, previous, enrollment.proof).catch((error: unknown) => {
-      if (error instanceof Error && error.message === 'Revocation list is not current') throw new RelayUnavailableError(error);
-      throw error;
-    });
+    const room = await verifyDirectory(candidate, enrollment.masterHash, now, previous, enrollment.proof).catch(retryStaleList);
     const own = checkOrigin(room, enrollment);
     const member = room.peers[own];
     const certificate = encode(member.chain.instance);
@@ -63,9 +66,15 @@ async function applyDirectory(
     if (!accepted) continue;
 
     // Record verified denials before failing authorization.
-    const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds());
+    const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds()).catch(retryStaleList);
+    const assertValidity = () => {
+      const current = nowSeconds();
+      if (current >= room.cutoff) throw new RelayUnavailableError(new Error('The signed revocation list is at its freshness cutoff'));
+      if (current >= verified.expiresAt) throw new Error('Instance certificate expired. Install a renewal');
+    };
     const authorized = transaction(db, () => {
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) return false;
+      assertValidity();
       const saved = hostedEnrollment(db);
       if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
       if (install === 'renewal' || (install === 'bootstrap' && saved.invite)) {
@@ -81,16 +90,21 @@ async function applyDirectory(
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) {
         throw new RelayUnavailableError(new Error('The verified directory changed during this operation. Retry with current trust'));
       }
-      if (nowSeconds() >= room.cutoff) throw new RelayUnavailableError(new Error('The signed revocation list is at its freshness cutoff'));
-      if (nowSeconds() >= verified.expiresAt) throw new Error('Instance certificate expired. Install a renewal');
+      assertValidity();
     };
     return { room, directory: candidate, assertCurrent };
   }
 }
 
 export async function currentHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment) {
-  const { directory } = await hostedRequest(enrollment.proof.grant.relay, 'directory', { proof: enrollment.proof });
+  const directory = await fetchDirectory(enrollment);
   return applyDirectory(db, enrollment, directory as Directory);
+}
+
+async function fetchDirectory(enrollment: HostedEnrollment) {
+  const { directory } = await authenticatedHostedRequest(enrollment.proof.grant.relay, 'directory',
+    { proof: enrollment.proof }, enrollment.seed, nowSeconds());
+  return directory;
 }
 
 export async function enrollHosted(db: DatabaseSync, source: string, alias: string) {
@@ -128,7 +142,8 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
   for (;;) {
     if (enrollment.invite && nowSeconds() < grant.expiresAt) {
       try {
-        const result = await hostedRequest(grant.relay, 'enroll', { invite: enrollment.invite, proof: enrollment.proof });
+        const result = await authenticatedHostedRequest(grant.relay, 'enroll',
+          { invite: enrollment.invite, proof: enrollment.proof }, enrollment.seed, nowSeconds());
         if (result.status === 'approved') {
           candidate = result.directory;
           break;
@@ -140,7 +155,7 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
       await sleep(1000);
     } else {
       try {
-        ({ directory: candidate } = await hostedRequest(grant.relay, 'directory', { proof: enrollment.proof }));
+        candidate = await fetchDirectory(enrollment);
       } catch (error) {
         if (error instanceof RelayResponseError && error.status < 500 && nowSeconds() >= grant.expiresAt) {
           throw new Error('Enrollment grant expired before approval', { cause: error });
@@ -178,9 +193,8 @@ export async function installCertificate(db: DatabaseSync, enrollment: HostedEnr
   if (input.certificate !== encode(original.peers[own].chain.instance)) throw new Error('Renewal document does not match its signed certificate');
   const current = metadata<Directory>(db, directoryKey);
   let candidate = current && directoryVersion(current) > directoryVersion(input.directory) ? current : input.directory;
-  if (nowSeconds() >= directoryDeadlines(candidate).list - 300) {
-    const output = await hostedRequest(enrollment.proof.grant.relay, 'directory', { proof: enrollment.proof });
-    candidate = output.directory as Directory;
+  if (nowSeconds() >= directoryDeadlines(candidate).list - CLOCK_SKEW) {
+    candidate = await fetchDirectory(enrollment) as Directory;
   }
   if (input.certificate !== directoryCertificate(candidate, own)) {
     await applyDirectory(db, enrollment, candidate, 'observe');

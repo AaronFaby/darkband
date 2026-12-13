@@ -1,16 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
-import { certificateMetadata } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
 import { envelopeSignatureInput, MAX_WIRE_BYTES, parseEnvelope, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryMembers, directoryVersion, verifyDirectory } from "../src/directory.ts";
-import { verifyInvite } from "../src/enrollment.ts";
+import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, verifyDirectory } from "../src/directory.ts";
+import { verifyHostedRequest, verifyInvite } from "../src/enrollment.ts";
 import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 
 const MAX_POST_BYTES = 1024 * 1024;
 const MAX_PREKEYS = 100;
-const CLOCK_SKEW = 300;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|pull|ack)$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny)$/;
@@ -27,10 +26,10 @@ function require(condition, status, code) {
   if (!condition) throw new HttpError(status, code);
 }
 
-function failure(error) {
-  return error instanceof HttpError
-    ? { status: error.status, result: { error: error.message } }
-    : { status: 500, result: { error: "relay_failure" } };
+function failure(error, component) {
+  if (error instanceof HttpError) return { status: error.status, result: { error: error.message } };
+  console.error({ event: "relay_failure", component, status: 500 });
+  return { status: 500, result: { error: "relay_failure" } };
 }
 
 async function verified(check, status, code) {
@@ -59,6 +58,12 @@ function json(text) {
   } catch {
     throw new HttpError(400, "invalid_json");
   }
+}
+
+function hostedEnvelope(input) {
+  require(input && typeof input === "object" && Object.hasOwn(input, "auth"), 401, "invalid_auth");
+  const { auth, body } = fields(input, ["auth", "body"]);
+  return { auth, body, data: json(body) };
 }
 
 function decodeInput(value, length) {
@@ -165,6 +170,15 @@ export class Room extends DurableObject {
     return row;
   }
 
+  #acceptNonce(caller, { ts, nonce }, now, replayStatus) {
+    require(Math.abs(ts - now) <= CLOCK_SKEW, 401, "invalid_auth");
+    this.sql.exec("DELETE FROM nonces WHERE expires < ?", now);
+    // Hosted scopes use text keys alongside the existing integer room member slots.
+    const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, nonce);
+    require(!replay, replayStatus, "replay");
+    this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, nonce, ts + CLOCK_SKEW);
+  }
+
   async #invite(invite, origin) {
     const grant = await verified(() => verifyInvite(invite, this.pin, nowSeconds()), 400, "invalid_invite");
     require(grant.relay === origin, 403, "invalid_origin");
@@ -193,8 +207,18 @@ export class Room extends DurableObject {
 
     const previous = saved && json(saved.snapshot);
     const now = nowSeconds();
-    const room = await verified(() => verifyDirectory(directory, this.pin, now, previous), 400, "invalid_directory");
+    const room = await verified(async () => {
+      try {
+        return await verifyDirectory(directory, this.pin, now, previous);
+      } catch (error) {
+        if (!(error instanceof RevocationListFreshnessError)) throw error;
+        const { issuedAt, list } = directoryDeadlines(directory);
+        if (now < list - CLOCK_SKEW) throw error;
+        return verifyDirectory(directory, this.pin, issuedAt, previous);
+      }
+    }, 400, "invalid_directory");
     require(room.relay === origin, 403, "invalid_origin");
+    require(now < room.cutoff, 403, "stale_directory");
     const members = saved ? undefined : directoryMembers(directory);
     const genesis = JSON.stringify(directory.manifest);
     const result = this.ctx.storage.transactionSync(() => {
@@ -222,24 +246,67 @@ export class Room extends DurableObject {
     return result;
   }
 
-  async #enroll(input, origin) {
-    const { invite, proof: submitted } = fields(input, ["invite", "proof"]);
-    const grant = await this.#invite(invite, origin);
+  async #memberRequest(operation, origin, input) {
+    const { auth, body, data } = hostedEnvelope(input);
+    const enrolling = operation === "enroll";
+    const { invite, proof: submitted } = fields(data, enrolling ? ["invite", "proof"] : ["proof"]);
     const proof = await verified(() => requireProof(submitted), 400, "invalid_proof");
-    require(JSON.stringify(proof.grant) === JSON.stringify(grant), 400, "grant_mismatch");
+    const { grant, publicKey } = proof;
+    require(grant.relay === origin, 403, "invalid_origin");
+    if (enrolling) {
+      const invited = await this.#invite(invite, origin);
+      require(JSON.stringify(grant) === JSON.stringify(invited), 400, "grant_mismatch");
+    }
+    const signed = await verified(() => verifyHostedRequest(operation, body, auth, decode(publicKey), nowSeconds()), 401, "invalid_auth");
     return this.ctx.storage.transactionSync(() => {
-      require(nowSeconds() < grant.expiresAt, 403, "enrollment_expired");
+      const now = nowSeconds();
+      if (enrolling) require(now < grant.expiresAt, 403, "enrollment_expired");
       const directory = this.#directory();
       const row = this.#enrollment(grant);
       require(!row?.denied, 403, "enrollment_denied");
+      if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
+      this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
+      if (!enrolling) return { directory: json(directory.snapshot) };
       require(!directory || row?.approved, 403, "enrollment_closed");
       if (!row) {
         this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof) VALUES (?,?,?,?)",
           grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof));
       } else {
-        require(json(row.proof).publicKey === proof.publicKey, 409, "grant_claimed");
+        require(json(row.proof).publicKey === publicKey, 409, "grant_claimed");
       }
       return directory ? { status: "approved", directory: json(directory.snapshot) } : { status: "pending" };
+    });
+  }
+
+  async #adminRequest(operation, origin, input) {
+    const { auth, body, data } = hostedEnvelope(input);
+    require(data && typeof data === "object" && Object.hasOwn(data, "adminCert"), 401, "invalid_auth");
+    const denying = operation === "deny";
+    const { invites, target, adminCert } = fields(data, denying ? ["invites", "target", "adminCert"] : ["invites", "adminCert"]);
+    const grants = await this.#invites(invites, origin);
+    const now = nowSeconds();
+    const { certificate, signed } = await verified(async () => {
+      const trust = new Trust(decode(grants[0].master));
+      const certificate = await trust.verifyAdminCertificate(decode(adminCert), now);
+      const signed = await verifyHostedRequest(operation, body, auth, certificate.publicKey, now);
+      return { certificate, signed };
+    }, 401, "invalid_auth");
+    if (denying) require(target === 0 || target === 1, 400, "invalid_target");
+    return this.ctx.storage.transactionSync(() => {
+      const committedAt = nowSeconds();
+      require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
+      require(grants.every(({ expiresAt }) => committedAt < expiresAt), 403, "enrollment_expired");
+      this.#acceptNonce(`admin:${encode(certificate.serial)}`, signed, committedAt, 401);
+      if (!denying) return { proofs: grants.map((grant) => {
+        const row = this.#enrollment(grant);
+        return row?.proof && !row.denied ? json(row.proof) : null;
+      }) };
+      require(!this.#directory(), 409, "enrollment_closed");
+      const grant = grants[target];
+      this.#enrollment(grant);
+      this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,denied) VALUES (?,?,?,1) " +
+        "ON CONFLICT(nonce) DO UPDATE SET denied = 1", grant.nonce, grant.instanceId, JSON.stringify(grant));
+      return { ok: true };
     });
   }
 
@@ -249,52 +316,22 @@ export class Room extends DurableObject {
       let result;
       switch (operation) {
         case "enroll":
-          result = await this.#enroll(input, origin);
+        case "directory":
+          result = await this.#memberRequest(operation, origin, input);
           break;
-        case "pending": {
-          const grants = await this.#invites(fields(input, ["invites"]).invites, origin);
-          require(grants.every(({ expiresAt }) => nowSeconds() < expiresAt), 403, "enrollment_expired");
-          result = { proofs: grants.map((grant) => {
-            const row = this.#enrollment(grant);
-            return row?.proof && !row.denied ? json(row.proof) : null;
-          }) };
+        case "pending":
+        case "deny":
+          result = await this.#adminRequest(operation, origin, input);
           break;
-        }
-        case "deny": {
-          const { invites, target } = fields(input, ["invites", "target"]);
-          require(target === 0 || target === 1, 400, "invalid_target");
-          const grants = await this.#invites(invites, origin);
-          this.ctx.storage.transactionSync(() => {
-            require(!this.#directory(), 409, "enrollment_closed");
-            require(grants.every(({ expiresAt }) => nowSeconds() < expiresAt), 403, "enrollment_expired");
-            const grant = grants[target];
-            this.#enrollment(grant);
-            this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,denied) VALUES (?,?,?,1) " +
-              "ON CONFLICT(nonce) DO UPDATE SET denied = 1", grant.nonce, grant.instanceId, JSON.stringify(grant));
-          });
-          result = { ok: true };
-          break;
-        }
         case "publish":
           result = await this.#publishDirectory(input, origin);
           break;
-        case "directory": {
-          const { proof: submitted } = fields(input, ["proof"]);
-          const { grant, publicKey } = await verified(() => requireProof(submitted), 400, "invalid_proof");
-          require(grant.relay === origin, 403, "invalid_origin");
-          const directory = this.#directory();
-          const row = this.#enrollment(grant);
-          require(!row?.denied, 403, "enrollment_denied");
-          require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
-          result = { directory: json(directory.snapshot) };
-          break;
-        }
         default:
           throw new HttpError(404, "not_found");
       }
       return { status: 200, result };
     } catch (error) {
-      return failure(error);
+      return failure(error, "hosted");
     }
   }
 
@@ -351,11 +388,7 @@ export class Room extends DurableObject {
       const authenticatedAt = this.ctx.storage.transactionSync(() => {
         const current = nowSeconds();
         checkAccess?.(current);
-        require(Math.abs(auth.ts - current) <= CLOCK_SKEW, 401, "invalid_auth");
-        this.sql.exec("DELETE FROM nonces WHERE expires < ?", current);
-        const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, auth.nonce);
-        require(!replay, 409, "replay");
-        this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, auth.nonce, auth.ts + CLOCK_SKEW);
+        this.#acceptNonce(caller, auth, current, 409);
         if (saved) this.#pruneExpired(current);
         return current;
       });
@@ -380,7 +413,7 @@ export class Room extends DurableObject {
       }
       return { status: 200, result };
     } catch (error) {
-      return failure(error);
+      return failure(error, "room");
     }
   }
 
@@ -573,7 +606,7 @@ export default {
         : await stub.request(path, url.origin, envelope);
       return Response.json(result, { status, headers });
     } catch (error) {
-      const { status, result } = failure(error);
+      const { status, result } = failure(error, "worker");
       return Response.json(result, { status, headers });
     }
   },

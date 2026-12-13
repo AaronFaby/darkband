@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CERTIFICATE_BYTES, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
+import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
@@ -125,7 +125,8 @@ export async function issue(
       if (grant.master !== encode(signingPublicKey(master))) {
         throw new Error('Enrollment grant does not match the issuing master');
       }
-      return signAdmin(master, { publicKey, serial: randomId(), validFrom: now, expiresAt: now + 365 * DAY });
+      const validFrom = Math.max(0, now - CLOCK_SKEW);
+      return signAdmin(master, { publicKey, serial: randomId(), validFrom, expiresAt: validFrom + 365 * DAY });
     });
   } finally {
     master.fill(0);
@@ -168,13 +169,14 @@ async function issueRoom(
     const issuer = certificateMetadata(adminCert);
     const serials = Array.from({ length: 3 }, randomId);
     if (new Set([issuer.serial, ...serials].map(encode)).size !== 4) throw new Error('Repeated certificate serial');
-    const validFrom = now;
-    const expiresAt = now + 30 * DAY;
+    const validFrom = Math.max(0, now - CLOCK_SKEW, issuer.validFrom);
+    const expiresAt = Math.min(validFrom + 30 * DAY, issuer.expiresAt);
+    const signerExpiry = Math.min(validFrom + 90 * DAY, issuer.expiresAt);
     const signer = await signRevocationSigner(adminCert, admin, {
-      publicKey: revokerKey, serial: serials[0], validFrom, expiresAt: Math.min(now + 90 * DAY, issuer.expiresAt),
+      publicKey: revokerKey, serial: serials[0], validFrom, expiresAt: signerExpiry,
     });
     const list = await signRevocations(signer, revoker, {
-      sequence: 1, issuedAt: now, nextUpdate: now + DAY, deniedInstanceIds: [], revokedSerials: [],
+      sequence: 1, issuedAt: now, nextUpdate: Math.min(now + DAY, signerExpiry), deniedInstanceIds: [], revokedSerials: [],
     });
     const members = [];
     for (const [index, grant] of approved.entries()) {

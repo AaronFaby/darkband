@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
-  CERTIFICATE_BYTES, certificateMetadata, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
+  CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner,
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
@@ -13,7 +13,6 @@ export type Authority = { adminSeed: string; revokerSeed: string };
 
 const CONTEXT = 'asm/v1/directory';
 const DAY = 86400;
-const CLOCK_SKEW = 300;
 // shortcut: retain all 80 certificates below the relay's 1 MiB limit until signed history can be compacted.
 const MAX_CERTIFICATES = 80;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -132,7 +131,8 @@ export async function verifyDirectory(
   const { issuedAt } = revocationInterval(list);
   if (previous) {
     const prior = directoryBody(previous);
-    if (prior.room !== room.id || previous.manifest.body !== directory.manifest.body) throw new Error('Directory changed the room genesis');
+    if (prior.room !== room.id || previous.manifest.body !== directory.manifest.body
+      || previous.manifest.signature !== directory.manifest.signature) throw new Error('Directory changed the room genesis');
     requireSignature(previous, admin);
     requireAppendOnly(data, prior);
     if (prior.version === data.version && previous.body !== directory.body) throw new Error('Conflicting directory at the same revision');
@@ -263,11 +263,14 @@ export async function reviseDirectory(
   const masterHash = await fingerprint(genesis.members[0].grant.master);
   const room = await verifyDirectory(previous, masterHash, priorTime);
   const { deniedInstanceIds, revokedSerials } = room.trust.revocations!;
-  const revoked = new Map(revokedSerials.filter(({ expiresAt }) => now - CLOCK_SKEW < expiresAt)
+  // A peer at the earliest accepted list time still applies its own revocation grace period.
+  const retainAfter = now - 2 * CLOCK_SKEW;
+  const revoked = new Map(revokedSerials.filter(({ expiresAt }) => retainAfter < expiresAt)
     .map((entry) => [encode(entry.serial), entry]));
   const denied = new Set(deniedInstanceIds.map(encode));
   const admin = decode(genesis.admin);
   const adminMeta = certificateMetadata(admin);
+  const earliest = Math.max(0, now - CLOCK_SKEW, adminMeta.validFrom);
   let signer = decode(body.signer);
   let signerMeta = certificateMetadata(signer);
   const used = new Set([adminMeta.serial, signerMeta.serial, certificateMetadata(decode(genesis.signer)).serial,
@@ -280,9 +283,11 @@ export async function reviseDirectory(
       const id = encode(instanceId);
       if (action === 'renew') {
         if (denied.has(id)) throw new Error('Cannot renew a denied instance');
-        const serial = nextSerial(certificateMetadata(chain.instance).serial, used);
+        const prior = certificateMetadata(chain.instance);
+        const serial = nextSerial(prior.serial, used);
+        const validFrom = Math.max(earliest, prior.validFrom);
         const instance = await signInstance(admin, adminSeed, {
-          publicKey: room.keys[target], serial, validFrom: now, expiresAt: now + 30 * DAY,
+          publicKey: room.keys[target], serial, validFrom, expiresAt: Math.min(validFrom + 30 * DAY, adminMeta.expiresAt),
           agentId, instanceId, kind: 'agent', coHosted: false,
         });
         body.certificates[target].push(encode(instance));
@@ -291,14 +296,15 @@ export async function reviseDirectory(
         denied.add(id);
         for (const record of body.certificates[target]) {
           const { serial, expiresAt } = certificateMetadata(decode(record));
-          if (now - CLOCK_SKEW < expiresAt) revoked.set(encode(serial), { serial, expiresAt });
+          if (retainAfter < expiresAt) revoked.set(encode(serial), { serial, expiresAt });
         }
       }
     }
     if (now + DAY > signerMeta.expiresAt && signerMeta.expiresAt < adminMeta.expiresAt) {
       const serial = nextSerial(signerMeta.serial, used);
+      const validFrom = Math.max(earliest, signerMeta.validFrom);
       signer = await signRevocationSigner(admin, adminSeed, {
-        publicKey: readCertificatePublicKey(signer), serial, validFrom: now, expiresAt: Math.min(now + 90 * DAY, adminMeta.expiresAt),
+        publicKey: readCertificatePublicKey(signer), serial, validFrom, expiresAt: Math.min(validFrom + 90 * DAY, adminMeta.expiresAt),
       });
       signerMeta = certificateMetadata(signer);
       body.signer = encode(signer);
@@ -343,12 +349,12 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
   }
   const peers = await Promise.all(room.peers.map(async (peer, i) => {
     try {
-      if (i === sender) await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
       const hash = i === sender ? envelope.senderCertHash : envelope.recipientCertHash;
       const historical = snapshot.history[i].get(encode(hash));
       if (!historical || envelope.openedAt < historical.validFrom || envelope.ts < envelope.openedAt || envelope.ts >= historical.expiresAt) {
         throw new EnvelopeError('Envelope time or certificate hash does not match the room certificate history');
       }
+      if (i === sender) await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
       const historicalChain = { admin: peer.chain.admin, instance: historical.record };
       await room.trust.verifyHistorical(historicalChain, peer.agentId, peer.instanceId, now, envelope.ts);
       return { ...peer, historicalChain };

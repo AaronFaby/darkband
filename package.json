@@ -13,7 +13,7 @@
     "test:node": "node --test test/*.test.ts",
     "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
     "test:interop": "node --test test/interop.test.mjs",
-    "typecheck": "tsc && tsc -p tsconfig.test.json"
+    "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
   },
   "dependencies": {
     "@noble/post-quantum": "0.7.1"

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { certificateMetadata, signAdmin, signInstance, signRevocations } from '../src/crypto/identity.ts';
+import { certificateMetadata, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryCertificate, directoryVersion, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
-import { decode, encode, issueWithAdmin, prove, readRoomManifest, relayOrigin } from '../src/local.ts';
+import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
+import { decode, encode, issue, prove, readRoomManifest, relayOrigin } from '../src/local.ts';
 
 const day = 86400;
 const now = 1_780_000_000;
@@ -15,7 +15,6 @@ const relay = 'https://relay.example.com';
 const seed = (value: number) => new Uint8Array(32).fill(value);
 const id = (value: number) => new Uint8Array(16).fill(value);
 const master = generateSigningKeyPair(seed(1));
-const admin = generateSigningKeyPair(seed(2));
 const authority = { adminSeed: encode(seed(2)), revokerSeed: encode(seed(3)) };
 const masterHash = createHash('sha256').update(master.publicKey).digest('hex');
 const grants = [0, 1].map((index) => ({
@@ -25,10 +24,7 @@ const grants = [0, 1].map((index) => ({
 const proofs = grants.map((grant, index) => prove(grant, seed(4 + index), now));
 
 const fixture = (async () => {
-  const adminCert = await signAdmin(master.privateSeed, {
-    publicKey: admin.publicKey, serial: id(80), validFrom: now, expiresAt: now + 365 * day,
-  });
-  const manifest = await issueWithAdmin(adminCert, admin.privateSeed, seed(3), grants, proofs, now);
+  const manifest = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now);
   return createDirectory(manifest, authority, now);
 })();
 
@@ -57,18 +53,25 @@ test('hosted enrollment pins the master, authenticates immutable genesis and acc
   const pending = verifyDirectory(detached, masterHash, now);
   detached.signature = initial.signature;
   await assert.rejects(pending, /directory signature/);
+
+  const manifest = { ...initial.manifest, signature: encode(sign('asm/v1/membership', decode(initial.manifest.body), seed(2))) };
+  assert.notEqual(manifest.signature, initial.manifest.signature);
+  const resigned = { ...initial, manifest };
+  assert.equal((await verifyDirectory(resigned, masterHash, now)).id, room.id);
+  await assert.rejects(verifyDirectory(resigned, masterHash, now, initial), /changed the room genesis/);
 });
 
 test('an offline peer can adopt both post-expiry renewals and decrypt a queued session using its original certificate hashes', async () => {
   const initial = await fixture;
-  const before = now + 30 * day - 120;
+  const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
+  const before = expiresAt - 120;
   const snapshot = await reviseDirectory(initial, authority, 'refresh', undefined, before);
   const original = await verifyDirectory(snapshot, masterHash, before, initial);
   const prekeySeed = seed(50);
   const prekey = await signPrekey(generateKeyPair(XWING_SUITE, prekeySeed).publicKey, 'one-time', before, before + day, seed(5));
   const pair = { room: decode(original.id), epoch: 1, strict: true, sender: original.peers[0], recipient: original.peers[1], prekey };
   const wire = await new Sender(original.trust, pair, seed(4)).seal('queued before expiry', before, before + day);
-  const after = now + 30 * day + 1;
+  const after = expiresAt + 1;
   await assert.rejects(verifyDirectory(initial, masterHash, after), /not current/);
   const first = await reviseDirectory(snapshot, authority, 'renew', 1, after);
   const oneRenewed = await verifyDirectory(first, masterHash, after, snapshot, proofs[0]);
@@ -92,6 +95,48 @@ test('an offline peer can adopt both post-expiry renewals and decrypt a queued s
   const revoked = await reviseDirectory(second, authority, 'revoke', 0, after);
   const revokedRoom = await verifyDirectory(revoked, masterHash, after, second);
   await assert.rejects(deliveryRoom(revoked, revokedRoom, wire, after), EnvelopeError);
+});
+
+test('initial issuance, renewal and signer rotation work for peers up to 300 seconds behind', async () => {
+  const initial = await fixture;
+  const renewalTime = now + day;
+  const renewed = await reviseDirectory(initial, authority, 'renew', 0, renewalTime);
+  const signerExpiry = directoryDeadlines(renewed).signer;
+  const rotated = await reviseDirectory(renewed, authority, 'refresh', undefined, signerExpiry);
+  assert.ok(directoryDeadlines(rotated).signer > signerExpiry);
+
+  for (const lag of [1, 300]) {
+    const original = await verifyDirectory(initial, masterHash, now - lag);
+    const peer = original.peers[0];
+    await original.trust.verify(peer.chain, peer.agentId, peer.instanceId, now - lag);
+
+    const renewal = await verifyDirectory(renewed, masterHash, renewalTime - lag, initial);
+    const next = renewal.peers[0];
+    await renewal.trust.verify(next.chain, next.agentId, next.instanceId, renewalTime - lag);
+
+    await verifyDirectory(rotated, masterHash, signerExpiry - lag, renewed);
+  }
+  await assert.rejects(verifyDirectory(initial, masterHash, now - 301), /not current/);
+  const renewal = await verifyDirectory(renewed, masterHash, renewalTime, initial);
+  const peer = renewal.peers[0];
+  await assert.rejects(renewal.trust.verify(peer.chain, peer.agentId, peer.instanceId, renewalTime - 301), /validity interval/);
+});
+
+test('late revocation and refresh retain the serial until every acceptable verifier can prune it', async () => {
+  const initial = await fixture;
+  const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
+  const revoked = await reviseDirectory(initial, authority, 'revoke', 0, expiresAt + 300);
+  const retained = await reviseDirectory(revoked, authority, 'refresh', undefined, expiresAt + 300);
+  const pruned = await reviseDirectory(retained, authority, 'refresh', undefined, expiresAt + 600);
+  for (const lag of [1, 300]) {
+    const prior = await verifyDirectory(revoked, masterHash, expiresAt + 300 - lag, initial);
+    assert.equal(prior.trust.revocations!.revokedSerials.length, 1);
+    const stillRevoked = await verifyDirectory(retained, masterHash, expiresAt + 300 - lag, revoked);
+    assert.equal(stillRevoked.trust.revocations!.revokedSerials.length, 1);
+    const afterward = await verifyDirectory(pruned, masterHash, expiresAt + 600 - lag, retained);
+    assert.equal(afterward.trust.revocations!.revokedSerials.length, 0);
+    assert.deepEqual(afterward.trust.revocations!.deniedInstanceIds.map(encode), [grants[0].instanceId]);
+  }
 });
 
 test('revocation is cumulative across overlapping renewals, stale lists and signer rotation', async () => {

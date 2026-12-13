@@ -2,12 +2,12 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { signAdmin } from '../src/crypto/identity.ts';
+import { CLOCK_SKEW, RevocationListFreshnessError, signAdmin } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { createDirectory, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
+import { createDirectory, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, issueWithAdmin, relayOrigin, requireProof, type Proof } from '../src/local.ts';
-import { hostedRequest, relayResponseLimit, RelayUnavailableError } from './http.ts';
+import { authenticatedHostedRequest, hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId } from './provision.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
@@ -18,7 +18,9 @@ interface Admin extends Authority {
   invites: [Invite, Invite];
 }
 
-type Revision = { directory: Directory; certificate?: string };
+type Revision = { directory: Directory; certificate?: string; target?: 0 | 1 };
+
+class StagedListCutoffError extends Error {}
 
 const roles = ['author', 'reviewer'] as const;
 const adminKey = 'hosted:admin';
@@ -72,8 +74,9 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
     try {
       const now = nowSeconds();
       const masterHash = fingerprint(master.publicKey);
+      const validFrom = Math.max(0, now - CLOCK_SKEW);
       const adminCert = await signAdmin(seed, {
-        publicKey: administrator.publicKey, serial: decode(randomId()), validFrom: now, expiresAt: now + 365 * day,
+        publicKey: administrator.publicKey, serial: decode(randomId()), validFrom, expiresAt: validFrom + 365 * day,
       });
       const makeInvite = () => invite({
         master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now + 3600,
@@ -100,7 +103,8 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
 }
 
 async function enrollmentProofs(admin: Admin): Promise<(Proof | null)[]> {
-  const { proofs } = await hostedRequest(admin.relay, 'pending', { invites: admin.invites });
+  const { proofs } = await authenticatedHostedRequest(admin.relay, 'pending',
+    { invites: admin.invites, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
   if (!Array.isArray(proofs) || proofs.length !== 2) throw new Error('Invalid pending enrollment response');
   return proofs.map((value: unknown, index) => {
     if (value === null) return null;
@@ -128,7 +132,9 @@ export async function pending(db: DatabaseSync): Promise<void> {
 
 export async function deny(db: DatabaseSync, target: 0 | 1): Promise<void> {
   const admin = requireAdmin(db);
-  if ((await hostedRequest(admin.relay, 'deny', { invites: admin.invites, target })).ok !== true) {
+  const result = await authenticatedHostedRequest(admin.relay, 'deny',
+    { invites: admin.invites, target, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
+  if (result.ok !== true) {
     throw new Error('Invalid enrollment denial response');
   }
 }
@@ -145,15 +151,16 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
     const directory = wantedDirectory(db);
     const version = directoryVersion(directory);
     if ((metadata<number>(db, publicationKey) ?? 0) >= version) return;
+    const now = nowSeconds();
     try {
-      await verifyDirectory(directory, admin.masterHash, nowSeconds());
+      await verifyDirectory(directory, admin.masterHash, now);
       const output = await hostedRequest(admin.relay, 'publish', { directory });
       if (output.ok !== true || output.version !== version) throw new Error('Invalid directory publication response');
     } catch (error) {
       if (directoryVersion(wantedDirectory(db)) > version) continue;
       if ((metadata<number>(db, publicationKey) ?? 0) >= version) return;
-      if (error instanceof Error && error.message === 'Revocation list is not current') {
-        throw new Error('The staged revocation list reached its cutoff. Run refresh to sign and publish the latest state', { cause: error });
+      if (error instanceof RevocationListFreshnessError && now >= directoryDeadlines(directory).list - CLOCK_SKEW) {
+        throw new StagedListCutoffError('The staged revocation list reached its cutoff. Run refresh to sign and publish the latest state', { cause: error });
       }
       throw error;
     }
@@ -198,19 +205,28 @@ export async function approveHosted(db: DatabaseSync, expected: [string, string]
   await publishHosted(db);
 }
 
-async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', target?: 0 | 1, id?: string): Promise<Revision> {
+async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', target?: 0 | 1, output?: string): Promise<Revision> {
   const admin = requireAdmin(db);
+  const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}` : undefined;
+  const readRevision = () => {
+    const saved = id ? metadata<Revision>(db, id) : undefined;
+    if (output && id) {
+      if (saved && (saved.target ?? metadata<{ target: number }>(db, id + ':target')?.target) !== target) {
+        throw new Error('That renewal path belongs to another instance');
+      }
+      if (!saved && existsSync(output)) throw new Error('Choose a new path for the renewal document');
+    }
+    return saved;
+  };
   for (;;) {
-    const saved = id && metadata<Revision>(db, id);
+    const saved = transaction(db, readRevision);
     if (saved) return saved;
     const previous = wantedDirectory(db);
-    const now = nowSeconds();
-    const directory = await reviseDirectory(previous, admin, action, target, now);
-    const room = await verifyDirectory(directory, admin.masterHash, now, previous);
-    const revision: Revision = { directory };
-    if (action === 'renew' && target !== undefined) revision.certificate = encode(room.peers[target].chain.instance);
+    const directory = await reviseDirectory(previous, admin, action, target, nowSeconds());
+    const revision: Revision = action === 'renew' && target !== undefined
+      ? { directory, target, certificate: directoryCertificate(directory, target) } : { directory };
     const committed = transaction(db, () => {
-      const concurrent = id && metadata<Revision>(db, id);
+      const concurrent = readRevision();
       if (concurrent) return concurrent;
       if (directoryVersion(wantedDirectory(db)) !== directoryVersion(previous)) return undefined;
       setMetadata(db, directoryKey, revision.directory);
@@ -226,14 +242,7 @@ export async function renewHosted(db: DatabaseSync, target: 0 | 1, output: strin
   const file = resolve(output);
   directory(dirname(file));
   const id = `hosted:renewal:${file}`;
-  const prior = metadata<{ target: number }>(db, id + ':target');
-  if (!prior && existsSync(file)) throw new Error('Choose a new path for the renewal document');
-  transaction(db, () => {
-    const prepared = metadata<{ target: number }>(db, id + ':target');
-    if (prepared && prepared.target !== target) throw new Error('That renewal path belongs to another instance');
-    if (!prepared) storeMetadata(db, id + ':target', { target });
-  });
-  const issued = await revise(db, 'renew', target, id);
+  const issued = await revise(db, 'renew', target, file);
   for (;;) {
     await publishHosted(db);
     const current = wantedDirectory(db);
@@ -256,7 +265,7 @@ export async function renewHosted(db: DatabaseSync, target: 0 | 1, output: strin
 }
 
 export async function revokeHosted(db: DatabaseSync, target: 0 | 1): Promise<void> {
-  await revise(db, 'revoke', target, `hosted:revoked:${target}`);
+  await revise(db, 'revoke', target);
   await publishHosted(db);
 }
 
@@ -268,11 +277,12 @@ export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<
         await publishHosted(db);
         break;
       } catch (error) {
-        if (!follow || !(error instanceof RelayUnavailableError)) throw error;
+        const stale = error instanceof StagedListCutoffError
+          || (error instanceof RelayResponseError && error.status === 403 && error.code === 'stale_directory');
+        if (!follow || !(stale || error instanceof RelayUnavailableError)) throw error;
         await sleep(5000);
-        const current = wantedDirectory(db);
-        const room = await verifyDirectory(current, requireAdmin(db).masterHash, nowSeconds()).catch(() => undefined);
-        if (!room || room.cutoff - nowSeconds() < 3600) await revise(db, 'refresh');
+        const cutoff = directoryDeadlines(wantedDirectory(db)).list - CLOCK_SKEW;
+        if (stale || cutoff - nowSeconds() < 3600) await revise(db, 'refresh');
       }
     }
     if (!follow) return;

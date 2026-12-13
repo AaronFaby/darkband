@@ -13,6 +13,12 @@ export default defineConfig({
       entrypoint: './relay/worker.mjs',
       compatibilityDate: '2026-12-10',
       previewUrls: false,
+      observability: {
+        enabled: true,
+        redactQueryString: true,
+        logs: { enabled: true },
+        traces: { enabled: true },
+      },
       exports: { Room: exports.durableObject({ storage: 'sqlite' }) },
       env: {
         ROOMS: bindings.durableObject({ worker: name, exportName: 'Room' }),

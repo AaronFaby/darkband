@@ -443,7 +443,7 @@ If an authorized room read confirms a verified envelope has no recipient entry f
 | X-Wing ciphertext | 1,120 bytes per entry carrying session setup |
 | X-Wing public key | 1,216 bytes |
 
-- Assign distinct ML-DSA context strings by purpose. Use `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack`, `asm/v1/room-invite` and `asm/v1/enroll`.
+- Assign distinct ML-DSA context strings by purpose. Use `asm/v1/envelope`, `asm/v1/request`, `asm/v1/cert`, `asm/v1/prekey`, `asm/v1/membership`, `asm/v1/revocation`, `asm/v1/revoke-instruction`, `asm/v1/session-ack`, `asm/v1/room-invite`, `asm/v1/enroll`, `asm/v1/enrollment-grant` and `asm/v1/directory`.
 - The content key is sampled independently for each message. After X-Wing establishes the session secret, the messaging protocol derives symmetric keys using HKDF-SHA-256 with a labeled `info` string. A raw KEM shared secret is never used directly.
 - All crypto calls go through one internal interface in each SDK, with known-answer tests pinned in CI. The Workers `webcrypto_modern_algorithms` API "may change as the draft evolves" **[verified]**, so this indirection is required.
 

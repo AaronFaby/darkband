@@ -24,7 +24,7 @@ const ADMIN = 1;
 const INSTANCE = 2;
 const REVOCATION_SIGNER = 3;
 const DAY = 86400;
-const CLOCK_SKEW = 300;
+export const CLOCK_SKEW = 300;
 const ID_BYTES = 16;
 const CERT_CONTEXT = 'asm/v1/cert';
 const LIST_CONTEXT = 'asm/v1/revocation';
@@ -232,7 +232,9 @@ function requireSignature(record: Uint8Array, bodyLength: number, context: strin
 }
 
 function requireFreshList(issuedAt: number, nextUpdate: number, now: number) {
-  if (issuedAt - now > CLOCK_SKEW || now >= nextUpdate - CLOCK_SKEW) throw new Error('Revocation list is not current');
+  if (issuedAt - now > CLOCK_SKEW || now >= nextUpdate - CLOCK_SKEW) {
+    throw new RevocationListFreshnessError('Revocation list is not current');
+  }
 }
 
 type Certificate = ReturnType<typeof readCertificate>;
@@ -284,6 +286,7 @@ function requireCurrentCertificate(cert: Certificate, now: number) {
 }
 
 export class RevokedCertificateError extends Error {}
+export class RevocationListFreshnessError extends Error {}
 
 export class Trust {
   readonly #master: Uint8Array<ArrayBuffer>;
@@ -315,17 +318,28 @@ export class Trust {
     };
   }
 
-  async #verifyChain(adminRecord: Uint8Array<ArrayBuffer>, childRecord: Uint8Array<ArrayBuffer>, role: number, now: number) {
+  async verifyAdminCertificate(record: Uint8Array, now: number) {
+    const { publicKey, serial, validFrom, expiresAt } = await this.#verifyAdmin(copy(record, 'Admin certificate', CERTIFICATE_BYTES), now);
+    return { publicKey, serial, validFrom, expiresAt };
+  }
+
+  async #verifyAdmin(adminRecord: Uint8Array<ArrayBuffer>, now: number) {
     requireU53(now);
     const admin = readCertificate(adminRecord, ADMIN);
+    requireCurrentCertificate(admin, now);
+    if (!equalBytes(admin.org, await this.#org)) throw new Error('Admin certificate does not match its organization');
+    requireSignature(adminRecord, CERT_BODY_BYTES, CERT_CONTEXT, this.#master);
+    return admin;
+  }
+
+  async #verifyChain(adminRecord: Uint8Array<ArrayBuffer>, childRecord: Uint8Array<ArrayBuffer>, role: number, now: number) {
+    const admin = await this.#verifyAdmin(adminRecord, now);
     const child = readCertificate(childRecord, role);
     requireChild(child, admin);
-    requireCurrentCertificate(admin, now);
     requireCurrentCertificate(child, now);
-    if (!equalBytes(admin.org, await this.#org) || !equalBytes(child.org, admin.org) || !equalBytes(child.issuer, admin.serial)) {
+    if (!equalBytes(child.org, admin.org) || !equalBytes(child.issuer, admin.serial)) {
       throw new Error('Certificate chain does not match its organization or issuer');
     }
-    requireSignature(adminRecord, CERT_BODY_BYTES, CERT_CONTEXT, this.#master);
     requireSignature(childRecord, CERT_BODY_BYTES, CERT_CONTEXT, admin.publicKey);
     return { admin, child };
   }

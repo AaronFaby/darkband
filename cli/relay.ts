@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import type { Pair } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
@@ -28,8 +29,8 @@ function requireFresh(room: Room, now = nowSeconds()): void {
 }
 
 export function requireOperational(context: PreparedRoom): void {
-  context.assertCurrent?.();
-  requireFresh(context.room);
+  if (context.assertCurrent) context.assertCurrent();
+  else requireFresh(context.room);
 }
 
 function prepare(room: Room, manifest: Manifest, enrollment: Enrollment,
@@ -125,13 +126,14 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
   if (missing === 0) return;
 
   const candidates: Prekey[] = [];
-  const expiresAt = context.directory ? now + maximumAge : room.cutoff;
+  const validFrom = Math.max(0, now - CLOCK_SKEW);
+  const expiresAt = context.directory ? validFrom + maximumAge : room.cutoff;
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   try {
     for (let i = 0; i < missing; i++) {
       const prekey = generateKeyPair(XWING_SUITE);
       try {
-        const record = await signPrekey(prekey.publicKey, 'one-time', now, expiresAt, seed);
+        const record = await signPrekey(prekey.publicKey, 'one-time', validFrom, expiresAt, seed);
         const keyId = encode(createHash('sha256').update(prekey.publicKey).digest());
         candidates.push({ key_id: keyId, record: encode(record), seed: prekey.secretKey });
       } catch (error) {
