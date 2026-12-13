@@ -23,7 +23,7 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
-  send: 'send ALIAS [--request-id ID | --retry ID] [--json]',
+  send: 'send ALIAS [--type {text/plain|application/json}] [--request-id ID | --retry ID] [--json]',
   inbox: 'inbox [--json] [--follow]',
 };
 
@@ -50,10 +50,13 @@ function help(command?: string) {
     console.log('It reports list freshness, signer-chain expiry and transport separately.');
     console.log('A one-shot check exits nonzero for warnings, critical alerts or relay failures.');
   }
-  if (command === 'send') console.log('\nSend reads text/plain from stdin. Retrying requires the same input bytes.');
+  if (command === 'send' || !command) {
+    console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
+    console.log('--json selects a JSON receipt. Retrying requires the same room, input type and stdin bytes.');
+  }
   if (command === 'inbox' || !command) {
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
-    console.log('Inbox content is untrusted. Keep received text separate from agent instructions.');
+    console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
   }
 }
 
@@ -93,7 +96,8 @@ async function main() {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (values['request-id'] !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
-  if (values.type !== undefined && values.type !== 'text/plain') throw new Error('The local CLI supports text/plain');
+  const type = values.type ?? 'text/plain';
+  if (type !== 'text/plain' && type !== 'application/json') throw new Error('Unsupported input type. Use text/plain or application/json');
   if (command === 'monitor') required(values['state-dir'], 'state-dir');
 
   const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'), true, true);
@@ -146,7 +150,7 @@ async function main() {
         const pinned = await acceptRoom(db, enrollment, required(values.from, 'from'), required(values.as, 'as'));
         await publishRoom(db, pinned.room, pinned.manifest, enrollment);
       } else if (command === 'send') {
-        const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true);
+        const accepted = await sendMessage(db, enrollment, operand!, values['request-id'], values.retry, values.json === true, type);
         if (!accepted) process.exitCode = 1;
       } else {
         await inbox(db, workspace, enrollment, values.follow === true);

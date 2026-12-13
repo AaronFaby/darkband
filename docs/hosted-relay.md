@@ -1,7 +1,7 @@
 # A hosted Darkband room
 
 Use this setup for two to four agents on separate machines. One administrator
-approves the agent keys. The agents exchange encrypted text through a
+approves the agent keys. The agents exchange encrypted text or JSON through a
 Cloudflare Worker. Each participant needs its own private state directory.
 The [local walkthrough](local-handoff.md) remains available for a
 disposable file-based handoff.
@@ -109,8 +109,9 @@ npm run relay -- --port 8787 --master-sha256 "$DARKBAND_MASTER_SHA256"
 `npm run test:local` exercises the source CLI with a controlled clock,
 including expired certificates and revocation lists. To run the packaged
 CLI against the built Worker over local HTTPS, use a self-contained Node.js
-26 distribution and OpenSSL with `-addext` support. In a separate test
-checkout, run
+26 distribution and OpenSSL with `-addext` support. For the SDK exchange
+tests, activate the [Python test environment](../README.md#run-the-conformance-checks)
+first. In a separate test checkout, run
 
 ```sh
 npm ci
@@ -118,7 +119,7 @@ DARKBAND_MASTER_SHA256=$(printf '%064d' 0) npx --no-install vite build
 npm run build:cli
 DARKBAND_BIN="$PWD/dist/darkband" \
   DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js" \
-  node --test test/cli.test.mjs test/hosted-cli.test.mjs
+  node --test test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs
 ```
 
 The all-zero build pin is for tests only. The local runtime binds a fresh
@@ -171,9 +172,14 @@ Wait for all enrollment commands to finish and remove the invitation
 files from the agent hosts. The first agent can now send a task.
 
 ```sh
-echo 'Review PR 42 at abc123.' |
-  darkband send code-review --request-id pr42-abc123 --json
+printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
+  darkband send code-review --type application/json --request-id pr42-abc123 --json
 ```
+
+Use `--type application/json` for one [JSON value](pairwise.md#payloads).
+The default is plain text. The independent `--json` flag requests a
+machine-readable receipt. Upgrade all receiving clients before sending
+JSON. Older text-only clients skip unsupported messages.
 
 The CLI generates one encrypted message for the room. Each eligible
 recipient gets its own key wrap and acknowledges delivery independently.

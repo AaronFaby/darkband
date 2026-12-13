@@ -4,9 +4,10 @@ import base64
 import hmac
 import json
 from hashlib import sha256
+from math import isfinite
 from secrets import token_bytes
 from threading import Lock
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -25,6 +26,14 @@ _MAX_MESSAGES = 1000
 _MAX_WIRE = 262144
 _BLOCK = 1024
 _MAX_RECIPIENTS = 3
+_MAX_JSON_DEPTH = 64
+
+JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
+
+
+class Payload(NamedTuple):
+    type: Literal["text/plain", "application/json"]
+    body: JSONValue
 
 
 class Peer(NamedTuple):
@@ -186,28 +195,75 @@ def _commitment(content_key: bytes) -> bytes:
     return sha256(b"asm/v1/commit" + content_key).digest()
 
 
-def _encode_body(body: str, recipient_count: int = 1) -> bytes:
-    if type(body) is not str:
-        raise ValueError("Message body must be text")
-    if len(body) > _MAX_WIRE:
+def _validate_json(value: JSONValue, budget: int = _MAX_WIRE, depth: int = 0) -> int:
+    kind = type(value)
+    # Count a lower bound on encoded size, including repeated references, before serializing.
+    budget -= 1 + (len(value) if kind is str else 0)
+    if budget < 0:
         raise ValueError("Envelope exceeds the wire limit")
-    payload = _json({"type": "text/plain", "body": body, "attachments": []}).encode("utf-8")
-    length_prefixed = len(payload).to_bytes(4, "big") + payload
-    padding = -len(length_prefixed) % _BLOCK
-    if len(length_prefixed) + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
-        raise ValueError("Envelope exceeds the wire limit")
-    return length_prefixed + bytes(padding)
+    if kind is str:
+        value.encode("utf-8")
+    elif kind is int:
+        if not -_MAX_INTEGER <= value <= _MAX_INTEGER:
+            raise ValueError("JSON body integer exceeds the safe range")
+    elif kind is float:
+        if not isfinite(value) or abs(value) > _MAX_INTEGER:
+            raise ValueError("JSON body number is nonfinite or exceeds the safe integer range")
+    elif kind is list or kind is dict:
+        if depth >= _MAX_JSON_DEPTH:
+            raise ValueError("JSON body exceeds the depth limit or contains a cycle")
+        if kind is list:
+            for child in value:
+                budget = _validate_json(child, budget, depth + 1)
+        else:
+            for key, child in value.items():
+                if type(key) is not str:
+                    raise ValueError("JSON body keys must be strings")
+                budget = _validate_json(key, budget, depth + 1)
+                budget = _validate_json(child, budget, depth + 1)
+    elif value is not None and kind is not bool:
+        raise ValueError("Invalid JSON body value")
+    return budget
 
 
-def _decode_body(plaintext: bytes) -> str:
+def _validate_payload(payload: Payload) -> Payload:
+    if type(payload.type) is not str:
+        raise ValueError("Invalid payload type")
+    if payload.type == "text/plain":
+        if type(payload.body) is not str:
+            raise ValueError("Invalid text payload")
+        if len(payload.body) > _MAX_WIRE:
+            raise ValueError("Envelope exceeds the wire limit")
+        payload.body.encode("utf-8")
+    elif payload.type == "application/json":
+        _validate_json(payload.body)
+    else:
+        raise ValueError("Unsupported payload type")
+    return payload
+
+
+def _encode_body(body: str | Payload, recipient_count: int = 1) -> bytes:
+    if type(body) is str:
+        body = Payload("text/plain", body)
+    if type(body) is not Payload:
+        raise ValueError("Message body must be text or a typed payload")
+    _validate_payload(body)
+    payload = _json({"type": body.type, "body": body.body, "attachments": []}).encode("utf-8")
+    prefixed_size = 4 + len(payload)
+    padding = -prefixed_size % _BLOCK
+    if prefixed_size + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
+        raise ValueError("Envelope exceeds the wire limit")
+    return len(payload).to_bytes(4, "big") + payload + bytes(padding)
+
+
+def _decode_body(plaintext: bytes) -> Payload:
     end = 4 + int.from_bytes(plaintext[:4], "big")
     if not len(plaintext) - _BLOCK < end <= len(plaintext) or any(plaintext[end:]):
         raise ValueError("Invalid payload length or padding")
     payload = _json_fields(plaintext[4:end], {"type", "body", "attachments"})
-    if payload["type"] != "text/plain" or type(payload["body"]) is not str or payload["attachments"] != []:
-        raise ValueError("Invalid text payload")
-    payload["body"].encode("utf-8")
-    return payload["body"]
+    if payload["attachments"] != []:
+        raise ValueError("Invalid payload attachments")
+    return _validate_payload(Payload(payload["type"], payload["body"]))
 
 
 def _start_sender(pair: Pair, sender: VerifiedInstance, recipient: VerifiedInstance, now: int):
@@ -288,7 +344,7 @@ def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
 
 def seal_room(
     trust: Trust, pairs: list[Pair] | tuple[Pair, ...], signing_seed: bytes,
-    body: str, now: int, expires_at: int, message_id: bytes,
+    body: str | Payload, now: int, expires_at: int, message_id: bytes,
 ) -> str:
     """Seal one payload with an independent one-time key wrap per strict room recipient."""
     _uint(now, "current time")
@@ -333,7 +389,7 @@ def seal_room(
 
 
 class Sender:
-    """Seal text to the verified recipient in a single pairwise session."""
+    """Seal payloads to the verified recipient in a single pairwise session."""
 
     def __init__(self, trust: Trust, pair: Pair, signing_seed: bytes):
         _validate_pair(pair)
@@ -346,12 +402,12 @@ class Sender:
         self._chain_key: bytes | None = None
         self._index = 0
 
-    def seal(self, body: str, now: int, expires_at: int) -> str:
-        """Seal a text message and advance the sending ratchet on success."""
+    def seal(self, body: str | Payload, now: int, expires_at: int) -> str:
+        """Seal a payload and advance the sending ratchet on success."""
         with self._lock:
             return self._seal(body, now, expires_at)
 
-    def _seal(self, body: str, now: int, expires_at: int) -> str:
+    def _seal(self, body: str | Payload, now: int, expires_at: int) -> str:
         _uint(now, "current time")
         _uint(expires_at, "expiry")
         _uint(self._index, "message index", _MAX_MESSAGES - 1)
@@ -385,7 +441,7 @@ class Sender:
 
 
 class Receiver:
-    """Verify and open text from the pinned sender in a single pairwise session."""
+    """Verify and open payloads from the pinned sender in a single pairwise session."""
 
     def __init__(self, trust: Trust, pair: Pair, prekey_seed: bytes):
         _validate_pair(pair)
@@ -401,11 +457,18 @@ class Receiver:
         self._seen_ids: set[bytes] = set()
 
     def open(self, wire: str, now: int) -> str:
+        """Open a text payload, consuming the keys for any authenticated payload."""
+        payload = self.open_payload(wire, now)
+        if payload.type != "text/plain":
+            raise ValueError("Payload type must be text/plain; use open_payload for JSON")
+        return payload.body
+
+    def open_payload(self, wire: str, now: int) -> Payload:
         """Open an authenticated envelope, consuming its keys even if its payload is invalid."""
         with self._lock:
             return self._open(wire, now)
 
-    def _open(self, wire: str, now: int) -> str:
+    def _open(self, wire: str, now: int) -> Payload:
         _uint(now, "current time")
         if type(wire) is not str or len(wire) > _MAX_WIRE or len(wire.encode("utf-8")) > _MAX_WIRE:
             raise ValueError("Invalid envelope or wire size")
@@ -483,7 +546,7 @@ class Receiver:
             raise ValueError("Envelope authentication failed") from exc
         if self._trust.sequence != trust_sequence:
             raise ValueError("Revocation list changed during opening")
-        payload: str | ValueError
+        payload: Payload | ValueError
         try:
             payload = _decode_body(plaintext)
         except ValueError as exc:

@@ -40,7 +40,7 @@ jobs:
           CF_SEND_TELEMETRY: 'false'
           DARKBAND_MASTER_SHA256: '0000000000000000000000000000000000000000000000000000000000000000'
       - run: npm run build:cli
-      - run: node --test test/cli.test.mjs test/hosted-cli.test.mjs
+      - run: node --test test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs
         env:
           DARKBAND_BIN: ${{ github.workspace }}/dist/darkband
           DARKBAND_WORKER_BUNDLE: ${{ github.workspace }}/.cloudflare/output/v1/workers/default/bundle/index.js

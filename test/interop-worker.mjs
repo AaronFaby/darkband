@@ -4,7 +4,7 @@ import { body, signature, signerPublicKey, publicKey, keyId, kind, validFrom, ex
   from "../test-vectors/signed-prekey-v1.json";
 import { context, wires, prekeySeed, messages } from "../test-vectors/pairwise-v1.json";
 import { vectors } from "../test-vectors/xwing-kem-11.json";
-import { expectPairwiseMessages, openPairwise, sealPairwise } from "./interop-pairwise.mjs";
+import { expectPairwiseMessages, openPairwise, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
 import { encapsulateSignedPrekey, generateSignedPrekey } from "./interop-prekey.mjs";
 
 export const vectorsTest = {
@@ -86,7 +86,7 @@ export const signedInteropTest = {
 
 export const pairwiseVectorTest = {
   async test() {
-    expectPairwiseMessages(await openPairwise({ context, wires }, prekeySeed), messages);
+    expectPairwiseMessages(await openPairwise({ context, wires }, prekeySeed), messages, false);
   },
 };
 
@@ -98,11 +98,37 @@ export const pairwiseInteropTest = {
         record: own.record.toHex(),
         signerPublicKey: own.signerPublicKey.toHex(),
       });
-      expectPairwiseMessages(await openPairwise(incoming, own.secretKey));
+      expectPairwiseMessages(await openPairwise({ ...incoming, typed: true }, own.secretKey));
 
       const peer = await callHost(HOST, runtime, "generateSigned");
       const outbound = await sealPairwise(peer);
       expectPairwiseMessages(await callHost(HOST, runtime, "pairwiseOpen", outbound));
+    }
+  },
+};
+
+export const roomInteropTest = {
+  async test(_, { HOST }) {
+    const runtimes = ["node", "python"];
+    for (const runtime of runtimes) {
+      const keys = await Promise.all(runtimes.map(() => generateSignedPrekey()));
+      const room = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({
+        record: record.toHex(), signerPublicKey: signerPublicKey.toHex(),
+      })));
+      const { wire } = await callHost(HOST, runtime, "roomSeal", room);
+      for (const [index, context] of room.contexts.entries()) {
+        const opened = await openPairwise({ context, wires: [wire], typed: true }, keys[index].secretKey);
+        expectPairwiseMessages(opened, [room.message]);
+      }
+    }
+
+    const recipients = [];
+    for (const runtime of runtimes) recipients.push(await callHost(HOST, runtime, "generateSigned"));
+    const room = await prepareRoom(recipients);
+    const { wire } = await sealRoomTransfer(room);
+    for (const [index, runtime] of runtimes.entries()) {
+      const opened = await callHost(HOST, runtime, "pairwiseOpen", { context: room.contexts[index], wires: [wire] });
+      expectPairwiseMessages(opened, [room.message]);
     }
   },
 };

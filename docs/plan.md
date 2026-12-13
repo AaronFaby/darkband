@@ -495,7 +495,10 @@ The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
 durable endpoint state and a loopback relay. The CLI supports two to four
 agents with one instance each in a fixed, signed epoch-one room. Each
 message has one ciphertext, a key wrap per eligible recipient, one room
-sequence number and separate delivery acknowledgments.
+sequence number and separate delivery acknowledgments. The CLI and both
+[pairwise clients](pairwise.md#payloads) support encrypted text and JSON.
+The [optional skill](../skills/darkband/SKILL.md) describes the standalone
+agent workflow.
 
 The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
 certificate renewal and revocation, authenticated WebSocket wake-ups and

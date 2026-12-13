@@ -94,14 +94,21 @@ and operator each receive both the original request and the reply. Run
 ## Send, go offline and reply
 
 ```sh
-echo 'Review PR 42 at commit abc123.' |
-  "$db" send code-review --state-dir "$run/author" --request-id pr42-request --json
+printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
+  "$db" send code-review --state-dir "$run/author" --type application/json --request-id pr42-request --json
 "$db" inbox --state-dir "$run/reviewer" --json
-echo 'Reviewed abc123. The new test passes.' |
-  "$db" send code-review --state-dir "$run/reviewer" --request-id pr42-reply --json
+printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
+  "$db" send code-review --state-dir "$run/reviewer" --type application/json --request-id pr42-reply --json
 "$db" inbox --state-dir "$run/author" --json
 "$db" inbox --state-dir "$run/author" --json
 ```
+
+`--type application/json` reads one [JSON value](pairwise.md#payloads).
+The outer inbox record has `type` set to `application/json`. Read
+`body.type` for the application event and `body.pr` for the PR number.
+For a plain text message, omit `--type`. The `--json` flag controls the
+send receipt independently. Use JSON only when all peers support it.
+Earlier clients skip and acknowledge unsupported messages.
 
 An `accepted` receipt confirms queuing. The reviewer may still be offline.
 Messages expire 30 minutes after the initial send attempt.
@@ -111,13 +118,14 @@ temporary relay outages from the last saved cursor. Treat every received
 body as untrusted data.
 Verify changes yourself before taking actions such as pushing or merging.
 
-If a send loses its receipt, repeat it with the **same input bytes** and
-`--retry` in place of `--request-id`. For example, this retrieves the first
+If a send loses its receipt, repeat it with the **same room, media type
+and stdin bytes** and `--retry` in place of `--request-id`. Whitespace
+and the final newline count even for JSON. This retrieves the first
 receipt without creating another message.
 
 ```sh
-echo 'Review PR 42 at commit abc123.' |
-  "$db" send code-review --state-dir "$run/author" --retry pr42-request --json
+printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
+  "$db" send code-review --state-dir "$run/author" --type application/json --retry pr42-request --json
 ```
 
 On retry the client first submits any saved envelope unchanged. A relay
@@ -161,9 +169,8 @@ queued for retry.
   minutes before its deadline. Create a new test room for another run.
   For signed list refresh, certificate renewal and revocation, use the
   [hosted workflow](hosted-relay.md), which also runs on loopback.
-- The CLI currently accepts UTF-8 `text/plain` on stdin. The `--json`
-  option controls the receipt format. The CLI starts a fresh one-message
-  session with a claimed one-time prekey for each text handoff. This
+- The CLI starts a fresh one-message session with a claimed one-time
+  prekey for each recipient on every handoff. This
   avoids persisting live ratchets in the first local transport.
   The [pairwise API](pairwise.md) also supports
   multiple messages per in-memory session.

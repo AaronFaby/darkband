@@ -4,16 +4,20 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair
-from darkband.pairwise import Pair, Peer, Receiver, Sender, seal_room
+from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, seal_room
 
 NOW = 1
 
 
-def _restore(context):
+def _payload(message):
+    return Payload(**message) if type(message) is dict else message
+
+
+def _restore(context, now=NOW):
     raw = bytes.fromhex
     admin = raw(context["admin"])
     trust = Trust(raw(context["masterPublicKey"]))
-    trust.update(admin, raw(context["listSigner"]), raw(context["list"]), NOW)
+    trust.update(admin, raw(context["listSigner"]), raw(context["list"]), now)
 
     def peer(fields):
         return Peer(
@@ -64,16 +68,20 @@ def seal_pairwise(recipient, messages):
     }
     trust, pair = _restore(context)
     endpoint = Sender(trust, pair, sender.private_seed)
-    return {"context": context, "wires": [endpoint.seal(message, NOW, 901) for message in messages]}
+    return {"context": context, "wires": [endpoint.seal(_payload(message), NOW, 901) for message in messages]}
 
 
 def open_pairwise(transfer, seed):
-    trust, pair = _restore(transfer["context"])
+    now = transfer.get("now", NOW)
+    trust, pair = _restore(transfer["context"], now)
     receiver = Receiver(trust, pair, bytes.fromhex(seed))
     wires = transfer["wires"]
-    messages = [receiver.open(wire, NOW) for wire in reversed(wires)]
+    if transfer.get("typed"):
+        messages = [receiver.open_payload(wire, now)._asdict() for wire in reversed(wires)]
+    else:
+        messages = [receiver.open(wire, now) for wire in reversed(wires)]
     try:
-        receiver.open(wires[-1], NOW)
+        receiver.open(wires[-1], now)
     except ValueError as error:
         if "replay" not in str(error).lower():
             raise
@@ -83,9 +91,10 @@ def open_pairwise(transfer, seed):
 
 
 def seal_room_transfer(data):
-    restored = [_restore(context) for context in data["contexts"]]
+    now = data.get("now", NOW)
+    restored = [_restore(context, now) for context in data["contexts"]]
     wire = seal_room(
         restored[0][0], [pair for _, pair in restored], bytes.fromhex(data["signingSeed"]),
-        data["message"], NOW, 901, bytes.fromhex(data["messageId"]),
+        _payload(data["message"]), now, now + 900, bytes.fromhex(data["messageId"]),
     )
     return {"wire": wire}
