@@ -14,7 +14,7 @@ from darkband.identity import (
 from darkband.mldsa import generate_signing_keypair, sign, verify
 from darkband.pairwise import (
     EnvelopeError, FutureEnvelopeError, Pair, Payload, PayloadError, Peer, Receiver, Sender,
-    _decode_body, _encode_body, seal_room,
+    _Opening, _decode_body, _encode_body, _session_id, seal_room,
 )
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
@@ -256,8 +256,9 @@ class PairwiseTest(unittest.TestCase):
         renewed = renewed._replace(historical_chains=(old.chain,))
         pair = self.pair._replace(sender=renewed)
         receiver = Receiver(self.trust, pair, self.kem.private_seed)
-        with self.assertRaisesRegex(ValueError, "validity interval"):
+        with self.assertRaisesRegex(ValueError, "validity interval") as caught:
             receiver.open(first, _NOW + 2)
+        self.assertIs(type(caught.exception), ValueError)
         with self.assertRaisesRegex(EnvelopeError, "expiry"):
             receiver.open(first, _NOW + 5)
         self.assertEqual(receiver.open(second, _NOW + 2), "after renewal")
@@ -381,6 +382,23 @@ class PairwiseTest(unittest.TestCase):
             replay = self.sender.seal("reused ID", _NOW + 301, _NOW + 500)
         with self.assertRaisesRegex(EnvelopeError, "Replay"):
             self.receiver.open(replay, _NOW + 1)
+
+    def test_signed_low_order_kem_ciphertext_is_a_permanent_rejection(self):
+        wire = self.sender.seal("valid", _NOW, _NOW + 500)
+        outer = json.loads(wire)
+        header = json.loads(_raw(outer["h"]))
+        entry = header["recipients"][0]
+        kem_ciphertext = _raw(entry["kem_ct"])[:-32] + bytes(32)
+        opening = _Opening(entry["opened_at"], _raw(entry["prekey_id"]), kem_ciphertext)
+        entry["kem_ct"] = _b64(kem_ciphertext)
+        entry["session_id"] = _b64(_session_id(
+            self.pair, opening, _raw(entry["sender_cert_hash"]), _raw(entry["recipient_cert_hash"]),
+        ))
+        malformed = self._resign(outer, json.dumps(header).encode(), _raw(outer["c"]))
+
+        with self.assertRaisesRegex(EnvelopeError, "^Invalid KEM ciphertext$"):
+            self.receiver.open(malformed, _NOW)
+        self.assertEqual(self.receiver.open(wire, _NOW), "valid")
 
     def test_revocation_list_update_during_processing_does_not_advance_state(self):
         def refresh_on_sign(*args):
