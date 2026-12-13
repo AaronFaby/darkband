@@ -13,6 +13,7 @@ interface Admin {
   adminSeed: string;
   revokerSeed: string;
   grants: Grant[];
+  fallbackDays?: number;
 }
 
 interface Approval {
@@ -60,7 +61,7 @@ function sameManifest(a: Manifest, b: Manifest): boolean {
   return a.body === b.body && a.signature === b.signature;
 }
 
-function newAdmin(relay: string, members: number): Admin {
+function newAdmin(relay: string, members: number, fallbackDays?: number): Admin {
   const master = generateSigningKeyPair();
   const admin = randomBytes(ML_DSA_SEED_BYTES);
   const revoker = randomBytes(ML_DSA_SEED_BYTES);
@@ -72,6 +73,7 @@ function newAdmin(relay: string, members: number): Admin {
     return {
       masterSeed: encode(master.privateSeed), adminSeed: encode(admin), revokerSeed: encode(revoker),
       grants: Array.from({ length: members }, makeGrant),
+      ...(fallbackDays === undefined ? {} : { fallbackDays }),
     };
   } finally {
     master.privateSeed.fill(0);
@@ -80,7 +82,7 @@ function newAdmin(relay: string, members: number): Admin {
   }
 }
 
-export function initialize(db: DatabaseSync, relay: string, output: string, members?: number): void {
+export function initialize(db: DatabaseSync, relay: string, output: string, members?: number, fallbackDays?: number): void {
   const origin = relayOrigin(relay);
   if (!origin.startsWith('http://127.0.0.1:')) throw new Error('Use init --remote with an HTTPS relay');
   const admin = transaction(db, () => {
@@ -90,9 +92,10 @@ export function initialize(db: DatabaseSync, relay: string, output: string, memb
     if (saved) {
       if (saved.grants[0].relay !== origin) throw new Error('This state directory already has a different relay');
       if (members !== undefined && saved.grants.length !== members) throw new Error('This room already has a different member count');
+      if (fallbackDays !== undefined && saved.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
       return saved;
     }
-    const created = newAdmin(origin, members ?? 2);
+    const created = newAdmin(origin, members ?? 2, fallbackDays);
     storeMetadata(db, 'admin', created);
     return created;
   });
@@ -144,7 +147,7 @@ export async function approve(db: DatabaseSync, sources: (string | undefined)[],
   } else {
     const seeds = [admin.masterSeed, admin.adminSeed, admin.revokerSeed].map((seed) => decode(seed, ML_DSA_SEED_BYTES));
     try {
-      const issued = await issue(seeds[0], seeds[1], seeds[2], admin.grants, proofs, nowSeconds());
+      const issued = await issue(seeds[0], seeds[1], seeds[2], admin.grants, proofs, nowSeconds(), admin.fallbackDays);
       manifest = transaction(db, () => {
         const concurrent = metadata<Approval>(db, 'approval');
         if (concurrent) return checked(concurrent);

@@ -208,10 +208,19 @@ class PairwiseTest(unittest.TestCase):
         invalid = self._resign(outer, json.dumps(header).encode(), _raw(outer["c"]))
         with self.assertRaisesRegex(ValueError, "recipient fields"):
             receiver.open(invalid, _NOW)
-        with self.assertRaisesRegex(ValueError, "strict epoch 1"):
-            Receiver(self.trust, first._replace(strict=False), self.kem.private_seed).open(wire, _NOW)
         self.assertEqual(receiver.open(wire, _NOW), "room payload")
         self.assertEqual(Receiver(self.trust, second, kem.private_seed).open(wire, _NOW), "room payload")
+
+        strict_fallback = first._replace(prekey=self._sign_prekey("fallback"))
+        fallback = strict_fallback._replace(strict=False)
+        with self.assertRaisesRegex(ValueError, "same sender, policy"):
+            seal_room(self.trust, [fallback, second], *args)
+        second = second._replace(strict=False)
+        wire = seal_room(self.trust, [fallback, second], *args)
+        self.assertEqual(Receiver(self.trust, fallback, self.kem.private_seed).open(wire, _NOW), "room payload")
+        self.assertEqual(Receiver(self.trust, second, kem.private_seed).open(wire, _NOW), "room payload")
+        with self.assertRaisesRegex(ValueError, "one-time prekey"):
+            Receiver(self.trust, strict_fallback, self.kem.private_seed).open(wire, _NOW)
 
     def test_signed_acknowledgment_and_offline_resume_across_renewal(self):
         exp = _NOW + 500

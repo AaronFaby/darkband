@@ -28,7 +28,7 @@ async function restore(context) {
   });
   const pair = {
     room: raw(context.room), epoch: 1, sender: peer(context.sender), recipient: peer(context.recipient),
-    prekey: raw(context.prekey), strict: true,
+    prekey: raw(context.prekey), strict: context.strict ?? true,
   };
   return { trust, pair };
 }
@@ -73,9 +73,12 @@ export async function sealPairwise(recipient, messages = pairwiseMessages) {
   return { context, wires };
 }
 
-export async function prepareRoom(recipients) {
+export async function prepareRoom(recipients, strict = true) {
   const { contexts, signingSeed } = await transferContexts(recipients);
-  return { contexts, signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[1] };
+  return {
+    contexts: contexts.map((context) => ({ ...context, strict })),
+    signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[1],
+  };
 }
 
 export async function sealRoomTransfer({ contexts, signingSeed, messageId, message, states, acknowledged, persist }) {

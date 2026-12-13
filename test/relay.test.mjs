@@ -60,14 +60,14 @@ async function start(dataDir, port = 0) {
   }
 }
 
-async function enrolled(relay, peerCount = 2) {
+async function enrolled(relay, peerCount = 2, fallbackDays = 0) {
   const [master, admin, revoker, ...peers] = Array.from({ length: 3 + peerCount }, () => generateSigningKeyPair());
   const at = now() - 30;
   const grants = peers.map(() => ({
     master: encode(master.publicKey), relay, agentId: id(), instanceId: id(), nonce: id(), expiresAt: at + 500,
   }));
   const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, at));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, at);
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, at, fallbackDays);
   const room = await verifyRoom(manifest, now());
   const path = (operation) => `/v1/${room.id}/${operation}`;
   async function prepare(caller, operation, input, timestamp = now(), seed = peers[caller].privateSeed) {
@@ -80,15 +80,16 @@ async function enrolled(relay, peerCount = 2) {
     });
     return [response.status, await response.json()];
   }
-  async function prekey(owner, kind = "one-time", expiresAt = now() + 500) {
+  async function prekey(owner, kind = "one-time", expiresAt = now() + 500, validFrom = now() - 30) {
     const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
-    const record = await signPrekey(publicKey, kind, now() - 30, expiresAt, peers[owner].privateSeed);
-    return { record: encode(record), secretKey };
+    const record = await signPrekey(publicKey, kind, validFrom, expiresAt, peers[owner].privateSeed);
+    const keyId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)));
+    return { record: encode(record), secretKey, keyId };
   }
   function pairFor(sender, record, recipient = 1 - sender) {
     return {
       room: decode(room.id, 32), epoch: 1, sender: room.peers[sender], recipient: room.peers[recipient],
-      prekey: decode(record, 4575), strict: true,
+      prekey: decode(record, 4575), strict: room.strict,
     };
   }
   const call = async (caller, operation, input) => post(operation, await prepare(caller, operation, input));
@@ -109,6 +110,8 @@ test("relay authenticates and preserves claims, queues and receipts across resta
     assert.deepEqual(await post("publish", badAuth), [401, { error: "invalid_auth" }]);
     const fallback = await prekey(1, "fallback");
     assert.deepEqual(await call(1, "publish", { manifest, records: [fallback.record] }),
+      [400, { error: "one_time_prekey_required" }]);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [], withdraw: [fallback.keyId] }),
       [400, { error: "one_time_prekey_required" }]);
     const recipientKey = await prekey(1);
     const publication = { manifest, records: [recipientKey.record] };
@@ -136,6 +139,15 @@ test("relay authenticates and preserves claims, queues and receipts across resta
     const messageId = ids[winner];
 
     await server.stop();
+    const storage = join(directory, "darkband-room-v1");
+    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+    const preFallback = new DatabaseSync(join(storage, shard));
+    try {
+      preFallback.exec("DROP TABLE fallback_claims; ALTER TABLE prekeys DROP COLUMN fallback; " +
+        "ALTER TABLE prekeys DROP COLUMN withdrawn");
+    } finally {
+      preFallback.close();
+    }
     server = await start(directory, port);
     assert.deepEqual(await post("claim", claims[winner]), [409, { error: "replay" }]);
     assert.deepEqual(await call(0, "claim", { id: messageId }), [200, { record: recipientKey.record }]);
@@ -166,8 +178,6 @@ test("relay authenticates and preserves claims, queues and receipts across resta
     assert.deepEqual(await call(0, "send", { wire: wire + " " }), [409, { error: "message_conflict" }]);
 
     await server.stop();
-    const storage = join(directory, "darkband-room-v1");
-    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
     const persisted = new DatabaseSync(join(storage, shard));
     try {
       // Recreate the pair-only tables as they existed before multi-agent rooms.
@@ -182,12 +192,13 @@ test("relay authenticates and preserves claims, queues and receipts across resta
         DROP TABLE deliveries;
         DROP TABLE messages;
         ALTER TABLE messages_v1 RENAME TO messages;
+        DROP TABLE fallback_claims;
         CREATE TABLE prekeys_v1 (
           owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
           valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
           PRIMARY KEY (owner, key_id), UNIQUE (claimant, message_id)
         );
-        INSERT INTO prekeys_v1 SELECT * FROM prekeys;
+        INSERT INTO prekeys_v1 SELECT owner,key_id,record,valid_from,expires,claimant,message_id FROM prekeys;
         DROP TABLE prekeys;
         ALTER TABLE prekeys_v1 RENAME TO prekeys;
       `);
@@ -493,6 +504,70 @@ test("relay delivers to available group peers and checks omissions at append", {
   ] }]);
 });
 
+test("relay shares fallback keys across senders and honors withdrawn claims after restart", { timeout: 30000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "darkband-fallback-relay-"));
+  let server = await start(directory);
+  t.after(async () => {
+    await server.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const origin = server.relay;
+  const port = Number(new URL(origin).port);
+  const { manifest, room, peers, call, prekey, pairFor } = await enrolled(origin, 3, 1);
+  const [zero, one, two] = room.peers.map(({ instanceId }) => encode(instanceId));
+  const [preferred, shared, other, replacement] = await Promise.all([
+    prekey(1), prekey(1, "fallback"), prekey(2, "fallback"), prekey(1, "fallback"),
+  ]);
+  const publish = (owner, keys, withdraw) => call(owner, "publish", { manifest, records: keys.map(({ record }) => record), withdraw });
+  const claim = (sender, messageId) => call(sender, "claim", { id: messageId, sessions: [] });
+  const seal = (sender, messageId, targets) => sealSessions(room.trust, targets.map(([recipient, key]) => ({
+    pair: pairFor(sender, key.record, recipient), acknowledged: false,
+  })), peers[sender].privateSeed, "fallback group", now(), now() + 120, decode(messageId));
+
+  assert.deepEqual(await publish(1, [preferred, shared]), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await publish(1, [replacement]), [409, { error: "fallback_pool_full" }]);
+  const sameKey = generateKeyPair(XWING_SUITE, preferred.secretKey).publicKey;
+  const reclassified = encode(await signPrekey(sameKey, "fallback", now() - 30, now() + 120, peers[1].privateSeed));
+  assert.deepEqual(await publish(1, [{ record: reclassified }]), [409, { error: "prekey_conflict" }]);
+  const first = id();
+  assert.deepEqual(await claim(0, first), [200, { records: [
+    { instance: one, record: preferred.record }, { instance: two, pending: true },
+  ] }]);
+  const partial = await seal(0, first, [[1, preferred]]);
+  assert.deepEqual(await publish(2, [other]), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await call(0, "send", { wire: partial.wire }), [409, { error: "recipients_changed" }]);
+  assert.deepEqual(await claim(0, first), [200, { records: [
+    { instance: one, record: preferred.record }, { instance: two, record: other.record },
+  ] }]);
+  const full = await seal(0, first, [[1, preferred], [2, other]]);
+  assert.equal((await call(0, "send", { wire: full.wire }))[0], 200);
+
+  const simultaneous = id();
+  const sharedFromTwo = [200, { records: [{ instance: zero, pending: true }, { instance: one, record: shared.record }] }];
+  assert.deepEqual(await Promise.all([claim(0, simultaneous), claim(2, simultaneous)]), [
+    [200, { records: [{ instance: one, record: shared.record }, { instance: two, record: other.record }] }],
+    sharedFromTwo,
+  ]);
+  const sealed = await seal(2, simultaneous, [[1, shared]]);
+  assert.deepEqual(await publish(1, [], [replacement.keyId]), [409, { error: "prekey_conflict" }]);
+  assert.deepEqual(await publish(1, [replacement], [preferred.keyId]), [409, { error: "prekey_conflict" }]);
+  assert.deepEqual(await publish(1, [replacement], [shared.keyId]), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await publish(1, [replacement], [shared.keyId]), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await publish(1, [shared]), [200, { ok: true, available: 0 }]);
+
+  await server.stop();
+  server = await start(directory, port);
+  assert.deepEqual(await claim(2, simultaneous), sharedFromTwo);
+  assert.deepEqual(await claim(2, id()), [200, { records: [
+    { instance: zero, pending: true }, { instance: one, record: replacement.record },
+  ] }]);
+  const receipt = [200, { seq: 2, msg_id: simultaneous, recipients: [
+    { instance: zero, status: "skipped", reason: "no_prekey" }, { instance: one, status: "queued" },
+  ] }];
+  assert.deepEqual(await call(2, "send", { wire: sealed.wire }), receipt);
+  assert.deepEqual(await call(2, "send", { wire: sealed.wire }), receipt);
+});
+
 test("relay expires claims, delivers gaps and prunes expired receipts after newer ACKs", { timeout: 30000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "darkband-relay-expiry-"));
   let server;
@@ -699,6 +774,92 @@ test("relay limits resets across new sessions and prekey claims across refills",
   assert.deepEqual(await publish([]), [200, { ok: true, available: 1 }]);
   clock += 10;
   assert.deepEqual(await claim(next), [200, { records: [{ instance: recipient, record: keys[1].record }] }]);
+});
+
+test("relay enforces fallback validity and rate limits on legacy claims", async (t) => {
+  let clock = Math.floor(now() / 600) * 600 + 530;
+  t.mock.method(Date, "now", () => clock * 1000);
+  const origin = "http://127.0.0.1:8787";
+  const fixture = await enrolled(origin, 2, 1);
+  const { manifest, room, peers, prekey, pairFor } = fixture;
+  const { db, room: worker } = await sqliteRoom(t);
+  const call = workerCall(worker, origin, fixture);
+  const publish = (...keys) => call(1, "publish", { manifest, records: keys.map(({ record }) => record) });
+  const claim = (messageId) => call(0, "claim", { id: messageId });
+  const current = await prekey(1, "fallback", clock + 10);
+  const next = await prekey(1, "fallback", clock + 80, clock + 10);
+  assert.deepEqual(await publish(next), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await claim(id()), [409, { error: "pending" }]);
+  const overlap = await prekey(1, "fallback", clock + 11);
+  assert.deepEqual(await publish(overlap), [409, { error: "fallback_pool_full" }]);
+  assert.deepEqual(await publish(current), [200, { ok: true, available: 0 }]);
+  const extra = await prekey(1, "fallback", clock + 90, clock + 80);
+  assert.deepEqual(await publish(extra), [409, { error: "fallback_pool_full" }]);
+  const first = id();
+  const last = id();
+  const opening = await new Sender(room.trust, pairFor(0, current.record), peers[0].privateSeed)
+    .seal("expires before admission", clock, clock + 90, decode(first));
+  assert.deepEqual(await claim(first), [200, { record: current.record }]);
+  assert.deepEqual(await call(0, "claim", { id: first }, clock + 10), [409, { error: "expired_claim" }]);
+  assert.deepEqual(await claim(first), [200, { record: current.record }]);
+  db.prepare("UPDATE claim_rates SET count = 119 WHERE sender = 0 AND recipient = 1").run();
+  assert.deepEqual(await claim(last), [200, { record: current.record }]);
+  assert.deepEqual(await claim(last), [200, { record: current.record }]);
+  assert.deepEqual(await claim(id()), [429, { error: "claim_rate_limited" }]);
+
+  clock += 10;
+  assert.deepEqual(await claim(first), [409, { error: "expired_claim" }]);
+  assert.deepEqual(await call(0, "send", { wire: opening }), [409, { error: "expired_claim" }]);
+  assert.deepEqual(await claim(id()), [429, { error: "claim_rate_limited" }]);
+  clock += 60;
+  const nextId = id();
+  assert.deepEqual(await claim(nextId), [200, { record: next.record }]);
+  clock += 10;
+  assert.deepEqual(await claim(nextId), [409, { error: "expired_claim" }]);
+  assert.deepEqual(await claim(id()), [409, { error: "pending" }]);
+});
+
+test("relay checks both clocks for fallback eligibility at claim and append", async (t) => {
+  let clock = now();
+  t.mock.method(Date, "now", () => clock * 1000);
+  const origin = "http://127.0.0.1:8787";
+  const fixture = await enrolled(origin, 3, 2);
+  const { manifest, room, peers, prekey, pairFor } = fixture;
+  const { room: worker } = await sqliteRoom(t);
+  const call = workerCall(worker, origin, fixture);
+  const [one, two] = room.peers.slice(1).map(({ instanceId }) => encode(instanceId));
+  const rollover = clock + 180;
+  const firstDay = await prekey(2, "fallback", rollover);
+  const nextDay = await prekey(2, "fallback", rollover + 500, rollover);
+  const healthy = await Promise.all([501, 502, 503].map((ttl) => prekey(1, "one-time", rollover + ttl)));
+  const publish = (owner, keys) => call(owner, "publish", { manifest, records: keys.map(({ record }) => record) });
+  const claim = (messageId, ts) => call(0, "claim", { id: messageId, sessions: [] }, ts);
+  const seal = (messageId, ts, key) => sealSessions(room.trust,
+    [{ pair: pairFor(0, key.record, 1), acknowledged: false }], peers[0].privateSeed,
+    "adjacent fallback windows", ts, ts + 500, decode(messageId));
+
+  assert.deepEqual(await publish(1, healthy), [200, { ok: true, available: 3 }]);
+  assert.deepEqual(await publish(2, [firstDay, nextDay]), [200, { ok: true, available: 0 }]);
+  for (const [index, skew] of [120, -120].entries()) {
+    clock = rollover - Math.sign(skew) * 10;
+    const ts = clock + skew;
+    const messageId = id();
+    const expected = [200, { records: [{ instance: one, record: healthy[index].record }, { instance: two, pending: true }] }];
+    assert.deepEqual(await claim(messageId, ts), expected);
+    assert.deepEqual(await claim(messageId, ts + 1), expected);
+    const { wire } = await seal(messageId, ts, healthy[index]);
+    assert.deepEqual(await call(0, "send", { wire }), [200, { seq: index + 1, msg_id: messageId, recipients: [
+      { instance: one, status: "queued" }, { instance: two, status: "skipped", reason: "no_prekey" },
+    ] }]);
+  }
+  const last = id();
+  assert.deepEqual(await claim(last, clock), [200, { records: [
+    { instance: one, record: healthy[2].record }, { instance: two, record: nextDay.record },
+  ] }]);
+  assert.deepEqual(await call(2, "publish", { manifest, records: [], withdraw: [nextDay.keyId] }),
+    [200, { ok: true, available: 0 }]);
+  const { wire } = await seal(last, clock, healthy[2]);
+  assert.deepEqual(await call(0, "send", { wire }), [409, { error: "recipients_changed" }]);
 });
 
 test("relay rechecks expired acknowledgments when setup cannot be repeated", async (t) => {

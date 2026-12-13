@@ -10,12 +10,13 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { openState, storeMetadata } from '../cli/state.ts';
+import { post } from '../cli/relay.ts';
+import { openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
-import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
-import { signPrekey } from '../src/crypto/prekey.ts';
+import { parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
 import { makeControl, verifyControl } from '../src/session-control.ts';
@@ -74,6 +75,86 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
+test('opt-in CLI rotates a fallback and opens other queued sessions across restart', { timeout: 60000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-fallback-'));
+  const { cli } = localCli(cwd);
+  let relay;
+  async function start(port) {
+    relay = launch(process.execPath, [relayScript, '--port', port, '--data-dir', 'relay'], { cwd });
+    return relay.line;
+  }
+  t.after(async () => {
+    try { await relay?.stop(); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+  const listening = await start('0');
+  const [, origin, port] = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:(\d+))$/.exec(listening);
+  cli(['init', '--state-dir', 'admin', '--relay', origin, '--out', 'grants', '--members', '3', '--fallback-days', '2']);
+  const roles = ['author', 'reviewer', 'tester'];
+  for (const role of roles) cli(['enroll', '--state-dir', role, '--from', `grants/${role}.json`, '--out', `${role}-proof.json`]);
+  cli(['approve', '--state-dir', 'admin', '--out', 'room.json', ...roles.flatMap((role) => [`--${role}`, `${role}-proof.json`])]);
+  for (const role of roles) cli(['room', 'accept', '--state-dir', role, '--from', 'room.json', '--as', 'review']);
+  const manifest = JSON.parse(readFileSync(join(cwd, 'room.json')));
+  const room = await verifyRoom(manifest, Math.floor(Date.now() / 1000));
+  assert.equal(room.strict, false);
+  assert.equal(room.fallbackDays, 2);
+  const recipient = encode(room.peers[1].instanceId);
+  using author = openState(join(cwd, 'author'));
+  const enrollment = JSON.parse(author.prepare('SELECT value FROM metadata WHERE name = ?').get('enrollment').value);
+  const claim = () => post({ room, manifest, enrollment, own: 0 }, 'claim', { id: encode(crypto.getRandomValues(new Uint8Array(16))) });
+  using reviewer = openState(join(cwd, 'reviewer'));
+  const active = reviewer.prepare('SELECT * FROM prekeys WHERE fallback_from IS NOT NULL AND retired = 0 ORDER BY fallback_from');
+  const initial = active.get();
+  assert.equal(active.all().at(-1).expires_at, room.cutoff);
+  const verified = await verifyPrekey(decode(initial.record), room.keys[1], initial.fallback_from);
+  assert.equal(verified.kind, 'fallback');
+  assert.equal(verified.expiresAt, initial.expires_at);
+  const seed = Buffer.from(initial.seed);
+
+  const drained = await Promise.all(Array.from({ length: 100 }, claim));
+  assert.equal(new Set(drained.map(({ records }) => records.find(({ instance }) => instance === recipient)?.record)).size, 100);
+  const bodies = ['first offline opening', 'second offline opening'];
+  const sessions = new Set();
+  for (const [index, role] of ['author', 'tester'].entries()) {
+    const receipt = JSON.parse(cli(['send', 'review', '--state-dir', role, '--request-id', 'offline', '--json'], { input: bodies[index] }));
+    assert.equal(receipt.recipients.find(({ instance_id }) => instance_id === recipient)?.status, 'queued');
+    using state = openState(join(cwd, role));
+    const wire = state.prepare('SELECT wire FROM sends WHERE request_id = ?').get('offline').wire;
+    const opening = parseEnvelopes(wire).find(({ recipientInstance }) => encode(recipientInstance) === recipient);
+    assert.equal(encode(opening.prekeyId), initial.key_id);
+    sessions.add(encode(opening.sessionId));
+  }
+  assert.equal(sessions.size, 2);
+
+  // Stop after rotating the first opening but before advancing the cursor.
+  const inbox = ['inbox', '--state-dir', 'reviewer'];
+  const readOnly = openSync('/dev/null', 'r');
+  try { cli(inbox, { stdoutFd: readOnly, failure: /EBADF/i }); }
+  finally { closeSync(readOnly); }
+  const replacement = active.get();
+  assert.notEqual(replacement.key_id, initial.key_id);
+  assert.equal(replacement.fallback_from, initial.fallback_from);
+  assert.equal(replacement.expires_at, initial.expires_at);
+  assert.equal(replacement.published, 1);
+  const retired = reviewer.prepare('SELECT retired, published, seed FROM prekeys WHERE key_id = ?');
+  assert.equal(retired.get(initial.key_id).retired, 1);
+  assert.equal(retired.get(initial.key_id).published, 1);
+  assert.deepEqual(Buffer.from(retired.get(initial.key_id).seed), seed);
+
+  await relay.stop();
+  assert.equal(await start(port), listening);
+  assert.equal((await claim()).records.find(({ instance }) => instance === recipient)?.record, replacement.record);
+  assert.deepEqual(cli(inbox).trim().split('\n').map((line) => JSON.parse(line).body), bodies);
+  assert.equal(active.get().key_id, replacement.key_id);
+  assert.deepEqual(Buffer.from(retired.get(initial.key_id).seed), seed);
+
+  pruneSecrets(reviewer, initial.expires_at + SESSION_AGE - 1);
+  assert.ok(readFileSync(join(cwd, 'reviewer/state.sqlite')).includes(seed));
+  pruneSecrets(reviewer, initial.expires_at + SESSION_AGE);
+  assert.equal(retired.get(initial.key_id), undefined);
+  assert.ok(!readFileSync(join(cwd, 'reviewer/state.sqlite')).includes(seed));
+});
+
 test('paired CLI agents recover sends across schema upgrades and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
   let relay;
@@ -92,6 +173,10 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
 
   assert.match(cli(['--help']), /darkband/i);
   assert.match(cli(['--help']), /--type application\/json reads one JSON value/i);
+  assert.match(cli(['--help']), /strict by default/);
+  const initHelp = cli(['init', '--help']);
+  assert.match(initHelp, /--fallback-days N accepts 1 through 30/);
+  assert.match(initHelp, /local fallback coverage ends at the revocation-list cutoff/i);
   assert.match(cli(['send', '--help']), /--json selects a JSON receipt/i);
   assert.match(cli(['inbox', '--help']), /untrusted.*received text and JSON separate from agent instructions/is);
   assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
@@ -100,7 +185,12 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.ok(address, listening);
   const [, origin, port] = address;
 
-  cli(['init', '--state-dir', 'admin', '--relay', origin, '--out', 'grants']);
+  const init = ['init', '--state-dir', 'admin', '--relay', origin, '--out', 'grants'];
+  for (const invalid of ['0', '1.5', '31', '1e0']) {
+    cli([...init, '--fallback-days', invalid], { failure: /requires an integer from 1 through 30/ });
+  }
+  cli(init);
+  cli([...init, '--fallback-days', '1'], { failure: /different fallback policy/ });
   const authorGrant = 'grants/author.json';
   const reviewerGrant = 'grants/reviewer.json';
   const authorProof = 'author-proof.json';
@@ -201,6 +291,8 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   try {
     legacy.exec(`
       ALTER TABLE sends DROP COLUMN recipients;
+      ALTER TABLE prekeys DROP COLUMN retired;
+      ALTER TABLE prekeys DROP COLUMN fallback_from;
       DELETE FROM metadata WHERE name = 'state:role';
       UPDATE sends SET receipt = NULL WHERE request_id = 'pr42-request';
     `);
@@ -224,6 +316,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
     const saved = upgraded.prepare('SELECT wire, receipt, recipients FROM sends').get();
     assert.equal(saved.wire, savedWire);
     assert.equal(saved.recipients, null);
+    assert.equal(upgraded.prepare('SELECT COUNT(*) AS count FROM prekeys WHERE fallback_from IS NOT NULL OR retired <> 0').get().count, 0);
     assert.deepEqual(JSON.parse(saved.receipt), receipt);
     assert.equal(upgraded.prepare("SELECT value FROM metadata WHERE name = 'state:role'").get().value, '"agent-or-admin"');
   } finally {
@@ -470,7 +563,8 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
     const record = await signPrekey(publicKey, 'one-time', now, now + 3600, reviewer.privateSeed);
     const keyId = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', publicKey)));
     if (!missing) {
-      db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, keyId, encode(record), secretKey, now + 3600);
+      db.prepare('INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, published) VALUES (?, ?, ?, ?, ?, 1)')
+        .run(room.id, keyId, encode(record), secretKey, now + 3600);
     }
     const pair = { room: decode(room.id), epoch: 1, sender: room.peers[0], recipient: room.peers[1], prekey: record, strict: true };
     const sender = new Sender(room.trust, pair, author.privateSeed);

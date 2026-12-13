@@ -4,6 +4,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 Date.now = () => Number(readFileSync(process.env.DARKBAND_TEST_CLOCK, 'utf8')) * 1000;
 
+if (process.env.DARKBAND_TEST_WATCH_TIMERS === '1') {
+  const schedule = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    console.error(`Timer scheduled ${delay}ms`);
+    return schedule(callback, delay, ...args);
+  };
+}
+
 let publishGate = process.env.DARKBAND_TEST_PUBLISH_GATE;
 const watch = process.env.DARKBAND_TEST_WATCH_RELAY === '1';
 const fetchRelay = globalThis.fetch;

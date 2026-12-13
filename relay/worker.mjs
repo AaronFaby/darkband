@@ -158,6 +158,7 @@ export class Room extends DurableObject {
     const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
         owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
         valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
+        fallback INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (owner, key_id)
       );`;
     const messages = `CREATE TABLE IF NOT EXISTS messages (
@@ -178,7 +179,8 @@ export class Room extends DurableObject {
         ${prekeys}
         ${messages}
         ${deliveries}
-        INSERT INTO prekeys SELECT * FROM prekeys_v1;
+        INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id)
+          SELECT owner,key_id,record,valid_from,expires,claimant,message_id FROM prekeys_v1;
         INSERT INTO messages (seq,sender,msg_id,digest,expires,wire)
           SELECT seq,sender,msg_id,digest,expires,wire FROM messages_v1;
         INSERT INTO deliveries SELECT seq,recipient,delivered,acked FROM messages_v1;
@@ -187,6 +189,13 @@ export class Room extends DurableObject {
       `));
     }
     this.sql.exec(`${prekeys}${messages}${deliveries}
+      CREATE TABLE IF NOT EXISTS fallback_claims (
+        sender INTEGER NOT NULL, message_id TEXT NOT NULL, owner INTEGER NOT NULL,
+        key_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sender, message_id, owner),
+        FOREIGN KEY (owner, key_id) REFERENCES prekeys(owner, key_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS fallback_claim_key ON fallback_claims (owner,key_id);
+      CREATE INDEX IF NOT EXISTS fallback_claim_expiry ON fallback_claims (expires);
       CREATE TABLE IF NOT EXISTS send_results (
         seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE, recipients TEXT NOT NULL
       );
@@ -196,6 +205,12 @@ export class Room extends DurableObject {
       CREATE INDEX IF NOT EXISTS recipient_seq ON deliveries (recipient, seq) WHERE acked = 0;
       CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
     `);
+    if (!this.sql.exec("PRAGMA table_info(prekeys)").toArray().some(({ name }) => name === "fallback")) {
+      ctx.storage.transactionSync(() => {
+        this.sql.exec("ALTER TABLE prekeys ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0");
+        this.sql.exec("ALTER TABLE prekeys ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0");
+      });
+    }
   }
 
   first(query, ...bindings) {
@@ -520,6 +535,7 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
     this.sql.exec("UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE expires <= ? AND claimant IS NOT NULL",
       now - MAX_MESSAGE_AGE);
+    this.sql.exec("DELETE FROM fallback_claims WHERE expires <= ?", now - MAX_MESSAGE_AGE);
     this.sql.exec("UPDATE sessions SET ack = NULL WHERE ack_exp <= ? AND ack IS NOT NULL", now);
     this.sql.exec("DELETE FROM sessions WHERE opened <= ?", now - MAX_MESSAGE_AGE - CLOCK_SKEW);
     this.sql.exec("DELETE FROM send_plans WHERE expires <= ?", now);
@@ -528,7 +544,9 @@ export class Room extends DurableObject {
     const gapRecipients = [];
     for (const [index, { instanceId }] of room.peers.entries()) {
       if (denied.has(encode(instanceId))) {
-        this.sql.exec("DELETE FROM prekeys WHERE owner = ? AND (claimant IS NULL OR expires <= ?)", index, now);
+        this.sql.exec(`DELETE FROM prekeys WHERE owner = ? AND (expires <= ? OR
+          (claimant IS NULL AND NOT EXISTS (SELECT 1 FROM fallback_claims
+            WHERE owner = prekeys.owner AND key_id = prekeys.key_id)))`, index, now);
         this.sql.exec("DELETE FROM sessions WHERE sender = ? OR recipient = ?", index, index);
       } else {
         gapRecipients.push(index);
@@ -540,7 +558,9 @@ export class Room extends DurableObject {
         AND recipient IN (${gapRecipients.map(() => "?").join(", ")}))
       AND seq NOT IN (SELECT MAX(seq) FROM deliveries WHERE acked = 1 GROUP BY recipient)
       AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)`, now, ...gapRecipients, now);
+        AND message_id = messages.msg_id AND expires > ?)
+      AND NOT EXISTS (SELECT 1 FROM fallback_claims WHERE sender = messages.sender
+        AND message_id = messages.msg_id AND expires > ?)`, now, ...gapRecipients, now, now);
   }
 
   async request(path, origin, envelope) {
@@ -554,7 +574,8 @@ export class Room extends DurableObject {
       require(!revision || revision.origin === origin, 403, "invalid_origin");
       let candidate;
       if (operation === "publish") {
-        const { manifest } = fields(input, ["manifest", "records"]);
+        const hasWithdraw = Object.hasOwn(input ?? {}, "withdraw");
+        const { manifest } = fields(input, ["manifest", "records", ...(hasWithdraw ? ["withdraw"] : [])]);
         const { body, signature } = fields(manifest, ["body", "signature"]);
         candidate = JSON.stringify({ body, signature });
       }
@@ -583,7 +604,7 @@ export class Room extends DurableObject {
       let result;
       switch (operation) {
         case "publish":
-          result = await this.publish(input.records, candidate, room, caller, checkAccess);
+          result = await this.publish(input, candidate, room, caller, checkAccess);
           break;
         case "claim":
           result = this.claim(input, room, caller, auth.ts, eligibility, checkAccess);
@@ -618,8 +639,11 @@ export class Room extends DurableObject {
     }
   }
 
-  async publish(records, manifest, room, caller, checkAccess) {
+  async publish({ records, withdraw = [] }, manifest, room, caller, checkAccess) {
     require(Array.isArray(records) && records.length <= MAX_PREKEYS, 400, "invalid_prekey_batch");
+    require(Array.isArray(withdraw) && withdraw.length <= MAX_PREKEYS, 400, "invalid_prekey_batch");
+    require(!room.strict || withdraw.length === 0, 400, "one_time_prekey_required");
+    for (const id of withdraw) decodeInput(id, 32);
     const verified = [];
     for (const record of records) {
       const bytes = decodeInput(record, 4575);
@@ -630,8 +654,9 @@ export class Room extends DurableObject {
       } catch {
         throw new HttpError(400, "invalid_prekey");
       }
-      require(prekey.kind === "one-time", 400, "one_time_prekey_required");
-      verified.push({ record, id: encode(prekey.keyId), validFrom, expires: prekey.expiresAt });
+      const fallback = Number(prekey.kind === "fallback");
+      require(!room.strict || !fallback, 400, "one_time_prekey_required");
+      verified.push({ record, id: encode(prekey.keyId), validFrom, expires: prekey.expiresAt, fallback });
     }
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
@@ -639,42 +664,58 @@ export class Room extends DurableObject {
       const saved = this.first("SELECT manifest FROM room WHERE singleton = 1");
       require(!saved || saved.manifest === manifest, 409, "manifest_conflict");
       if (!saved) this.sql.exec("INSERT INTO room VALUES (1, ?)", manifest);
-      for (const { record, id, validFrom, expires } of verified) {
-        const existing = this.first("SELECT record,valid_from,expires FROM prekeys WHERE owner = ? AND key_id = ?", caller, id);
+      for (const id of withdraw) {
+        const retired = this.first("UPDATE prekeys SET withdrawn = 1 WHERE owner = ? AND key_id = ? " +
+          "AND fallback = 1 RETURNING key_id", caller, id);
+        require(retired, 409, "prekey_conflict");
+      }
+      for (const { record, id, validFrom, expires, fallback } of verified) {
+        const existing = this.first("SELECT record,valid_from,expires,fallback FROM prekeys WHERE owner = ? AND key_id = ?",
+          caller, id);
         if (existing) {
-          const same = existing.record === record ||
-            (existing.record === "" && existing.valid_from === validFrom && existing.expires === expires);
+          const same = existing.fallback === fallback && (existing.record === record ||
+            (existing.record === "" && existing.valid_from === validFrom && existing.expires === expires));
           require(same, 409, "prekey_conflict");
         } else {
           require(expires > now, 400, "expired_prekey");
-          this.sql.exec("INSERT INTO prekeys (owner,key_id,record,valid_from,expires) VALUES (?,?,?,?,?)",
-            caller, id, record, validFrom, expires);
+          this.sql.exec("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) VALUES (?,?,?,?,?,?)",
+            caller, id, record, validFrom, expires, fallback);
         }
       }
-      const pool = this.first(
-        "SELECT COUNT(*) AS total, COUNT(CASE WHEN valid_from <= ? THEN 1 END) AS available " +
-        "FROM prekeys WHERE owner = ? AND claimant IS NULL AND expires > ? AND record <> ''",
-        now, caller, now,
-      );
+      const active = "FROM prekeys WHERE owner = ? AND claimant IS NULL AND withdrawn = 0 AND expires > ? AND record <> ''";
+      const pool = this.first(`SELECT COUNT(CASE WHEN fallback = 0 THEN 1 END) AS total,
+        COUNT(CASE WHEN fallback = 0 AND valid_from <= ? THEN 1 END) AS available,
+        COUNT(CASE WHEN fallback = 1 THEN 1 END) AS fallbacks ${active}`, now, caller, now);
       require(pool.total <= MAX_PREKEYS, 409, "prekey_pool_full");
+      if (pool.fallbacks > room.fallbackDays) {
+        require(pool.fallbacks === room.fallbackDays + 1, 409, "fallback_pool_full");
+        // A recipient's clock may reach rollover before the relay's clock.
+        const [ending, ...later] = this.sql.exec(`SELECT valid_from,expires ${active}
+          AND fallback = 1 ORDER BY expires,key_id`, caller, now).toArray();
+        require(ending.expires <= now + CLOCK_SKEW && later.every(({ valid_from }) => valid_from >= ending.expires),
+          409, "fallback_pool_full");
+      }
       return { ok: true, available: pool.available };
     });
   }
 
   #claimedKey(caller, id, recipient) {
     return this.first("SELECT key_id,record,valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
+      caller, id, recipient) ?? this.first(`SELECT prekeys.key_id,record,valid_from,prekeys.expires FROM fallback_claims
+      JOIN prekeys USING (owner,key_id) WHERE sender = ? AND fallback_claims.message_id = ? AND owner = ?`,
       caller, id, recipient);
   }
 
-  #availableKey(recipient, now) {
+  #availableKey(recipient, now, ts, strict) {
     return this.first(
-      "SELECT key_id,record,expires FROM prekeys WHERE owner = ? AND claimant IS NULL AND valid_from <= ? AND expires > ? " +
-      "AND record <> '' ORDER BY expires,key_id LIMIT 1",
-      recipient, now, now,
+      `SELECT key_id,record,expires,fallback FROM prekeys WHERE owner = ? AND claimant IS NULL
+        AND valid_from <= ? AND expires > ? AND withdrawn = 0 AND record <> '' AND fallback <= ?
+        ORDER BY fallback,expires,key_id LIMIT 1`,
+      recipient, Math.min(now, ts), Math.max(now, ts), strict ? 0 : 1,
     );
   }
 
-  #consumeKey(caller, id, recipient, key, now) {
+  #recordClaim(caller, id, recipient, key, now) {
     const window = Math.floor(now / 600);
     const { count } = this.sql.exec(
       "INSERT INTO claim_rates VALUES (?,?,?,1) ON CONFLICT (sender,recipient) DO UPDATE SET " +
@@ -682,8 +723,12 @@ export class Room extends DurableObject {
       caller, recipient, window,
     ).one();
     require(count <= 120, 429, "claim_rate_limited");
-    this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
-      caller, id, recipient, key.key_id);
+    if (key.fallback) {
+      this.sql.exec("INSERT INTO fallback_claims VALUES (?,?,?,?,?)", caller, id, recipient, key.key_id, key.expires);
+    } else {
+      this.sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
+        caller, id, recipient, key.key_id);
+    }
   }
 
   #activeSession(caller, recipient) {
@@ -747,7 +792,7 @@ export class Room extends DurableObject {
         if (reconcile && active && !active.retired) live[instance] = active.session_id;
         const claimed = this.#claimedKey(caller, id, recipient);
         if (claimed) {
-          require(claimed.record !== "" && claimed.expires > now, 409, "expired_claim");
+          require(claimed.record !== "" && claimed.expires > Math.max(now, ts), 409, "expired_claim");
           if (persistent) {
             openings[recipient] = { key: claimed.key_id, prior: active?.session_id ?? null };
             planExpiry = Math.max(planExpiry, claimed.expires);
@@ -765,7 +810,7 @@ export class Room extends DurableObject {
         const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
         const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
         const rotate = reusable && active.ack_iat !== null && ts - active.opened >= SESSION_REKEY_AGE;
-        const key = (!reusable || rotate) && this.#availableKey(recipient, now);
+        const key = (!reusable || rotate) && this.#availableKey(recipient, now, ts, room.strict);
         if (key) {
           claims.push([recipient, key]);
           if (persistent) {
@@ -788,7 +833,7 @@ export class Room extends DurableObject {
       });
       if (Object.keys(unavailable).length) return { active: live, unavailable };
       require(records.some(({ pending }) => !pending), 409, "pending");
-      for (const [recipient, key] of claims) this.#consumeKey(caller, id, recipient, key, now);
+      for (const [recipient, key] of claims) this.#recordClaim(caller, id, recipient, key, now);
       if (!persistent) return room.peers.length === 2 ? { record: records[0].record } : { records };
       this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
         "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
@@ -920,8 +965,9 @@ export class Room extends DurableObject {
             opening?.unusable !== active.session_id &&
             !(opening?.needsAck === active.session_id && exp - active.prekey_expiry > MAX_MESSAGE_AGE &&
               !this.#validAck(active, ts, acceptedAt)) && this.#hasNextIndex(caller, recipient);
-          require(!usable && !(key?.record && key.expires > acceptedAt) &&
-            !this.#availableKey(recipient, acceptedAt), 409, "recipients_changed");
+          const validClaim = key?.record && key.valid_from <= Math.min(ts, acceptedAt) && key.expires > Math.max(ts, acceptedAt);
+          require(!usable && !validClaim &&
+            !this.#availableKey(recipient, acceptedAt, ts, room.strict), 409, "recipients_changed");
           results.push({ instance, status: "skipped", reason: "no_prekey" });
           continue;
         }

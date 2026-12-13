@@ -42,9 +42,9 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     return { key, grant, invite: invite(grant, organization.privateSeed), proof: prove(grant, key.privateSeed, enrolledAt) };
   }
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
-  async function snapshot(organization, members) {
+  async function snapshot(organization, members, fallbackDays = 0) {
     const manifest = await issue(organization.privateSeed, admin.privateSeed, revoker.privateSeed,
-      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt);
+      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt, fallbackDays);
     return createDirectory(manifest, authority, enrolledAt);
   }
   const hosted = (action, input) => post(origin, `/v1/hosted/${action}`, input);
@@ -342,7 +342,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     t.after(() => db.close());
     const context = roomContext(db);
     new Room(context, roomEnv);
-    const genesis = await snapshot(master, [author, reviewer, neverClaimed]);
+    const genesis = await snapshot(master, [author, reviewer, neverClaimed], 2);
     const group = await verifyDirectory(genesis, pin, activeAt);
     clock = certificateMetadata(group.peers[2].chain.instance).expiresAt;
     const renewedSender = await reviseDirectory(genesis, authority, "renew", 0, clock - 60);
@@ -351,13 +351,26 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     db.prepare("INSERT INTO directory VALUES (1, 3, ?, ?)").run(origin, JSON.stringify(revokedRecipient));
 
     const digest = encode(new Uint8Array(32));
-    const messageIds = Array.from({ length: 5 }, randomId);
+    const messageIds = Array.from({ length: 6 }, randomId);
     const insert = db.prepare("INSERT INTO messages (sender,msg_id,digest,expires,wire) VALUES (0,?,?,?,'wire')");
-    for (const [index, id] of messageIds.entries()) insert.run(id, digest, index < 4 ? clock : clock + 60);
+    for (const [index, id] of messageIds.entries()) insert.run(id, digest, index < 5 ? clock : clock + 60);
     db.exec(`INSERT INTO deliveries VALUES
-      (1,1,0,0),(1,2,1,1), (2,1,0,0),(2,2,1,1), (3,1,0,0),(3,2,1,1),
-      (4,1,0,0),(4,2,0,0), (5,1,0,0),(5,2,0,0)`);
-    db.prepare("INSERT INTO prekeys VALUES (1,'key','record',?,?,0,?)").run(clock - 600, clock + 1, messageIds[0]);
+      (1,1,0,0),(1,2,1,1), (2,1,0,0),(2,2,1,1), (3,1,0,0),(3,2,1,1), (4,1,0,0),(4,2,1,1),
+      (5,1,0,0),(5,2,0,0), (6,1,0,0),(6,2,0,0)`);
+    db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id) " +
+      "VALUES (1,'key','record',?,?,0,?)").run(clock - 600, clock + 1, messageIds[0]);
+    const fallbackKey = db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) " +
+      "VALUES (?,?,'record',?,?,1)");
+    const fallbackClaim = db.prepare("INSERT INTO fallback_claims (sender,message_id,owner,key_id,expires) " +
+      "VALUES (0,?,?,?,?)");
+    const liveExpiry = clock + 1;
+    // An unrevoked key isolates claim aging from revocation's cascading deletes.
+    const oldExpiry = liveExpiry - 30 * 86400;
+    fallbackKey.run(1, "claimed", clock - 600, liveExpiry);
+    fallbackKey.run(1, "unused", clock - 600, liveExpiry);
+    fallbackKey.run(2, "aged", oldExpiry - 600, oldExpiry);
+    fallbackClaim.run(messageIds[2], 1, "claimed", liveExpiry);
+    fallbackClaim.run(randomId(), 2, "aged", oldExpiry);
 
     // Reopen with pending rows written before the patched relay loaded the revoked directory.
     const restarted = new Room(context, roomEnv);
@@ -368,19 +381,28 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
       return restarted.request(path, origin, { auth, body });
     }
     const sequences = () => db.prepare("SELECT seq FROM messages ORDER BY seq").all().map(({ seq }) => seq);
+    const fallbackKeys = () => db.prepare("SELECT key_id,record FROM prekeys WHERE fallback = 1 ORDER BY owner,key_id")
+      .all().map(({ key_id, record }) => [key_id, record]);
+    const fallbackClaims = () => db.prepare("SELECT key_id FROM fallback_claims ORDER BY owner,key_id")
+      .all().map(({ key_id }) => key_id);
     assert.deepEqual(await call(neverClaimed, "pull", { after: 0 }), { status: 401, result: { error: "invalid_auth" } });
     assert.deepEqual(await call(author, "send", { id: messageIds[0], digest }), { status: 409, result: { error: "expired_message" } });
-    assert.deepEqual(await call(author, "send", { id: messageIds[4], digest }), { status: 200, result: { seq: 5, msg_id: messageIds[4] } });
-    assert.deepEqual(sequences(), [1, 3, 4, 5]);
+    assert.deepEqual(fallbackKeys(), [["claimed", "record"], ["aged", ""]]);
+    assert.deepEqual(fallbackClaims(), ["claimed", "aged"]);
+    assert.deepEqual(await call(author, "send", { id: messageIds[2], digest }), { status: 409, result: { error: "expired_message" } });
+    assert.deepEqual(await call(author, "send", { id: messageIds[5], digest }), { status: 200, result: { seq: 6, msg_id: messageIds[5] } });
+    assert.deepEqual(sequences(), [1, 3, 4, 5, 6]);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM deliveries WHERE seq = 2").get().count, 0);
 
     clock++;
     const recovered = await reviseDirectory(revokedRecipient, authority, "renew", 2, clock);
     assert.deepEqual(await restarted.directoryRequest("publish", origin, { directory: recovered }), { status: 200, result: { ok: true, version: 4 } });
-    assert.deepEqual(await call(neverClaimed, "ack", { seq: 3 }), { status: 200, result: { ok: true } });
-    assert.deepEqual(await call(neverClaimed, "pull", { after: 0 }), { status: 200, result: { seq: 4, expired: true } });
+    assert.deepEqual(fallbackKeys(), [["aged", ""]]);
+    assert.deepEqual(fallbackClaims(), []);
     assert.deepEqual(await call(neverClaimed, "ack", { seq: 4 }), { status: 200, result: { ok: true } });
-    assert.deepEqual(await call(neverClaimed, "ack", { seq: 3 }), { status: 404, result: { error: "unknown_delivery" } });
-    assert.deepEqual(sequences(), [4, 5]);
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 0 }), { status: 200, result: { seq: 5, expired: true } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq: 5 }), { status: 200, result: { ok: true } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq: 4 }), { status: 404, result: { error: "unknown_delivery" } });
+    assert.deepEqual(sequences(), [5, 6]);
   });
 });

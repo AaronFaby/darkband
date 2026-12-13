@@ -112,7 +112,8 @@ for (const scenario of ['renewed certificate', 'old certificate', 'temporary exp
       const record = await signPrekey(prekey.publicKey, 'one-time', before, before + 600, seed(2));
       const { keyId } = await verifyPrekey(record, room.keys[1], before);
       const key = encode(keyId);
-      db.prepare('INSERT INTO prekeys VALUES (?, ?, ?, ?, ?, 1)').run(room.id, key, encode(record), prekey.secretKey, before + 600);
+      db.prepare('INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, published) VALUES (?, ?, ?, ?, ?, 1)')
+        .run(room.id, key, encode(record), prekey.secretKey, before + 600);
       const wire = await new Sender(room.trust, {
         room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record,
       }, seed(1)).seal(`Delivery ${index + 1}`, room === newRoom ? expiresAt : before, before + 300);

@@ -8,10 +8,13 @@ import { base64url, decodeField, MAX_RECIPIENTS, requireInteger, utf8 } from './
 export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
 export type Proof = { grant: Grant; publicKey: string; signature: string };
 export type Manifest = { body: string; signature: string };
-export type Room = { id: string; relay: string; cutoff: number; trust: Trust; peers: Peer[]; keys: Uint8Array[] };
+export type Room = {
+  id: string; strict: boolean; fallbackDays: number; relay: string; cutoff: number; trust: Trust; peers: Peer[]; keys: Uint8Array[];
+};
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
 export const MAX_ROOM_MEMBERS = MAX_RECIPIENTS + 1;
+export const MAX_FALLBACK_DAYS = 30;
 const ID_BYTES = 16;
 const DAY = 86400;
 const REQUEST_WINDOW = 300;
@@ -119,14 +122,20 @@ function randomId() {
   return crypto.getRandomValues(new Uint8Array(ID_BYTES));
 }
 
+function roomPolicy(fallbackDays: unknown) {
+  requireInteger(fallbackDays);
+  if (fallbackDays > MAX_FALLBACK_DAYS) throw new RangeError('Invalid fallback prekey policy duration');
+  return fallbackDays === 0 ? { strict: true } : { strict: false, fallbackDays };
+}
+
 export async function issue(
   masterSeed: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0,
 ): Promise<Manifest> {
   requireBytes(masterSeed, ML_DSA_SEED_BYTES, 'Master seed');
   const master = new Uint8Array(masterSeed);
   try {
-    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, (publicKey, grant) => {
+    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, (publicKey, grant) => {
       if (grant.master !== encode(signingPublicKey(master))) {
         throw new Error('Enrollment grant does not match the issuing master');
       }
@@ -140,18 +149,19 @@ export async function issue(
 
 export async function issueWithAdmin(
   adminRecord: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0,
 ): Promise<Manifest> {
   requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
   const adminCert = new Uint8Array(adminRecord);
-  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, () => adminCert);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, () => adminCert);
 }
 
 async function issueRoom(
-  adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number,
+  adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number, fallbackDays: number,
   issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
 ): Promise<Manifest> {
   requireInteger(now);
+  const policy = roomPolicy(fallbackDays);
   if (!Array.isArray(grants) || !Array.isArray(proofs)
     || grants.length < 2 || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
     throw new Error('Enrollment requires two to four matching grants and proofs');
@@ -194,7 +204,7 @@ async function issueRoom(
       members.push({ grant, publicKey, instance: encode(instance) });
     }
     const body = utf8.encode(JSON.stringify({
-      epoch: 1, strict: true, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
+      epoch: 1, ...policy, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
     }));
     const manifest = { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
     await verifyRoom(manifest, now, enrolled[0]);
@@ -212,10 +222,14 @@ export function readRoomManifest(manifest: Manifest) {
   const input = fields(manifest, 'body', 'signature');
   const body = decode(encodedField(input.body));
   const signature = decode(encodedField(input.signature, ML_DSA_SIGNATURE_BYTES));
-  const object = fields(JSON.parse(decoder.decode(body)), 'epoch', 'strict', 'admin', 'signer', 'list', 'members');
-  if (object.epoch !== 1 || object.strict !== true
-    || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
-    throw new Error('Expected a strict epoch 1 room with two to four members');
+  const parsed = JSON.parse(decoder.decode(body));
+  const fallback = parsed?.strict === false;
+  const object = fields(parsed, 'epoch', 'strict', 'admin', 'signer', 'list', 'members',
+    ...(fallback ? ['fallbackDays'] : []));
+  const policy = roomPolicy(fallback ? object.fallbackDays : 0);
+  if (object.strict !== policy.strict) throw new Error('Invalid strict room policy');
+  if (object.epoch !== 1 || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
+    throw new Error('Expected an epoch 1 room with two to four members');
   }
   const members = object.members.map((entry) => {
     const { grant, publicKey, instance } = fields(entry, 'grant', 'publicKey', 'instance');
@@ -223,7 +237,7 @@ export function readRoomManifest(manifest: Manifest) {
   });
   requireDistinctMembers(members.map(({ grant }) => grant));
   const data = {
-    epoch: 1, strict: true, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
+    epoch: 1, ...policy, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
     list: encodedField(object.list), members,
   };
   if (!equalBytes(body, utf8.encode(JSON.stringify(data)))) throw new Error('Noncanonical local room manifest');
@@ -253,11 +267,11 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   const keys = await Promise.all(peers.map(async (peer, index) => {
     const certified = await trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
     if (certified.kind !== 'agent' || certified.coHosted || encode(certified.publicKey) !== data.members[index].publicKey) {
-      throw new Error('Room membership does not match the certified key or strict room policy');
+      throw new Error('Room membership does not match the certified key or agent policy');
     }
     return certified.publicKey;
   }));
-  return { id: await digest(body), relay, cutoff, trust, peers, keys };
+  return { id: await digest(body), strict: data.strict, fallbackDays: data.fallbackDays ?? 0, relay, cutoff, trust, peers, keys };
 }
 
 function requestRoom(path: string) {

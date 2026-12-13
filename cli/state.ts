@@ -132,6 +132,7 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       CREATE TABLE IF NOT EXISTS prekeys (
         room_id TEXT NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL, seed BLOB NOT NULL,
         expires_at INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
+        fallback_from INTEGER, retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
         PRIMARY KEY (room_id, key_id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS seen (
@@ -171,6 +172,10 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       if (current === undefined) storeMetadata(db, 'state:role', role);
       const has = (table: string, column: string) => db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
       if (!has('sends', 'recipients')) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
+      if (!has('prekeys', 'fallback_from')) db.exec('ALTER TABLE prekeys ADD COLUMN fallback_from INTEGER');
+      if (!has('prekeys', 'retired')) {
+        db.exec('ALTER TABLE prekeys ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))');
+      }
       if (!has('outgoing_sessions', 'accepted_seq')) {
         db.exec('ALTER TABLE outgoing_sessions ADD COLUMN accepted_seq INTEGER NOT NULL DEFAULT 0');
       }

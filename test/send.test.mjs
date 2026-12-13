@@ -7,7 +7,7 @@ import { stdin } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { pairFor, post } from '../cli/relay.ts';
+import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage } from '../cli/send.ts';
 import { openState, SESSION_AGE, storeMetadata } from '../cli/state.ts';
@@ -15,7 +15,7 @@ import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
-import { signPrekey } from '../src/crypto/prekey.ts';
+import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
@@ -87,6 +87,66 @@ async function ageRelaySession(author) {
     relayDb.close();
   }
 }
+
+test('concurrent fallback refills replay a committed publication after losing its response', async (t) => {
+  const [, reviewer] = await fixture(t, { publishReviewer: false, fallbackDays: 2 });
+  const { db, context } = reviewer;
+  const fetchRelay = globalThis.fetch;
+  const loss = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const response = await fetchRelay(url, init);
+    assert.equal(response.status, 200);
+    await response.body.cancel();
+    throw new Error('Interrupted after fallback publication');
+  });
+  await assert.rejects(refillFallback(db, context), /Interrupted after fallback publication/);
+  loss.mock.restore();
+  const keys = db.prepare('SELECT key_id, record, published FROM prekeys ORDER BY fallback_from');
+  const staged = keys.all();
+  assert.ok(staged.length > 0);
+  assert.ok(staged.every(({ published }) => published === 0));
+  using concurrent = openState(reviewer.state);
+  await Promise.all([refillFallback(db, context), refillFallback(concurrent, context)]);
+  assert.deepEqual(keys.all(), staged.map((row) => Object.assign(row, { published: 1 })));
+});
+
+test('a relay ahead of the recipient can refuse an expiring fallback without blocking the next window', async (t) => {
+  const [, reviewer] = await fixture(t, { publishReviewer: false, fallbackDays: 2 });
+  const { context, db, seed } = reviewer;
+  const now = nowSeconds();
+  const expires = now + 120;
+  const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+  const record = await signPrekey(publicKey, 'fallback', now - 120, expires, seed);
+  const { keyId } = await verifyPrekey(record, context.room.keys[context.own], now);
+  await post(context, 'publish', { manifest: context.manifest, records: [encode(record)] });
+  db.prepare(`INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, fallback_from, retired)
+    VALUES (?, ?, ?, ?, ?, ?, 1)`).run(context.room.id, encode(keyId), encode(record), secretKey, expires, now - 120);
+  secretKey.fill(0);
+
+  const fetchRelay = globalThis.fetch;
+  const calls = [];
+  const keys = db.prepare('SELECT key_id, record, fallback_from, retired, published, seed FROM prekeys ORDER BY fallback_from, retired DESC');
+  let staged;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { records, withdraw } = JSON.parse(JSON.parse(init.body).body);
+    calls.push({ records, withdraw });
+    if (calls.length === 1) {
+      staged = keys.all();
+      return Response.json({ error: 'expired_prekey' }, { status: 400 });
+    }
+    return fetchRelay(url, init);
+  });
+  await refillFallback(db, context);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].records.length, 2);
+  assert.deepEqual(calls[0].withdraw, [encode(keyId)]);
+  assert.deepEqual(calls[1].records, [staged.at(-1).record]);
+  assert.equal(calls[1].withdraw, undefined);
+  assert.deepEqual(staged.map(({ fallback_from, retired, published }) => [fallback_from, retired, published]),
+    [[now - 120, 1, 0], [now - 120, 0, 0], [expires, 0, 0]]);
+  await refillFallback(db, context);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(keys.all(), staged.map((row) => Object.assign(row, { published: 1 })));
+});
 
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
   const [author, reviewer] = await fixture(t, { publishReviewer: false });
@@ -590,5 +650,35 @@ for (const [scenario, operation] of [
     }]);
     assert.deepEqual(parseEnvelopes(wire).map(({ recipientInstance }) => encode(recipientInstance)),
       alreadyAccepted ? [reviewer, tester] : [reviewer]);
+  });
+}
+
+for (const remaining of [true, false]) {
+  test(`fallback rollover on a slower relay ${remaining ? 'with one slot remaining' : 'after all slots expire'}`, { timeout: 30000 }, async (t) => {
+    const [, { db, context, seed }] = await fixture(t, { publishReviewer: false, fallbackDays: remaining ? 2 : 1 });
+    const now = nowSeconds();
+    const rollover = now + CLOCK_SKEW / 2;
+    const previous = [[rollover - 86400, rollover]];
+    if (remaining) previous.push([rollover, rollover + 120]);
+    const insert = db.prepare(`INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, fallback_from, published)
+      VALUES (?, ?, ?, ?, ?, ?, 1)`);
+    const records = [];
+    for (const [start, end] of previous) {
+      const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+      const signed = await signPrekey(publicKey, 'fallback', start, end, seed);
+      const { keyId } = await verifyPrekey(signed, context.room.keys[context.own], start);
+      const record = encode(signed);
+      insert.run(context.room.id, encode(keyId), record, secretKey, end, start);
+      secretKey.fill(0);
+      records.push(record);
+    }
+    assert.deepEqual(await post(context, 'publish', { manifest: context.manifest, records }), { ok: true, available: 0 });
+
+    t.mock.method(Date, 'now', () => (rollover + 1) * 1000);
+    await refillFallback(db, context);
+    const windows = db.prepare('SELECT fallback_from, expires_at, published FROM prekeys ORDER BY fallback_from').all();
+    const expected = [...previous, [previous.at(-1)[1], context.room.cutoff]];
+    assert.deepEqual(windows.map(({ fallback_from, expires_at, published }) => [fallback_from, expires_at, published]),
+      expected.map(([start, end]) => [start, end, 1]));
   });
 }

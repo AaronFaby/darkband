@@ -99,7 +99,7 @@ function copyPair(pair: Pair): Pair {
   requireBytes(pair.room, 32, 'Room ID');
   requireBytes(pair.prekey, 4575, 'Signed prekey');
   requireInteger(pair.epoch);
-  if (typeof pair.strict !== 'boolean') throw new TypeError('Expected a strict room policy');
+  if (typeof pair.strict !== 'boolean') throw new TypeError('Expected a boolean room policy');
   const sender = copyPeer(pair.sender);
   const recipient = copyPeer(pair.recipient);
   if (equalBytes(sender.instanceId, recipient.instanceId)) throw new TypeError('Pairwise roles must be distinct');
@@ -344,10 +344,10 @@ export async function sealSessions(trust: Trust, targets: { pair: Pair; state?: 
     return { pair: copyPair(pair), state: state === undefined ? undefined : { ...state }, acknowledged };
   });
   const [{ pair: first }] = peers;
-  if (peers.some(({ pair: { room, strict, epoch, sender } }) => !strict || epoch !== 1 || !equalBytes(room, first.room)
+  if (peers.some(({ pair: { room, strict, epoch, sender } }) => strict !== first.strict || epoch !== 1 || !equalBytes(room, first.room)
     || !equalBytes(sender.agentId, first.sender.agentId) || !equalBytes(sender.instanceId, first.sender.instanceId)
     || !equalBytes(sender.chain.admin, first.sender.chain.admin) || !equalBytes(sender.chain.instance, first.sender.chain.instance))) {
-    throw new TypeError('Room envelope requires the same sender and strict epoch 1 room');
+    throw new TypeError('Room envelope requires the same sender, policy and epoch 1 room');
   }
   if (new Set(peers.map(({ pair }) => base64url(pair.recipient.instanceId))).size !== peers.length) {
     throw new TypeError('Room envelope requires distinct recipients');
@@ -368,7 +368,7 @@ export async function sealSessions(trust: Trust, targets: { pair: Pair; state?: 
       const peer = pair.recipient;
       const recipient = await trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
       if ([sender, recipient].some(({ kind, coHosted }) => kind !== 'agent' || coHosted)) {
-        throw new Error('Room membership does not match the strict room policy');
+        throw new Error('Room membership requires independently hosted agents');
       }
       const session = state ? restoreSession(pair, state) : { ...await startSender(pair, sender, recipient, now), next: 0 };
       let keys: Awaited<ReturnType<typeof step>> | undefined;
@@ -599,10 +599,9 @@ export class Receiver {
       }
       throw error;
     }
-    const { room, epoch, sender, recipient, strict } = this.#pair;
+    const { room, epoch, sender, recipient } = this.#pair;
     const message = entries.find(({ recipientInstance }) => equalBytes(recipientInstance, recipient.instanceId));
-    if (!message || (entries.length > 1 && !strict)) throw new EnvelopeError('Envelope does not match the pair');
-    if (message.epoch !== epoch || !equalBytes(message.room, room)
+    if (!message || message.epoch !== epoch || !equalBytes(message.room, room)
       || !equalBytes(message.senderAgent, sender.agentId) || !equalBytes(message.senderInstance, sender.instanceId)) {
       throw new EnvelopeError('Envelope does not match the pair');
     }

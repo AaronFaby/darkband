@@ -101,6 +101,29 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   await assert.rejects(deliveryRoom(renewed, current, wire, now + 2, 0), EnvelopeError);
 });
 
+test('fallback rooms can fan out with fallback and one-time prekeys under one policy', async () => {
+  const permissive = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now, 3);
+  const hosted = await createDirectory(permissive, authority, now);
+  await assert.rejects(verifyDirectory(hosted, pin, now, await directory), /changed the room genesis/);
+  const room = await verifyDirectory(hosted, pin, now);
+  assert.equal(room.fallbackDays, 3);
+  assert.equal(room.strict, false);
+  const pairs = await Promise.all(room.peers.slice(1, 3).map(async (recipient, index) => ({
+    room: decode(room.id), epoch: 1, strict: room.strict, sender: room.peers[0], recipient,
+    prekey: await signPrekey(generateKeyPair(XWING_SUITE, seed(71 + index)).publicKey,
+      index === 0 ? 'fallback' : 'one-time', now, now + 300, seed(5 + index)),
+  })));
+  const [fallback, oneTime] = pairs;
+  const strictFallback = { ...fallback, strict: true };
+  const messageId = decode(id(91));
+  await assert.rejects(sealRoom(room.trust, [strictFallback, oneTime], seed(4), 'mixed', now, now + 120, messageId), /same sender, policy/);
+  const wire = await sealRoom(room.trust, pairs, seed(4), 'fallback', now, now + 120, messageId);
+  for (const [index, pair] of pairs.entries()) {
+    assert.equal(await new Receiver(room.trust, pair, seed(71 + index)).open(wire, now), 'fallback');
+  }
+  await assert.rejects(new Receiver(room.trust, strictFallback, seed(71)).open(wire, now), /one-time prekey/);
+});
+
 test('independent send and receive ratchets resume across sender and recipient renewal', async () => {
   const initial = await directory;
   const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
