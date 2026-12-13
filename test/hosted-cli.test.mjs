@@ -105,7 +105,7 @@ async function workspace(t, { binary, tls = false } = {}) {
   const origin = `http${tls ? 's' : ''}://127.0.0.1:${port}`;
   await new Promise((resolve) => reservation.close(resolve));
   function query(state, sql, ...params) {
-    const db = new DatabaseSync(join(cwd, state, 'state.sqlite'), { readOnly: true });
+    const db = new DatabaseSync(join(cwd, state, 'state.sqlite'), { readOnly: true, timeout: 5000 });
     try { return db.prepare(sql).get(...params); }
     finally { db.close(); }
   }
@@ -167,6 +167,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const init = launch(initArgs);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
+  assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
   const authorInviteFile = join(cwd, 'grants/author.json');
   const reviewerInviteFile = join(cwd, 'grants/reviewer.json');
   const original = readFileSync(authorInviteFile);
