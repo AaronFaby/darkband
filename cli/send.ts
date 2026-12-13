@@ -281,7 +281,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     });
     if (staged !== undefined) return staged ?? undefined;
   }
-  throw new Error('Send state changed repeatedly. Retry with --retry ' + record.request_id);
+  throw new Error(`Send state changed repeatedly. Retry with --retry=${record.request_id}`);
 }
 
 function activeClaims(value: unknown, instances: string[]): Map<string, string> {
@@ -372,7 +372,7 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
 }
 
 function writePending(record: SendRecord, json: boolean, strict: boolean): false {
-  console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry ${record.request_id}`);
+  console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${record.request_id}`);
   if (json) console.log(JSON.stringify({ status: 'pending', request_id: record.request_id, msg_id: record.message_id }));
   return false;
 }
@@ -505,7 +505,7 @@ export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias
   const record = savedSend(db, id);
   if (!record || record.room_id !== row.id) throw new Error('Send request ID is missing or expired for this room');
   if (record.expires_at <= nowSeconds()) throw expiredSend();
-  if (!record.receipt) throw new Error(`Send has no saved acceptance. Retry with --retry ${id} and the original input`);
+  if (!record.receipt) throw new Error(`Send has no saved acceptance. Retry with --retry=${id} and the original input`);
   if (!record.wire) throw new Error('Accepted send is missing its saved envelope');
   const receipt = JSON.parse(record.receipt) as Receipt;
   const entries = parseEnvelopes(record.wire);

@@ -272,6 +272,9 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   await cli(install(author, firstPackagePath));
   await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-renewal.json']);
   await cli(install(reviewer, 'reviewer-renewal.json'));
+  const installed = meta('reviewer', 'hosted:accepted-directory');
+  assert.equal(directoryVersion(installed), 3);
+  assert.equal((await verifyDirectory(installed, pin, seconds(), initial)).retention, 'persistent');
   const first = JSON.parse(await cli(inbox(reviewer)));
   assert.equal(first.body, firstBody);
   assert.equal(first.msg_id, firstReceipt.msg_id);

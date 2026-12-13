@@ -42,9 +42,9 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     return { key, grant, invite: invite(grant, organization.privateSeed), proof: prove(grant, key.privateSeed, enrolledAt) };
   }
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
-  async function snapshot(organization, members, fallbackDays = 0) {
+  async function snapshot(organization, members, fallbackDays = 0, retention) {
     const manifest = await issue(organization.privateSeed, admin.privateSeed, revoker.privateSeed,
-      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt, fallbackDays);
+      members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt, fallbackDays, retention);
     return createDirectory(manifest, authority, enrolledAt);
   }
   const hosted = (action, input) => post(origin, `/v1/hosted/${action}`, input);
@@ -348,7 +348,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     t.after(() => db.close());
     const context = roomContext(db);
     new Room(context, roomEnv);
-    const genesis = await snapshot(master, [author, reviewer, neverClaimed], 2);
+    const genesis = await snapshot(master, [author, reviewer, neverClaimed], 2, "persistent");
     const group = await verifyDirectory(genesis, pin, activeAt);
     clock = certificateMetadata(group.peers[2].chain.instance).expiresAt;
     const renewedSender = await reviseDirectory(genesis, authority, "renew", 0, clock - 60);
@@ -410,5 +410,18 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     assert.deepEqual(await call(neverClaimed, "ack", { seq: 5 }), { status: 200, result: { ok: true } });
     assert.deepEqual(await call(neverClaimed, "ack", { seq: 4 }), { status: 404, result: { error: "unknown_delivery" } });
     assert.deepEqual(sequences(), [5, 6]);
+
+    const messageId = randomId();
+    const expires = clock + 60;
+    const { lastInsertRowid: seq } = insert.run(messageId, digest, expires);
+    db.prepare("INSERT INTO deliveries VALUES (?,2,0,0)").run(seq);
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 6 }), { status: 200, result: { seq, wire: "wire" } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq }), { status: 200, result: { ok: true } });
+    const stored = db.prepare("SELECT wire FROM messages WHERE seq = ?");
+    assert.equal(stored.get(seq).wire, "wire");
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 6 }), { status: 200, result: {} });
+    clock = expires;
+    assert.deepEqual(await call(author, "status", { id: messageId, digest }), { status: 409, result: { error: "expired_message" } });
+    assert.equal(stored.get(seq).wire, null);
   });
 });

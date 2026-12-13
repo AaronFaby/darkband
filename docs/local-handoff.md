@@ -144,7 +144,7 @@ the first receipt without creating another message.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
-  "$db" send code-review --state-dir "$run/author" --type application/json --retry pr42-request --json
+  "$db" send code-review --state-dir "$run/author" --type application/json --retry=pr42-request --json
 ```
 
 On retry the client first submits any saved envelope unchanged. A relay
@@ -170,11 +170,13 @@ After an accepted send, run this command from the original sender's
 state directory using the same room alias and request ID.
 
 ```sh
-"$db" status code-review --state-dir "$run/author" --request-id pr42-request --json
+"$db" status code-review --state-dir "$run/author" --request-id=pr42-request --json
 ```
 
 The query needs no stdin or attachment files. The CLI combines the
 relay's current delivery state with the original skip reasons.
+Use `--request-id=ID` and `--retry=ID` if the ID matches a flag such as
+`--json`.
 
 | Recipient status | Meaning |
 | --- | --- |
@@ -267,7 +269,7 @@ with those two IDs.
 
 ```sh
 "$db" session-reset code-review --state-dir "$run/reviewer" \
-  --sender "$SENDER_INSTANCE_ID" --session "$SESSION_ID"
+  --sender="$SENDER_INSTANCE_ID" --session="$SESSION_ID"
 "$db" inbox --state-dir "$run/reviewer" --json
 ```
 

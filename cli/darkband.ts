@@ -25,9 +25,9 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room accept --from ROOM_FILE --as ALIAS',
-  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id ID | --retry ID] [--json]',
-  status: 'status ALIAS --request-id ID [--json]',
-  'session-reset': 'session-reset ALIAS --sender INSTANCE_ID --session SESSION_ID',
+  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
+  status: 'status ALIAS --request-id=ID [--json]',
+  'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
 };
 
@@ -38,6 +38,39 @@ const allowed: Record<string, string[]> = {
   room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
 };
+
+const optionDefinitions = {
+  'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
+  'master-sha256': { type: 'string' },
+  author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
+  as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
+  retention: { type: 'string' }, ttl: { type: 'string' },
+  'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
+  sender: { type: 'string' }, session: { type: 'string' },
+  json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
+} as const;
+
+const dashIdOptions = new Set(['--request-id', '--retry', '--sender', '--session']);
+
+function normalizeDashValues(args: string[]): string[] {
+  const normalized: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const option = args[i];
+    if (option === '--') return normalized.concat(args.slice(i));
+    const value = args[i + 1];
+    const dashValue = option === '--ttl' ? /^-(?:\d|\.\d)/ : dashIdOptions.has(option) ? /^-[\w.-]*$/ : undefined;
+    // parseArgs requires equals syntax for values it could mistake for options.
+    if (value !== undefined && dashValue?.test(value) && value !== '--' && value !== '-h'
+      && !(value.startsWith('--') && Object.hasOwn(optionDefinitions, value.slice(2).split('=', 1)[0]))) {
+      normalized.push(`${option}=${value}`);
+      i++;
+    } else {
+      normalized.push(option);
+    }
+  }
+  return normalized;
+}
 
 function help(command?: string) {
   if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${command === 'monitor' ? '' : ' [--state-dir PATH]'}`);
@@ -89,17 +122,9 @@ function required(value: string | undefined, option: string): string {
 
 async function main() {
   process.umask(0o077);
-  const { values, positionals, tokens } = parseArgs({ allowPositionals: true, tokens: true, options: {
-    'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
-    relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
-    'master-sha256': { type: 'string' },
-    author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
-    as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
-    retention: { type: 'string' }, ttl: { type: 'string' },
-    'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
-    sender: { type: 'string' }, session: { type: 'string' },
-    json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
-  } });
+  const { values, positionals, tokens } = parseArgs({
+    args: normalizeDashValues(process.argv.slice(2)), allowPositionals: true, tokens: true, options: optionDefinitions,
+  });
   const [command, operand, ...extra] = positionals;
   if (values.help || command === undefined) {
     help(command);
