@@ -485,8 +485,8 @@ export class Room extends DurableObject {
           require(json(row.proof).publicKey === publicKey, 409, "grant_claimed");
         }
       }
+      this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
       if (directory) {
-        this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
         const snapshot = json(directory.snapshot);
         return enrolling ? { status: "approved", directory: snapshot } : { directory: snapshot };
       }

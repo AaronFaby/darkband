@@ -324,7 +324,11 @@ survive restarts.
 | Traffic | Requests per instance per minute | Requests per room per minute |
 | --- | ---: | ---: |
 | Room operations and WebSocket connections combined | 240 | 720 |
-| Hosted directory reads, including approved enrollment retries | 240 | Separate from room traffic |
+| Hosted directory reads and enrollment polls combined | 240 | Separate from room traffic |
+
+Enrollment polls count both before and after approval. The CLI polls
+once per second while waiting for approval. A request signed by a
+different key cannot spend the enrolled instance's allowance.
 
 A send can involve several requests, including a prekey claim. Pulls,
 acknowledgments and status checks also count. Idle sockets do not use

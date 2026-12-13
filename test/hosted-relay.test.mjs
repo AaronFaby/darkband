@@ -334,19 +334,28 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM enrollments").get().count, 0);
 
   clock = activeAt;
+  const rate = db.prepare("INSERT INTO request_rates VALUES (?,?,?) ON CONFLICT (scope) DO UPDATE SET count = excluded.count");
+  const window = Math.floor(clock / 60);
+  const poll = async ({ invite, proof, key }) => room.directoryRequest("enroll", origin,
+    await signed("enroll", { invite, proof }, key));
+  const pendingEnrollment = { status: 200, result: { status: "pending" } };
+  const rateLimited = { status: 429, result: { error: "instance_rate_limited" } };
+  assert.deepEqual(await poll(spare), pendingEnrollment);
+  rate.run(`directory:${spare.grant.instanceId}`, window, 239);
+  assert.deepEqual(await poll(spare), pendingEnrollment);
+  assert.deepEqual(await poll(rival), { status: 409, result: { error: "grant_claimed" } });
+  assert.deepEqual(await poll(spare), rateLimited);
+
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(latest.manifest));
   db.prepare("INSERT INTO directory VALUES (1, 7, ?, ?)").run(origin, JSON.stringify(latest));
   db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved) VALUES (?,?,?,?,1)")
     .run(author.grant.nonce, author.grant.instanceId, JSON.stringify(author.grant), JSON.stringify(author.proof));
-  const current = await verifyDirectory(latest, pin, clock);
   async function authenticatedRequest(action, input) {
     const path = `/v1/${initial.id}/${action}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, author.grant.instanceId, author.key.privateSeed, now());
     return room.request(path, origin, { auth, body });
   }
-  const rate = db.prepare("INSERT INTO request_rates VALUES (?,?,?) ON CONFLICT (scope) DO UPDATE SET count = excluded.count");
-  const window = Math.floor(clock / 60);
   const initialDirectoryScope = `directory:${author.grant.instanceId}`;
   rate.run(initialDirectoryScope, window, 239);
   const enrollAgain = await signed("enroll", { invite: author.invite, proof: author.proof }, author.key);
@@ -354,11 +363,11 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await room.directoryRequest("enroll", origin, enrollAgain),
     { status: 200, result: { status: "approved", directory: latest } });
   assert.deepEqual(await room.directoryRequest("enroll", origin, enrollAgain), { status: 401, result: { error: "replay" } });
-  assert.deepEqual(await room.directoryRequest("directory", origin, memberLookup),
-    { status: 429, result: { error: "instance_rate_limited" } });
+  assert.deepEqual(await room.directoryRequest("directory", origin, memberLookup), rateLimited);
+  assert.equal(db.prepare("SELECT 1 FROM nonces WHERE nonce = ?").get(memberLookup.auth.nonce), undefined);
   assert.deepEqual(await room.directoryRequest("enroll", origin, await signed("enroll", {
     invite: author.invite, proof: author.proof,
-  }, author.key)), { status: 429, result: { error: "instance_rate_limited" } });
+  }, author.key)), rateLimited);
   rate.run(author.grant.instanceId, window, 239);
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 200, result: {} });
   clock = neverClaimed.grant.expiresAt;
@@ -386,6 +395,14 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   rate.run(initial.id, window, 720);
   const limitedRoom = await room.fetch(handshake(socketAuth));
   assert.deepEqual([limitedRoom.status, await limitedRoom.json()], [429, { error: "room_rate_limited" }]);
+  const directPublish = (directory) => room.directoryRequest("publish", origin, { directory });
+  const monitor = () => room.directoryRequest("monitor", origin, {});
+  assert.deepEqual(await monitor(), { status: 200, result: { directory: latest } });
+  const recoveredDirectory = await refresh(latest);
+  assert.deepEqual(await directPublish(recoveredDirectory), { status: 200, result: { ok: true, version: 8 } });
+  assert.deepEqual(await monitor(), { status: 200, result: { directory: recoveredDirectory } });
+  assert.equal(db.prepare("SELECT count FROM request_rates WHERE scope = ?").get(initial.id).count, 720);
+  const current = await verifyDirectory(recoveredDirectory, pin, clock, latest);
   clock = current.cutoff;
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
   const staleAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
@@ -396,22 +413,23 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
 
   clock = activeAt;
   db.prepare("DELETE FROM request_rates WHERE scope = ?").run(initial.id);
-  const revokedAuthor = await reviseDirectory(latest, authority, "revoke", 0, clock);
-  const future = await reviseDirectory(latest, authority, "refresh", undefined, clock + 301);
-  const directPublish = (directory) => room.directoryRequest("publish", origin, { directory });
+  const revokedAuthor = await reviseDirectory(recoveredDirectory, authority, "revoke", 0, clock);
+  const future = await reviseDirectory(recoveredDirectory, authority, "refresh", undefined, clock + 301);
   assert.deepEqual(await directPublish(future), { status: 400, result: { error: "invalid_directory" } });
   clock = (await verifyDirectory(revokedAuthor, pin, activeAt)).cutoff;
   assert.deepEqual(await directPublish(revokedAuthor), { status: 403, result: { error: "stale_directory" } });
-  assert.deepEqual(await directPublish({ ...revokedAuthor, signature: latest.signature }), { status: 400, result: { error: "invalid_directory" } });
+  assert.deepEqual(await directPublish({ ...revokedAuthor, signature: recoveredDirectory.signature }),
+    { status: 400, result: { error: "invalid_directory" } });
   clock = certificateMetadata(current.peers[0].chain.instance).expiresAt;
   const expiredAccess = await signed("directory", { proof: author.proof }, author.key);
-  assert.deepEqual(await room.directoryRequest("directory", origin, expiredAccess), { status: 200, result: { directory: latest } });
+  assert.deepEqual(await room.directoryRequest("directory", origin, expiredAccess),
+    { status: 200, result: { directory: recoveredDirectory } });
   clock = activeAt;
   const authorKey = generateKeyPair(XWING_SUITE);
   const authorRecord = await signPrekey(authorKey.publicKey, "one-time", clock, clock + 600, author.key.privateSeed);
   let transactions = 0;
   beforeTransaction = () => {
-    if (++transactions === 2) db.prepare("UPDATE directory SET version = 8, snapshot = ?").run(JSON.stringify(revokedAuthor));
+    if (++transactions === 2) db.prepare("UPDATE directory SET version = 9, snapshot = ?").run(JSON.stringify(revokedAuthor));
   };
   const guarded = await authenticatedRequest("publish", { ...publication, records: [encode(authorRecord)] });
   assert.deepEqual(guarded, { status: 409, result: { error: "directory_changed" } });

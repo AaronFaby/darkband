@@ -275,13 +275,6 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const installed = meta('reviewer', 'hosted:accepted-directory');
   assert.equal(directoryVersion(installed), 3);
   assert.equal((await verifyDirectory(installed, pin, seconds(), initial)).retention, 'persistent');
-  const first = JSON.parse(await cli(inbox(reviewer)));
-  assert.equal(first.body, firstBody);
-  assert.equal(first.msg_id, firstReceipt.msg_id);
-  assert.equal(first.sender_instance, authorInvite.grant.instanceId);
-  assert.equal(first.co_hosted, false);
-  assert.equal(await cli(inbox(reviewer)), '');
-  assert.deepEqual(await readStatus(), { ...queued, recipients: [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }] });
 
   assert.match(await cli(['quarantine', '--help']), /pause new sends.*resume them with release/i);
   await cli([...admin, 'quarantine', 'operator'], { failure: /operator role is not configured/i });
@@ -301,8 +294,14 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(quarantined));
   assert.deepEqual((await verifyDirectory(quarantined, pin, seconds(), stagedQuarantine)).quarantined, [authorInvite.grant.instanceId]);
 
-  const readWhileQuarantined = await readStatus();
-  assert.deepEqual(readWhileQuarantined.recipients, [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }]);
+  assert.deepEqual(await readStatus(), queued);
+  const first = JSON.parse(await cli(inbox(reviewer)));
+  assert.equal(first.body, firstBody);
+  assert.equal(first.msg_id, firstReceipt.msg_id);
+  assert.equal(first.sender_instance, authorInvite.grant.instanceId);
+  assert.equal(first.co_hosted, false);
+  assert.equal(await cli(inbox(reviewer)), '');
+  assert.deepEqual(await readStatus(), { ...queued, recipients: [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }] });
   const retry = (id) => [...author, 'send', 'review', `--retry=${id}`, '--json'];
   const firstWire = query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'before-renewal').wire;
   {

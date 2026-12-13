@@ -817,16 +817,19 @@ test("relay persists room and instance rate limits with replay checks and atomic
   assert.equal(rates.get(instances[1]), undefined);
   const count = db.prepare("UPDATE request_rates SET count = ? WHERE scope = ?");
   count.run(239, instances[0]);
-  count.run(719, room.id);
+  count.run(718, room.id);
   const nonce = db.prepare("SELECT 1 FROM nonces WHERE nonce = ?");
   const signed = await prepare(0, "pull", { after: 0 });
   const pull = (actor, request) => actor.request(path("pull"), origin, request);
   assert.deepEqual(await pull(worker, signed), { status: 200, result: {} });
   assert.equal(rates.get(instances[0]).count, 240);
+  assert.equal(rates.get(room.id).count, 719);
+  const instanceAttempt = await prepare(0, "pull", { after: 0 });
+  assert.deepEqual(await pull(worker, instanceAttempt), { status: 429, result: { error: "instance_rate_limited" } });
+  assert.deepEqual(await pull(worker, await prepare(2, "pull", { after: 0 })), { status: 200, result: {} });
   assert.equal(rates.get(room.id).count, 720);
   assert.deepEqual(await pull(worker, signed), { status: 409, result: { error: "replay" } });
 
-  const instanceAttempt = await prepare(0, "pull", { after: 0 });
   const roomAttempt = await prepare(1, "pull", { after: 0 });
   const reopened = restart();
   assert.deepEqual(await pull(reopened, instanceAttempt), { status: 429, result: { error: "instance_rate_limited" } });
