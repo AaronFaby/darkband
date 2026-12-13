@@ -224,18 +224,21 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   let beforeTransaction;
-  const room = new Room({ storage: {
+  const roomContext = (db) => ({ storage: {
     sql: {
       exec(query, ...bindings) {
         if (query.includes("CREATE TABLE")) return db.exec(query);
-        return { toArray: () => db.prepare(query).all(...bindings) };
+        const rows = db.prepare(query).all(...bindings);
+        return { toArray: () => rows };
       },
     },
     transactionSync(callback) {
       beforeTransaction?.();
       return callback();
     },
-  } }, { DARKBAND_MASTER_SHA256: pin });
+  } });
+  const roomEnv = { DARKBAND_MASTER_SHA256: pin };
+  const room = new Room(roomContext(db), roomEnv);
   const activeAt = now();
   let clock = neverClaimed.grant.expiresAt;
   t.mock.method(Date, "now", () => clock * 1000);
@@ -274,6 +277,16 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
 
   clock = current.cutoff;
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 403, result: { error: "stale_directory" } });
+  const path = `/v1/${initial.id}/events`;
+  const auth = await authenticate(path, "", author.grant.instanceId, author.key.privateSeed, clock);
+  const handshake = new Request(origin + path, { headers: {
+    upgrade: "websocket",
+    "sec-websocket-protocol": `darkband.v1, ${encode(Buffer.from(JSON.stringify(auth)))}`,
+  } });
+  for (const instance of [room, new Room(roomContext(db), roomEnv)]) {
+    const response = await instance.fetch(handshake);
+    assert.deepEqual([response.status, await response.json()], [403, { error: "stale_directory" }]);
+  }
 
   clock = activeAt;
   const revokedAuthor = await reviseDirectory(latest, authority, "revoke", 0, clock);
@@ -297,4 +310,52 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(guarded, { status: 409, result: { error: "directory_changed" } });
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM prekeys").get().count, 0);
   assert.deepEqual(await authenticatedRequest("pull", { after: 0 }), { status: 401, result: { error: "invalid_auth" } });
+
+  await t.test("expiry prunes denied deliveries and preserves gaps for renewable recipients", async (t) => {
+    beforeTransaction = undefined;
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const context = roomContext(db);
+    new Room(context, roomEnv);
+    const genesis = await snapshot(master, [author, reviewer, neverClaimed]);
+    const group = await verifyDirectory(genesis, pin, activeAt);
+    clock = certificateMetadata(group.peers[2].chain.instance).expiresAt;
+    const renewedSender = await reviseDirectory(genesis, authority, "renew", 0, clock - 60);
+    const revokedRecipient = await reviseDirectory(renewedSender, authority, "revoke", 1, clock);
+    db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(genesis.manifest));
+    db.prepare("INSERT INTO directory VALUES (1, 3, ?, ?)").run(origin, JSON.stringify(revokedRecipient));
+
+    const digest = encode(new Uint8Array(32));
+    const messageIds = Array.from({ length: 5 }, randomId);
+    const insert = db.prepare("INSERT INTO messages (sender,msg_id,digest,expires,wire) VALUES (0,?,?,?,'wire')");
+    for (const [index, id] of messageIds.entries()) insert.run(id, digest, index < 4 ? clock : clock + 60);
+    db.exec(`INSERT INTO deliveries VALUES
+      (1,1,0,0),(1,2,1,1), (2,1,0,0),(2,2,1,1), (3,1,0,0),(3,2,1,1),
+      (4,1,0,0),(4,2,0,0), (5,1,0,0),(5,2,0,0)`);
+    db.prepare("INSERT INTO prekeys VALUES (1,'key','record',?,?,0,?)").run(clock - 600, clock + 1, messageIds[0]);
+
+    // Reopen with pending rows written before the patched relay loaded the revoked directory.
+    const restarted = new Room(context, roomEnv);
+    async function call(member, action, input) {
+      const path = `/v1/${group.id}/${action}`;
+      const body = JSON.stringify(input);
+      const auth = await authenticate(path, body, member.grant.instanceId, member.key.privateSeed, clock);
+      return restarted.request(path, origin, { auth, body });
+    }
+    const sequences = () => db.prepare("SELECT seq FROM messages ORDER BY seq").all().map(({ seq }) => seq);
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 0 }), { status: 401, result: { error: "invalid_auth" } });
+    assert.deepEqual(await call(author, "send", { id: messageIds[0], digest }), { status: 409, result: { error: "expired_message" } });
+    assert.deepEqual(await call(author, "send", { id: messageIds[4], digest }), { status: 200, result: { seq: 5, msg_id: messageIds[4] } });
+    assert.deepEqual(sequences(), [1, 3, 4, 5]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM deliveries WHERE seq = 2").get().count, 0);
+
+    clock++;
+    const recovered = await reviseDirectory(revokedRecipient, authority, "renew", 2, clock);
+    assert.deepEqual(await restarted.directoryRequest("publish", origin, { directory: recovered }), { status: 200, result: { ok: true, version: 4 } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq: 3 }), { status: 200, result: { ok: true } });
+    assert.deepEqual(await call(neverClaimed, "pull", { after: 0 }), { status: 200, result: { seq: 4, expired: true } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq: 4 }), { status: 200, result: { ok: true } });
+    assert.deepEqual(await call(neverClaimed, "ack", { seq: 3 }), { status: 404, result: { error: "unknown_delivery" } });
+    assert.deepEqual(sequences(), [4, 5]);
+  });
 });

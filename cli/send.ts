@@ -7,7 +7,8 @@ import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { decode, encode, fields } from '../src/local.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
-import { pairFor, positiveSequence, post, RelayResponseError, requireOperational, resolveRoom, type PreparedRoom } from './relay.ts';
+import { pairFor, positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
+  type PreparedRoom } from './relay.ts';
 import { transaction } from './state.ts';
 
 interface SendRecord {
@@ -25,6 +26,17 @@ type Recipient = { instance_id: string; status: 'queued' }
   | { instance_id: string; status: 'skipped'; reason: 'revoked' | 'expired' };
 type Receipt = { request_id: string; msg_id: string; seq: number; status: 'accepted';
   recipients: Recipient[] };
+
+class ClaimedRecipientsChangedError extends Error {}
+
+function recipientsChanged(error: unknown): boolean {
+  return error instanceof RelayResponseError && error.status === 409 && error.code === 'recipients_changed';
+}
+
+function directoryChanged(error: unknown): boolean {
+  return error instanceof RelayUnavailableError && error.cause instanceof RelayResponseError
+    && error.cause.status === 409 && error.cause.code === 'directory_changed';
+}
 
 async function readInput(): Promise<{ text: string; digest: string }> {
   const chunks: Buffer[] = [];
@@ -114,14 +126,24 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
 }
 
 function claimedPairs(context: PreparedRoom, recipients: number[], value: unknown) {
-  if (!Array.isArray(value) || value.length !== recipients.length) throw new Error('Invalid claimed prekey recipients');
-  return recipients.map((index, position) => {
-    const { instance, record } = fields(value[position], 'instance', 'record');
-    if (instance !== encode(context.room.peers[index].instanceId) || typeof record !== 'string') {
+  if (!Array.isArray(value) || value.length === 0 || value.length >= context.room.peers.length) {
+    throw new Error('Invalid claimed prekey recipients');
+  }
+  const members = context.room.peers.map(({ instanceId }) => encode(instanceId));
+  let previous = -1;
+  const claims = value.map((claim) => {
+    const { instance, record } = fields(claim, 'instance', 'record');
+    const index = members.indexOf(typeof instance === 'string' ? instance : '');
+    if (index <= previous || index === context.own || typeof record !== 'string') {
       throw new Error('Invalid claimed prekey recipient');
     }
-    return pairFor(context, context.own, index, decode(record, 4575));
+    previous = index;
+    return { index, record: decode(record, 4575) };
   });
+  if (claims.length !== recipients.length || claims.some(({ index }, position) => index !== recipients[position])) {
+    throw new ClaimedRecipientsChangedError('Invalid claimed prekey recipients');
+  }
+  return claims.map(({ index, record }) => pairFor(context, context.own, index, record));
 }
 
 async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
@@ -180,16 +202,26 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     writeReceipt(JSON.parse(record.receipt) as Receipt, json);
     return true;
   }
-  const context = await resolveRoom(db, row, enrollment);
-  let wire = record.wire ?? await stageWire(db, context, record, input.text, null);
+  let context = await resolveRoom(db, row, enrollment);
+  let wire = record.wire ?? await stageWire(db, context, record, input.text, null).catch(async (error: unknown) => {
+    if (!context.directory || !(error instanceof ClaimedRecipientsChangedError
+      || recipientsChanged(error) || directoryChanged(error))) throw error;
+    context = await resolveRoom(db, row, enrollment);
+    return stageWire(db, context, record, input.text, null);
+  });
   if (wire === undefined) return writePending(record, json);
   let accepted;
   try {
-    accepted = await submit(context, record, wire);
+    const initialWire = wire;
+    accepted = await submit(context, record, initialWire).catch(async (error: unknown) => {
+      if (!directoryChanged(error)) throw error;
+      context = await resolveRoom(db, row, enrollment);
+      return submit(context, record, initialWire);
+    });
   } catch (error) {
     if (!(error instanceof RelayResponseError)) throw error;
-    if ((error.status === 400 && error.code === 'stale_envelope_timestamp')
-      || (error.status === 409 && error.code === 'recipients_changed')) {
+    if ((error.status === 400 && error.code === 'stale_envelope_timestamp') || recipientsChanged(error)) {
+      if (context.directory) context = await resolveRoom(db, row, enrollment);
       wire = await stageWire(db, context, record, input.text, wire);
     } else if (error.status === 409 && error.code === 'message_conflict') {
       // A concurrent retry may have already committed the replacement wire.

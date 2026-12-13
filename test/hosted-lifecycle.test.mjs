@@ -22,7 +22,7 @@ const seed = (byte) => new Uint8Array(32).fill(byte);
 const adminDirectory = 'hosted:admin-directory';
 const agentDirectory = 'hosted:accepted-directory';
 
-async function setup(t) {
+async function setup(t, members) {
   const workspace = mkdtempSync(join(tmpdir(), 'darkband-lifecycle-'));
   const db = openState(workspace);
   t.after(() => {
@@ -31,7 +31,7 @@ async function setup(t) {
   });
   t.mock.method(Date, 'now', () => now * 1000);
   t.mock.method(console, 'error', () => {});
-  await initializeHosted(db, workspace, origin, join(workspace, 'grants'));
+  await initializeHosted(db, workspace, origin, join(workspace, 'grants'), members);
   const admin = metadata(db, 'hosted:admin');
   const grants = admin.invites.map(({ grant }) => grant);
   const proofs = grants.map((grant, index) => prove(grant, seed(index + 1), now));
@@ -203,6 +203,100 @@ test('following inbox preserves pending output until the expired sender renews',
   assert.equal(directories, 3);
   assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM pending_output').get().count, 0);
+});
+
+for (const closeDuring of ['pull', 'wait']) {
+  test(`following inbox backs off when its socket closes during ${closeDuring}`, { timeout: 15000 }, async (t) => {
+    const { workspace, db, admin, proofs, initial } = await setup(t);
+    const enrollment = agent(db, admin, proofs, initial);
+    const room = await verifyDirectory(initial, admin.masterHash, now);
+    pinRoom(db, room, initial.manifest, enrollment.alias);
+    let socket;
+    let disconnectedAt;
+    let retryDelay;
+    const originalWebSocket = globalThis.WebSocket;
+    globalThis.WebSocket = class extends EventTarget {
+      static OPEN = 1;
+      readyState = 0;
+      protocol = 'darkband.v1';
+      constructor() {
+        super();
+        socket = this;
+        setImmediate(() => {
+          this.readyState = 1;
+          this.dispatchEvent(new Event('open'));
+        });
+      }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.dispatchEvent(new Event('close'));
+      }
+    };
+    t.after(() => { globalThis.WebSocket = originalWebSocket; });
+    const disconnect = () => {
+      disconnectedAt = performance.now();
+      socket.close();
+    };
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const operation = url.slice(url.lastIndexOf('/') + 1);
+      if (operation === 'directory') {
+        if (!socket) return Response.json({ directory: initial });
+        retryDelay = performance.now() - disconnectedAt;
+        return Response.json({ error: 'test_finished' }, { status: 403 });
+      }
+      if (operation === 'pull') {
+        if (closeDuring === 'pull') disconnect();
+        return Response.json({});
+      }
+      assert.equal(operation, 'publish');
+      if (closeDuring === 'wait') setImmediate(disconnect);
+      return Response.json({ ok: true, available: 8 });
+    });
+
+    await assert.rejects(inbox(db, workspace, enrollment, true), /test_finished/);
+    assert.ok(retryDelay >= 4900, `Inbox retried ${retryDelay} ms after disconnect`);
+  });
+}
+
+test('inbox confirms and reports an unaddressed relay delivery from another peer', async (t) => {
+  const { workspace, db, admin, proofs, initial } = await setup(t, 3);
+  const enrollment = agent(db, admin, proofs, initial);
+  const room = await verifyDirectory(initial, admin.masterHash, now);
+  pinRoom(db, room, initial.manifest, enrollment.alias);
+  const deliveries = await Promise.all(room.peers.slice(0, 2).map(async (sender, index) => {
+    const prekey = generateKeyPair(XWING_SUITE, seed(index + 4));
+    const record = await signPrekey(prekey.publicKey, 'one-time', now, now + 600, seed(3));
+    const wire = await new Sender(room.trust, {
+      room: decode(room.id), epoch: 1, strict: true, sender, recipient: room.peers[2], prekey: record,
+    }, seed(index + 1)).seal('Message for the tester', now, now + 300);
+    return { seq: index + 1, wire };
+  }));
+  const pulls = [];
+  const acks = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const operation = url.slice(url.lastIndexOf('/') + 1);
+    const input = JSON.parse(JSON.parse(body).body);
+    if (operation === 'directory') return Response.json({ directory: initial });
+    if (operation === 'pull') {
+      pulls.push(input.after);
+      return Response.json(deliveries[input.after] ?? {});
+    }
+    if (operation === 'ack') {
+      acks.push(input.seq);
+      return Response.json({ ok: true });
+    }
+    assert.equal(operation, 'publish');
+    return Response.json({ ok: true, available: 8 });
+  });
+  const messages = captureOutput(t);
+  console.error.mock.resetCalls();
+  await inbox(db, workspace, enrollment, false);
+  assert.deepEqual(pulls, [0, 0, 1, 1, 2]);
+  assert.deepEqual(acks, [1, 2]);
+  assert.deepEqual(messages, []);
+  assert.deepEqual(console.error.mock.calls.map(({ arguments: args }) => args), [['Relay delivered an unaddressed message at sequence 1']]);
+  assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 2);
 });
 
 test('crossing the list cutoff during agent authorization produces a retryable error', async (t) => {

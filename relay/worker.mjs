@@ -238,7 +238,8 @@ export class Room extends DurableObject {
       require(revision.origin === url.origin, 403, "invalid_origin");
       const now = nowSeconds();
       const { room } = await this.#roomForDirectory(revision.version, now);
-      require(room.id === route[1] && now < room.cutoff, 403, "invalid_room");
+      require(now < room.cutoff, 403, "stale_directory");
+      require(room.id === route[1], 403, "invalid_room");
       const caller = await verified(() => verifyRequest(url.pathname, "", auth, room, now), 401, "invalid_auth");
       const checkAccess = this.#requestAccess(room, caller, auth, now, revision);
       this.ctx.storage.transactionSync(() => {
@@ -483,16 +484,19 @@ export class Room extends DurableObject {
     }
   }
 
-  #pruneExpired(now) {
+  #pruneExpired(now, room) {
     // Keep the key fingerprint and claim ID after dropping the signed record.
     this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
     this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
-    // Keep the last ACK per recipient and prevent another send while its claim is live.
+    const denied = new Set(room.trust.revocations.deniedInstanceIds.map(encode));
+    const gapRecipients = room.peers.flatMap(({ instanceId }, index) => denied.has(encode(instanceId)) ? [] : [index]);
+    // A denied instance will never pull its gap. Keep the last ACKs and guard live claims.
     this.sql.exec(`DELETE FROM messages WHERE expires <= ?
-      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0)
+      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0
+        AND recipient IN (${gapRecipients.map(() => "?").join(", ")}))
       AND seq NOT IN (SELECT MAX(seq) FROM deliveries WHERE acked = 1 GROUP BY recipient)
       AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)`, now, now);
+        AND message_id = messages.msg_id AND expires > ?)`, now, ...gapRecipients, now);
   }
 
   async request(path, origin, envelope) {
@@ -528,7 +532,7 @@ export class Room extends DurableObject {
         checkAccess(current);
         eligibility?.check(current);
         this.#acceptNonce(caller, auth, current, 409);
-        if (saved) this.#pruneExpired(current);
+        if (saved) this.#pruneExpired(current, room);
         return current;
       });
 

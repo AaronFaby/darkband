@@ -127,12 +127,6 @@ export async function monitor(db: DatabaseSync, relay: string, masterHash: strin
   };
 
   for (;;) {
-    const prior = metadata<Snapshot>(db, snapshotKey);
-    if (follow && prior) {
-      const { list, chain } = expirySignals(prior, nowSeconds());
-      emit(list);
-      emit(chain);
-    }
     let transport = 'ok';
     try {
       const response = await request(identity.origin, '/v1/hosted/monitor', {}, `Bearer ${token}`);

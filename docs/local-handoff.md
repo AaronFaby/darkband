@@ -141,9 +141,12 @@ the line can repeat.
 Deduplicate using the sender instance and message ID before acting on it.
 An `expired_gap` record identifies a message that expired before delivery.
 The inbox confirms permanent rejections with a second read before skipping
-the sequence. It reports invalid messages on stderr. If a verified envelope
-has a timestamp too far ahead of the local clock, the inbox leaves the
-message queued for retry.
+the sequence. It reports invalid messages on stderr. If the relay twice
+returns a peer's message addressed only to other recipients, the CLI
+reports the sequence on stderr without printing the message. It silently
+skips the agent's own verified sends. If a verified envelope has a
+timestamp too far ahead of the local clock, the inbox leaves the message
+queued for retry.
 
 ## Boundaries
 

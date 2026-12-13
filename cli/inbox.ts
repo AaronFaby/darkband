@@ -107,7 +107,7 @@ function consume(db: DatabaseSync, roomId: string, key: Consumed): void {
 }
 
 async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: number, delivery: { seq: number; wire: string },
-  consumed?: Consumed, silent = false): Promise<void> {
+  consumed?: Consumed, diagnostic: 'invalid' | 'unaddressed' | 'silent' = 'invalid'): Promise<void> {
   const confirmed = await pull(context, after);
   if (confirmed?.seq !== delivery.seq || !('wire' in confirmed) || confirmed.wire !== delivery.wire) {
     throw new Error('Unable to confirm the rejected relay sequence');
@@ -118,7 +118,8 @@ async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: num
     if (consumed) consume(db, roomId, consumed);
     advance(db, roomId, after, delivery.seq);
   });
-  if (!silent) console.error('Skipped invalid message at sequence ' + delivery.seq);
+  if (diagnostic === 'invalid') console.error('Skipped invalid message at sequence ' + delivery.seq);
+  if (diagnostic === 'unaddressed') console.error('Relay delivered an unaddressed message at sequence ' + delivery.seq);
   await expectOK(context, 'ack', { seq: delivery.seq });
 }
 
@@ -163,7 +164,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
 
   const parsed = envelopes.find(({ recipientInstance }) => encode(recipientInstance) === context.enrollment.proof.grant.instanceId);
   if (!parsed) {
-    await skipConfirmed(db, context, after, delivery, undefined, true);
+    await skipConfirmed(db, context, after, delivery, undefined, senderIndex === context.own ? 'silent' : 'unaddressed');
     return;
   }
   const senderId = encode(parsed.senderInstance);
@@ -243,7 +244,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
         try {
           let context = await resolveRoom(db, room, enrollment);
           // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
-          if (follow && context.directory && !events?.connected) events = await subscribeRoom(context);
+          if (follow && context.directory && !events) events = await subscribeRoom(context);
           context = await flush(db, context, room, !resumed.has(room.id));
           resumed.add(room.id);
           let handled = false;
@@ -266,7 +267,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
             await refill(db, context);
             lastRefill.set(room.id, nowSeconds());
           }
-          if (events) {
+          if (events?.connected) {
             const { expiresAt } = certificateMetadata(context.room.peers[context.own].chain.instance);
             recheckAt = Math.min(expiresAt, context.room.cutoff, context.refreshedAt + 3600);
           }
@@ -279,8 +280,13 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
         }
       }
       if (!follow) break;
-      if (events && recheckAt > 0) await events.wait(Math.max(0, recheckAt - nowSeconds()) * 1000);
-      else await sleep(enrollment.hosted ? 5000 : 1000);
+      if (events?.connected && recheckAt > 0) {
+        await events.wait(Math.max(0, recheckAt - nowSeconds()) * 1000);
+        if (events.connected) continue;
+      }
+      events?.close();
+      events = undefined;
+      await sleep(enrollment.hosted ? 5000 : 1000);
     }
   } finally {
     events?.close();

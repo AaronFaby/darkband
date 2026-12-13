@@ -31,12 +31,17 @@ globalThis.fetch = async (url, init) => {
 };
 
 if (watch) {
+  let opened = 0;
   globalThis.WebSocket = class extends WebSocket {
     constructor(url, protocols) {
       super(url, protocols);
-      this.addEventListener('open', () => console.error('WebSocket connected'));
+      let connection;
+      this.addEventListener('open', () => {
+        connection = ++opened;
+        console.error(`WebSocket connected ${connection}`);
+      });
       this.addEventListener('message', ({ data }) => {
-        if (data === 'wake') console.error('WebSocket wake');
+        if (data === 'wake') console.error(`WebSocket wake ${connection}`);
       });
     }
   };

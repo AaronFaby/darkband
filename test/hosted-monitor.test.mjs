@@ -156,26 +156,35 @@ test('a stale signer rotation cannot clear the previously verified chain alert',
   assert.equal((await check(cutoff + 1, recovery)).healthy, true);
 });
 
-test('follow reports the cached cutoff on schedule with no new publication', { timeout: 5000 }, async (t) => {
-  const { initial, masterHash, workspace, db } = await setup(t);
-  assert.throws(() => openState(workspace), /dedicated state directory/);
-  const cutoff = directoryDeadlines(initial).list - 300;
-  Date.now.mock.mockImplementation(() => (cutoff - 1) * 1000);
-  let fetches = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
-    fetches++;
-    return Response.json({ directory: initial });
+for (const offline of [false, true]) {
+  test(`follow checks for a fresh list before reporting the ${offline ? 'offline cutoff' : 'warning threshold'}`, { timeout: 5000 }, async (t) => {
+    const { initial, masterHash, authority, db } = await setup(t);
+    const { list } = directoryDeadlines(initial);
+    const threshold = list - (offline ? 300 : 6 * 3600);
+    const refreshed = await reviseDirectory(initial, authority, 'refresh', undefined, threshold - 1);
+    Date.now.mock.mockImplementation(() => (threshold - 1) * 1000);
+    let fetches = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      if (++fetches === 1) return Response.json({ directory: initial });
+      if (offline) throw new Error('Relay offline');
+      return Response.json({ directory: refreshed });
+    });
+    const finished = new Error('Observed threshold check');
+    const outputs = [];
+    const signals = [];
+    console.log.mock.mockImplementation((line) => {
+      const signal = JSON.parse(line);
+      outputs.push(signal);
+      if (signal.record_type !== 'revocation_list') return;
+      signals.push(signal);
+      if (signals.length === 2) throw finished;
+      Date.now.mock.mockImplementation(() => threshold * 1000);
+    });
+    await assert.rejects(monitor(db(), origin, masterHash, true, true), (error) => error === finished);
+    assert.equal(fetches, 2);
+    assert.deepEqual(signals.map(({ status }) => status), offline ? ['warning', 'critical'] : ['ok', 'ok']);
+    assert.equal(signals[1].next_update, offline ? list : directoryDeadlines(refreshed).list);
+    assert.deepEqual(outputs.filter(({ record_type }) => record_type === 'monitor_transport').map(({ status }) => status),
+      offline ? ['ok', 'unavailable'] : ['ok']);
   });
-  const finished = new Error('Observed cutoff');
-  const states = [];
-  console.log.mock.mockImplementation((line) => {
-    const signal = JSON.parse(line);
-    if (signal.record_type !== 'revocation_list') return;
-    states.push(signal.status);
-    if (signal.status === 'warning') setTimeout(() => Date.now.mock.mockImplementation(() => cutoff * 1000), 100);
-    if (signal.status === 'critical') throw finished;
-  });
-  await assert.rejects(monitor(db(), origin, masterHash, true, true), (error) => error === finished);
-  assert.deepEqual(states, ['warning', 'critical']);
-  assert.equal(fetches, 1);
-});
+}

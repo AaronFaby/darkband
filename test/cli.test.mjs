@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync,
+  unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,15 +41,7 @@ function launch(command, args, options) {
   };
 }
 
-test('separate CLI agents hand off and reply through a persistent relay', { timeout: 60000 }, async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
-  let relay;
-  let follower;
-  t.after(async () => {
-    try { await Promise.all([follower?.stop(), relay?.stop()]); }
-    finally { rmSync(cwd, { recursive: true, force: true }); }
-  });
-
+function localCli(cwd) {
   const binary = process.env.DARKBAND_BIN;
   const command = binary ? join(cwd, 'darkband') : process.execPath;
   const prefix = binary ? [] : [source];
@@ -74,6 +67,19 @@ test('separate CLI agents hand off and reply through a persistent relay', { time
     }
     return stdout;
   }
+  return { cli, command, prefix, options };
+}
+
+test('paired CLI agents hand off and recover a saved send from the previous state schema', { timeout: 60000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
+  let relay;
+  let follower;
+  t.after(async () => {
+    try { await Promise.all([follower?.stop(), relay?.stop()]); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  const { cli, command, prefix, options } = localCli(cwd);
 
   function startRelay(port) {
     relay = launch(process.execPath, [relayScript, '--port', port, '--data-dir', 'relay'], { cwd });
@@ -149,8 +155,39 @@ test('separate CLI agents hand off and reply through a persistent relay', { time
   cli(send, { input: message, failure: /request/i });
   cli(retry, { input: 'Different review\n', failure: /content changed/i });
 
+  const legacy = new DatabaseSync(authorStatePath);
+  let savedWire;
+  try {
+    legacy.exec(`
+      ALTER TABLE sends DROP COLUMN recipients;
+      DELETE FROM metadata WHERE name = 'state:role';
+      UPDATE sends SET receipt = NULL WHERE request_id = 'pr42-request';
+    `);
+    const saved = legacy.prepare('SELECT message_id, wire, receipt FROM sends').get();
+    assert.equal(saved.message_id, receipt.msg_id);
+    assert.ok(saved.wire);
+    assert.equal(saved.receipt, null);
+    savedWire = saved.wire;
+    assert.throws(() => openState(join(cwd, 'author'), 'monitor'), /dedicated state directory/);
+    assert.equal(legacy.prepare("SELECT value FROM metadata WHERE name = 'state:role'").get(), undefined);
+    assert.ok(!legacy.prepare('PRAGMA table_info(sends)').all().some(({ name }) => name === 'recipients'));
+  } finally {
+    legacy.close();
+  }
+
   await relay.stop();
   assert.equal(await startRelay(port), listening);
+  assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
+  const upgraded = new DatabaseSync(authorStatePath, { readOnly: true });
+  try {
+    const saved = upgraded.prepare('SELECT wire, receipt, recipients FROM sends').get();
+    assert.equal(saved.wire, savedWire);
+    assert.equal(saved.recipients, null);
+    assert.deepEqual(JSON.parse(saved.receipt), receipt);
+    assert.equal(upgraded.prepare("SELECT value FROM metadata WHERE name = 'state:role'").get().value, '"agent-or-admin"');
+  } finally {
+    upgraded.close();
+  }
   assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
 
   const reviewerInbox = ['inbox', ...reviewer, '--json'];
@@ -207,6 +244,53 @@ test('separate CLI agents hand off and reply through a persistent relay', { time
   await follower.stop();
   assert.equal(cli(authorInbox), '');
   assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes(reply.trim()));
+});
+
+test('local CLI hands off between author, reviewer and tester in a three-member room', { timeout: 60000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-local-group-'));
+  const relay = launch(process.execPath, [relayScript, '--port', '0', '--data-dir', 'relay'], { cwd });
+  t.after(async () => {
+    try { await relay.stop(); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+  const listening = await relay.line;
+  const address = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(listening);
+  assert.ok(address, listening);
+  const { cli } = localCli(cwd);
+  const admin = ['--state-dir', 'admin'];
+  cli(['init', ...admin, '--members', '3', '--relay', address[1], '--out', 'grants']);
+  const roles = ['author', 'reviewer', 'tester'];
+  assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => role + '.json'));
+  const members = roles.map((role) => {
+    const state = ['--state-dir', role];
+    const from = `grants/${role}.json`;
+    const proof = `${role}-proof.json`;
+    const grant = JSON.parse(readFileSync(join(cwd, from), 'utf8'));
+    cli(['enroll', ...state, '--from', from, '--out', proof]);
+    return { role, state, proof, grant };
+  });
+  const approve = ['approve', ...admin, '--out', 'room.json',
+    ...members.flatMap(({ role, proof }) => [`--${role}`, proof])];
+  cli([...approve, '--operator', 'unused.json'], { failure: /--operator is not configured/ });
+  cli(approve);
+  for (const { state } of members) {
+    cli(['room', 'accept', ...state, '--from', 'room.json', '--as', 'group']);
+  }
+  for (const [index, sender] of members.entries()) {
+    const input = `Handoff from ${sender.role}\n`;
+    const receipt = JSON.parse(cli(['send', 'group', ...sender.state, '--request-id', sender.role, '--json'], { input }));
+    const recipients = members.filter((member) => member !== sender);
+    assert.equal(receipt.seq, index + 1);
+    assert.deepEqual(receipt.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: 'queued' })));
+    for (const { state } of recipients) {
+      const delivered = JSON.parse(cli(['inbox', ...state, '--json']));
+      assert.equal(delivered.msg_id, receipt.msg_id);
+      assert.equal(delivered.seq, receipt.seq);
+      assert.equal(delivered.sender_instance, sender.grant.instanceId);
+      assert.equal(delivered.body, input);
+    }
+    assert.equal(cli(['inbox', ...sender.state, '--json']), '');
+  }
 });
 
 test('inbox checkpoints only confirmed permanent rejections and delivered output', { timeout: 30000 }, async (t) => {
