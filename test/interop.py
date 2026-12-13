@@ -5,7 +5,7 @@ from darkband.mldsa import generate_signing_keypair
 from darkband.prekey import encapsulate_prekey, sign_prekey
 from darkband.xwing import XWING_SUITE, decapsulate, encapsulate, generate_keypair
 
-from interop_pairwise import open_pairwise, seal_pairwise
+from interop_pairwise import open_pairwise, seal_pairwise, seal_room_transfer
 
 operation, = sys.argv[1:]
 data = json.load(sys.stdin)
@@ -47,6 +47,8 @@ match operation:
         result = seal_pairwise(data, data["messages"])
     case "pairwiseOpen":
         result = open_pairwise(data, data["secretKey"])
+    case "roomSeal":
+        result = seal_room_transfer(data)
     case _:
         raise ValueError("Unknown interoperability test operation")
 

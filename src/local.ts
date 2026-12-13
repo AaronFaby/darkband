@@ -3,7 +3,7 @@ import { requireBytes } from './crypto/bytes.ts';
 import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Peer } from './crypto/pairwise.ts';
-import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
+import { base64url, decodeField, MAX_RECIPIENTS, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 
 export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
 export type Proof = { grant: Grant; publicKey: string; signature: string };
@@ -11,6 +11,7 @@ export type Manifest = { body: string; signature: string };
 export type Room = { id: string; relay: string; cutoff: number; trust: Trust; peers: Peer[]; keys: Uint8Array[] };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
+export const MAX_ROOM_MEMBERS = MAX_RECIPIENTS + 1;
 const ID_BYTES = 16;
 const DAY = 86400;
 const REQUEST_WINDOW = 300;
@@ -18,7 +19,7 @@ const ENROLL_CONTEXT = 'asm/v1/enroll';
 const ROOM_CONTEXT = 'asm/v1/membership';
 const REQUEST_CONTEXT = 'asm/v1/request';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack']);
+const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack', 'events']);
 
 export function encode(bytes: Uint8Array): string {
   requireBytes(bytes, undefined, 'Bytes to encode');
@@ -98,11 +99,15 @@ export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
   return { grant: approved, publicKey, signature: encode(sign(ENROLL_CONTEXT, proofBody(approved, publicKey), seed)) };
 }
 
-function requirePair(grants: Grant[]) {
-  const [left, right] = grants;
-  if (left.master !== right.master || left.relay !== right.relay) throw new Error('Enrollment grants disagree on the organization or relay');
-  if (left.agentId === right.agentId || left.instanceId === right.instanceId || left.nonce === right.nonce) {
-    throw new Error('Enrollment requires two distinct agents, instances and grants');
+function requireDistinctMembers(grants: Grant[]) {
+  const [first] = grants;
+  if (grants.some(({ master, relay }) => master !== first.master || relay !== first.relay)) {
+    throw new Error('Enrollment grants disagree on the organization or relay');
+  }
+  for (const field of ['agentId', 'instanceId', 'nonce'] as const) {
+    if (new Set(grants.map((grant) => grant[field])).size !== grants.length) {
+      throw new Error('Enrollment requires distinct agents, instances and grants');
+    }
   }
 }
 
@@ -147,12 +152,13 @@ async function issueRoom(
   issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
 ): Promise<Manifest> {
   requireInteger(now);
-  if (!Array.isArray(grants) || !Array.isArray(proofs) || grants.length !== 2 || proofs.length !== 2) {
-    throw new Error('Enrollment requires exactly two grants and proofs');
+  if (!Array.isArray(grants) || !Array.isArray(proofs)
+    || grants.length < 2 || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
+    throw new Error('Enrollment requires two to four matching grants and proofs');
   }
-  const approved = [requireGrant(grants[0]), requireGrant(grants[1])];
-  const enrolled = [requireProof(proofs[0]), requireProof(proofs[1])];
-  requirePair(approved);
+  const approved = Array.from(grants, requireGrant);
+  const enrolled = Array.from(proofs, requireProof);
+  requireDistinctMembers(approved);
   for (const [index, grant] of approved.entries()) {
     fresh(grant, now);
     if (JSON.stringify(grant) !== JSON.stringify(enrolled[index].grant)) throw new Error('Enrollment proof does not match its issued grant');
@@ -167,8 +173,8 @@ async function issueRoom(
     requireDistinctKeys([approved[0].master, encode(adminKey), encode(revokerKey), ...enrolled.map(({ publicKey }) => publicKey)]);
     const adminCert = await issuerCertificate(adminKey, approved[0]);
     const issuer = certificateMetadata(adminCert);
-    const serials = Array.from({ length: 3 }, randomId);
-    if (new Set([issuer.serial, ...serials].map(encode)).size !== 4) throw new Error('Repeated certificate serial');
+    const serials = Array.from({ length: approved.length + 1 }, randomId);
+    if (new Set([issuer.serial, ...serials].map(encode)).size !== serials.length + 1) throw new Error('Repeated certificate serial');
     const validFrom = Math.max(0, now - CLOCK_SKEW, issuer.validFrom);
     const expiresAt = Math.min(validFrom + 30 * DAY, issuer.expiresAt);
     const signerExpiry = Math.min(validFrom + 90 * DAY, issuer.expiresAt);
@@ -207,14 +213,15 @@ export function readRoomManifest(manifest: Manifest) {
   const body = decode(encodedField(input.body));
   const signature = decode(encodedField(input.signature, ML_DSA_SIGNATURE_BYTES));
   const object = fields(JSON.parse(decoder.decode(body)), 'epoch', 'strict', 'admin', 'signer', 'list', 'members');
-  if (object.epoch !== 1 || object.strict !== true || !Array.isArray(object.members) || object.members.length !== 2) {
-    throw new Error('Expected a strict epoch 1 room with two members');
+  if (object.epoch !== 1 || object.strict !== true
+    || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
+    throw new Error('Expected a strict epoch 1 room with two to four members');
   }
   const members = object.members.map((entry) => {
     const { grant, publicKey, instance } = fields(entry, 'grant', 'publicKey', 'instance');
     return { grant: requireGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
   });
-  requirePair(members.map(({ grant }) => grant));
+  requireDistinctMembers(members.map(({ grant }) => grant));
   const data = {
     epoch: 1, strict: true, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
     list: encodedField(object.list), members,
@@ -264,8 +271,10 @@ function requestRoom(path: string) {
 
 async function requestBody(path: string, body: string, instance: string, ts: number, nonce: string) {
   if (typeof body !== 'string' || !body.isWellFormed()) throw new TypeError('Invalid relay request body text');
+  const method = path.endsWith('/events') ? 'GET' : 'POST';
+  if (method === 'GET' && body !== '') throw new TypeError('Relay events require an empty request body');
   return utf8.encode(JSON.stringify({
-    purpose: 'darkband-local-relay', method: 'POST', path, digest: await digest(utf8.encode(body)), instance, ts, nonce,
+    purpose: 'darkband-local-relay', method, path, digest: await digest(utf8.encode(body)), instance, ts, nonce,
   }));
 }
 

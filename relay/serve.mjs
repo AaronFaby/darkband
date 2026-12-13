@@ -17,8 +17,12 @@ if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) {
   throw new Error("--port must be an integer between 0 and 65535");
 }
 const pin = values["master-sha256"];
-if (pin !== undefined && (pin.length !== 64 || !/^[0-9a-f]+$/.test(pin))) {
+if (pin !== undefined && (pin.length !== 64 || /[^0-9a-f]/.test(pin))) {
   throw new Error("--master-sha256 must contain 64 lowercase hexadecimal characters");
+}
+const monitor = process.env.DARKBAND_MONITOR_TOKEN;
+if (monitor !== undefined && (monitor.length !== 64 || /[^0-9a-f]/.test(monitor))) {
+  throw new Error("DARKBAND_MONITOR_TOKEN must contain 64 lowercase hexadecimal characters");
 }
 const state = resolve(values["data-dir"]);
 await mkdir(state, { recursive: true, mode: 0o700 });
@@ -46,13 +50,14 @@ const config :Workerd.Config = (
       bindings = [
         (name = "ROOMS", durableObjectNamespace = "Room"),
         ${pin === undefined ? "" : `(name = "DARKBAND_MASTER_SHA256", text = "${pin}"),`}
+        ${monitor === undefined ? "" : `(name = "DARKBAND_MONITOR_TOKEN", text = "${monitor}"),`}
       ],
       durableObjectNamespaces = [(className = "Room", uniqueKey = "darkband-room-v1", enableSql = true)],
       durableObjectStorage = (localDisk = "state"),
     )),
   ],
 );
-`);
+`, { mode: 0o600 });
   const workerd = fileURLToPath(new URL("../node_modules/.bin/workerd", import.meta.url));
   const child = spawn(workerd, ["serve", config, "--directory-path", `state=${state}`, "--control-fd", "3"], {
     stdio: ["ignore", "inherit", "inherit", "pipe"],
@@ -64,13 +69,19 @@ const config :Workerd.Config = (
       console.log(`Darkband relay listening on http://127.0.0.1:${event.port}`);
     }
   });
-  const stop = () => child.kill("SIGTERM");
+  let stopTimer;
+  const stop = () => {
+    if (stopTimer) return;
+    child.kill("SIGTERM");
+    stopTimer = setTimeout(() => child.kill("SIGKILL"), 1500).unref();
+  };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   try {
     const [code] = await once(child, "exit");
     process.exitCode = code ?? 1;
   } finally {
+    clearTimeout(stopTimer);
     process.off("SIGTERM", stop);
     process.off("SIGINT", stop);
     control.close();

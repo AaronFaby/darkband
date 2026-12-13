@@ -8,30 +8,33 @@ import { createDirectory, directoryCertificate, directoryDeadlines, directoryMem
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, issueWithAdmin, relayOrigin, requireProof, type Proof } from '../src/local.ts';
 import { authenticatedHostedRequest, hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
-import { fingerprint, nowSeconds, randomId } from './provision.ts';
+import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
   relay: string;
   masterHash: string;
   adminCert: string;
-  invites: [Invite, Invite];
+  invites: Invite[];
 }
 
-type Revision = { directory: Directory; certificate?: string; target?: 0 | 1 };
+type Revision = { directory: Directory; certificate?: string; target?: number };
 
 class StagedListCutoffError extends Error {}
 
-const roles = ['author', 'reviewer'] as const;
 const adminKey = 'hosted:admin';
 const directoryKey = 'hosted:admin-directory';
 const publicationKey = 'hosted:published-version';
 const day = 86400;
 
-export function roleIndex(role: string | undefined): 0 | 1 {
-  if (role === 'author') return 0;
-  if (role === 'reviewer') return 1;
-  throw new Error('Choose author or reviewer');
+export function roleIndex(role: string | undefined): number {
+  const target = roles.findIndex((name) => name === role);
+  if (target === -1) throw new Error('Choose author, reviewer, tester or operator');
+  return target;
+}
+
+function requireRole(admin: Admin, target: number): void {
+  if (!admin.invites[target]) throw new Error(`The ${roles[target]} role is not configured for this room`);
 }
 
 function requireAdmin(db: DatabaseSync): Admin {
@@ -46,7 +49,7 @@ function requireUnused(db: DatabaseSync): void {
   }
 }
 
-export async function initializeHosted(db: DatabaseSync, workspace: string, origin: string, output: string): Promise<void> {
+export async function initializeHosted(db: DatabaseSync, workspace: string, origin: string, output: string, members?: number): Promise<void> {
   const relay = relayOrigin(origin);
   const destination = directory(output, true, true);
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
@@ -83,7 +86,7 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
       }, seed);
       const created: Admin = {
         relay, masterHash, adminCert: encode(adminCert), adminSeed: encode(administrator.privateSeed),
-        revokerSeed: encode(revoker.privateSeed), invites: [makeInvite(), makeInvite()],
+        revokerSeed: encode(revoker.privateSeed), invites: Array.from({ length: members ?? 2 }, makeInvite),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -97,7 +100,8 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
     }
   }
   if (admin.relay !== relay) throw new Error('This state directory already has a different relay');
-  for (const target of [0, 1] as const) writeDocument(join(destination, `${roles[target]}.json`), admin.invites[target]);
+  if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
+  for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(`Keep ${masterPath} offline after initialization`);
 }
@@ -105,7 +109,7 @@ export async function initializeHosted(db: DatabaseSync, workspace: string, orig
 async function enrollmentProofs(admin: Admin): Promise<(Proof | null)[]> {
   const { proofs } = await authenticatedHostedRequest(admin.relay, 'pending',
     { invites: admin.invites, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
-  if (!Array.isArray(proofs) || proofs.length !== 2) throw new Error('Invalid pending enrollment response');
+  if (!Array.isArray(proofs) || proofs.length !== admin.invites.length) throw new Error('Invalid pending enrollment response');
   return proofs.map((value: unknown, index) => {
     if (value === null) return null;
     const proof = requireProof(value);
@@ -130,8 +134,9 @@ export async function pending(db: DatabaseSync): Promise<void> {
   }))));
 }
 
-export async function deny(db: DatabaseSync, target: 0 | 1): Promise<void> {
+export async function deny(db: DatabaseSync, target: number): Promise<void> {
   const admin = requireAdmin(db);
+  requireRole(admin, target);
   const result = await authenticatedHostedRequest(admin.relay, 'deny',
     { invites: admin.invites, target, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
   if (result.ok !== true) {
@@ -170,8 +175,9 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
   }
 }
 
-export async function approveHosted(db: DatabaseSync, expected: [string, string]): Promise<void> {
+export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[]): Promise<void> {
   const admin = requireAdmin(db);
+  const expected = requiredMembers(confirmed, admin.invites.length);
   const check = (members: { publicKey: string }[]) => {
     for (const [index, member] of members.entries()) {
       if (publicKeyFingerprint(member.publicKey) !== expected[index]) throw new Error(`Confirmed ${roles[index]} fingerprint does not match`);
@@ -182,7 +188,7 @@ export async function approveHosted(db: DatabaseSync, expected: [string, string]
     check(directoryMembers(current));
   } else {
     const proofs = await enrollmentProofs(admin);
-    if (proofs.some((proof) => proof === null)) throw new Error('Both agents must submit enrollment proofs first');
+    if (proofs.some((proof) => proof === null)) throw new Error('All configured agents must submit enrollment proofs first');
     const approved = proofs as Proof[];
     check(approved);
     const adminSeed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
@@ -205,8 +211,9 @@ export async function approveHosted(db: DatabaseSync, expected: [string, string]
   await publishHosted(db);
 }
 
-async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', target?: 0 | 1, output?: string): Promise<Revision> {
+async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', target?: number, output?: string): Promise<Revision> {
   const admin = requireAdmin(db);
+  if (target !== undefined) requireRole(admin, target);
   const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}` : undefined;
   const readRevision = () => {
     const saved = id ? metadata<Revision>(db, id) : undefined;
@@ -237,7 +244,7 @@ async function revise(db: DatabaseSync, action: 'renew' | 'revoke' | 'refresh', 
   }
 }
 
-export async function renewHosted(db: DatabaseSync, target: 0 | 1, output: string): Promise<void> {
+export async function renewHosted(db: DatabaseSync, target: number, output: string): Promise<void> {
   const admin = requireAdmin(db);
   const file = resolve(output);
   directory(dirname(file));
@@ -264,7 +271,7 @@ export async function renewHosted(db: DatabaseSync, target: 0 | 1, output: strin
   }
 }
 
-export async function revokeHosted(db: DatabaseSync, target: 0 | 1): Promise<void> {
+export async function revokeHosted(db: DatabaseSync, target: number): Promise<void> {
   await revise(db, 'revoke', target);
   await publishHosted(db);
 }

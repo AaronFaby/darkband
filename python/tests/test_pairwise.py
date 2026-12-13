@@ -12,7 +12,7 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair, sign, verify
-from darkband.pairwise import Pair, Peer, Receiver, Sender, _decode_body, _encode_body
+from darkband.pairwise import Pair, Peer, Receiver, Sender, _decode_body, _encode_body, seal_room
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
 
@@ -57,6 +57,7 @@ class PairwiseTest(unittest.TestCase):
 
         origin = enroll(b"s" * 16, b"S" * 16, self.send_key, b"1" * 16)
         destination = enroll(b"d" * 16, b"D" * 16, self.receive_key, b"2" * 16)
+        self._enroll = enroll
         prekey = self._sign_prekey("one-time")
         self.pair = Pair(b"R" * 32, 5, origin, destination, prekey, True)
         self.trust = Trust(master.public_key)
@@ -132,6 +133,30 @@ class PairwiseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.receiver.open('{"v":1,' + wire[1:], _NOW)
         self.assertEqual(self.receiver.open(wire, _NOW), "payload")
+
+    def test_strict_room_validates_all_wraps_and_opens_for_each_recipient(self):
+        first = self.pair._replace(epoch=1)
+        key = generate_signing_keypair()
+        kem = generate_keypair(XWING_SUITE)
+        second = first._replace(
+            recipient=self._enroll(b"e" * 16, b"E" * 16, key, b"3" * 16),
+            prekey=sign_prekey(kem.public_key, "one-time", _NOW - 1, _PREKEY_EXPIRY, key.private_seed),
+        )
+        args = (self.send_key.private_seed, "room payload", _NOW, _NOW + 500, token_bytes(16))
+        with self.assertRaisesRegex(ValueError, "distinct recipients"):
+            seal_room(self.trust, [first, first], *args)
+        wire = seal_room(self.trust, [first, second], *args)
+        receiver = Receiver(self.trust, first, self.kem.private_seed)
+        outer = json.loads(wire)
+        header = json.loads(_raw(outer["h"]))
+        header["recipients"][1]["n"] = 1
+        invalid = self._resign(outer, json.dumps(header).encode(), _raw(outer["c"]))
+        with self.assertRaisesRegex(ValueError, "one-shot"):
+            receiver.open(invalid, _NOW)
+        with self.assertRaisesRegex(ValueError, "strict epoch 1"):
+            Receiver(self.trust, first._replace(strict=False), self.kem.private_seed).open(wire, _NOW)
+        self.assertEqual(receiver.open(wire, _NOW), "room payload")
+        self.assertEqual(Receiver(self.trust, second, kem.private_seed).open(wire, _NOW), "room payload")
 
     def test_accepts_other_json_field_order_and_exact_wire_limit(self):
         def reordered(data):

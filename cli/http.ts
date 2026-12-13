@@ -47,10 +47,12 @@ async function responseJSON(response: Response): Promise<Fields> {
   }
 }
 
-export async function request(origin: string, path: string, input: object): Promise<Fields> {
+export async function request(origin: string, path: string, input: object, authorization?: string): Promise<Fields> {
   const operation = path.slice(path.lastIndexOf('/') + 1);
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authorization !== undefined) headers.authorization = authorization;
   const response = await fetch(origin + path, {
-    method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+    method: 'POST', redirect: 'error', headers,
     body: JSON.stringify(input), signal: AbortSignal.timeout(10000),
   }).catch((error: unknown) => { throw new RelayUnavailableError(error); });
   if (response.status >= 500 || response.status === 408 || response.status === 429) {

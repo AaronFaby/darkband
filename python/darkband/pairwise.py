@@ -1,4 +1,4 @@
-"""In-memory, one-directional Darkband pairwise sessions."""
+"""In-memory Darkband pairwise sessions and strict-room envelopes."""
 
 import base64
 import hmac
@@ -24,6 +24,7 @@ _MAX_AGE = 30 * 86400
 _MAX_MESSAGES = 1000
 _MAX_WIRE = 262144
 _BLOCK = 1024
+_MAX_RECIPIENTS = 3
 
 
 class Peer(NamedTuple):
@@ -185,14 +186,17 @@ def _commitment(content_key: bytes) -> bytes:
     return sha256(b"asm/v1/commit" + content_key).digest()
 
 
-def _encode_body(body: str) -> bytes:
+def _encode_body(body: str, recipient_count: int = 1) -> bytes:
     if type(body) is not str:
         raise ValueError("Message body must be text")
     if len(body) > _MAX_WIRE:
         raise ValueError("Envelope exceeds the wire limit")
     payload = _json({"type": "text/plain", "body": body, "attachments": []}).encode("utf-8")
     length_prefixed = len(payload).to_bytes(4, "big") + payload
-    return length_prefixed + bytes(-len(length_prefixed) % _BLOCK)
+    padding = -len(length_prefixed) % _BLOCK
+    if len(length_prefixed) + padding > (186 - 2 * (recipient_count - 1)) * _BLOCK:
+        raise ValueError("Envelope exceeds the wire limit")
+    return length_prefixed + bytes(padding)
 
 
 def _decode_body(plaintext: bytes) -> str:
@@ -204,6 +208,128 @@ def _decode_body(plaintext: bytes) -> str:
         raise ValueError("Invalid text payload")
     payload["body"].encode("utf-8")
     return payload["body"]
+
+
+def _start_sender(pair: Pair, sender: VerifiedInstance, recipient: VerifiedInstance, now: int):
+    prekey = _prekey(pair, recipient.public_key, now)
+    secret, kem_ct = encapsulate(XWING_SUITE, prekey.public_key)
+    opening = _Opening(now, prekey.key_id, kem_ct)
+    session_id = _session_id(pair, opening, sender.cert_hash, recipient.cert_hash)
+    return _Session(opening, session_id, prekey.expires_at), _chain_key(secret, session_id)
+
+
+def _wrap_recipient(
+    pair: Pair, session: _Session, index: int, message_id: bytes, content_key: bytes,
+    wrap_key: bytes, sender: VerifiedInstance, recipient: VerifiedInstance,
+) -> dict:
+    nonce = token_bytes(12)
+    aad = _wrap_aad(session.session_id, index, message_id, pair)
+    wrapped = nonce + AESGCM(wrap_key).encrypt(nonce, content_key, aad)
+    return {
+        "instance": _b64(pair.recipient.instance_id), "session_id": _b64(session.session_id),
+        "n": index, "wrapped_key": _b64(wrapped), "prekey_id": _b64(session.opening.prekey_id),
+        "kem_ct": _b64(session.opening.kem_ct), "opened_at": session.opening.opened_at,
+        "sender_cert_hash": _b64(sender.cert_hash), "recipient_cert_hash": _b64(recipient.cert_hash),
+    }
+
+
+def _seal_envelope(
+    pair: Pair, recipients: list[dict], signing_seed: bytes, message_id: bytes,
+    content_key: bytes, plaintext: bytes, now: int, expires_at: int,
+) -> str:
+    nonce = token_bytes(12)
+    header = _json({
+        "suite": XWING_SUITE, "room": _b64(pair.room), "epoch": pair.epoch,
+        "msg_id": _b64(message_id), "sender_agent": _b64(pair.sender.agent_id),
+        "sender_instance": _b64(pair.sender.instance_id), "ts": now, "exp": expires_at,
+        "recipients": recipients, "nonce": _b64(nonce), "key_commitment": _b64(_commitment(content_key)),
+    }).encode("utf-8")
+    ciphertext = AESGCM(content_key).encrypt(nonce, plaintext, header)
+    signature = sign(_CONTEXT, _signature_input(header, ciphertext), signing_seed)
+    wire = _json({"v": 1, "h": _b64(header), "c": _b64(ciphertext), "s": _b64(signature)})
+    if len(wire.encode("utf-8")) > _MAX_WIRE:
+        raise ValueError("Envelope exceeds the wire limit")
+    return wire
+
+
+def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
+    recipients = header["recipients"]
+    if not isinstance(recipients, list) or not 1 <= len(recipients) <= _MAX_RECIPIENTS:
+        raise ValueError("Envelope requires one to three recipients")
+    binary_fields = {
+        "instance": 16, "session_id": 32, "wrapped_key": 60, "prekey_id": 32, "kem_ct": 1120,
+        "sender_cert_hash": 32, "recipient_cert_hash": 32,
+    }
+    entries = []
+    for fields in recipients:
+        if type(fields) is not dict or fields.keys() != {*binary_fields, "n", "opened_at"}:
+            raise ValueError("Invalid recipient fields")
+        entries.append({
+            **{name: _decode(fields[name], size) for name, size in binary_fields.items()},
+            "n": _uint(fields["n"], "message index", _MAX_MESSAGES - 1),
+            "opened_at": _uint(fields["opened_at"], "opening time"),
+        })
+    if len(entries) > 1:
+        instances = {entry["instance"] for entry in entries}
+        if len(instances) != len(entries) or pair.sender.instance_id in instances:
+            raise ValueError("Room envelope requires distinct recipients")
+        if len({entry["prekey_id"] for entry in entries}) != len(entries):
+            raise ValueError("Room envelope requires distinct prekeys")
+        if not pair.strict or pair.epoch != 1 or any(
+            entry["n"] != 0 or entry["opened_at"] != ts or entry["sender_cert_hash"] != entries[0]["sender_cert_hash"]
+            for entry in entries
+        ):
+            raise ValueError("Room envelope requires strict epoch 1, one-shot sessions and one sender certificate")
+    for entry in entries:
+        if entry["instance"] == pair.recipient.instance_id:
+            return entry
+    raise ValueError("Envelope is for a different recipient")
+
+
+def seal_room(
+    trust: Trust, pairs: list[Pair] | tuple[Pair, ...], signing_seed: bytes,
+    body: str, now: int, expires_at: int, message_id: bytes,
+) -> str:
+    """Seal one payload with an independent one-time key wrap per strict room recipient."""
+    _uint(now, "current time")
+    _uint(expires_at, "expiry")
+    _bytes(signing_seed, 32, "signing seed")
+    _bytes(message_id, 16, "message ID")
+    if not now < expires_at <= now + _MAX_AGE:
+        raise ValueError("Invalid message timestamp or expiry")
+    if not isinstance(pairs, (list, tuple)) or not 1 <= len(pairs) <= _MAX_RECIPIENTS:
+        raise ValueError("Room envelope requires one to three recipients")
+    pairs = tuple(pairs)
+    first = pairs[0]
+    for pair in pairs:
+        _validate_pair(pair)
+        if not pair.strict or pair.epoch != 1 or pair.room != first.room or pair.sender != first.sender:
+            raise ValueError("Room envelope requires the same sender and strict epoch 1 room")
+    if len({pair.recipient.instance_id for pair in pairs}) != len(pairs):
+        raise ValueError("Room envelope requires distinct recipients")
+
+    sequence = trust.sequence
+    sender = trust.verify(first.sender.chain, first.sender.agent_id, first.sender.instance_id, now)
+    if generate_signing_keypair(signing_seed).public_key != sender.public_key:
+        raise ValueError("Signing seed does not match the sender certificate")
+    plaintext = _encode_body(body, len(pairs))
+    content_key = token_bytes(32)
+    recipients = []
+    for pair in pairs:
+        peer = pair.recipient
+        recipient = trust.verify(peer.chain, peer.agent_id, peer.instance_id, now)
+        if any(cert.kind != "agent" or cert.co_hosted for cert in (sender, recipient)):
+            raise ValueError("Room membership does not match the strict room policy")
+        session, chain = _start_sender(pair, sender, recipient, now)
+        _check_times(now, expires_at, now, session, sender, recipient)
+        wrap_key, _ = _ratchet(chain)
+        recipients.append(_wrap_recipient(pair, session, 0, message_id, content_key, wrap_key, sender, recipient))
+    if len({entry["prekey_id"] for entry in recipients}) != len(recipients):
+        raise ValueError("Room envelope requires distinct prekeys")
+    wire = _seal_envelope(first, recipients, signing_seed, message_id, content_key, plaintext, now, expires_at)
+    if trust.sequence != sequence:
+        raise ValueError("Revocation list changed during sealing")
+    return wire
 
 
 class Sender:
@@ -238,37 +364,17 @@ class Sender:
 
         session, chain_key = self._session, self._chain_key
         if session is None:
-            prekey = _prekey(pair, recipient_cert.public_key, now)
-            secret, kem_ct = encapsulate(XWING_SUITE, prekey.public_key)
-            opening = _Opening(now, prekey.key_id, kem_ct)
-            sid = _session_id(pair, opening, sender_cert.cert_hash, recipient_cert.cert_hash)
-            session, chain_key = _Session(opening, sid, prekey.expires_at), _chain_key(secret, sid)
+            session, chain_key = _start_sender(pair, sender_cert, recipient_cert, now)
         _check_times(now, expires_at, now, session, sender_cert, recipient_cert)
 
         wrap_key, next_chain = _ratchet(chain_key)
-        content_key, nonce, wrap_nonce, message_id = (
-            token_bytes(32), token_bytes(12), token_bytes(12), token_bytes(16)
+        content_key, message_id = token_bytes(32), token_bytes(16)
+        recipient = _wrap_recipient(
+            pair, session, self._index, message_id, content_key, wrap_key, sender_cert, recipient_cert,
         )
-        aad = _wrap_aad(session.session_id, self._index, message_id, pair)
-        wrapped = wrap_nonce + AESGCM(wrap_key).encrypt(wrap_nonce, content_key, aad)
-        header = _json({
-            "suite": XWING_SUITE, "room": _b64(pair.room), "epoch": pair.epoch,
-            "msg_id": _b64(message_id), "sender_agent": _b64(pair.sender.agent_id),
-            "sender_instance": _b64(pair.sender.instance_id), "ts": now, "exp": expires_at,
-            "recipients": [{
-                "instance": _b64(pair.recipient.instance_id), "session_id": _b64(session.session_id),
-                "n": self._index, "wrapped_key": _b64(wrapped),
-                "prekey_id": _b64(session.opening.prekey_id), "kem_ct": _b64(session.opening.kem_ct),
-                "opened_at": session.opening.opened_at, "sender_cert_hash": _b64(sender_cert.cert_hash),
-                "recipient_cert_hash": _b64(recipient_cert.cert_hash),
-            }],
-            "nonce": _b64(nonce), "key_commitment": _b64(_commitment(content_key)),
-        }).encode("utf-8")
-        ciphertext = AESGCM(content_key).encrypt(nonce, plaintext, header)
-        signature = sign(_CONTEXT, _signature_input(header, ciphertext), self._signing_seed)
-        wire = _json({"v": 1, "h": _b64(header), "c": _b64(ciphertext), "s": _b64(signature)})
-        if len(wire.encode("utf-8")) > _MAX_WIRE:
-            raise ValueError("Envelope exceeds the wire limit")
+        wire = _seal_envelope(
+            pair, [recipient], self._signing_seed, message_id, content_key, plaintext, now, expires_at,
+        )
         if self._trust.sequence != trust_sequence:
             raise ValueError("Revocation list changed during sealing")
 
@@ -315,15 +421,6 @@ class Receiver:
             "suite", "room", "epoch", "msg_id", "sender_agent", "sender_instance",
             "ts", "exp", "recipients", "nonce", "key_commitment",
         })
-        recipients = header["recipients"]
-        if type(recipients) is not list or len(recipients) != 1:
-            raise ValueError("Expected exactly one recipient")
-        entry = recipients[0]
-        if type(entry) is not dict or entry.keys() != {
-            "instance", "session_id", "n", "wrapped_key", "prekey_id", "kem_ct", "opened_at",
-            "sender_cert_hash", "recipient_cert_hash",
-        }:
-            raise ValueError("Invalid recipient fields")
         pair = self._pair
         if (
             _uint(header["suite"], "suite") != XWING_SUITE
@@ -331,25 +428,22 @@ class Receiver:
             or _uint(header["epoch"], "epoch") != pair.epoch
             or _decode(header["sender_agent"], 16) != pair.sender.agent_id
             or _decode(header["sender_instance"], 16) != pair.sender.instance_id
-            or _decode(entry["instance"], 16) != pair.recipient.instance_id
         ):
             raise ValueError("Envelope is for a different pair, room, epoch, or suite")
-        index = _uint(entry["n"], "message index", _MAX_MESSAGES - 1)
+        ts, exp = _uint(header["ts"], "send time"), _uint(header["exp"], "expiry")
+        entry = _read_recipient(header, pair, ts)
+        index = entry["n"]
         msg_id = _decode(header["msg_id"], 16)
         nonce = _decode(header["nonce"], 12)
         commitment = _decode(header["key_commitment"], 32)
-        wrapped = _decode(entry["wrapped_key"], 60)
-        ts, exp = _uint(header["ts"], "send time"), _uint(header["exp"], "expiry")
-        opening = _Opening(
-            _uint(entry["opened_at"], "opening time"),
-            _decode(entry["prekey_id"], 32), _decode(entry["kem_ct"], 1120),
-        )
-        sid = _decode(entry["session_id"], 32)
+        wrapped = entry["wrapped_key"]
+        opening = _Opening(entry["opened_at"], entry["prekey_id"], entry["kem_ct"])
+        sid = entry["session_id"]
         trust_sequence = self._trust.sequence
         sender_cert, recipient_cert = _certificates(self._trust, pair, now)
         if (
-            _decode(entry["sender_cert_hash"], 32) != sender_cert.cert_hash
-            or _decode(entry["recipient_cert_hash"], 32) != recipient_cert.cert_hash
+            entry["sender_cert_hash"] != sender_cert.cert_hash
+            or entry["recipient_cert_hash"] != recipient_cert.cert_hash
             or _session_id(pair, opening, sender_cert.cert_hash, recipient_cert.cert_hash) != sid
         ):
             raise ValueError("Session transcript or certificate mismatch")

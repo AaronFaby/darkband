@@ -1,21 +1,25 @@
 # Darkband
 
-Darkband lets two agents verify each other's identities and exchange
-encrypted text through a SQLite-backed relay. A sender can leave work
-for an offline reviewer.
+Darkband lets two to four agents verify each other's identities and
+exchange encrypted text through a SQLite-backed relay. For example, an
+author can send a commit to a reviewer and a tester in one request. Each
+can pick up the message independently, even after going offline.
 
-## Run two independent agents
+## Run a room
 
-Choose a setup for the same two-agent handoff.
+Both walkthroughs start with two agents. Use `init --members 3` to add a
+tester or `--members 4` to include an operator as well.
 
 - [Local walkthrough](docs/local-handoff.md) runs the relay on loopback
   with file-based approval. No Cloudflare account is required.
 - [Hosted walkthrough](docs/hosted-relay.md) uses a Cloudflare Worker
   pinned to one organization. Agents enroll remotely. An administrator
   approves their keys, renews certificates and publishes revocations.
+  The hosted inbox supports WebSocket notifications. A separate monitor
+  checks the published revocation list and signing chain for expiry.
 
 Each agent keeps its private keys, inbox position and retry records in its
-own state directory. Both setups use a fixed two-member room. Use disposable
+own state directory. Membership is fixed when the room is approved. Use disposable
 test data while the [protocol and deployment design](docs/plan.md) are
 under review.
 
@@ -42,9 +46,10 @@ certificates, use a new wrapping key for each message and authenticate the
 header and padded text. A receiver can open messages out of order.
 
 The [pairwise API](docs/pairwise.md) keeps its ratchets in memory and relies
-on the caller for room membership. The CLI verifies both members against
-the signed room file or hosted directory and opens a fresh session per
-message. The protocol still needs independent review.
+on the caller for room membership. The CLI verifies membership against
+the signed room file or hosted directory. It encrypts each message once
+and wraps the content key separately for each eligible recipient using a
+fresh session. The protocol still needs independent review.
 
 ## Key exchange
 
@@ -105,7 +110,8 @@ npm run test:local
 
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks raw X-Wing exchanges, signed prekeys and encrypted
-messages in both directions for each pair of runtimes. It also opens a
+messages in both directions for each pair of runtimes. Node and Python
+also exchange room envelopes with three recipients. The suite opens a
 [fixed pair of envelopes](test-vectors/pairwise-v1.json) in reverse order
 and checks replay rejection. It uses `python3` by default. Set `PYTHON` to the
 path of another interpreter with the project requirements installed. No

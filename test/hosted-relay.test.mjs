@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { certificateMetadata, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, Sender } from "../src/crypto/pairwise.ts";
@@ -19,43 +15,10 @@ import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from 
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
 
-const launcher = fileURLToPath(new URL("../relay/serve.mjs", import.meta.url));
+import { post, start } from "./fixtures/hosted-relay.mjs";
+
 const now = () => Math.floor(Date.now() / 1000);
 const randomId = () => encode(crypto.getRandomValues(new Uint8Array(16)));
-
-async function start(profile, pin, port = "0") {
-  const child = spawn(process.execPath, [launcher, "--port", port, "--data-dir", profile, "--master-sha256", pin], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const exit = once(child, "exit");
-  const output = createInterface({ input: child.stdout });
-  let diagnostics = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk) => { diagnostics += chunk; });
-  const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-    await exit;
-  };
-  try {
-    const line = once(output, "line", { signal: AbortSignal.timeout(10000) }).then(([line]) => line);
-    const ready = await Promise.race([line, exit.then(() => { throw new Error(diagnostics); })]);
-    const origin = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(ready)?.[1];
-    assert.ok(origin);
-    return { origin, stop };
-  } catch (error) {
-    await stop();
-    throw error;
-  } finally {
-    output.close();
-  }
-}
-
-async function post(origin, path, input) {
-  const response = await fetch(origin + path, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
-    signal: AbortSignal.timeout(10000),
-  });
-  return [response.status, await response.json()];
-}
 
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 30000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
@@ -84,6 +47,8 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     return createDirectory(manifest, authority, enrolledAt);
   }
   const hosted = (action, input) => post(origin, `/v1/hosted/${action}`, input);
+  assert.deepEqual(await post(origin, "/v1/hosted/monitor", {}, { authorization: `Bearer ${"a".repeat(64)}` }),
+    [401, { error: "invalid_auth" }]);
   async function signed(action, input, key, ts = now()) {
     const body = JSON.stringify(input);
     return { body, auth: await signHostedRequest(action, body, key.privateSeed, ts) };

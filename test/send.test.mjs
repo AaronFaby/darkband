@@ -152,10 +152,10 @@ test('retries replace a stale wire once, recover a receipt, and stop on an expir
     const msg = randomId();
     const claim = await post(author.context, 'claim', { id: msg });
     if (prekey) assert.equal(claim.record, prekey);
-    const pair = pairFor(author.context, 0, decode(claim.record));
+    const pair = pairFor(author.context, 0, 1, decode(claim.record));
     const wire = await new Sender(author.context.room.trust, pair, author.seed).seal(body, timestamp, expiresAt, decode(msg));
     const digest = createHash('sha256').update('text/plain\0').update(body).digest('hex');
-    author.db.prepare('INSERT INTO sends VALUES (?, ?, ?, ?, ?, ?, NULL)')
+    author.db.prepare('INSERT INTO sends (request_id,room_id,digest,message_id,expires_at,wire) VALUES (?, ?, ?, ?, ?, ?)')
       .run(request, author.context.room.id, digest, msg, expiresAt, wire);
     return { msg, wire };
   }

@@ -38,6 +38,15 @@ export interface PinnedRoom {
 export const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 export const randomId = (): string => encode(randomBytes(16));
 export const fingerprint = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+export const roles = ['author', 'reviewer', 'tester', 'operator'] as const;
+
+export function requiredMembers(values: (string | undefined)[], count: number): string[] {
+  for (const [index, role] of roles.entries()) {
+    if (index < count && !values[index]) throw new Error(`Missing required option --${role}`);
+    if (index >= count && values[index] !== undefined) throw new Error(`--${role} is not configured for this room`);
+  }
+  return values.slice(0, count) as string[];
+}
 
 function compareGrant(grant: Grant): string {
   return JSON.stringify([grant.master, grant.relay, grant.agentId, grant.instanceId, grant.nonce, grant.expiresAt]);
@@ -51,7 +60,7 @@ function sameManifest(a: Manifest, b: Manifest): boolean {
   return a.body === b.body && a.signature === b.signature;
 }
 
-function newAdmin(relay: string): Admin {
+function newAdmin(relay: string, members: number): Admin {
   const master = generateSigningKeyPair();
   const admin = randomBytes(ML_DSA_SEED_BYTES);
   const revoker = randomBytes(ML_DSA_SEED_BYTES);
@@ -62,7 +71,7 @@ function newAdmin(relay: string): Admin {
     });
     return {
       masterSeed: encode(master.privateSeed), adminSeed: encode(admin), revokerSeed: encode(revoker),
-      grants: [makeGrant(), makeGrant()],
+      grants: Array.from({ length: members }, makeGrant),
     };
   } finally {
     master.privateSeed.fill(0);
@@ -71,7 +80,7 @@ function newAdmin(relay: string): Admin {
   }
 }
 
-export function initialize(db: DatabaseSync, relay: string, output: string): void {
+export function initialize(db: DatabaseSync, relay: string, output: string, members?: number): void {
   const origin = relayOrigin(relay);
   if (!origin.startsWith('http://127.0.0.1:')) throw new Error('Use init --remote with an HTTPS relay');
   const admin = transaction(db, () => {
@@ -80,15 +89,15 @@ export function initialize(db: DatabaseSync, relay: string, output: string): voi
     const saved = metadata<Admin>(db, 'admin');
     if (saved) {
       if (saved.grants[0].relay !== origin) throw new Error('This state directory already has a different relay');
+      if (members !== undefined && saved.grants.length !== members) throw new Error('This room already has a different member count');
       return saved;
     }
-    const created = newAdmin(origin);
+    const created = newAdmin(origin, members ?? 2);
     storeMetadata(db, 'admin', created);
     return created;
   });
   const destination = directory(output, true, true);
-  writeDocument(join(destination, 'author.json'), admin.grants[0]);
-  writeDocument(join(destination, 'reviewer.json'), admin.grants[1]);
+  for (const [index, grant] of admin.grants.entries()) writeDocument(join(destination, `${roles[index]}.json`), grant);
 }
 
 export function enroll(db: DatabaseSync, source: string, output: string): void {
@@ -117,10 +126,10 @@ export function enroll(db: DatabaseSync, source: string, output: string): void {
   writeDocument(output, enrollment.proof);
 }
 
-export async function approve(db: DatabaseSync, author: string, reviewer: string, output: string): Promise<void> {
+export async function approve(db: DatabaseSync, sources: (string | undefined)[], output: string): Promise<void> {
   const admin = metadata<Admin>(db, 'admin');
   if (!admin) throw new Error('Initialize administrator state first');
-  const proofs = [readDocument<unknown>(author), readDocument<unknown>(reviewer)].map(requireProof);
+  const proofs = requiredMembers(sources, admin.grants.length).map((source) => requireProof(readDocument<unknown>(source)));
   const matching = proofs.map(compareProof);
   const checked = (approved: Approval): Manifest => {
     if (approved.proofs.some((proof, index) => proof !== matching[index])) {
@@ -146,7 +155,9 @@ export async function approve(db: DatabaseSync, author: string, reviewer: string
       for (const seed of seeds) seed.fill(0);
     }
   }
-  for (const [index, name] of ['Author', 'Reviewer'].entries()) {
+  for (const [index] of proofs.entries()) {
+    const role = roles[index];
+    const name = role[0].toUpperCase() + role.slice(1);
     console.error(`${name} key SHA-256 ${fingerprint(decode(proofs[index].publicKey, 1952))}`);
   }
   writeDocument(output, manifest);

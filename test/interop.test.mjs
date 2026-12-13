@@ -13,7 +13,7 @@ import { build } from "esbuild";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
 import pairwiseFixture from "../test-vectors/pairwise-v1.json" with { type: "json" };
 import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
-import { expectPairwiseMessages, openPairwise, pairwiseMessages, sealPairwise } from "./interop-pairwise.mjs";
+import { expectPairwiseMessages, openPairwise, pairwiseMessages, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
 import { encapsulateSignedPrekey, generateSignedPrekey } from "./interop-prekey.mjs";
 
 const signedPrekeyLengths = { record: 9150, signerPublicKey: 3904 };
@@ -69,6 +69,8 @@ async function node(operation, input) {
       return sealPairwise(input);
     case "pairwiseOpen":
       return openPairwise(input, input.secretKey);
+    case "roomSeal":
+      return sealRoomTransfer(input);
     default:
       throw new Error("Unknown interoperability test operation");
   }
@@ -154,6 +156,16 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
     const { secretKey, ...prekey } = await run(recipient, "generateSigned");
     const transfer = await run(sender, "pairwiseSeal", { ...prekey, messages: pairwiseMessages });
     expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey }));
+  });
+  test(`${sender.name} → ${recipient.name} one ciphertext for three strict room recipients`, async () => {
+    const keys = await Promise.all(Array.from({ length: 3 }, () => run(recipient, "generateSigned")));
+    const { contexts, ...input } = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })));
+    const { wire } = await sender("roomSeal", { contexts, ...input });
+    assert.ok(typeof wire === "string" && wire.length < 262144);
+    for (const [index, context] of contexts.entries()) {
+      const opened = await recipient("pairwiseOpen", { context, wires: [wire], secretKey: keys[index].secretKey });
+      assert.deepEqual(opened.messages, [input.message]);
+    }
   });
 }
 

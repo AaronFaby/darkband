@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import { certificateMetadata } from '../src/crypto/identity.ts';
+import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
+import { encodePlaintext, parseEnvelope, parseEnvelopes, utf8 } from '../src/crypto/pairwise-wire.ts';
+import { EnvelopeError, Receiver, sealRoom } from '../src/crypto/pairwise.ts';
+import { signPrekey } from '../src/crypto/prekey.ts';
+import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import {
+  createDirectory, deliveryRoom, directoryCertificate, eligibleRecipients, NoEligibleRecipientsError,
+  recipientEligibility, reviseDirectory, verifyDirectory,
+} from '../src/directory.ts';
+import { authenticate, decode, encode, issue, prove, verifyRequest, verifyRoom } from '../src/local.ts';
+
+const now = 1_780_000_000;
+const seed = (value: number) => new Uint8Array(32).fill(value);
+const id = (value: number) => encode(new Uint8Array(16).fill(value));
+const master = generateSigningKeyPair(seed(1));
+const pin = createHash('sha256').update(master.publicKey).digest('hex');
+const authority = { adminSeed: encode(seed(2)), revokerSeed: encode(seed(3)) };
+const grants = Array.from({ length: 4 }, (_, index) => ({
+  master: encode(master.publicKey), relay: 'http://127.0.0.1:4951', agentId: id(10 + index),
+  instanceId: id(20 + index), nonce: id(30 + index), expiresAt: now + 60,
+}));
+const proofs = grants.map((grant, index) => prove(grant, seed(index + 4), now));
+const issueRoom = (batch = grants, members = proofs) => issue(master.privateSeed, seed(2), seed(3), batch, members, now);
+const manifest = issueRoom();
+const directory = manifest.then((room) => createDirectory(room, authority, now));
+
+test('strict epoch 1 rooms bind two to four distinct enrolled agents to the signed room', async () => {
+  const room = await verifyRoom(await manifest, now, proofs[3]);
+  assert.deepEqual(room.peers.map(({ instanceId }) => encode(instanceId)), grants.map(({ instanceId }) => instanceId));
+  assert.deepEqual(await eligibleRecipients(room, 2, now), [0, 1, 3]);
+  const events = `/v1/${room.id}/events`;
+  const auth = await authenticate(events, '', grants[3].instanceId, seed(7), now);
+  assert.equal(await verifyRequest(events, '', auth, room, now), 3);
+  await assert.rejects(verifyRequest(events, '{}', auth, room, now), /empty request body/);
+
+  await assert.rejects(issueRoom(grants.slice(0, 1), proofs.slice(0, 1)), /two to four/);
+  await assert.rejects(issueRoom([...grants, grants[0]], [...proofs, proofs[0]]), /two to four/);
+  const duplicate = { ...grants[2], agentId: grants[0].agentId };
+  await assert.rejects(issueRoom([grants[0], grants[1], duplicate],
+    [proofs[0], proofs[1], prove(duplicate, seed(6), now)]), /distinct agents/);
+  await assert.rejects(issueRoom(grants.slice(0, 3), [proofs[0], proofs[1], prove(grants[2], seed(5), now)]), /distinct signing keys/);
+});
+
+test('fan-out shares one signed ciphertext, decrypts with each own key, and survives unrelated revocation', async () => {
+  const initial = await directory;
+  const room = await verifyDirectory(initial, pin, now);
+  const pairs = await Promise.all(room.peers.slice(1).map(async (recipient, index) => {
+    const key = generateKeyPair(XWING_SUITE, seed(60 + index));
+    key.secretKey.fill(0);
+    const prekey = await signPrekey(key.publicKey, 'one-time', now, now + 300, seed(5 + index));
+    return { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient, prekey };
+  }));
+  const messageId = decode(id(90));
+  const wire = await sealRoom(room.trust, pairs, seed(4), 'four peers', now, now + 120, messageId);
+  const entries = parseEnvelopes(wire);
+  assert.equal(entries.length, 3);
+  assert.throws(() => parseEnvelope(wire), /one recipient/);
+  assert.ok(entries.every(({ headerBytes, ciphertext, signature }) => headerBytes === entries[0].headerBytes
+    && ciphertext === entries[0].ciphertext && signature === entries[0].signature));
+  assert.equal(new Set(entries.map(({ kemCiphertext }) => encode(kemCiphertext))).size, 3);
+  assert.equal(new Set(entries.map(({ wrappedKey }) => encode(wrappedKey))).size, 3);
+  for (const [index, pair] of pairs.entries()) {
+    assert.equal(await new Receiver(room.trust, pair, seed(60 + index)).open(wire, now), 'four peers');
+  }
+  await assert.rejects(new Receiver(room.trust, pairs[0], seed(61)).open(wire, now), /does not match recipient/);
+  await assert.rejects(sealRoom(room.trust, [pairs[0], pairs[0]], seed(4), 'duplicate', now, now + 5, messageId),
+    /distinct recipients/);
+  await assert.rejects(sealRoom(room.trust, [pairs[0], { ...pairs[1], sender: room.peers[3] }],
+    seed(4), 'mixed senders', now, now + 5, messageId), /same sender/);
+
+  const invalidWire = (change: (recipients: Record<string, unknown>[]) => void) => {
+    const outer = JSON.parse(wire);
+    const header = JSON.parse(new TextDecoder().decode(decode(outer.h)));
+    change(header.recipients);
+    return JSON.stringify({ ...outer, h: encode(utf8.encode(JSON.stringify(header))) });
+  };
+  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1] = recipients[0]; })), /distinct recipients/);
+  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1].sender_cert_hash = encode(seed(95)); })),
+    /one sender certificate/);
+  assert.throws(() => parseEnvelopes(invalidWire((recipients) => { recipients[1].n = 1; })), /one-shot/);
+  const corrupt = invalidWire((recipients) => { recipients[1].wrapped_key = encode(new Uint8Array(60)); });
+  await assert.rejects(new Receiver(room.trust, pairs[0], seed(60)).open(corrupt, now), /Invalid envelope signature/);
+
+  const revoked = await reviseDirectory(initial, authority, 'revoke', 2, now + 1);
+  const renewed = await reviseDirectory(revoked, authority, 'renew', 3, now + 2);
+  const current = await verifyDirectory(renewed, pin, now + 2, initial);
+  await assert.rejects(deliveryRoom(renewed, current, wire, now + 2), /revoked/i);
+  const history = await deliveryRoom(renewed, current, wire, now + 2, 3);
+  assert.equal(history.peers[2].historicalChain, undefined);
+  assert.equal(await new Receiver(history.trust, { ...pairs[2], sender: history.peers[0], recipient: history.peers[3] },
+    seed(62)).open(wire, now + 2), 'four peers');
+  await assert.rejects(deliveryRoom(renewed, current, wire, now + 2, 0), EnvelopeError);
+});
+
+test('recipient eligibility distinguishes expiry and revocation and enforces the number of wraps on payload capacity', async () => {
+  const initial = await directory;
+  const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
+  const revoked = await reviseDirectory(initial, authority, 'revoke', 3, now + 1);
+  const sender = await reviseDirectory(revoked, authority, 'renew', 0, expiresAt - 120);
+  const renewed = await reviseDirectory(sender, authority, 'renew', 1, expiresAt - 60);
+  const room = await verifyDirectory(renewed, pin, expiresAt, initial);
+  const { eligible, skipped } = await recipientEligibility(room, 0, expiresAt);
+  assert.deepEqual(eligible, [1]);
+  assert.deepEqual(skipped.map(({ index, reason }) => ({ index, reason })), [
+    { index: 2, reason: 'expired' }, { index: 3, reason: 'expired' },
+  ]);
+  const lastRevoked = await reviseDirectory(renewed, authority, 'revoke', 1, expiresAt);
+  const none = await verifyDirectory(lastRevoked, pin, expiresAt, renewed);
+  assert.deepEqual((await recipientEligibility(none, 0, expiresAt)).skipped.map(({ reason }) => reason),
+    ['revoked', 'expired', 'expired']);
+  await assert.rejects(eligibleRecipients(none, 0, expiresAt), NoEligibleRecipientsError);
+
+  for (let count = 1; count <= 3; count++) {
+    const capacity = (186 - 2 * (count - 1)) * 1024;
+    const overhead = 4 + utf8.encode(JSON.stringify({ type: 'text/plain', body: '', attachments: [] })).length;
+    const full = 'x'.repeat(capacity - overhead);
+    assert.equal(encodePlaintext(full, count).length, capacity);
+    assert.throws(() => encodePlaintext(full + 'x', count), /wire size limit/);
+  }
+});

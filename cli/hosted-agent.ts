@@ -36,10 +36,10 @@ function sameInvite(a: Invite, b: Invite): boolean {
   return a.signature === b.signature && JSON.stringify(requireGrant(a.grant)) === JSON.stringify(requireGrant(b.grant));
 }
 
-function checkOrigin(room: Room, enrollment: HostedEnrollment): 0 | 1 {
+function checkOrigin(room: Room, enrollment: HostedEnrollment): number {
   if (room.relay !== enrollment.proof.grant.relay) throw new Error('Hosted directory relay does not match the enrollment grant');
   const own = room.peers.findIndex((peer) => encode(peer.instanceId) === enrollment.proof.grant.instanceId);
-  if (own !== 0 && own !== 1) throw new Error('Enrollment does not identify a hosted room member');
+  if (own === -1) throw new Error('Enrollment does not identify a hosted room member');
   return own;
 }
 
