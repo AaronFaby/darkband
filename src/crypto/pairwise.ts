@@ -3,11 +3,13 @@ import { requireBytes } from './bytes.ts';
 import type { Chain, Trust } from './identity.ts';
 import { generateSigningKeyPair, sign, verify } from './mldsa.ts';
 import {
-  base64url, decodePlaintext, encodePlaintext, envelopeSignatureInput, MAX_RECIPIENTS, parseEnvelopes, type Envelope,
-  requireInteger, requireWireSize, uint32, uint64, utf8,
+  base64url, decodePayload, encodePlaintext, envelopeSignatureInput, MAX_RECIPIENTS, parseEnvelopes, type Envelope,
+  type Payload, requireInteger, requireWireSize, uint32, uint64, utf8,
 } from './pairwise-wire.ts';
 import { PrekeyValidityError, verifyPrekey } from './prekey.ts';
 import { decapsulate, encapsulate, generateKeyPair, XWING_SUITE } from './xwing.ts';
+
+export type { Payload } from './pairwise-wire.ts';
 
 export interface Peer {
   agentId: Uint8Array;
@@ -224,7 +226,7 @@ async function sealEnvelope(pair: Pair, recipients: Awaited<ReturnType<typeof wr
   return wire;
 }
 
-export async function sealRoom(trust: Trust, pairs: Pair[], seed: Uint8Array, body: string, now: number,
+export async function sealRoom(trust: Trust, pairs: Pair[], seed: Uint8Array, body: string | Payload, now: number,
   expiresAt: number, messageId: Uint8Array): Promise<string> {
   requireInteger(now);
   requireInteger(expiresAt);
@@ -250,9 +252,9 @@ export async function sealRoom(trust: Trust, pairs: Pair[], seed: Uint8Array, bo
   let plaintext: Bytes | undefined;
   let contentKey: Bytes | undefined;
   try {
+    plaintext = encodePlaintext(body, peers.length);
     const sender = await trust.verify(first.sender.chain, first.sender.agentId, first.sender.instanceId, now);
     if (!equalBytes(sender.publicKey, signing.publicKey)) throw new Error('Signing seed does not match sender');
-    plaintext = encodePlaintext(body, peers.length);
     contentKey = random(32);
     const recipients: Awaited<ReturnType<typeof wrapRecipient>>[] = [];
     for (const pair of peers) {
@@ -300,13 +302,18 @@ export class Sender {
     this.#signingKey = generateSigningKeyPair(signingSeed);
   }
 
-  async seal(body: string, now: number, expiresAt: number, msgId?: Uint8Array): Promise<string> {
+  async seal(body: string | Payload, now: number, expiresAt: number, msgId?: Uint8Array): Promise<string> {
     if (msgId !== undefined) requireBytes(msgId, 16, 'Message ID');
     const id = msgId === undefined ? random(16) : new Uint8Array(msgId);
-    return this.#serial.run(() => this.#seal(body, now, expiresAt, id));
+    const plaintext = encodePlaintext(body);
+    try {
+      return await this.#serial.run(() => this.#seal(plaintext, now, expiresAt, id));
+    } finally {
+      plaintext.fill(0);
+    }
   }
 
-  async #seal(body: string, now: number, expiresAt: number, msgId: Bytes): Promise<string> {
+  async #seal(plaintext: Bytes, now: number, expiresAt: number, msgId: Bytes): Promise<string> {
     requireInteger(now);
     requireInteger(expiresAt);
     const previous = this.#session;
@@ -324,13 +331,11 @@ export class Sender {
     }
     if (!equalBytes(sender.publicKey, this.#signingKey.publicKey)) throw new Error('Signing seed does not match sender');
     const session = previous ?? { ...await startSender(this.#pair, sender, recipient, now), next: 0, sent: new Set<string>() };
-    let plaintext: Bytes | undefined;
     let keys: Awaited<ReturnType<typeof step>> | undefined;
     let contentKey: Bytes | undefined;
     let committed = false;
     try {
       if (expiresAt - session.prekeyExpiry > MAX_AGE) throw new RangeError('Envelope exceeds its prekey expiry bound');
-      plaintext = encodePlaintext(body);
       keys = await step(session.chain);
       contentKey = random(32);
       const entry = await wrapRecipient(this.#pair, session, session.next, keys.wrap, contentKey, msgId, sender, recipient);
@@ -352,7 +357,6 @@ export class Sender {
       }
       keys?.wrap.fill(0);
       contentKey?.fill(0);
-      plaintext?.fill(0);
     }
   }
 }
@@ -381,6 +385,12 @@ export class Receiver {
   }
 
   async open(wire: string, now: number): Promise<string> {
+    const payload = await this.openPayload(wire, now);
+    if (payload.type !== 'text/plain') throw new PayloadError(new TypeError('Expected a text payload'));
+    return payload.body;
+  }
+
+  async openPayload(wire: string, now: number): Promise<Payload> {
     return this.#serial.run(() => this.#open(wire, now));
   }
 
@@ -417,7 +427,7 @@ export class Receiver {
     }
   }
 
-  async #open(wire: string, now: number): Promise<string> {
+  async #open(wire: string, now: number): Promise<Payload> {
     requireInteger(now);
     let entries: Envelope[];
     try {
@@ -479,7 +489,7 @@ export class Receiver {
     return this.#decrypt(message, session, msgId, trustSequence);
   }
 
-  async #decrypt(message: Envelope, session: ReceiveSession, msgId: string, trustSequence: number | undefined): Promise<string> {
+  async #decrypt(message: Envelope, session: ReceiveSession, msgId: string, trustSequence: number | undefined): Promise<Payload> {
     const n = message.n;
     const delayed = n < session.next;
     const staged = new Map<number, Bytes>();
@@ -505,14 +515,14 @@ export class Receiver {
         wrapAAD(this.#pair, session.id, n, message.msgId));
       if (!equalBytes(message.commitment, await commitKey(contentKey))) throw new EnvelopeError('Invalid content key commitment');
       plaintext = await crypt('decrypt', contentKey, message.nonce, message.ciphertext, message.headerBytes);
-      if (this.#trust.sequence !== trustSequence) throw new Error('Trust changed during pairwise operation');
-      let payload: string | PayloadError;
+      let payload: Payload | PayloadError;
       try {
-        payload = decodePlaintext(plaintext);
+        payload = decodePayload(plaintext);
       } catch (error) {
-        if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+        if (!(error instanceof TypeError)) throw error;
         payload = new PayloadError(error);
       }
+      if (this.#trust.sequence !== trustSequence) throw new Error('Trust changed during pairwise operation');
 
       if (delayed) {
         session.skipped.delete(n);

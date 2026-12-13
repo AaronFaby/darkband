@@ -12,7 +12,7 @@ from darkband.identity import (
     Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair, sign, verify
-from darkband.pairwise import Pair, Peer, Receiver, Sender, _decode_body, _encode_body, seal_room
+from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, _decode_body, _encode_body, seal_room
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
 
@@ -94,6 +94,58 @@ class PairwiseTest(unittest.TestCase):
         for wire in (first, second):
             with self.assertRaisesRegex(ValueError, "Replay"):
                 self.receiver.open(wire, _NOW)
+
+    def test_typed_payloads_and_legacy_open_preserve_ratchet(self):
+        exp = _NOW + 500
+        typed = Payload("application/json", {"🌌": [True, 1.5, -9007199254740991, None, "café"]})
+        first = self.sender.seal(typed, _NOW, exp)
+        skipped = self.sender.seal(Payload("application/json", "text-looking JSON"), _NOW, exp)
+        last = self.sender.seal(Payload("text/plain", "plain"), _NOW, exp)
+        self.assertEqual(self.receiver.open(last, _NOW), "plain")
+        with self.assertRaisesRegex(ValueError, "open_payload"):
+            self.receiver.open(skipped, _NOW)
+        with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+            self.receiver.open_payload(skipped, _NOW)
+        self.assertEqual(self.receiver.open_payload(first, _NOW), typed)
+        self.assertEqual(
+            self.receiver.open_payload(self.sender.seal("legacy", _NOW, exp), _NOW),
+            Payload("text/plain", "legacy"),
+        )
+        for value in (None, False, 4, -0.25, "JSON string", [], {}):
+            with self.subTest(value=value):
+                payload = Payload("application/json", value)
+                self.assertEqual(self.receiver.open_payload(self.sender.seal(payload, _NOW, exp), _NOW), payload)
+
+    def test_invalid_payload_inputs_leave_ratchet_unchanged(self):
+        exp = _NOW + 500
+        nested = None
+        for _ in range(64):
+            nested = [nested]
+        cycle = []
+        cycle.append(cycle)
+        for invalid in (
+            cycle, [nested], {1: "nonstring key"}, {"\ud800": 1}, "\udfff", (1,), b"bytes", object(),
+            float("nan"), float("inf"), float("-inf"), 9007199254740992, -9007199254740992.0,
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self.sender.seal(Payload("application/json", invalid), _NOW, exp)
+        for invalid in (Payload("image/jpeg", "body"), Payload("text/plain", 42), {"body": 42}):
+            with self.assertRaises(ValueError):
+                self.sender.seal(invalid, _NOW, exp)
+        with self.assertRaisesRegex(ValueError, "wire limit"):
+            self.sender.seal(Payload("application/json", ["🌌" * 50000]), _NOW, exp)
+        expanded = "x" * 100_000
+        expanded = [expanded, expanded, expanded]
+        with patch("darkband.pairwise._json") as serialize:
+            with self.assertRaisesRegex(ValueError, "wire limit"):
+                self.sender.seal(Payload("application/json", expanded), _NOW, exp)
+            serialize.assert_not_called()
+        payload = Payload("application/json", nested)
+        wire = self.sender.seal(payload, _NOW, exp)
+        header = json.loads(_raw(json.loads(wire)["h"]))
+        self.assertEqual(header["recipients"][0]["n"], 0)
+        self.assertEqual(self.receiver.open_payload(wire, _NOW), payload)
 
     def test_fails_closed_without_advancing_on_bad_signature_aead_or_commitment(self):
         first = self.sender.seal("first", _NOW, _NOW + 500)
@@ -304,20 +356,41 @@ class PairwiseTest(unittest.TestCase):
         self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, exp), _NOW), "next")
 
     def test_authenticated_invalid_payload_structures_are_rejected_and_consumed(self):
-        for fields, reason in (
-            ({"type": "application/json"}, "Invalid text payload"),
-            ({"extra": True}, "Invalid JSON fields"),
-            ({"attachments": ["unexpected"]}, "Invalid text payload"),
+        for payload, reason in (
+            (b'{"type":"application/a2a+json","body":{},"attachments":[]}', "Unsupported payload type"),
+            (b'{"type":"text/plain","body":42,"attachments":[]}', "Invalid text payload"),
+            (b'{"type":"text/plain","body":"text","attachments":[{}]}', "Invalid payload attachments"),
+            (b'{"type":"application/json","body":{},"attachments":[],"extra":true}', "Invalid JSON fields"),
+            (b'{"type":"application/json","body":{},"attachments":[]} {}', "Extra data"),
         ):
-            with self.subTest(fields=fields):
-                payload = json.dumps({"type": "text/plain", "body": "text", "attachments": [], **fields}).encode()
-                plaintext = (len(payload).to_bytes(4, "big") + payload).ljust(1024, b"\x00")
-                with patch("darkband.pairwise._encode_body", return_value=plaintext):
-                    wire = self.sender.seal("text", _NOW, _NOW + 500)
-                with self.assertRaisesRegex(ValueError, reason):
-                    self.receiver.open(wire, _NOW)
-                with self.assertRaisesRegex(ValueError, "Replayed envelope"):
-                    self.receiver.open(wire, _NOW)
+            with self.subTest(payload=payload):
+                self._assert_invalid_encrypted_payload(payload, reason)
+
+        for body, reason in (
+            (b'{"x":{"a":0,"\\u0061":1}}', "Duplicate JSON field"),
+            (b'{"\\ud800":0}', "surrogates not allowed"),
+            (b'"\\udfff"', "surrogates not allowed"),
+            (b'"\xff"', "invalid start byte"),
+            (b'NaN', "nonfinite"),
+            (b'1e400', "nonfinite"),
+            (b'9007199254740992', "safe range"),
+            (b'-9007199254740992e0', "safe integer range"),
+            (b'[' * 65 + b'null' + b']' * 65, "depth limit"),
+        ):
+            with self.subTest(body=body):
+                self._assert_invalid_encrypted_payload(
+                    b'{"type":"application/json","body":' + body + b',"attachments":[]}', reason,
+                )
+        self.assertEqual(self.receiver.open(self.sender.seal("next", _NOW, _NOW + 500), _NOW), "next")
+
+    def _assert_invalid_encrypted_payload(self, payload, reason):
+        plaintext = (len(payload).to_bytes(4, "big") + payload).ljust(1024, b"\x00")
+        with patch("darkband.pairwise._encode_body", return_value=plaintext):
+            wire = self.sender.seal("text", _NOW, _NOW + 500)
+        with self.assertRaisesRegex(ValueError, reason):
+            self.receiver.open_payload(wire, _NOW)
+        with self.assertRaisesRegex(ValueError, "Replayed envelope"):
+            self.receiver.open_payload(wire, _NOW)
 
     def test_concurrent_operations_keep_unique_indices_and_allow_one_open(self):
         with ThreadPoolExecutor(2) as threads:

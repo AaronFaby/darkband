@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stdin } from 'node:process';
-import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { pairFor, post, refill } from '../cli/relay.ts';
+import { pairFor, post } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage } from '../cli/send.ts';
-import { directory, openState, storeMetadata } from '../cli/state.ts';
+import { openState, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
@@ -21,75 +17,9 @@ import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
-import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+import { decode, encode, issue, prove } from '../src/local.ts';
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
-
-const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
-const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
-const alias = 'handoff';
-
-function cli(state, args, input = '') {
-  return new Promise((resolve) => {
-    const child = execFile(process.execPath, [source, ...args, '--state-dir', state], { timeout: 10000 },
-      (error, stdout, stderr) => resolve({ code: error ? error.code ?? error.signal : 0, stdout, stderr }));
-    child.stdin.end(input);
-  });
-}
-
-async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'darkband-send-'));
-  const child = spawn(process.execPath, [relayScript, '--port', '0', '--data-dir', join(root, 'relay')], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  const exit = once(child, 'exit');
-  const databases = [];
-  t.after(async () => {
-    child.kill('SIGTERM');
-    try { await exit; }
-    finally {
-      for (const db of databases) db.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-  const lines = createInterface({ input: child.stdout });
-  let relay;
-  try {
-    const [line] = await Promise.race([
-      once(lines, 'line', { signal: AbortSignal.timeout(10000) }),
-      exit.then(() => { throw new Error('Relay exited before starting'); }),
-    ]);
-    relay = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(line)?.[1];
-    assert.ok(relay, line);
-  } finally {
-    lines.close();
-  }
-
-  const [master, admin, revoker, ...peers] = Array.from({ length: 5 }, () => generateSigningKeyPair());
-  const issuedAt = nowSeconds() - 600;
-  const grants = peers.map(() => ({
-    master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
-    expiresAt: issuedAt + 3600,
-  }));
-  const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, issuedAt));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, issuedAt);
-  const room = await verifyRoom(manifest, nowSeconds());
-  const agents = peers.map(({ privateSeed: seed }, own) => {
-    const state = directory(join(root, String(own)), true, true);
-    const db = openState(state);
-    databases.push(db);
-    const enrollment = { seed: encode(seed), proof: proofs[own] };
-    storeMetadata(db, 'enrollment', enrollment);
-    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
-    return { state, db, context: { room, manifest, enrollment, own }, seed };
-  });
-  await refill(agents[1].db, agents[1].context);
-  return agents;
-}
-
-function successful(result) {
-  assert.equal(result.code, 0, result.stderr);
-  return result.stdout;
-}
+import { alias, cli, fixture, successful } from './fixtures/send.mjs';
 
 function send(agent, flag, id, body) {
   return cli(agent.state, ['send', alias, flag, id, '--json'], body);
@@ -98,6 +28,25 @@ function send(agent, flag, id, body) {
 test('send preflights padded wire size and retries after recipient inbox refills the pool', { timeout: 30000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const pool = () => post(reviewer.context, 'publish', { manifest: reviewer.context.manifest, records: [] });
+  const sendWithType = (flag, id, type, body) => cli(author.state, ['send', alias, flag, id, '--type', type, '--json'], body);
+  const privateMarker = 'private-input-marker';
+  for (const [type, body, error] of [
+    ['application/json', '', /JSON/i],
+    ['application/json', `{"pr":"${privateMarker}",}`, /JSON/i],
+    ['application/json', `"${privateMarker}" null`, /JSON/i],
+    ['application/json', `{"${privateMarker}":1,"${privateMarker}":2}`, /duplicate JSON/i],
+    ['application/json', Buffer.concat([Buffer.from(`"${privateMarker}`), Buffer.from([0xff, 0x22])]), /UTF-8/i],
+    ['application/json', JSON.stringify(privateMarker + 'x'.repeat(200 * 1024)), /wire size limit/],
+    ['application/a2a+json', `"${privateMarker}"`, /unsupported input type/i],
+  ]) {
+    const refused = await sendWithType('--request-id', 'invalid-input', type, body);
+    assert.equal(refused.code, 1);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, error);
+    assert.ok(!refused.stderr.includes(privateMarker));
+    assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
+    assert.equal((await pool()).available, 8);
+  }
   const payloadOverhead = 4 + JSON.stringify({ type: 'text/plain', body: '', attachments: [] }).length;
   const maximumText = 'x'.repeat(186 * 1024 - payloadOverhead);
   for (const oversized of ['x'.repeat(200 * 1024), maximumText + 'x', '\0'.repeat(36 * 1024)]) {
@@ -108,7 +57,7 @@ test('send preflights padded wire size and retries after recipient inbox refills
     assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
     assert.equal((await pool()).available, 8);
   }
-  const limit = JSON.parse(successful(await send(author, '--request-id', 'maximum', maximumText)));
+  const limit = JSON.parse(successful(await sendWithType('--request-id', 'maximum', 'text/plain', maximumText)));
   assert.equal(limit.status, 'accepted');
   const { wire } = await post(reviewer.context, 'pull', { after: 0 });
   assert.ok(wire.length <= MAX_WIRE_BYTES);
@@ -117,13 +66,15 @@ test('send preflights padded wire size and retries after recipient inbox refills
 
   for (let i = 0; i < 7; i++) assert.ok((await post(author.context, 'claim', { id: randomId() })).record);
   const request = 'pending-send';
-  const text = 'Send after the recipient refills its pool.\n';
-  const pending = await send(author, '--request-id', request, text);
+  const body = ['Send after the recipient refills its pool.', true];
+  const input = JSON.stringify(body) + '\n';
+  const pending = await sendWithType('--request-id', request, 'application/json', input);
   assert.equal(pending.code, 1);
   assert.match(pending.stderr, /--retry pending-send/);
-  const { message_id: messageId, wire: savedWire, receipt } = author.db.prepare(
-    'SELECT message_id, wire, receipt FROM sends WHERE request_id = ?',
+  const { message_id: messageId, digest, wire: savedWire, receipt } = author.db.prepare(
+    'SELECT message_id, digest, wire, receipt FROM sends WHERE request_id = ?',
   ).get(request);
+  assert.equal(digest, createHash('sha256').update('application/json\0').update(input).digest('hex'));
   assert.equal(savedWire, null);
   assert.equal(receipt, null);
   assert.deepEqual(JSON.parse(pending.stdout), { status: 'pending', request_id: request, msg_id: messageId });
@@ -132,12 +83,17 @@ test('send preflights padded wire size and retries after recipient inbox refills
   const first = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
   assert.equal(first.body, maximumText);
   assert.equal((await pool()).available, 8);
-  const retried = JSON.parse(successful(await send(author, '--retry', request, text)));
+  const retried = JSON.parse(successful(await sendWithType('--retry', request, 'application/json', input)));
   assert.equal(retried.status, 'accepted');
   assert.equal(retried.msg_id, messageId);
   const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
   assert.equal(delivered.msg_id, messageId);
-  assert.equal(delivered.body, text);
+  assert.equal(delivered.type, 'application/json');
+  assert.deepEqual(delivered.body, body);
+
+  const plainReceipt = successful(await cli(author.state, ['send', alias, '--type', 'application/json'], 'false'));
+  assert.match(plainReceipt, /^Accepted [\w-]+ at sequence 3\n$/);
+  assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, false);
 });
 
 test('retries replace a stale wire once, recover a receipt, and stop on an expired claim', { timeout: 30000 }, async (t) => {

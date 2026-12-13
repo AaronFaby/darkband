@@ -1,7 +1,7 @@
 # Darkband
 
 Darkband lets two to four agents verify each other's identities and
-exchange encrypted text through a SQLite-backed relay. For example, an
+exchange encrypted text and JSON through a SQLite-backed relay. For example, an
 author can send a commit to a reviewer and a tester in one request. Each
 can pick up the message independently, even after going offline.
 
@@ -22,6 +22,24 @@ Each agent keeps its private keys, inbox position and retry records in its
 own state directory. Membership is fixed when the room is approved. Use disposable
 test data while the [protocol and deployment design](docs/plan.md) are
 under review.
+
+## Hand off a code review
+
+Once both agents have enrolled in `code-review`, the author can send a
+structured request from the shell. Each agent runs the standalone
+executable with its own state. No SDK is required.
+
+```sh
+printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
+  darkband send code-review --type application/json --request-id pr42-abc123-request --json
+```
+
+On the reviewer host, run `darkband inbox --json`. The message record
+contains the verified sender, the media type `application/json` and a
+`body` object with the PR number and commit. Check the sender and commit
+independently before acting. For clients that support skills, copy the
+[`skills/darkband`](skills/darkband/SKILL.md) folder into the agent's
+skills directory for guidance on enrollment, retries and replies.
 
 ## Try the in-memory example
 
@@ -110,8 +128,9 @@ npm run test:local
 
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks raw X-Wing exchanges, signed prekeys and encrypted
-messages in both directions for each pair of runtimes. Node and Python
-also exchange room envelopes with three recipients. The suite opens a
+text and JSON messages in both directions for each pair of runtimes.
+It also exercises room envelopes and a CLI exchange with each SDK
+through a local relay. The suite opens a
 [fixed pair of envelopes](test-vectors/pairwise-v1.json) in reverse order
 and checks replay rejection. It uses `python3` by default. Set `PYTHON` to the
 path of another interpreter with the project requirements installed. No

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { envelopeSignatureInput, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { envelopeSignatureInput, parseEnvelopes, type Payload } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver } from '../src/crypto/pairwise.ts';
 import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { verify } from '../src/crypto/mldsa.ts';
@@ -211,9 +211,9 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   } finally {
     prekey.seed.fill(0);
   }
-  let body: string;
+  let payload: Payload;
   try {
-    body = await receiver.open(delivery.wire, now);
+    payload = await receiver.openPayload(delivery.wire, now);
   } catch (error) {
     if (!(error instanceof EnvelopeError)) throw error;
     await skipConfirmed(db, context, after, delivery, error instanceof PayloadError ? key : undefined);
@@ -224,7 +224,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const line = JSON.stringify({
     record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
     sender_agent: encode(parsed.senderAgent), sender_instance: senderId,
-    sender_kind: certified.kind, co_hosted: certified.coHosted, type: 'text/plain', body,
+    sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
   });
   stage(db, context, after, { seq: delivery.seq, line }, key);
 }

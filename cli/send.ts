@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
-import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
 import { sealRoom, Sender } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
@@ -38,7 +38,7 @@ function directoryChanged(error: unknown): boolean {
     && error.cause.status === 409 && error.cause.code === 'directory_changed';
 }
 
-async function readInput(): Promise<{ text: string; digest: string }> {
+async function readInput(type: Payload['type']): Promise<{ payload: Payload; digest: string }> {
   const chunks: Buffer[] = [];
   let length = 0;
   try {
@@ -51,9 +51,10 @@ async function readInput(): Promise<{ text: string; digest: string }> {
     const input = Buffer.concat(chunks);
     try {
       const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
-      encodePlaintext(text).fill(0);
-      const digest = createHash('sha256').update('text/plain\0').update(input).digest('hex');
-      return { text, digest };
+      const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
+      encodePlaintext(payload).fill(0);
+      const digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
+      return { payload, digest };
     } finally {
       input.fill(0);
     }
@@ -83,7 +84,7 @@ async function postSend(context: PreparedRoom, operation: 'claim' | 'send', inpu
   }
 }
 
-async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, text: string,
+async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, payload: Payload,
   replacing: string | null): Promise<string | undefined> {
   const saved = currentSend(db, record);
   if (saved.wire !== replacing || saved.receipt !== null) return saved.wire ?? undefined;
@@ -94,7 +95,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     if (paired) throw skipped[0].error;
     throw new NoEligibleRecipientsError();
   }
-  encodePlaintext(text, eligible.length).fill(0);
+  encodePlaintext(payload, eligible.length).fill(0);
   const response = await postSend(context, 'claim', { id: record.message_id });
   if (response === undefined) return;
   const claimed = paired ? [{ instance: encode(room.peers[eligible[0]].instanceId), record: response.record }] : response.records;
@@ -110,8 +111,8 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
   try {
     const messageId = decode(record.message_id, 16);
     const now = nowSeconds();
-    proposed = paired ? await new Sender(context.room.trust, pairs[0], seed).seal(text, now, record.expires_at, messageId)
-      : await sealRoom(context.room.trust, pairs, seed, text, now, record.expires_at, messageId);
+    proposed = paired ? await new Sender(context.room.trust, pairs[0], seed).seal(payload, now, record.expires_at, messageId)
+      : await sealRoom(context.room.trust, pairs, seed, payload, now, record.expires_at, messageId);
   } finally {
     seed.fill(0);
   }
@@ -172,19 +173,19 @@ function writeReceipt(receipt: Receipt, json: boolean): void {
 }
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
-  retry: string | undefined, json: boolean): Promise<boolean> {
+  retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain'): Promise<boolean> {
   const row = db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias) as unknown as PinnedRoom | undefined;
   if (!row) throw new Error('No room is pinned under that alias');
   const id = retry ?? requestId ?? randomId();
   if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error('Invalid request ID');
-  const input = await readInput();
+  const input = await readInput(type);
   const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
     db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
     const existing = savedSend(db, id);
     if (retry !== undefined) {
       if (!existing) return;
-      if (existing.room_id !== row.id || existing.digest !== input.digest) throw new Error('Retry room or stdin content changed');
+      if (existing.room_id !== row.id || existing.digest !== input.digest) throw new Error('Retry room, input type or stdin content changed');
       return existing;
     }
     if (existing) throw new Error('Request ID already exists. Use --retry with the original input');
@@ -203,11 +204,11 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     return true;
   }
   let context = await resolveRoom(db, row, enrollment);
-  let wire = record.wire ?? await stageWire(db, context, record, input.text, null).catch(async (error: unknown) => {
+  let wire = record.wire ?? await stageWire(db, context, record, input.payload, null).catch(async (error: unknown) => {
     if (!context.directory || !(error instanceof ClaimedRecipientsChangedError
       || recipientsChanged(error) || directoryChanged(error))) throw error;
     context = await resolveRoom(db, row, enrollment);
-    return stageWire(db, context, record, input.text, null);
+    return stageWire(db, context, record, input.payload, null);
   });
   if (wire === undefined) return writePending(record, json);
   let accepted;
@@ -222,7 +223,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     if (!(error instanceof RelayResponseError)) throw error;
     if ((error.status === 400 && error.code === 'stale_envelope_timestamp') || recipientsChanged(error)) {
       if (context.directory) context = await resolveRoom(db, row, enrollment);
-      wire = await stageWire(db, context, record, input.text, wire);
+      wire = await stageWire(db, context, record, input.payload, wire);
     } else if (error.status === 409 && error.code === 'message_conflict') {
       // A concurrent retry may have already committed the replacement wire.
       const current = currentSend(db, record);

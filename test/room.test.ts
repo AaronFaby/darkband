@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { certificateMetadata, CertificateValidityError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
-import { encodePlaintext, parseEnvelope, parseEnvelopes, utf8 } from '../src/crypto/pairwise-wire.ts';
+import { encodePlaintext, parseEnvelope, parseEnvelopes, type Payload, utf8 } from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, Receiver, sealRoom } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
@@ -55,7 +55,11 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
     return { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient, prekey };
   }));
   const messageId = decode(id(90));
-  const wire = await sealRoom(room.trust, pairs, seed(4), 'four peers', now, now + 120, messageId);
+  const handoff = { type: 'application/json' as const, body: { pr: 42, ready: true, notes: null } };
+  const mutable = structuredClone(handoff);
+  const pending = sealRoom(room.trust, pairs, seed(4), mutable, now, now + 120, messageId);
+  mutable.body.pr = 99;
+  const wire = await pending;
   const entries = parseEnvelopes(wire);
   assert.equal(entries.length, 3);
   assert.throws(() => parseEnvelope(wire), /one recipient/);
@@ -64,7 +68,7 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   assert.equal(new Set(entries.map(({ kemCiphertext }) => encode(kemCiphertext))).size, 3);
   assert.equal(new Set(entries.map(({ wrappedKey }) => encode(wrappedKey))).size, 3);
   for (const [index, pair] of pairs.entries()) {
-    assert.equal(await new Receiver(room.trust, pair, seed(60 + index)).open(wire, now), 'four peers');
+    assert.deepEqual(await new Receiver(room.trust, pair, seed(60 + index)).openPayload(wire, now), handoff);
   }
   await assert.rejects(new Receiver(room.trust, pairs[0], seed(61)).open(wire, now), /does not match recipient/);
   await assert.rejects(sealRoom(room.trust, [pairs[0], pairs[0]], seed(4), 'duplicate', now, now + 5, messageId),
@@ -91,8 +95,8 @@ test('fan-out shares one signed ciphertext, decrypts with each own key, and surv
   await assert.rejects(deliveryRoom(renewed, current, wire, now + 2), /revoked/i);
   const history = await deliveryRoom(renewed, current, wire, now + 2, 3);
   assert.equal(history.peers[2].historicalChain, undefined);
-  assert.equal(await new Receiver(history.trust, { ...pairs[2], sender: history.peers[0], recipient: history.peers[3] },
-    seed(62)).open(wire, now + 2), 'four peers');
+  assert.deepEqual(await new Receiver(history.trust, { ...pairs[2], sender: history.peers[0], recipient: history.peers[3] },
+    seed(62)).openPayload(wire, now + 2), handoff);
   await assert.rejects(deliveryRoom(renewed, current, wire, now + 2, 0), EnvelopeError);
 });
 
@@ -116,10 +120,14 @@ test('recipient eligibility distinguishes expiry and revocation and enforces the
 
   for (let count = 1; count <= 3; count++) {
     const capacity = (186 - 2 * (count - 1)) * 1024;
-    const overhead = 4 + utf8.encode(JSON.stringify({ type: 'text/plain', body: '', attachments: [] })).length;
-    const full = 'x'.repeat(capacity - overhead);
-    assert.equal(encodePlaintext(full, count).length, capacity);
-    assert.throws(() => encodePlaintext(full + 'x', count), /wire size limit/);
+    for (const type of ['text/plain', 'application/json'] as const) {
+      const overhead = 4 + utf8.encode(JSON.stringify({ type, body: '', attachments: [] })).length;
+      const bytes = capacity - overhead;
+      const body = 'é'.repeat(Math.floor(bytes / 2)) + 'x'.repeat(bytes % 2);
+      const payload: Payload = { type, body };
+      assert.equal(encodePlaintext(payload, count).length, capacity);
+      assert.throws(() => encodePlaintext({ ...payload, body: body + 'x' }, count), /wire size limit/);
+    }
   }
 });
 

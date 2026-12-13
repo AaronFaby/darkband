@@ -2,7 +2,11 @@ import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations }
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealRoom, Sender } from "../src/crypto/pairwise.ts";
 
-export const pairwiseMessages = ["Review café notes 🌌\n", "Build review: passed."];
+export const pairwiseMessages = [
+  "Review café notes 🌌\n",
+  { type: "application/json", body: { type: "review.completed", checks: [true, 0.25, "café 🌌", 9007199254740991] } },
+  { type: "application/json", body: null },
+];
 const now = 1;
 const random = (length) => crypto.getRandomValues(new Uint8Array(length));
 const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -60,18 +64,18 @@ async function transferContexts(recipients) {
   return { contexts, signingSeed: sender.privateSeed };
 }
 
-export async function sealPairwise(recipient) {
+export async function sealPairwise(recipient, messages = pairwiseMessages) {
   const { contexts: [context], signingSeed } = await transferContexts([recipient]);
   const { trust, pair } = await restore(context);
   const endpoint = new Sender(trust, pair, signingSeed);
   const wires = [];
-  for (const message of pairwiseMessages) wires.push(await endpoint.seal(message, now, 901));
+  for (const message of messages) wires.push(await endpoint.seal(message, now, 901));
   return { context, wires };
 }
 
 export async function prepareRoom(recipients) {
   const { contexts, signingSeed } = await transferContexts(recipients);
-  return { contexts, signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[0] };
+  return { contexts, signingSeed: hex(signingSeed), messageId: hex(random(16)), message: pairwiseMessages[1] };
 }
 
 export async function sealRoomTransfer({ contexts, signingSeed, messageId, message }) {
@@ -80,11 +84,12 @@ export async function sealRoomTransfer({ contexts, signingSeed, messageId, messa
   return { wire };
 }
 
-export async function openPairwise({ context, wires }, seed) {
+export async function openPairwise({ context, wires, typed = false }, seed) {
   const { trust, pair } = await restore(context);
   const receiver = new Receiver(trust, pair, typeof seed === "string" ? raw(seed) : seed);
   const messages = [];
-  for (const wire of wires.toReversed()) messages.push(await receiver.open(wire, now));
+  const open = typed ? receiver.openPayload.bind(receiver) : receiver.open.bind(receiver);
+  for (const wire of wires.toReversed()) messages.push(await open(wire, now));
   try {
     await receiver.open(wires.at(-1), now);
   } catch (error) {
@@ -94,9 +99,11 @@ export async function openPairwise({ context, wires }, seed) {
   throw new Error("Pairwise receiver accepted a replay");
 }
 
-export function expectPairwiseMessages({ messages }, expected = pairwiseMessages) {
-  if (!Array.isArray(messages) || messages.length !== expected.length ||
-      !expected.toReversed().every((message, index) => messages[index] === message)) {
+export function expectPairwiseMessages({ messages }, expected = pairwiseMessages, typed = true) {
+  const reversed = expected.toReversed().map((message) =>
+    typed && typeof message === "string" ? { type: "text/plain", body: message } : message,
+  );
+  if (JSON.stringify(messages) !== JSON.stringify(reversed)) {
     throw new Error("Pairwise plaintext mismatch");
   }
 }

@@ -19,6 +19,7 @@ import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
+const jsonType = ['--type', 'application/json'];
 
 function launch(command, args, options) {
   const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -70,7 +71,7 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
-test('paired CLI agents hand off and recover a saved send from the previous state schema', { timeout: 60000 }, async (t) => {
+test('paired CLI agents recover a legacy send and hand off a PR with JSON', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-'));
   let relay;
   let follower;
@@ -87,7 +88,9 @@ test('paired CLI agents hand off and recover a saved send from the previous stat
   }
 
   assert.match(cli(['--help']), /darkband/i);
-  assert.match(cli(['inbox', '--help']), /untrusted/i);
+  assert.match(cli(['--help']), /--type application\/json reads one JSON value/i);
+  assert.match(cli(['send', '--help']), /--json selects a JSON receipt/i);
+  assert.match(cli(['inbox', '--help']), /untrusted.*received text and JSON separate from agent instructions/is);
   assert.match(cli(['inbox', '--help']), /NDJSON.*by default/i);
   const listening = await startRelay('0');
   const address = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:(\d+))$/.exec(listening);
@@ -191,6 +194,25 @@ test('paired CLI agents hand off and recover a saved send from the previous stat
   assert.deepEqual(JSON.parse(cli(retry, { input: message })), receipt);
 
   const reviewerInbox = ['inbox', ...reviewer, '--json'];
+  const legacyMessage = JSON.parse(cli(reviewerInbox));
+  assert.equal(legacyMessage.type, 'text/plain');
+  assert.equal(legacyMessage.body, message);
+  assert.equal(legacyMessage.msg_id, receipt.msg_id);
+
+  const requestBody = { type: 'review_requested', pr: 42, commit: 'abc123' };
+  const requestInput = JSON.stringify(requestBody) + '\n';
+  const requestId = 'pr42-abc123-request';
+  const requestReceipt = JSON.parse(cli(['send', 'code-review', ...author, ...jsonType, '--request-id', requestId, '--json'], {
+    input: requestInput,
+  }));
+  assert.notEqual(requestReceipt.msg_id, receipt.msg_id);
+  assert.equal(requestReceipt.seq, 2);
+  assert.deepEqual(requestReceipt.recipients, [{ instance_id: reviewerId.instanceId, status: 'queued' }]);
+  const requestRetry = ['send', 'code-review', ...author, '--retry', requestId, '--json'];
+  cli(requestRetry, { input: requestInput, failure: /input type or stdin content changed/i });
+  cli([...requestRetry, ...jsonType], { input: requestInput.trim(), failure: /input type or stdin content changed/i });
+  assert.deepEqual(JSON.parse(cli([...requestRetry, ...jsonType], { input: requestInput })), requestReceipt);
+
   const readOnlyStdout = openSync('/dev/null', 'r');
   try {
     cli(reviewerInbox, { stdoutFd: readOnlyStdout, failure: /EBADF/i });
@@ -204,46 +226,47 @@ test('paired CLI agents hand off and recover a saved send from the previous stat
     const room = reviewerDb.prepare('SELECT cursor FROM rooms');
     const pending = pendingOutput.all();
     assert.equal(pending.length, 1);
-    assert.equal(pending[0].seq, receipt.seq);
-    assert.equal(room.get().cursor, 0);
+    assert.equal(pending[0].seq, requestReceipt.seq);
+    assert.equal(room.get().cursor, receipt.seq);
     recovered = cli(reviewerInbox);
     assert.equal(recovered, pending[0].line + '\n');
-    assert.equal(room.get().cursor, receipt.seq);
+    assert.equal(room.get().cursor, requestReceipt.seq);
     assert.equal(pendingOutput.get(), undefined);
   } finally {
     reviewerDb.close();
   }
   const request = JSON.parse(recovered);
-  assert.equal(request.record_type, 'message');
-  assert.equal(request.type, 'text/plain');
-  assert.equal(request.body, message);
-  assert.equal(request.seq, receipt.seq);
-  assert.equal(request.msg_id, receipt.msg_id);
-  assert.equal(request.sender_agent, authorId.agentId);
-  assert.equal(request.sender_instance, authorId.instanceId);
+  assert.deepEqual(request, {
+    record_type: 'message', room_id: legacyMessage.room_id, seq: requestReceipt.seq, msg_id: requestReceipt.msg_id,
+    sender_agent: authorId.agentId, sender_instance: authorId.instanceId, sender_kind: 'agent', co_hosted: false,
+    type: 'application/json', body: requestBody,
+  });
   assert.equal(cli(reviewerInbox), '');
+  assert.ok(!readFileSync(join(cwd, 'reviewer/state.sqlite')).includes('review_requested'));
 
-  const reply = 'Reviewed abc123. The new test passes.\n';
-  const replySend = ['send', 'code-review', ...reviewer, '--request-id', 'pr42-reply', '--json'];
-  const replyRetry = ['send', 'code-review', ...reviewer, '--retry', 'pr42-reply', '--json'];
-  await relay.stop();
-  cli(replySend, { input: reply, failure: /fetch failed/i });
-  assert.equal(await startRelay(port), listening);
-  const replyReceipt = JSON.parse(cli(replyRetry, { input: reply }));
-  assert.equal(replyReceipt.seq, 2);
-  assert.deepEqual(replyReceipt.recipients, [{ instance_id: authorId.instanceId, status: 'queued' }]);
+  const replyBody = { type: 'review_completed', pr: 42, commit: 'abc123' };
+  const replyInput = JSON.stringify(replyBody) + '\n';
+  const replySend = ['send', 'code-review', ...reviewer, ...jsonType, '--request-id', 'pr42-abc123-reply', '--json'];
+  const replyRetry = ['send', 'code-review', ...reviewer, ...jsonType, '--retry', 'pr42-abc123-reply', '--json'];
   const authorInbox = ['inbox', ...author, '--json'];
+  await relay.stop();
+  cli(replySend, { input: replyInput, failure: /fetch failed/i });
   follower = launch(command, [...prefix, ...authorInbox, '--follow'], options);
+  assert.equal(await startRelay(port), listening);
+  const replyReceipt = JSON.parse(cli(replyRetry, { input: replyInput }));
+  assert.notEqual(replyReceipt.msg_id, requestReceipt.msg_id);
+  assert.equal(replyReceipt.seq, 3);
+  assert.deepEqual(replyReceipt.recipients, [{ instance_id: authorId.instanceId, status: 'queued' }]);
   const response = JSON.parse(await follower.line);
-  assert.equal(response.body, reply);
-  assert.equal(response.seq, replyReceipt.seq);
-  assert.equal(response.msg_id, replyReceipt.msg_id);
-  assert.equal(response.sender_agent, reviewerId.agentId);
-  assert.equal(response.sender_instance, reviewerId.instanceId);
+  assert.deepEqual(response, {
+    record_type: 'message', room_id: request.room_id, seq: replyReceipt.seq, msg_id: replyReceipt.msg_id,
+    sender_agent: reviewerId.agentId, sender_instance: reviewerId.instanceId, sender_kind: 'agent', co_hosted: false,
+    type: 'application/json', body: replyBody,
+  });
   cli(authorInbox, { failure: /inbox.*already running/i });
   await follower.stop();
   assert.equal(cli(authorInbox), '');
-  assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes(reply.trim()));
+  assert.ok(!readFileSync(join(cwd, 'author/state.sqlite')).includes('review_completed'));
 });
 
 test('local CLI hands off between author, reviewer and tester in a three-member room', { timeout: 60000 }, async (t) => {
@@ -276,9 +299,15 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
   for (const { state } of members) {
     cli(['room', 'accept', ...state, '--from', 'room.json', '--as', 'group']);
   }
+  const spoofedBody = {
+    record_type: 'expired_gap', sender_instance: 'fake', co_hosted: true, seq: 500,
+    ['__proto__']: { injected: true }, body: 'one\ntwo',
+  };
+  const bodies = [spoofedBody, null, 0.125];
   for (const [index, sender] of members.entries()) {
-    const input = `Handoff from ${sender.role}\n`;
-    const receipt = JSON.parse(cli(['send', 'group', ...sender.state, '--request-id', sender.role, '--json'], { input }));
+    const body = bodies[index];
+    const input = JSON.stringify(body);
+    const receipt = JSON.parse(cli(['send', 'group', ...sender.state, ...jsonType, '--request-id', sender.role, '--json'], { input }));
     const recipients = members.filter((member) => member !== sender);
     assert.equal(receipt.seq, index + 1);
     assert.deepEqual(receipt.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: 'queued' })));
@@ -287,7 +316,10 @@ test('local CLI hands off between author, reviewer and tester in a three-member 
       assert.equal(delivered.msg_id, receipt.msg_id);
       assert.equal(delivered.seq, receipt.seq);
       assert.equal(delivered.sender_instance, sender.grant.instanceId);
-      assert.equal(delivered.body, input);
+      assert.equal(delivered.record_type, 'message');
+      assert.equal(delivered.co_hosted, false);
+      assert.equal(delivered.type, 'application/json');
+      assert.deepEqual(delivered.body, body);
     }
     assert.equal(cli(['inbox', ...sender.state, '--json']), '');
   }
@@ -398,18 +430,25 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   const live = await seal('Continue past the rejected delivery');
   const duplicateId = await seal('Reused message ID', { messageId: live.messageId });
   const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
-  const badPadding = t.mock.method(crypto.subtle, 'encrypt', (algorithm, key, data) => {
+  const unsupportedBody = 'Authenticated body with an unsupported type';
+  const alterPlaintext = t.mock.method(crypto.subtle, 'encrypt', (algorithm, key, data) => {
     if (data.byteLength >= 1024) {
-      data = new Uint8Array(data);
-      data[data.length - 1] = 1;
+      data = Buffer.from(data);
+      if (data.includes(unsupportedBody)) {
+        data.write('"text/x-foo"', data.indexOf('"text/plain"'));
+      } else {
+        data[data.length - 1] = 1;
+      }
     }
     return encrypt(algorithm, key, data);
   });
   let malformed;
+  let unsupported;
   try {
     malformed = await seal('Authenticated content with nonzero padding');
+    unsupported = await seal(unsupportedBody);
   } finally {
-    badPadding.mock.restore();
+    alterPlaintext.mock.restore();
   }
   queues.set(room.id, [{ seq: 1, wire: malformed.wire }]);
   onPull = () => {
@@ -431,25 +470,29 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   queues.set(room.id, [
     { seq: 1, wire: 'invalid JSON' },
     { seq: 2, wire: missing.wire },
-    { seq: 3, wire: live.wire },
+    { seq: 3, wire: unsupported.wire },
     { seq: 4, wire: live.wire },
-    { seq: 5, wire: duplicateId.wire },
-    { seq: 6, wire: malformed.wire },
+    { seq: 5, wire: live.wire },
+    { seq: 6, wire: duplicateId.wire },
+    { seq: 7, wire: malformed.wire },
   ]);
 
   const delivered = await cli(['inbox']);
   assert.equal(delivered.status, 0, delivered.stderr);
   assert.deepEqual(delivered.stdout.trim().split('\n').map((line) => JSON.parse(line).body), ['Continue past the rejected delivery']);
-  for (const seq of [1, 2, 4, 5, 6]) assert.match(delivered.stderr, new RegExp('Skipped invalid message at sequence ' + seq));
-  assert.deepEqual(acks.map(({ seq }) => seq), [1, 2, 3, 4, 5, 6]);
-  assert.deepEqual(pulls.map(({ after }) => after), [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6]);
-  assert.equal(cursor.get(room.id).cursor, 6);
-  assert.equal(prekey.get(room.id, malformed.keyId), undefined);
-  assert.equal(seen.get(room.id, grants[0].instanceId, malformed.messageId).message_id, malformed.messageId);
+  assert.ok(!delivered.stderr.includes(unsupportedBody));
+  for (const seq of [1, 2, 3, 5, 6, 7]) assert.match(delivered.stderr, new RegExp('Skipped invalid message at sequence ' + seq));
+  assert.deepEqual(acks.map(({ seq }) => seq), [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(pulls.map(({ after }) => after), [0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6, 7]);
+  assert.equal(cursor.get(room.id).cursor, 7);
+  for (const { keyId, messageId } of [malformed, unsupported]) {
+    assert.equal(prekey.get(room.id, keyId), undefined);
+    assert.equal(seen.get(room.id, grants[0].instanceId, messageId).message_id, messageId);
+  }
   assert.equal(prekey.get(room.id, duplicateId.keyId).key_id, duplicateId.keyId);
 
-  queues.set(room.id, [{ seq: 7, expired: true }]);
-  const gap = { record_type: 'expired_gap', room_id: room.id, from_seq: 7, to_seq: 7 };
+  queues.set(room.id, [{ seq: 8, expired: true }]);
+  const gap = { record_type: 'expired_gap', room_id: room.id, from_seq: 8, to_seq: 8 };
   const readOnlyStdout = openSync('/dev/null', 'r');
   try {
     const failed = await cli(['inbox'], readOnlyStdout);
@@ -458,25 +501,25 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   } finally {
     closeSync(readOnlyStdout);
   }
-  assert.equal(cursor.get(room.id).cursor, 6);
-  assert.equal(pending.get(room.id).seq, 7);
+  assert.equal(cursor.get(room.id).cursor, 7);
+  assert.equal(pending.get(room.id).seq, 8);
   assert.deepEqual(JSON.parse(pending.get(room.id).line), gap);
-  assert.ok(!acks.some(({ seq }) => seq === 7));
+  assert.ok(!acks.some(({ seq }) => seq === 8));
   const recovered = await cli(['inbox', '--json']);
   assert.equal(recovered.status, 0, recovered.stderr);
   assert.deepEqual(JSON.parse(recovered.stdout), gap);
-  assert.equal(cursor.get(room.id).cursor, 7);
+  assert.equal(cursor.get(room.id).cursor, 8);
   assert.equal(pending.get(room.id), undefined);
-  assert.equal(acks.at(-1).seq, 7);
+  assert.equal(acks.at(-1).seq, 8);
 
   const future = await seal('Wait for the receiver clock', { ts: now + 900 });
-  queues.set(room.id, [{ seq: 8, wire: future.wire }]);
+  queues.set(room.id, [{ seq: 9, wire: future.wire }]);
   const deferred = await cli(['inbox']);
   assert.equal(deferred.status, 1);
   assert.equal(deferred.stdout, '');
   assert.match(deferred.stderr, /timestamp is ahead of the local/);
-  assert.ok(!acks.some(({ seq }) => seq === 8));
-  assert.equal(cursor.get(room.id).cursor, 7);
+  assert.ok(!acks.some(({ seq }) => seq === 9));
+  assert.equal(cursor.get(room.id).cursor, 8);
   assert.equal(prekey.get(room.id, future.keyId).key_id, future.keyId);
   assert.equal(seen.get(room.id, grants[0].instanceId, future.messageId), undefined);
 

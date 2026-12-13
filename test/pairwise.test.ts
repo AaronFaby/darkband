@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setupPairwise } from '../examples/handoff.ts';
 import { sign } from '../src/crypto/mldsa.ts';
-import { base64url, envelopeSignatureInput, parseEnvelope, uint32, utf8 } from '../src/crypto/pairwise-wire.ts';
+import {
+  base64url, decodePayload, encodePlaintext, envelopeSignatureInput, parseEnvelope,
+  parseJsonBody, type Payload, uint32, utf8,
+} from '../src/crypto/pairwise-wire.ts';
 import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, Sender, sessionId } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
@@ -50,6 +53,87 @@ test('pairwise handoff and reply authenticate separately and copy caller inputs'
     assert.equal(await receiver.open(JSON.stringify({ c, s, v, h }), now), body);
     await assert.rejects(receiver.open(wire, now), /Replay/i);
   }
+});
+
+test('pairwise payloads preserve the media type and take a snapshot before sealing', async () => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const body = { type: 'review_requested', items: [42, 0.125, null, '🔐'] };
+  const expected = structuredClone(body);
+  const pending = sender.seal({ type: 'application/json', body }, now, now + 1800);
+  body.items[0] = 99;
+  const wire = await pending;
+  assert.equal(wire.includes('review_requested'), false);
+  assert.deepEqual(await receiver.openPayload(wire, now), { type: 'application/json', body: expected });
+  await assert.rejects(receiver.openPayload(wire, now), /Replayed envelope/);
+
+  const json = await sender.seal({ type: 'application/json', body: 'a JSON string' }, now, now + 1800);
+  await assert.rejects(receiver.open(json, now), PayloadError);
+  await assert.rejects(receiver.openPayload(json, now), /Replayed envelope/);
+  const text = { type: 'text/plain', body: '{"pr":42}' } as const;
+  assert.deepEqual(await receiver.openPayload(await sender.seal(text, now, now + 1800), now), text);
+  assert.deepEqual(encodePlaintext(text), encodePlaintext(text.body));
+});
+
+test('JSON payloads accept one interoperable value and reject ambiguous or lossy inputs', () => {
+  const depth64 = '['.repeat(64) + '0' + ']'.repeat(64);
+  const depth65 = '[' + depth64 + ']';
+  for (const raw of [
+    'null', 'false', '"🔐"', ' -9.5e-1 ', '9007199254740991', '-9007199254740991',
+    '{"a":[{"a":1e2}], "🚀":"\\uD83D\\uDE80", "__proto__":null}', depth64,
+  ]) {
+    const body = parseJsonBody(raw);
+    assert.deepEqual(body, JSON.parse(raw));
+    assert.deepEqual(decodePayload(encodePlaintext({ type: 'application/json', body })), { type: 'application/json', body });
+  }
+
+  for (const raw of [
+    '', 'null true', '{"x":1,"\\u0078":2}', '["\\uD800"]', '{"\\uDC00":0}',
+    '9007199254740992', '-9007199254740992', '9007199254740992e0', '9007199254740992.0', '1e400', depth65,
+  ]) {
+    assert.throws(() => parseJsonBody(raw), TypeError);
+  }
+  assert.throws(() => parseJsonBody('private invalid text'), { name: 'TypeError', message: 'Invalid payload JSON' });
+
+  let called = false;
+  const hook = () => { called = true; return null; };
+  const cyclic: { self?: unknown } = {};
+  cyclic.self = cyclic;
+  for (const body of [
+    undefined, NaN, Infinity, 9007199254740992, 1n, Symbol(), hook, '\ud800', new Date(), cyclic, Array(1),
+    { hidden: undefined }, { toJSON: hook }, { get x() { return hook(); } }, { [Symbol()]: true },
+    new Proxy({}, { ownKeys() { throw new Error('private caught error'); } }), JSON.parse(depth65),
+  ]) {
+    assert.throws(() => encodePlaintext({ type: 'application/json', body }),
+      { name: 'TypeError', message: 'Invalid JSON payload value' });
+  }
+  assert.equal(called, false);
+  assert.throws(() => encodePlaintext({ type: 'application/json', body: null, attachments: [] } as Payload), /payload fields/);
+});
+
+test('a failed seal erases its plaintext and leaves the ratchet reusable', async (t) => {
+  const { trust, forward, now } = await setup();
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
+  const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+  let plaintext: Uint8Array | undefined;
+  const failure = t.mock.method(crypto.subtle, 'encrypt', async (...args: Parameters<typeof encrypt>) => {
+    const [, , data] = args;
+    if (data instanceof Uint8Array && data.length >= 1024) {
+      plaintext = data;
+      throw new Error('Test encryption failure');
+    }
+    return encrypt(...args);
+  });
+  const message = { type: 'application/json', body: 42 } as const;
+  const id = new Uint8Array(16);
+  await assert.rejects(sender.seal(message, now, now + 1800, id), /Test encryption failure/);
+  failure.mock.restore();
+  assert.ok(plaintext?.every((byte) => byte === 0));
+  const wire = await sender.seal(message, now, now + 1800, id);
+  assert.equal(parseEnvelope(wire).n, 0);
+  assert.deepEqual(await receiver.openPayload(wire, now), message);
 });
 
 test('pairwise ratchets keep skipped keys after failed authentication and serialize concurrent use', async () => {
@@ -251,12 +335,16 @@ test('authenticated invalid payload structures are rejected and consumed', async
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
   const receiver = new Receiver(trust, forward.pair, forward.prekeySeed);
   const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
-  for (const [fields, reason] of [
-    [{ type: 'application/json' }, 'Invalid text payload'],
-    [{ extra: true }, 'Unexpected JSON fields'],
-    [{ attachments: ['unexpected'] }, 'Invalid text payload'],
+  for (const [raw, reason] of [
+    ['{"type":"application/a2a+json","body":{},"attachments":[]}', 'Unsupported payload type'],
+    ['{"type":"text/plain","body":[0.5],"attachments":[]}', 'Invalid text payload'],
+    ['{"type":"application/json","body":false,"attachments":[],"extra":true}', 'Unexpected JSON fields'],
+    ['{"type":"application/json","body":false,"attachments":["unexpected"]}', 'Invalid payload attachments'],
+    ['{"type":"application/json","body":{"a":1,"\\u0061":2},"attachments":[]}', 'Duplicate JSON field'],
+    ['{"type":"application/json","body":9007199254740992e0,"attachments":[]}', 'Invalid JSON payload number'],
+    ['{"type":"application/json","body":"⚠ private invalid contents","attachments":', 'Invalid payload JSON'],
   ] as const) {
-    const payload = utf8.encode(JSON.stringify({ type: 'text/plain', body: 'text', attachments: [], ...fields }));
+    const payload = utf8.encode(raw);
     const malformed = t.mock.method(crypto.subtle, 'encrypt', (...args: Parameters<typeof encrypt>) => {
       const [, , data] = args;
       if (data instanceof Uint8Array && data.length >= 1024) {
@@ -268,8 +356,8 @@ test('authenticated invalid payload structures are rejected and consumed', async
     });
     const wire = await sender.seal('text', now, now + 1800);
     malformed.mock.restore();
-    await assert.rejects(receiver.open(wire, now),
+    await assert.rejects(receiver.openPayload(wire, now),
       (error: Error) => error instanceof PayloadError && error.cause instanceof Error && error.cause.message === reason);
-    await assert.rejects(receiver.open(wire, now), { message: 'Replayed envelope' });
+    await assert.rejects(receiver.openPayload(wire, now), { message: 'Replayed envelope' });
   }
 });

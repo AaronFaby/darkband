@@ -33,7 +33,7 @@ Strict mode accepts only a one-time prekey.
   text. Reuse the receiver object to enforce replay checks.
 
 The TypeScript methods are asynchronous. Python uses synchronous calls
-and snake_case field names. Treat received text as untrusted input even
+and snake_case field names. Treat received content as untrusted input even
 after verifying the sender. The example uses throwaway private keys.
 
 If a new revocation list arrives during a send or receive, the operation
@@ -48,12 +48,48 @@ the send time and the prekey expiry. The receiver rejects expired messages
 and send times more than five minutes ahead of its clock. Each session
 lasts less than 30 days at send time.
 
+## Payloads
+
+Pass a string to send `text/plain`. For structured data, pass a typed
+payload to the same sender or room function. Both the type and the body
+are encrypted. In TypeScript, use the following calls at the two endpoints.
+
+```ts
+const body = { type: 'review_requested', pr: 42, commit: 'abc123' };
+const wire = await sender.seal({ type: 'application/json', body }, now, expiresAt);
+const payload = await receiver.openPayload(wire, now);
+```
+
+In Python, use the corresponding calls.
+
+```python
+from darkband.pairwise import Payload
+
+body = {"type": "review_requested", "pr": 42, "commit": "abc123"}
+wire = sender.seal(Payload("application/json", body), now, expires_at)
+payload = receiver.open_payload(wire, now)
+```
+
+Read `payload.type` and `payload.body` for either format. Validate the body
+against your application's schema. The original `open` method only returns
+text. Calling it on a JSON message rejects the payload and consumes the
+authenticated message, so choose the typed method before opening.
+
+JSON bodies can be objects, arrays, strings, numbers, booleans or null.
+Use unique string keys, valid Unicode and at most 64 nested containers.
+Numbers use finite double precision. Integers must be between
+−9,007,199,254,740,991 and 9,007,199,254,740,991. Encode larger identifiers
+or exact decimals as strings. JSON preserves values, with no guarantee
+of whitespace, numeric spelling or key order. The encrypted payload has
+an empty `attachments` array. Other media types, including the reserved
+`application/a2a+json`, are unsupported.
+
 ## Encoding and derivation
 
 All binary fields in JSON use unpadded base64url. Integers in binary input
 to the algorithms below are unsigned big-endian. Times are Unix seconds.
-Hash means SHA-256. Labels are ASCII without a terminator. JSON numbers
-use integer syntax and range from zero through 2⁵³ − 1. Reject duplicate
+Hash means SHA-256. Labels are ASCII without a terminator. Envelope and
+header numbers use integer syntax and range from zero through 2⁵³ − 1. Reject duplicate
 and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
 
 1. Hash the concatenation of the byte 2, sender and recipient instance IDs
@@ -74,8 +110,8 @@ and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
    The commitment is the hash of `asm/v1/commit` followed by the content key.
 5. Use the exact [section 5.7](plan.md#57-envelope-format-and-replay-rules)
    fields with a single recipient and all five setup fields. Encode the
-   payload as UTF-8 JSON with type `text/plain`, a string body and empty
-   attachments. Prefix its 4-byte length and zero-pad to a multiple of
+   [payload](#payloads) as UTF-8 JSON with the fields `type`, `body` and
+   `attachments`. Prefix its 4-byte length and zero-pad to a multiple of
    1,024 bytes. Encrypt using AES-256-GCM with the content key and payload
    nonce, authenticating the original UTF-8 header bytes. Append the
    16-byte tag. Sign the two length-prefixed byte strings under

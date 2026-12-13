@@ -30,6 +30,7 @@ const reviewer = ['--state-dir', 'reviewer'];
 const fingerprint = /Enrollment key SHA-256 ([a-f0-9]{64})/;
 const masterPin = /Organization master key SHA-256 ([a-f0-9]{64})/;
 const send = (state, id) => [...state, 'send', 'review', '--request-id', id, '--json'];
+const jsonType = ['--type', 'application/json'];
 const inbox = (state) => [...state, 'inbox', '--json'];
 const install = (state, path) => [...state, 'cert', 'install', '--from', path];
 
@@ -581,8 +582,9 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
   await cli([...admin, 'approve', ...approvals], { clock });
   for (const { status, stderr } of await Promise.all(enrollments.map(({ done }) => done))) assert.equal(status, 0, stderr);
 
-  const oversized = await launch(send(author, 'too-large-for-room'), {
-    input: 'x'.repeat(184 * 1024), clock, env: { DARKBAND_TEST_WATCH_RELAY: '1' },
+  const sendJson = (id) => [...send(author, id), ...jsonType];
+  const oversized = await launch(sendJson('too-large-for-room'), {
+    input: JSON.stringify('x'.repeat(184 * 1024)), clock, env: { DARKBAND_TEST_WATCH_RELAY: '1' },
   }).done;
   assert.equal(oversized.status, 1, oversized.stderr);
   assert.match(oversized.stderr, /wire size limit/);
@@ -590,25 +592,28 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
 
   const follow = launch([...inbox(reviewer), '--follow'], { clock, env: { DARKBAND_TEST_WATCH_RELAY: '1' } });
   if (clock) await follow.match('stderr', /WebSocket connected 1\n[\s\S]*\/pull HTTP 200/);
-  const receipt = JSON.parse(await cli(send(author, 'hello-room'), { input: 'One ciphertext for three peers', clock }));
+  const notice = { type: 'review_requested', pr: 42, commit: 'abc123' };
+  const receipt = JSON.parse(await cli(sendJson('hello-room'), { input: JSON.stringify(notice), clock }));
   assert.deepEqual(receipt.recipients, instances.slice(1).map((instance_id) => ({ instance_id, status: 'queued' })));
   const sent = (id) => query('author', 'SELECT wire,receipt FROM sends WHERE request_id = ?', id);
   const wraps = parseEnvelopes(sent('hello-room').wire);
   assert.deepEqual(wraps.map((wrap) => Buffer.from(wrap.recipientInstance).toString('base64url')), instances.slice(1));
   if (clock) await follow.match('stderr', /WebSocket wake 1\n/);
-  const [live] = await follow.match('stdout', /\{[^\n]+"body":"One ciphertext for three peers"\}/);
+  const [live] = await follow.match('stdout', new RegExp(`[^\n]+"msg_id":"${receipt.msg_id}"[^\n]+\n`));
   const otherRecipients = await Promise.all(states.slice(2).map(async (state) => JSON.parse(await cli(inbox(state), { clock }))));
   for (const record of [JSON.parse(live), ...otherRecipients]) {
-    assert.equal(record.body, 'One ciphertext for three peers');
+    assert.equal(record.type, 'application/json');
+    assert.deepEqual(record.body, notice);
     assert.equal(record.msg_id, receipt.msg_id);
     assert.equal(record.seq, receipt.seq);
   }
   await eventually(() => query('reviewer', 'SELECT cursor FROM rooms').cursor === receipt.seq, 'Follower cursor did not advance');
-  const retry = (id) => [...author, 'send', 'review', '--retry', id, '--json'];
-  const body = 'A recoverable four-member send';
+  const retry = (id) => [...author, 'send', 'review', '--retry', id, '--json', ...jsonType];
+  const body = ['A recoverable four-member send', null, 1.5];
+  const input = JSON.stringify(body) + '\n';
   if (clock) {
     for (const phase of ['before', 'after']) {
-      await cli(send(author, phase), { input: body, clock, env: { DARKBAND_TEST_DROP_SEND: phase }, failure: /Test interrupted send/ });
+      await cli(sendJson(phase), { input, clock, env: { DARKBAND_TEST_DROP_SEND: phase }, failure: /Test interrupted send/ });
       assert.equal(sent(phase).receipt, null);
       assert.equal(parseEnvelopes(sent(phase).wire).length, 3);
     }
@@ -625,7 +630,7 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
     for (const phase of ['after', 'before']) {
       const prior = sent(phase).wire;
       const hash = createHash('sha256').update(prior).digest('base64url');
-      const retried = JSON.parse(await cli(retry(phase), { input: body, clock, env: { DARKBAND_TEST_FORBID_WIRE: hash } }));
+      const retried = JSON.parse(await cli(retry(phase), { input, clock, env: { DARKBAND_TEST_FORBID_WIRE: hash } }));
       const excluded = retried.recipients.find(({ instance_id }) => instance_id === instances[3]);
       if (phase === 'after') {
         assert.deepEqual(excluded, { instance_id: instances[3], status: 'queued' });
@@ -636,7 +641,7 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
       }
     }
   } else {
-    afterRevocation = JSON.parse(await cli(send(author, 'after-revocation'), { input: body }));
+    afterRevocation = JSON.parse(await cli(sendJson('after-revocation'), { input }));
   }
   assert.deepEqual(afterRevocation.recipients, [
     ...instances.slice(1, 3).map((instance_id) => ({ instance_id, status: 'queued' })),
@@ -647,5 +652,9 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
   const caughtUp = (await cli(inbox(states[2]), { clock })).trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(caughtUp.at(-1).seq, afterRevocation.seq);
   assert.equal(caughtUp.length, clock ? 2 : 1);
+  for (const record of caughtUp) {
+    assert.equal(record.type, 'application/json');
+    assert.deepEqual(record.body, body);
+  }
   assert.equal(await cli(inbox(states[2]), { clock }), '');
 });
