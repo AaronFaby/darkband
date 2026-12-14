@@ -151,7 +151,8 @@ function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
   return current;
 }
 
-async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object, expiry: number, at?: number) {
+async function postSend(context: PreparedRoom, operation: 'claim' | 'send', input: object, record: SendRecord, at?: number) {
+  const expiry = record.expires_at;
   if (expiry <= nowSeconds()) throw expiredSend();
   try {
     const response = await post(context, operation, input, at);
@@ -160,6 +161,9 @@ async function postSend(context: PreparedRoom, operation: 'claim' | 'send', inpu
   } catch (error) {
     if (error instanceof RelayResponseError) {
       if (error.code === 'expired_message' || expiry <= nowSeconds()) throw expiredSend();
+      if (error.status === 403 && error.code === 'sender_quarantined') {
+        throw new Error(`Sending is quarantined. Retry with --retry=${record.request_id} and the original input after release`, { cause: error });
+      }
       if (error.code === 'invalid_message_expiry' || error.code === 'invalid_envelope_time_or_setup') {
         throw new Error(`${error.message}. Check the message expiry and system clock`, { cause: error });
       }
@@ -207,7 +211,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
       const at = nowSeconds();
       const result = await postSend(context, 'claim', {
         id: record.message_id, exp: record.expires_at, reconcile: true, sessions,
-      }, record.expires_at, at);
+      }, record, at);
       return { at, result };
     };
     let offered = offers.size <= MAX_SESSION_OFFERS ? [...offers.values()] : [];
@@ -363,10 +367,10 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
   const instances = new Set(eligible.map((index) => encode(room.peers[index].instanceId)));
   const addressed = parseEnvelopes(wire);
   if (addressed.every(({ recipientInstance }) => instances.has(encode(recipientInstance)))) {
-    return postSend(context, 'send', { wire }, record.expires_at);
+    return postSend(context, 'send', { wire }, record);
   }
   // Recover an earlier acceptance without uploading a wrap for a now-ineligible recipient.
-  const previous = await postSend(context, 'send', { id: record.message_id, digest: wireDigest(wire) }, record.expires_at);
+  const previous = await postSend(context, 'send', { id: record.message_id, digest: wireDigest(wire) }, record);
   if (previous && Object.keys(previous).length === 0) throw new RelayResponseError('send', 409, 'recipients_changed');
   return previous;
 }

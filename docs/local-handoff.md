@@ -164,6 +164,10 @@ If others can receive, the receipt lists the unavailable peer as
 `skipped` with reason `no_prekey`. Refilling helps future sends.
 Retrying an accepted send returns its original receipt.
 
+The local relay uses the same [room request limits](hosted-relay.md#request-limits)
+as a hosted room. On HTTP 429, wait for the limit to reset before retrying
+with the original ID and input.
+
 ## Check delivery
 
 After an accepted send, run this command from the original sender's

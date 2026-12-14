@@ -670,7 +670,7 @@ async function sqliteRoom(t, beforeTransaction = () => {}) {
   const { Room } = await import("../relay/worker.mjs");
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const room = new Room({ storage: {
+  const context = { storage: {
     sql: {
       exec(query, ...bindings) {
         if (query.includes("CREATE TABLE")) return db.exec(query);
@@ -693,8 +693,8 @@ async function sqliteRoom(t, beforeTransaction = () => {}) {
         throw error;
       }
     },
-  } });
-  return { db, room };
+  } };
+  return { db, room: new Room(context), restart: () => new Room(context) };
 }
 
 function workerCall(worker, origin, { path, prepare }) {
@@ -797,6 +797,56 @@ test("relay rechecks nonce freshness and replay before pruning expired data", as
   db.exec("UPDATE prekeys SET record = 'record' WHERE key_id = 'expired'");
   assert.deepEqual(await pull(fresh), { status: 409, result: { error: "replay" } });
   assert.equal(record.get().record, "record");
+});
+
+test("relay persists room and instance rate limits with replay checks and atomic minute rollover", async (t) => {
+  let clock = Math.floor(now() / 60) * 60 + 59;
+  t.mock.method(Date, "now", () => clock * 1000);
+  const origin = "http://127.0.0.1:8787";
+  const { manifest, room, path, prepare } = await enrolled(origin, 4);
+  const { db, room: worker, restart } = await sqliteRoom(t);
+  const instances = room.peers.map(({ instanceId }) => encode(instanceId));
+  const rates = db.prepare("SELECT count FROM request_rates WHERE scope = ?");
+  const window = Math.floor(clock / 60);
+  const publishing = await prepare(0, "publish", { manifest, records: [] });
+  const forged = { ...publishing, auth: { ...publishing.auth, instance: instances[1] } };
+  assert.deepEqual(await worker.request(path("publish"), origin, forged), { status: 401, result: { error: "invalid_auth" } });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 0);
+  assert.deepEqual(await worker.request(path("publish"), origin, publishing), { status: 200, result: { ok: true, available: 0 } });
+  assert.equal(rates.get(instances[0]).count, 1);
+  assert.equal(rates.get(instances[1]), undefined);
+  const count = db.prepare("UPDATE request_rates SET count = ? WHERE scope = ?");
+  count.run(239, instances[0]);
+  count.run(718, room.id);
+  const nonce = db.prepare("SELECT 1 FROM nonces WHERE nonce = ?");
+  const signed = await prepare(0, "pull", { after: 0 });
+  const pull = (actor, request) => actor.request(path("pull"), origin, request);
+  assert.deepEqual(await pull(worker, signed), { status: 200, result: {} });
+  assert.equal(rates.get(instances[0]).count, 240);
+  assert.equal(rates.get(room.id).count, 719);
+  const instanceAttempt = await prepare(0, "pull", { after: 0 });
+  assert.deepEqual(await pull(worker, instanceAttempt), { status: 429, result: { error: "instance_rate_limited" } });
+  assert.deepEqual(await pull(worker, await prepare(2, "pull", { after: 0 })), { status: 200, result: {} });
+  assert.equal(rates.get(room.id).count, 720);
+  assert.deepEqual(await pull(worker, signed), { status: 409, result: { error: "replay" } });
+
+  const roomAttempt = await prepare(1, "pull", { after: 0 });
+  const reopened = restart();
+  assert.deepEqual(await pull(reopened, instanceAttempt), { status: 429, result: { error: "instance_rate_limited" } });
+  assert.deepEqual(await pull(reopened, roomAttempt), { status: 429, result: { error: "room_rate_limited" } });
+  assert.equal(rates.get(instances[0]).count, 240);
+  assert.equal(rates.get(instances[1]), undefined);
+  assert.equal(rates.get(room.id).count, 720);
+  assert.equal(nonce.get(instanceAttempt.auth.nonce), undefined);
+  assert.equal(nonce.get(roomAttempt.auth.nonce), undefined);
+
+  clock++;
+  for (const request of [instanceAttempt, roomAttempt]) assert.deepEqual(await pull(reopened, request), { status: 200, result: {} });
+  assert.deepEqual({ ...db.prepare("SELECT window,count FROM request_rates WHERE scope = ?").get(room.id) }, {
+    window: window + 1, count: 2,
+  });
+  assert.equal(rates.get(instances[0]).count, 1);
+  assert.equal(rates.get(instances[1]).count, 1);
 });
 
 test("relay limits resets across new sessions and prekey claims across refills", async (t) => {

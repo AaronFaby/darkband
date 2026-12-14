@@ -48,7 +48,9 @@ This implementation keeps revocation history in memory for the lifetime of each 
 
 ## Hosted identities
 
-The [hosted CLI and relay](hosted-relay.md) verify a master-signed invitation under `asm/v1/enrollment-grant` and an instance-signed proof under `asm/v1/enroll`. They persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, both certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
+The [hosted CLI and relay](hosted-relay.md) verify a master-signed invitation under `asm/v1/enrollment-grant` and an instance-signed proof under `asm/v1/enroll`. They persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the members' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
+
+After revision 1, the signed directory body may end with a `quarantined` array. It lists each paused instance's base64url ID once, in original room order. Omit the field when nobody is paused. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
 
 For queued messages, the receiver verifies the current credentials and the certificates valid at the message timestamp. The hashes in a setup envelope identify the certificates used to open the session. The receiver applies current revocations to all of these checks. Renewal preserves the enrolled key and instance ID. Revoking the instance permanently denies that ID across renewals.
 

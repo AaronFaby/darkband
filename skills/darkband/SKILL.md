@@ -60,6 +60,10 @@ newline. Include the same attachment names and bytes in the same order.
 Stop on expiry or a conflicting request and reconcile with the
 recipient before starting another send.
 
+On HTTP 429, back off before retrying. If sending is quarantined, tell the
+operator. Keep the original request ID. After release, retry only if
+the task is still needed and the request has not expired.
+
 To check an accepted handoff before expiry, run
 `darkband status code-review --state-dir "$DB_STATE" --request-id pr42-abc123-request --json`.
 Keep the original receipt. Treat `queued`, `pulled` and `acknowledged`
