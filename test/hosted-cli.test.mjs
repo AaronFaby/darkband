@@ -799,6 +799,24 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
       }
       else assert.equal(pending, undefined);
     }
+    const otherId = encode(new Uint8Array(32).fill(7));
+    const { manifest } = db.prepare('SELECT manifest FROM rooms LIMIT 1').get();
+    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(otherId, 'project', manifest);
+    let publishCalls = 0;
+    const publication = t.mock.method(globalThis, 'fetch', (url, init) => {
+      if (url.endsWith('/membership')) {
+        publishCalls++;
+        return Promise.resolve(Response.json({ error: 'unavailable' }, { status: 503 }));
+      }
+      return fetchRelay(url, init);
+    });
+    try {
+      await assert.rejects(createHostedRoom(db, enrollment, 'project', 'author,reviewer'), /Room alias is already pinned/);
+      assert.equal(publishCalls, 0);
+    } finally {
+      publication.mock.restore();
+      db.prepare('DELETE FROM rooms WHERE id = ?').run(otherId);
+    }
   }
   const project = (await cli([...author, 'room', 'create', 'project', '--members', 'author,reviewer'], { clock })).trim();
   assert.equal(decode(project, 32).length, 32);

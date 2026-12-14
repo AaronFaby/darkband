@@ -82,6 +82,8 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   }
   let project = retry ? (await discoverHostedRooms(root)).get(room.id) : undefined;
   if (project instanceof Error) throw project;
+  const pinned = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
+  if (pinned && pinned.id !== room.id) throw new Error('Room alias is already pinned');
   if (!project) {
     try {
       await publishMembership(root, room, log);
