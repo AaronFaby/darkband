@@ -9,9 +9,12 @@ export type Grant = { master: string; relay: string; agentId: string; instanceId
 export type Proof = { grant: Grant; publicKey: string; signature: string };
 export type Manifest = { body: string; signature: string };
 export type Retention = 'ephemeral' | 'persistent';
+export type RoomMembership = Readonly<{
+  epoch: number; members: readonly number[]; admins: readonly number[]; root: string; head: string;
+}>;
 export type Room = {
   id: string; strict: boolean; fallbackDays: number; retention: Retention; relay: string; cutoff: number;
-  trust: Trust; peers: Peer[]; keys: Uint8Array[]; quarantined?: readonly string[];
+  trust: Trust; peers: Peer[]; keys: Uint8Array[]; quarantined?: readonly string[]; membership?: RoomMembership;
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
@@ -24,7 +27,7 @@ const ENROLL_CONTEXT = 'asm/v1/enroll';
 const ROOM_CONTEXT = 'asm/v1/membership';
 const REQUEST_CONTEXT = 'asm/v1/request';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack', 'status', 'session-ack', 'session-reset', 'events']);
+const operations = new Set(['publish', 'claim', 'send', 'pull', 'ack', 'status', 'session-ack', 'session-reset', 'events', 'rooms', 'membership']);
 
 export function encode(bytes: Uint8Array): string {
   requireBytes(bytes, undefined, 'Bytes to encode');
@@ -332,7 +335,9 @@ export async function verifyRequest(path: string, body: string, auth: Auth, room
   requireInteger(ts);
   if (Math.abs(ts - now) > REQUEST_WINDOW) throw new Error('Request timestamp is outside its authentication window');
   const index = room.peers.findIndex((peer) => encode(peer.instanceId) === instance);
-  if (index < 0) throw new Error('Request instance is outside the room');
+  if (index < 0 || (room.membership && !room.membership.members.includes(index))) {
+    throw new Error('Request instance is outside the room');
+  }
   const message = await requestBody(path, body, instance, ts, nonce);
   const { chain, agentId, instanceId } = room.peers[index];
   const sequence = room.trust.sequence;

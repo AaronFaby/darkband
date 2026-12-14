@@ -13,13 +13,16 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { SESSION_AGE } from '../cli/state.ts';
+import { createHostedRoom } from '../cli/hosted-rooms.ts';
+import { requireEnrollment } from '../cli/provision.ts';
+import { metadata, openState, SESSION_AGE } from '../cli/state.ts';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
 import { sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
+import { membershipId } from '../src/membership.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -665,7 +668,7 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   assert.deepEqual(jsonSignals(offline.stdout), [{ ...signals.transport, status: 'unavailable' }, listWarning, signals.chain]);
 });
 
-test('hosted four-member CLI fans out, follows wakes and skips revoked members' + transport, { timeout: 90000 }, async (t) => {
+test('hosted four-member CLI fans out, follows room wakes and recovers project acceptance' + transport, { timeout: 150000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, origin, launch, cli, query } = harness;
   const roles = ['author', 'reviewer', 'tester', 'operator'];
@@ -768,4 +771,173 @@ test('hosted four-member CLI fans out, follows wakes and skips revoked members' 
     assert.deepEqual(record.body, body);
   }
   assert.equal(await cli(inbox(states[2]), { clock }), '');
+
+  await follow.stop();
+  const list = async (state) => JSON.parse(await cli([...state, 'room', 'list', '--json'], { clock }));
+  await cli([...author, 'room', 'invite', 'review', 'reviewer', '--out', 'root-invite.json'], { clock, failure: /requires? a project room/i });
+  await cli([...author, 'room', 'create', 'project', '--members', 'author,operator'], { clock, failure: /revoked/i });
+  const stagedKey = 'hosted:room-create:project';
+  assert.equal(query('author', 'SELECT value FROM metadata WHERE name = ?', stagedKey), undefined);
+  let stagedProject;
+  if (clock) {
+    using db = openState(join(cwd, 'author'));
+    const enrollment = requireEnrollment(db);
+    const fetchRelay = globalThis.fetch;
+    const reject = (status, code) => t.mock.method(globalThis, 'fetch', (url, init) => url.endsWith('/membership')
+      ? Promise.resolve(Response.json({ error: code }, { status })) : fetchRelay(url, init));
+    for (const [status, code] of [[403, 'invalid_member'], [409, 'project_directory_full'], [503, 'unavailable']]) {
+      const failure = reject(status, code);
+      try {
+        await assert.rejects(createHostedRoom(db, enrollment, 'project', 'author,reviewer'), new RegExp(String(status)));
+      } finally {
+        failure.mock.restore();
+      }
+      const pending = metadata(db, stagedKey);
+      if (status === 503) {
+        assert.ok(pending);
+        stagedProject = await membershipId(pending);
+      }
+      else assert.equal(pending, undefined);
+    }
+    const otherId = encode(new Uint8Array(32).fill(7));
+    const { manifest } = db.prepare('SELECT manifest FROM rooms LIMIT 1').get();
+    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(otherId, 'project', manifest);
+    let publishCalls = 0;
+    const publication = t.mock.method(globalThis, 'fetch', (url, init) => {
+      if (url.endsWith('/membership')) {
+        publishCalls++;
+        return Promise.resolve(Response.json({ error: 'unavailable' }, { status: 503 }));
+      }
+      return fetchRelay(url, init);
+    });
+    try {
+      await assert.rejects(createHostedRoom(db, enrollment, 'project', 'author,reviewer'), /Room alias is already pinned/);
+      assert.equal(publishCalls, 0);
+    } finally {
+      publication.mock.restore();
+      db.prepare('DELETE FROM rooms WHERE id = ?').run(otherId);
+    }
+  }
+  const project = (await cli([...author, 'room', 'create', 'project', '--members', 'author,reviewer'], { clock })).trim();
+  assert.equal(decode(project, 32).length, 32);
+  if (clock) assert.equal(project, stagedProject);
+  const initialProject = (await list(reviewer)).find(({ id }) => id === project);
+  assert.deepEqual(initialProject, {
+    id: project, alias: null, roles: ['author', 'reviewer'], admins: ['author'], epoch: 1, head: project, seq: 0, cursor: null,
+  });
+  assert.deepEqual((await list(states[2])).map(({ alias }) => alias), ['review']);
+  const inviteProject = (role, file) => cli([...author, 'room', 'invite', 'project', role, '--out', file], { clock });
+  const acceptProject = (state, file, failure) => cli([...state, 'room', 'accept', '--from', file, '--as', 'project'], { clock, failure });
+  await inviteProject('reviewer', 'reviewer-project.json');
+  const forged = JSON.parse(readFileSync(join(cwd, 'reviewer-project.json')));
+  forged.invite.signature = encode(new Uint8Array(decode(forged.invite.signature).length));
+  writeFileSync(join(cwd, 'forged-project.json'), JSON.stringify(forged), { mode: 0o600 });
+  await acceptProject(reviewer, 'forged-project.json', /invalid room invitation signature/i);
+  assert.equal(query('reviewer', 'SELECT id FROM rooms WHERE alias = ?', 'project'), undefined);
+  const projectFollower = launch([...inbox(reviewer), '--follow'], { clock, env: {
+    DARKBAND_TEST_WATCH_RELAY: '1', DARKBAND_TEST_WATCH_TIMERS: '1',
+  } });
+  if (clock) await projectFollower.match('stderr', /WebSocket connected 1\n[\s\S]*Timer scheduled 3600000ms\n/);
+  await acceptProject(reviewer, 'reviewer-project.json');
+  assert.ok(query('reviewer', 'SELECT 1 FROM prekeys WHERE room_id = ? AND published = 1 LIMIT 1', project));
+  if (clock) await projectFollower.match('stderr', new RegExp(`/v1/${project}/pull HTTP 200`));
+  async function followed(expected, room, body) {
+    const [line] = await projectFollower.match('stdout', new RegExp(`[^\n]+"msg_id":"${expected.msg_id}"[^\n]+\n`));
+    const record = JSON.parse(line);
+    assert.equal(record.room_id, room);
+    assert.equal(record.seq, expected.seq);
+    assert.equal(record.body, body);
+  }
+  const projectArgs = (id, state = author) => [...state, 'send', 'project', '--request-id', id, '--json'];
+  const projectSend = async (id, input, state) => JSON.parse(await cli(projectArgs(id, state), { input, clock }));
+  const projectStatus = async (id) => JSON.parse(await cli([...author, 'status', 'project', '--request-id', id, '--json'], { clock }));
+  const firstProject = await projectSend('hello-room', 'Project-only handoff');
+  const firstRoot = await cli([...author, 'status', 'review', '--request-id', 'hello-room', '--json'], { clock });
+  assert.equal(JSON.parse(firstRoot).msg_id, receipt.msg_id);
+  assert.equal(firstProject.seq, 1);
+  assert.deepEqual(firstProject.recipients, [{ instance_id: instances[1], status: 'queued' }]);
+  await followed(firstProject, project, 'Project-only handoff');
+  assert.equal((await projectStatus('hello-room')).msg_id, firstProject.msg_id);
+
+  const secondBody = 'Handoff after adding the tester';
+  const projectSaved = (id) => query('author', 'SELECT wire, message_id FROM sends WHERE room_id = ? AND request_id = ?', project, id);
+  let staged;
+  if (clock) {
+    await cli(projectArgs('after-add'), { input: secondBody, clock, env: { DARKBAND_TEST_DROP_SEND: 'before' }, failure: /Test interrupted send/ });
+    staged = projectSaved('after-add');
+    assert.equal(parseEnvelopes(staged.wire)[0].epoch, 1);
+  }
+  const membership = (action) => cli([...author, 'room', action, 'project', 'tester'], { clock });
+  await membership('add');
+  const added = (await list(states[2])).find(({ id }) => id === project);
+  assert.deepEqual(added.roles, ['author', 'reviewer', 'tester']);
+  assert.equal(added.epoch, 2);
+  assert.equal(added.seq, 0);
+  await acceptProject(reviewer, 'reviewer-project.json', /current membership head/i);
+  await inviteProject('tester', 'tester-project.json');
+  await acceptProject(states[2], 'tester-project.json');
+  const secondProject = staged ? JSON.parse(await cli([...author, 'send', 'project', '--retry', 'after-add', '--json'], { input: secondBody, clock }))
+    : await projectSend('after-add', secondBody);
+  if (staged) assert.equal(secondProject.msg_id, staged.message_id);
+  assert.equal(parseEnvelopes(projectSaved('after-add').wire)[0].epoch, 2);
+  assert.deepEqual(secondProject.recipients, instances.slice(1, 3).map((instance_id) => ({ instance_id, status: 'queued' })));
+  await followed(secondProject, project, secondBody);
+  assert.equal(JSON.parse(await cli(inbox(states[2]), { clock })).msg_id, secondProject.msg_id);
+
+  const historical = await projectSend('before-removal', 'Queued by the tester before removal', states[2]);
+  await membership('remove');
+  assert.ok(!(await list(states[2])).some(({ id }) => id === project));
+  const older = JSON.parse(await cli(inbox(author), { clock }));
+  assert.equal(older.msg_id, historical.msg_id);
+  assert.equal(older.body, 'Queued by the tester before removal');
+  assert.deepEqual((await projectStatus('after-add')).recipients.map(({ instance_id }) => instance_id), instances.slice(1, 3));
+  const afterRemoval = await projectSend('after-removal', 'The project excludes the removed tester');
+  assert.deepEqual(afterRemoval.recipients, [{ instance_id: instances[1], status: 'queued' }]);
+  await followed(afterRemoval, project, 'The project excludes the removed tester');
+  const rootBody = 'The tester still receives root handoffs';
+  const rootReceipt = JSON.parse(await cli(send(author, 'root-after-remove'), { input: rootBody, clock }));
+  const rootDelivery = JSON.parse(await cli(inbox(states[2]), { clock }));
+  assert.equal(rootDelivery.msg_id, rootReceipt.msg_id);
+  assert.equal(rootDelivery.body, rootBody);
+  await followed(rootReceipt, rootDelivery.room_id, rootBody);
+
+  assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, secondProject.seq);
+  await membership('add');
+  assert.equal(await cli(inbox(states[2]), { clock }), '');
+  assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, 0);
+  const afterRejoin = await projectSend('after-rejoin', 'The tester receives only the new membership interval');
+  const rejoined = JSON.parse(await cli(inbox(states[2]), { clock }));
+  assert.equal(rejoined.msg_id, afterRejoin.msg_id);
+  assert.equal(rejoined.seq, afterRejoin.seq);
+  await projectFollower.stop();
+  if (clock) assert.deepEqual((await projectFollower.done).stderr.match(/WebSocket connected \d+/g), ['WebSocket connected 1']);
+
+  const staleCursor = query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor;
+  await cli([...author, 'room', 'promote', 'project', 'reviewer'], { clock });
+  await cli([...reviewer, 'room', 'demote', 'project', 'author'], { clock });
+  assert.deepEqual((await list(reviewer)).find(({ id }) => id === project).admins, ['reviewer']);
+  await cli([...author, 'room', 'invite', 'project', 'tester', '--out', 'demoted-invite.json'],
+    { clock, failure: /invitation requires a current room admin/i });
+  await cli([...admin, 'revoke', 'author'], { clock });
+  const repairBody = 'A surviving room administrator can restore a stale member';
+  const repairReceipt = await projectSend('after-recovery', repairBody, reviewer);
+  const staleInbox = await launch(inbox(states[2]), { clock }).done;
+  assert.equal(staleInbox.status, 0, staleInbox.stderr);
+  assert.equal(staleInbox.stdout, '');
+  assert.match(staleInbox.stderr, /project.*unable to verify room membership update.*current invitation/i);
+  assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, staleCursor);
+
+  const waiting = launch([...inbox(states[2]), '--follow'], { clock, env: {
+    DARKBAND_TEST_WATCH_RELAY: '1', DARKBAND_TEST_WATCH_TIMERS: '1',
+  } });
+  await waiting.match('stderr', /unable to verify room membership update/i);
+  if (clock) await waiting.match('stderr', /Timer scheduled 3600000ms\n/);
+  await cli([...reviewer, 'room', 'invite', 'project', 'tester', '--out', 'recovery-invite.json'], { clock });
+  await acceptProject(states[2], 'recovery-invite.json');
+  const [restored] = await waiting.match('stdout', new RegExp(`[^\n]+"msg_id":"${repairReceipt.msg_id}"[^\n]+\n`));
+  assert.equal(JSON.parse(restored).body, repairBody);
+  await eventually(() => query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor === repairReceipt.seq,
+    'Recovered follower cursor did not advance');
+  await waiting.stop();
+  if (clock) assert.doesNotMatch((await waiting.done).stderr, /WebSocket wake/);
 });

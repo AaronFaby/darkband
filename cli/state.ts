@@ -114,6 +114,10 @@ function openDatabase(file: string) {
 
 export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' = 'agent-or-admin'): DatabaseSync {
   const db = openDatabase(join(workspace, 'state.sqlite'));
+  const createSends = `CREATE TABLE IF NOT EXISTS sends (
+    request_id TEXT NOT NULL, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT, recipients TEXT, PRIMARY KEY (room_id, request_id)
+  ) STRICT;`;
   try {
     db.exec(`
       PRAGMA busy_timeout = 5000;
@@ -125,10 +129,7 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       CREATE TABLE IF NOT EXISTS rooms (
         id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, manifest TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS sends (
-        request_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
-        expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT, recipients TEXT
-      ) STRICT;
+      ${createSends}
       CREATE TABLE IF NOT EXISTS prekeys (
         room_id TEXT NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL, seed BLOB NOT NULL,
         expires_at INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
@@ -172,6 +173,12 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       if (current === undefined) storeMetadata(db, 'state:role', role);
       const has = (table: string, column: string) => db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
       if (!has('sends', 'recipients')) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
+      if (db.prepare('PRAGMA table_info(sends)').all().find(({ name }) => name === 'room_id')?.pk === 0) {
+        db.exec(`ALTER TABLE sends RENAME TO sends_old;
+          ${createSends}
+          INSERT INTO sends SELECT request_id, room_id, digest, message_id, expires_at, wire, receipt, recipients FROM sends_old;
+          DROP TABLE sends_old;`);
+      }
       if (!has('prekeys', 'fallback_from')) db.exec('ALTER TABLE prekeys ADD COLUMN fallback_from INTEGER');
       if (!has('prekeys', 'retired')) {
         db.exec('ALTER TABLE prekeys ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))');

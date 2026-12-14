@@ -176,8 +176,11 @@ TypeScript's `sealRoom` and Python's `seal_room` start fresh sessions.
 The CLI calls `sealSessions(trust, targets, seed, body, now, expiresAt, messageId)`.
 For each target, supply `{ pair, acknowledged: false }` to start or
 `{ pair, state, acknowledged }` to resume. Use the original signed
-prekey record with a resumed pair. Each pair has the same room ID,
-epoch 1 and sender. Save the returned `wire` and replacement `states`
+prekey record with a resumed pair. All targets in one envelope must
+share the same room ID, membership epoch and sender. The original
+room uses epoch 1. Use the verified membership at the envelope's epoch
+when opening queued messages after a project roster change.
+Save the returned `wire` and replacement `states`
 in one transaction before submitting the wire. Serialize concurrent
 updates and retry an uncertain send with its exact saved bytes.
 

@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
+import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { Receiver, sealRoom, type Pair } from '../src/crypto/pairwise.ts';
+import { signPrekey } from '../src/crypto/prekey.ts';
+import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import { createDirectory, deliveryRoom, eligibleRecipients, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { authenticate, decode, encode, issue, prove, verifyRequest } from '../src/local.ts';
+import {
+  changeRoom, createRoom, createRoomInvite, MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAt, membershipId, membershipSigner,
+  verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog,
+} from '../src/membership.ts';
+
+const now = 1_780_000_000;
+const seed = (n: number) => new Uint8Array(32).fill(n);
+const id = (n: number) => new Uint8Array(16).fill(n);
+const master = generateSigningKeyPair(seed(1));
+const pin = createHash('sha256').update(master.publicKey).digest('hex');
+const authority = { adminSeed: encode(seed(2)), revokerSeed: encode(seed(3)) };
+const grants = Array.from({ length: 4 }, (_, i) => ({
+  master: encode(master.publicKey), relay: 'https://relay.example.com', agentId: encode(id(10 + i)),
+  instanceId: encode(id(20 + i)), nonce: encode(id(30 + i)), expiresAt: now + 60,
+}));
+const proofs = grants.map((grant, i) => prove(grant, seed(i + 4), now));
+const fixture = (async () => {
+  const manifest = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now, 3, 'persistent');
+  const directory = await createDirectory(manifest, authority, now);
+  return { directory, root: await verifyDirectory(directory, pin, now) };
+})();
+
+function resigned(entry: RoomLog[number], patch: object, signer: number, raw?: (text: string) => string): RoomLog[number] {
+  const text = JSON.stringify({ ...JSON.parse(Buffer.from(entry.body, 'base64url').toString('utf8')), ...patch });
+  const bytes = Buffer.from(raw ? raw(text) : text);
+  return { body: encode(bytes), signature: encode(sign('asm/v1/membership', bytes, seed(signer + 4))) };
+}
+
+test('project membership authenticates ordered roles, pins history, and survives root certificate renewal or denial', async () => {
+  const { root, directory } = await fixture;
+  const initial = await createRoom(root, 0, [2, 1, 0], seed(4));
+  const view = await verifyMembership(root, initial);
+  assert.deepEqual(view.membership, { epoch: 1, root: root.id, head: view.id, members: [0, 1, 2], admins: [0] });
+  assert.equal(await membershipId(initial), view.id);
+  assert.notEqual(view.id, root.id);
+  assert.notEqual(await membershipId(await createRoom(root, 0, [0, 1, 2], seed(4))), view.id);
+  assert.equal(view.retention, root.retention);
+  assert.equal(view.fallbackDays, root.fallbackDays);
+  assert.deepEqual(view.peers.map(({ instanceId }) => encode(instanceId)), grants.map(({ instanceId }) => instanceId));
+  assert.deepEqual(await eligibleRecipients(view, 0, now), [1, 2]);
+  await assert.rejects(eligibleRecipients(view, 3, now), /Invalid room sender/);
+
+  const promoted = await changeRoom(root, initial, 0, 'promote', 1, seed(4));
+  const added = await changeRoom(root, promoted, 1, 'add', 3, seed(5));
+  const demoted = await changeRoom(root, added, 1, 'demote', 0, seed(5));
+  const removed = await changeRoom(root, demoted, 1, 'remove', 0, seed(5));
+  const latest = await verifyMembership(root, removed, initial);
+  assert.equal(latest.id, view.id);
+  assert.equal(membershipSigner(removed), 1);
+  assert.equal(latest.membership!.epoch, 5);
+  assert.deepEqual(latest.membership!.members, [1, 2, 3]);
+  assert.deepEqual(latest.membership!.admins, [1]);
+  assert.deepEqual(membershipAt(latest, 2)!.admins, [0, 1]);
+  assert.equal(membershipAt(latest, 6), undefined);
+  assert.equal(memberSince(latest, 3), 3);
+  assert.equal(memberSince(latest, 0), undefined);
+  assert.deepEqual(await eligibleRecipients(latest, 1, now), [2, 3]);
+  const path = `/v1/${latest.id}/pull`;
+  const former = await authenticate(path, '{}', grants[0].instanceId, seed(4), now);
+  await assert.rejects(verifyRequest(path, '{}', former, latest, now), /outside the room/);
+
+  const renewed = await reviseDirectory(directory, authority, 'renew', 1, now + 1);
+  const revoked = await reviseDirectory(renewed, authority, 'revoke', 0, now + 2);
+  const current = await verifyDirectory(revoked, pin, now + 2, directory);
+  assert.deepEqual((await verifyMembership(current, removed, promoted)).membership, latest.membership);
+  await verifyNewSigners(root, removed, 0, now);
+  await verifyNewSigners(current, removed, promoted.length, now + 2);
+  await assert.rejects(verifyNewSigners(current, removed, initial.length, now + 2), /Revoked/);
+  await assert.rejects(verifyNewSigners(current, removed, removed.length + 1, now + 2), /Pinned room membership/);
+});
+
+test('project membership rejects invalid actors, transitions, canonical encodings and pinned forks', async () => {
+  const { root } = await fixture;
+  const initial = await createRoom(root, 0, [0, 1, 2], seed(4));
+  const updated = await changeRoom(root, initial, 0, 'remove', 2, seed(4));
+  const fork = await changeRoom(root, initial, 0, 'add', 3, seed(4));
+  await assert.rejects(verifyMembership(root, initial, updated), /rollback/);
+  await assert.rejects(verifyMembership(root, fork, updated), /Conflicting/);
+  await assert.rejects(verifyMembership(root, Array(MAX_MEMBERSHIP_ENTRIES + 1).fill(initial[0])), /log length/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], { signer: 1 }, 1)]), /current room admin/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], { previous: root.id }, 0)]), /signed predecessor/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], { room: root.id }, 0)]), /signed predecessor/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], { epoch: 3 }, 0)]), /signed predecessor/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], { target: 4 }, 0)]), /member index/);
+  await assert.rejects(verifyMembership(root, [initial[0], resigned(updated[1], {}, 1)]), /membership signature/);
+  await assert.rejects(verifyMembership(root, [resigned(initial[0], { members: [1, 0, 2] }, 0)]), /Noncanonical/);
+  await assert.rejects(verifyMembership(root, [resigned(initial[0], {}, 0, (raw) => `{"epoch":1,${raw.slice(1)}`)]), /Noncanonical/);
+  await assert.rejects(verifyMembership(root, [resigned(initial[0], { policy: 'different' }, 0)]), /record fields/);
+  await assert.rejects(createRoom(root, 0, [1, 2], seed(4)), /creator/);
+  await assert.rejects(createRoom(root, 0, [0, 1, 1], seed(4)), /Duplicate/);
+  await assert.rejects(createRoom(root, 0, [0, 1], seed(5)), /Signing seed/);
+  await assert.rejects(changeRoom(root, updated, 0, 'remove', 1, seed(4)), /two members/);
+  await assert.rejects(changeRoom(root, updated, 0, 'demote', 0, seed(4)), /one admin/);
+});
+
+test('room invitations pin the exact project head and require a live room admin and recipient', async () => {
+  const { root, directory } = await fixture;
+  const initial = await createRoom(root, 0, [0, 1, 2], seed(4));
+  const room = await verifyMembership(root, initial);
+  const invitation = await createRoomInvite(room, 0, 1, now, seed(4));
+  const body = JSON.parse(Buffer.from(invitation.body, 'base64url').toString('utf8'));
+  assert.deepEqual(body, {
+    root: root.id, creator: 0, room: room.id, head: room.id, epoch: 1, inviter: 0, recipient: 1, iat: now, exp: now + 86400,
+  });
+  await verifyRoomInvite(room, invitation, 1, now);
+  await verifyRoomInvite(room, invitation, 1, now - CLOCK_SKEW);
+  await assert.rejects(verifyRoomInvite(room, invitation, 1, now - CLOCK_SKEW - 1), /validity interval/);
+  const lastSecond = now + 86400 - 1;
+  const refreshed = await reviseDirectory(directory, authority, 'refresh', undefined, lastSecond);
+  const refreshedRoom = await verifyMembership(await verifyDirectory(refreshed, pin, lastSecond, directory), initial);
+  await verifyRoomInvite(refreshedRoom, invitation, 1, lastSecond);
+  await assert.rejects(verifyRoomInvite(refreshedRoom, invitation, 1, lastSecond + 1), /validity interval/);
+  await assert.rejects(verifyRoomInvite(room, invitation, 2, now), /different member/);
+  await assert.rejects(verifyRoomInvite(room, { ...invitation, signature: initial[0].signature }, 1, now), /invitation signature/);
+  await assert.rejects(createRoomInvite(room, 1, 2, now, seed(5)), /current room admin/);
+  await assert.rejects(createRoomInvite(room, 0, 3, now, seed(4)), /current room member/);
+  await assert.rejects(createRoomInvite(room, 0, 1, now, seed(6)), /Signing seed/);
+  await assert.rejects(createRoomInvite({ ...room }, 0, 1, now, seed(4)), /verified project room/);
+  const other = await verifyMembership(root, await createRoom(root, 0, [0, 1, 2], seed(4)));
+  await assert.rejects(verifyRoomInvite(other, invitation, 1, now), /current membership head/);
+  for (const patch of [{ root: room.id }, { creator: 1 }, { room: root.id }, { exp: now + 86401 }]) {
+    const altered = Buffer.from(JSON.stringify({ ...body, ...patch }));
+    const signed = { body: encode(altered), signature: encode(sign('asm/v1/room-invite', altered, seed(4))) };
+    await assert.rejects(verifyRoomInvite(room, signed, 1, now), /canonical room invitation/);
+  }
+
+  const later = await changeRoom(root, initial, 0, 'promote', 1, seed(4));
+  const updated = await verifyMembership(root, later, initial);
+  await assert.rejects(verifyRoomInvite(updated, invitation, 1, now), /current membership head/);
+  const fresh = await createRoomInvite(updated, 1, 0, now, seed(5));
+  await verifyRoomInvite(updated, fresh, 0, now);
+  const denied = await reviseDirectory(directory, authority, 'revoke', 0, now + 1);
+  const current = await verifyDirectory(denied, pin, now + 1, directory);
+  await assert.rejects(verifyRoomInvite(await verifyMembership(current, initial), invitation, 1, now + 1), /Revoked/);
+  const revokedRoom = await verifyMembership(current, later);
+  await assert.rejects(verifyRoomInvite(revokedRoom, fresh, 0, now + 1), /Revoked/);
+  await assert.rejects(createRoomInvite(revokedRoom, 1, 0, now + 1, seed(5)), /Revoked/);
+});
+
+test('fan-out authenticates the signed epoch and delivers historical wires only to continuously enrolled recipients', async () => {
+  const { root, directory } = await fixture;
+  const initial = await createRoom(root, 0, [0, 1, 2], seed(4));
+  const genesis = await verifyMembership(root, initial);
+  const removedRecipient = await changeRoom(root, initial, 0, 'remove', 2, seed(4));
+  const rejoined = await changeRoom(root, removedRecipient, 0, 'add', 2, seed(4));
+  const promoted = await changeRoom(root, rejoined, 0, 'promote', 1, seed(4));
+  const removedSender = await changeRoom(root, promoted, 1, 'remove', 0, seed(5));
+  const latest = await verifyMembership(root, removedSender, initial);
+  assert.equal(memberSince(latest, 1), 1);
+  assert.equal(memberSince(latest, 2), 3);
+
+  async function targets(epoch: number, keyOffset: number) {
+    return Promise.all([1, 2].map(async (recipient) => {
+      const { publicKey, secretKey } = generateKeyPair(XWING_SUITE, seed(keyOffset + recipient));
+      const prekey = await signPrekey(publicKey, 'one-time', now, now + 300, seed(recipient + 4));
+      const pair: Pair = { room: decode(genesis.id), epoch, sender: root.peers[0], recipient: root.peers[recipient], prekey, strict: root.strict };
+      return { pair, secretKey };
+    }));
+  }
+  const original = await targets(1, 50);
+  const wire = await sealRoom(root.trust, original.map(({ pair }) => pair), seed(4), 'old epoch', now, now + 120, id(80));
+  const verified = await deliveryRoom(directory, latest, wire, now, 1);
+  const { pair, secretKey } = original[0];
+  assert.equal(await new Receiver(verified.trust, { ...pair, sender: verified.peers[0], recipient: verified.peers[1] }, secretKey)
+    .open(wire, now), 'old epoch');
+  await assert.rejects(deliveryRoom(directory, latest, wire, now, 2), /does not match the room peers/);
+
+  const next = await targets(3, 60);
+  const [first, second] = next.map(({ pair }) => pair);
+  await assert.rejects(sealRoom(root.trust, [first, { ...second, epoch: 2 }], seed(4), 'mixed', now, now + 120, id(81)), /room epoch/);
+  const later = await sealRoom(root.trust, [first, second], seed(4), 'new epoch', now, now + 120, id(82));
+  assert.deepEqual(parseEnvelopes(later).map(({ epoch }) => epoch), [3, 3]);
+  await assert.rejects(deliveryRoom(directory, genesis, later, now, 2), /does not match the room peers/);
+  await assert.rejects(deliveryRoom(directory, { ...latest }, later, now, 2), /verified directory snapshot/);
+  assert.equal((await deliveryRoom(directory, latest, later, now, 2)).membership!.epoch, 5);
+});

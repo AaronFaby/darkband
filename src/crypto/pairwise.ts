@@ -344,10 +344,10 @@ export async function sealSessions(trust: Trust, targets: { pair: Pair; state?: 
     return { pair: copyPair(pair), state: state === undefined ? undefined : { ...state }, acknowledged };
   });
   const [{ pair: first }] = peers;
-  if (peers.some(({ pair: { room, strict, epoch, sender } }) => strict !== first.strict || epoch !== 1 || !equalBytes(room, first.room)
+  if (first.epoch === 0 || peers.some(({ pair: { room, strict, epoch, sender } }) => strict !== first.strict || epoch !== first.epoch || !equalBytes(room, first.room)
     || !equalBytes(sender.agentId, first.sender.agentId) || !equalBytes(sender.instanceId, first.sender.instanceId)
     || !equalBytes(sender.chain.admin, first.sender.chain.admin) || !equalBytes(sender.chain.instance, first.sender.chain.instance))) {
-    throw new TypeError('Room envelope requires the same sender, policy and epoch 1 room');
+    throw new TypeError('Room envelope requires the same sender, policy and positive room epoch');
   }
   if (new Set(peers.map(({ pair }) => base64url(pair.recipient.instanceId))).size !== peers.length) {
     throw new TypeError('Room envelope requires distinct recipients');

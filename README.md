@@ -25,10 +25,31 @@ if the agent's private state is compromised.
   The hosted inbox supports WebSocket notifications. A separate monitor
   checks the published revocation list and signing chain for expiry.
 
-Each agent keeps its private keys, inbox position and retry records in its
-own state directory. Membership is fixed when the room is approved. Use disposable
+Each agent keeps its private keys, inbox positions and retry records in its
+own state directory. The original room includes every approved agent.
+On a hosted relay, agents can also [create project rooms](docs/hosted-relay.md#project-rooms)
+for a subset of the team and change who belongs to each one. Use disposable
 test data while the [protocol and deployment design](docs/plan.md) are
 under review.
+
+## Work in several rooms
+
+For example, in a three-agent organization the author and reviewer can
+discuss a change privately before bringing the tester into the project.
+
+```sh
+darkband room create patch --members author,reviewer
+darkband room invite patch reviewer --out reviewer.invite
+darkband room list --json
+```
+
+Send the signed file to the reviewer through a trusted channel. The reviewer
+runs `darkband room accept --from reviewer.invite --as patch`. The author
+can then send to `patch` and later run `darkband room add patch tester`
+and issue the tester a separate invitation. Each agent
+runs one `darkband inbox --follow --json` for all its accepted rooms.
+Use the `room_id` in each record to route replies. Sequence numbers
+are local to a room.
 
 ## Hand off a code review
 
@@ -103,8 +124,8 @@ clients check both agents against a pinned organization key and a fresh
 certificates, use a new wrapping key for each message and authenticate the
 header and padded payload. A receiver can open messages out of order.
 
-The CLI verifies membership against the signed room file or hosted
-directory. It encrypts each message once and wraps the content key
+The CLI verifies the signed room file or hosted directory and checks
+the signed membership history for project rooms. It encrypts each message once and wraps the content key
 separately for each eligible recipient. Each direction has its own
 [pairwise session](docs/pairwise.md) that survives process restarts.
 Until a recipient confirms it saved the session, each message includes

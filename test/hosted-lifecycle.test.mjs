@@ -15,6 +15,7 @@ import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { decode, encode, issueWithAdmin, prove } from '../src/local.ts';
+import { changeRoom, createRoom, verifyMembership } from '../src/membership.ts';
 
 const now = 1_780_000_000;
 const origin = 'https://relay.example.com';
@@ -78,8 +79,8 @@ test('a failed pre-approval renewal leaves its path available to the other membe
   assert.equal(directoryVersion(metadata(db, adminDirectory)), 2);
 });
 
-async function setupInbox(t) {
-  const { workspace, db, admin, proofs, initial } = await setup(t);
+async function setupInbox(t, members) {
+  const { workspace, db, admin, proofs, initial } = await setup(t, members);
   const { expiresAt } = certificateMetadata(decode(directoryCertificate(initial, 0)));
   const before = expiresAt - 1;
   const previous = await reviseDirectory(initial, admin, 'renew', 1, before);
@@ -206,6 +207,84 @@ test('following inbox preserves pending output until the expired sender renews',
   assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM pending_output').get().count, 0);
 });
+
+for (const scenario of ['pull', 'pending output', 'replayed ACK', 'confirmed rejection', 'genuine unknown ACK']) {
+  test(`project inbox handles membership refresh during ${scenario}`, async (t) => {
+    const { workspace, db, enrollment, expiresAt, previous, previousRoom, renewed, newRoom } = await setupInbox(t, 3);
+    Date.now.mock.mockImplementation(() => expiresAt * 1000);
+    const log = await createRoom(previousRoom, 0, [0, 1, 2], seed(1));
+    const removed = await changeRoom(newRoom, log, 0, 'remove', 1, seed(1));
+    const rejoined = await changeRoom(newRoom, removed, 0, 'add', 1, seed(1));
+    const oldRoom = await verifyMembership(previousRoom, log);
+    const room = await verifyMembership(newRoom, rejoined);
+    pinRoom(db, oldRoom, previous.manifest, 'project');
+    const key = `hosted:room-log:${room.id}`;
+    setMetadata(db, key, log);
+    db.prepare('UPDATE rooms SET cursor = 4 WHERE id = ?').run(room.id);
+    if (scenario === 'pending output') {
+      const line = JSON.stringify({ record_type: 'message', sender_instance: encode(room.peers[0].instanceId), body: 'Old pending output' });
+      db.prepare('INSERT INTO pending_output VALUES (?, ?, ?)').run(room.id, 5, line);
+    }
+
+    const prekey = generateKeyPair(XWING_SUITE, seed(4));
+    const record = await signPrekey(prekey.publicKey, 'one-time', expiresAt, expiresAt + 600, seed(2));
+    const { keyId } = await verifyPrekey(record, room.keys[1], expiresAt);
+    db.prepare('INSERT INTO prekeys (room_id, key_id, record, seed, expires_at, published) VALUES (?, ?, ?, ?, ?, 1)')
+      .run(room.id, encode(keyId), encode(record), prekey.secretKey, expiresAt + 600);
+    const wire = await new Sender(room.trust, {
+      room: decode(room.id), epoch: 3, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record,
+    }, seed(1)).seal('Joined again', expiresAt, expiresAt + 300);
+    const messages = captureOutput(t);
+    const pulls = [];
+    const acks = [];
+    let changed = false;
+    let directories = 0;
+    t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+      const [, , id, operation] = new URL(url).pathname.split('/');
+      const input = JSON.parse(JSON.parse(body).body);
+      if (operation === 'directory') {
+        if (scenario === 'pending output' && ++directories === 2) changed = true;
+        return Response.json({ directory: scenario === 'pending output' && !changed ? previous : renewed });
+      }
+      if (operation === 'rooms') return Response.json({ rooms: [{ log: changed ? rejoined : log, seq: 6 }] });
+      if (operation === 'pull') {
+        if (id !== room.id) return Response.json({});
+        pulls.push(input.after);
+        if (scenario === 'confirmed rejection' && pulls.length === 1) return Response.json({ seq: 5, wire: 'invalid wire' });
+        changed = true;
+        return Response.json(input.after < 6 ? { seq: 6, wire } : {});
+      }
+      if (operation === 'ack') {
+        assert.equal(id, room.id);
+        acks.push(input.seq);
+        if (input.seq === 4 && (scenario === 'replayed ACK' || scenario === 'genuine unknown ACK')) {
+          changed = scenario === 'replayed ACK';
+          return Response.json({ error: 'unknown_delivery' }, { status: 404 });
+        }
+        return Response.json({ ok: true });
+      }
+      if (operation === 'session-ack') return Response.json({ ok: true });
+      assert.equal(operation, 'publish');
+      return Response.json({ ok: true, available: 100 });
+    });
+
+    if (scenario === 'genuine unknown ACK') {
+      await assert.rejects(inbox(db, workspace, enrollment, false), /unknown_delivery/);
+      assert.deepEqual(acks, [4]);
+      assert.deepEqual(pulls, []);
+      assert.deepEqual(messages, []);
+      assert.equal(db.prepare('SELECT cursor FROM rooms WHERE id = ?').get(room.id).cursor, 4);
+      return;
+    }
+    await inbox(db, workspace, enrollment, false);
+    assert.deepEqual(messages, ['Joined again']);
+    assert.deepEqual(pulls, scenario === 'pull' ? [4, 0, 6] : scenario === 'confirmed rejection' ? [4, 4, 0, 6] : [0, 6]);
+    assert.deepEqual(acks, scenario === 'pending output' ? [6] : [4, 6]);
+    assert.deepEqual(metadata(db, key), rejoined);
+    assert.equal(db.prepare('SELECT cursor FROM rooms WHERE id = ?').get(room.id).cursor, 6);
+    assert.equal(db.prepare('SELECT 1 FROM pending_output WHERE room_id = ?').get(room.id), undefined);
+  });
+}
 
 for (const closeDuring of ['pull', 'wait']) {
   test(`following inbox backs off when its socket closes during ${closeDuring}`, { timeout: 15000 }, async (t) => {

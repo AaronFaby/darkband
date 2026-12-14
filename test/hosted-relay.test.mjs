@@ -14,6 +14,7 @@ import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
 import { makeControl } from "../src/session-control.ts";
 
 import { post, start } from "./fixtures/hosted-relay.mjs";
@@ -531,7 +532,7 @@ async function hostedAlarmRoom(t, faults = {}) {
   let clock = now() * 1000 + 750;
   t.mock.method(Date, "now", () => clock);
   const origin = "https://relay.example.com";
-  const [master, admin, revoker, ...peers] = Array.from({ length: 5 }, () => generateSigningKeyPair());
+  const [master, admin, revoker, ...peers] = Array.from({ length: 3 + (faults.memberCount ?? 2) }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
   const grants = peers.map(() => ({
@@ -547,26 +548,27 @@ async function hostedAlarmRoom(t, faults = {}) {
   const context = sqliteRoomContext(db, {
     sockets, beforeCommit: () => faults.beforeCommit?.(db), sync: () => faults.sync?.(),
   });
-  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin });
+  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: faults.rooms });
   let worker = reopen();
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
   db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(directory));
-  async function call(caller, operation, input) {
-    const path = `/v1/${room.id}/${operation}`;
+  async function call(caller, operation, input, target = room) {
+    const path = `/v1/${target.id}/${operation}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, now());
     const { status, result } = await worker.request(path, origin, { auth, body });
     return [status, result];
   }
-  async function stage(expiry) {
+  async function stage(expiry, target = room) {
     const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
     secretKey.fill(0);
     const record = await signPrekey(publicKey, "one-time", now(), now() + 600, peers[1].privateSeed);
-    assert.deepEqual(await call(1, "publish", { manifest, records: [encode(record)] }), [200, { ok: true, available: 1 }]);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [encode(record)] }, target), [200, { ok: true, available: 1 }]);
     const msg_id = randomId();
-    assert.deepEqual(await call(0, "claim", { id: msg_id }), [200, { record: encode(record) }]);
-    const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record };
-    const { wire, states: [session] } = await sealSessions(room.trust, [{ pair, acknowledged: false }],
+    const epoch = target.membership?.epoch;
+    assert.deepEqual(await call(0, "claim", { id: msg_id, ...(epoch ? { epoch } : {}) }, target), [200, { record: encode(record) }]);
+    const pair = { room: decode(target.id), epoch: epoch ?? 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record };
+    const { wire, states: [session] } = await sealSessions(target.trust, [{ pair, acknowledged: false }],
       peers[0].privateSeed, "durable ciphertext", now(), expiry, decode(msg_id));
     return { wire, msg_id, session };
   }
@@ -612,6 +614,7 @@ async function hostedAlarmRoom(t, faults = {}) {
   return {
     authority, db, directory, grants, peers, pin, room, call, stage, subscribe,
     scheduled: () => context.storage.getAlarm(),
+    projectNotify: (...args) => worker.projectNotify(...args),
     async close(socket) {
       if (socket.readyState !== WebSocket.CLOSED) socket.close(1000);
       await worker.webSocketClose(socket, 1000, "", true);
@@ -628,6 +631,165 @@ async function hostedAlarmRoom(t, faults = {}) {
     },
   };
 }
+
+test("hosted project membership rejects expired targets while the signer remains current", async (t) => {
+  const { authority, directory, room, peers, call, advance, publish } = await hostedAlarmRoom(t, { memberCount: 3 });
+  const seed = peers[0].privateSeed;
+  const submit = (log) => call(0, "membership", { log });
+  const privateLog = await createRoom(room, 0, [0, 1], seed);
+  const shared = await createRoom(room, 0, [0, 1, 2], seed);
+  for (const log of [privateLog, shared]) {
+    assert.deepEqual(await submit(log), [200, { ok: true, id: (await verifyMembership(room, log)).id, epoch: 1 }]);
+  }
+  const add = await changeRoom(room, privateLog, 0, "add", 2, seed);
+  const promote = await changeRoom(room, shared, 0, "promote", 2, seed);
+  const expiry = certificateMetadata(room.peers[2].chain.instance).expiresAt;
+  advance(expiry);
+  const renewed = await reviseDirectory(directory, authority, "renew", 0, expiry);
+  assert.deepEqual(await publish(renewed), { status: 200, result: { ok: true, version: 2 } });
+  for (const log of [add, promote]) assert.deepEqual(await submit(log), [403, { error: "invalid_member" }]);
+});
+
+test("project pointers recover an interrupted send and reject an abandoned request after membership changes", async (t) => {
+  const { Room } = await loadWorker(t);
+  let fixture;
+  let child;
+  let rejectNotice = true;
+  let interrupted;
+  let delayed;
+  let expireAtChild = false;
+  let forwards = 0;
+  const rooms = {
+    getByName(name) {
+      if (name.startsWith("hosted:")) return {
+        projectNotify(...args) {
+          if (rejectNotice) throw new Error("Test pointer destination failure");
+          return fixture.projectNotify(...args);
+        },
+      };
+      return {
+        projectFence: (...args) => child.projectFence(...args),
+        async projectRequest(...args) {
+          forwards++;
+          if (interrupted === "before") {
+            delayed = args;
+            throw new Error("Test delayed child request");
+          }
+          if (expireAtChild) fixture.advance(fixture.room.cutoff);
+          const result = await child.projectRequest(...args);
+          if (interrupted === "after") throw new Error("Test lost child response");
+          return result;
+        },
+      };
+    },
+  };
+  fixture = await hostedAlarmRoom(t, { rooms });
+  const { authority, room: root, peers, pin, call, stage, advance, restart } = fixture;
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const context = sqliteRoomContext(db);
+  child = new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const log = await createRoom(root, 0, [0, 1], peers[0].privateSeed);
+  const room = await verifyMembership(root, log);
+  const reviewer = await fixture.subscribe(1);
+  assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: room.id, epoch: 1 }]);
+  const staged = await stage(now() + 120, room);
+  const relayFailure = [500, { error: "relay_failure" }];
+  t.mock.method(console, "error", () => {});
+  interrupted = "after";
+  assert.deepEqual(await call(0, "send", { wire: staged.wire }, room), relayFailure);
+  interrupted = undefined;
+  const list = (log, seq) => [200, { rooms: [{ log, seq }] }];
+  assert.deepEqual(await call(1, "rooms", {}), list(log, 0));
+  const wakeCount = reviewer.sends.length;
+  const pending = db.prepare("SELECT seq,attempts FROM project_notices");
+  assert.equal(pending.get().seq, 1);
+  const fire = async () => {
+    advance(context.storage.getAlarm() / 1000);
+    await context.runAlarm(child);
+  };
+  await fire();
+  assert.equal(pending.get().attempts, 1);
+  assert.equal(context.storage.getAlarm(), Date.now() + 1000);
+  assert.equal(reviewer.sends.length, wakeCount);
+
+  await restart();
+  const promoted = await changeRoom(root, log, 0, "promote", 1, peers[0].privateSeed);
+  assert.deepEqual(await call(0, "membership", { log: promoted }), [200, { ok: true, id: room.id, epoch: 2 }]);
+  assert.deepEqual(await call(1, "rooms", {}), list(promoted, 0));
+  rejectNotice = false;
+  await fire();
+  assert.equal(pending.get(), undefined);
+  assert.deepEqual(await call(1, "rooms", {}), list(promoted, 1));
+  assert.equal(reviewer.sends.length, wakeCount + 2);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), [200, { seq: 1, wire: staged.wire }]);
+
+  interrupted = "before";
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), relayFailure);
+  interrupted = undefined;
+  const demoted = await changeRoom(root, promoted, 0, "demote", 1, peers[0].privateSeed);
+  assert.deepEqual(await call(0, "membership", { log: demoted }), [200, { ok: true, id: room.id, epoch: 3 }]);
+  assert.deepEqual(await child.projectRequest(...delayed),
+    { response: { status: 409, result: { error: "membership_changed" } }, notices: [] });
+
+  expireAtChild = true;
+  const stale = [403, { error: "stale_directory" }];
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), stale);
+  assert.equal(fixture.db.prepare("SELECT pending FROM project_requests WHERE room = ?").get(room.id).pending, 0);
+  const atCutoff = forwards;
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), stale);
+  assert.equal(forwards, atCutoff);
+});
+
+test("hosted multi-agent room upgrades an unread delivery on restart", async (t) => {
+  const { db, call, restart } = await hostedAlarmRoom(t, { memberCount: 3 });
+  db.exec("ALTER TABLE messages DROP COLUMN epoch");
+  const wire = "ciphertext queued before membership epochs";
+  const digest = createHash("sha256").update(wire).digest("base64url");
+  db.prepare("INSERT INTO messages (seq,sender,msg_id,digest,expires,wire) VALUES (1,0,?,?,?,?)")
+    .run(randomId(), digest, now() + 60, wire);
+  db.exec("INSERT INTO deliveries VALUES (1,1,0,0),(1,2,0,0)");
+  await restart();
+  assert.equal(db.prepare("SELECT epoch FROM messages WHERE seq = 1").get().epoch, 1);
+  const stored = db.prepare("SELECT wire FROM messages WHERE seq = 1");
+  for (const recipient of [1, 2]) {
+    assert.deepEqual(await call(recipient, "pull", { after: 0 }), [200, { seq: 1, wire }]);
+    assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [200, { ok: true }]);
+    assert.equal(stored.get().wire, recipient === 1 ? wire : null);
+  }
+});
+
+test("project expiry pruning respects continuous membership and protects ACKs and live claims", async (t) => {
+  const { Room } = await loadWorker(t);
+  let child;
+  const rooms = { getByName: () => child };
+  const { room: root, peers, pin, call } = await hostedAlarmRoom(t, { memberCount: 3, rooms });
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  child = new Room(sqliteRoomContext(db), { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const initial = await createRoom(root, 0, [0, 1, 2], peers[0].privateSeed);
+  const removed = await changeRoom(root, initial, 0, "remove", 2, peers[0].privateSeed);
+  const rejoined = await changeRoom(root, removed, 0, "add", 2, peers[0].privateSeed);
+  const room = await verifyMembership(root, rejoined);
+  for (const [i, log] of [initial, removed, rejoined].entries()) {
+    assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: room.id, epoch: i + 1 }]);
+  }
+  db.prepare("INSERT INTO project_state VALUES (1,?,?,0,1)").run(room.id, root.id);
+  const ids = Array.from({ length: 6 }, randomId);
+  const insert = db.prepare("INSERT INTO messages (sender,msg_id,digest,expires,wire,epoch) VALUES (0,?,?,?,'wire',?)");
+  for (const [i, id] of ids.entries()) insert.run(id, encode(new Uint8Array(32)), now(), i === 2 ? 3 : 1);
+  db.exec("INSERT INTO deliveries VALUES (1,2,0,0),(2,1,0,0),(3,2,0,0),(4,2,1,1),(5,2,0,0),(6,2,0,0)");
+  db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id) " +
+    "VALUES (2,'claim','record',?,?,0,?)").run(now() - 60, now() + 60, ids[4]);
+  db.prepare("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) VALUES (2,'fallback','record',?,?,1)")
+    .run(now() - 60, now() + 60);
+  db.prepare("INSERT INTO fallback_claims (sender,message_id,owner,key_id,expires) VALUES (0,?,2,'fallback',?)")
+    .run(ids[5], now() + 60);
+
+  assert.deepEqual(await call(2, "pull", { after: 0 }, room), [200, { seq: 3, expired: true }]);
+  assert.deepEqual(db.prepare("SELECT seq FROM messages ORDER BY seq").all().map(({ seq }) => seq), [2, 3, 4, 5, 6]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), [200, { seq: 2, expired: true }]);
+});
 
 test("hosted wakes survive committed append interruption, coalesce during backoff, and stop offline", async (t) => {
   let rollback = false;
