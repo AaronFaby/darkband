@@ -20,6 +20,7 @@ import { authenticate, decode, encode, issue, prove, verifyRoom } from "../src/l
 import { makeControl } from "../src/session-control.ts";
 import { refill } from "../cli/relay.ts";
 import { openState } from "../cli/state.ts";
+import { sqliteRoomContext } from "./fixtures/sqlite-room.mjs";
 
 const launcher = fileURLToPath(new URL("../relay/serve.mjs", import.meta.url));
 const now = () => Math.floor(Date.now() / 1000);
@@ -670,31 +671,8 @@ async function sqliteRoom(t, beforeTransaction = () => {}) {
   const { Room } = await import("../relay/worker.mjs");
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const context = { storage: {
-    sql: {
-      exec(query, ...bindings) {
-        if (query.includes("CREATE TABLE")) return db.exec(query);
-        const rows = db.prepare(query).all(...bindings);
-        return { toArray: () => rows, one: () => {
-          assert.equal(rows.length, 1);
-          return rows[0];
-        } };
-      },
-    },
-    transactionSync(callback) {
-      beforeTransaction();
-      db.exec("BEGIN");
-      try {
-        const result = callback();
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    },
-  } };
-  return { db, room: new Room(context), restart: () => new Room(context) };
+  const context = sqliteRoomContext(db, { beforeTransaction });
+  return { db, context, room: new Room(context), restart: () => new Room(context) };
 }
 
 function workerCall(worker, origin, { path, prepare }) {
@@ -703,6 +681,55 @@ function workerCall(worker, origin, { path, prepare }) {
     return [status, result];
   };
 }
+
+test("local alarm clears idle ciphertext in expiry order and preserves the recipient gap across restart", async (t) => {
+  let clock = now();
+  t.mock.method(Date, "now", () => clock * 1000);
+  const origin = "http://127.0.0.1:8787";
+  const fixture = await enrolled(origin, 2, 0, "persistent");
+  const { manifest, room, peers, prekey, pairFor } = fixture;
+  const { db, context, room: worker, restart } = await sqliteRoom(t);
+  const keys = await Promise.all([prekey(1), prekey(1)]);
+  let call = workerCall(worker, origin, fixture);
+  assert.deepEqual(await call(1, "publish", { manifest, records: keys.map(({ record }) => record) }), [200, { ok: true, available: 2 }]);
+  async function append(expires, seq) {
+    const msg_id = id();
+    const [status, { record }] = await call(0, "claim", { id: msg_id });
+    assert.equal(status, 200);
+    const sender = new Sender(room.trust, pairFor(0, record), peers[0].privateSeed);
+    const wire = await sender.seal(`message ${seq}`, clock, expires, decode(msg_id));
+    assert.deepEqual(await call(0, "send", { wire }), [200, { seq, msg_id }]);
+    return wire;
+  }
+  const early = clock + 15;
+  const late = clock + 60;
+  const first = await append(early, 1);
+  const second = await append(late, 2);
+  const wire = db.prepare("SELECT wire FROM messages WHERE seq = ?");
+  assert.equal(wire.get(1).wire, first);
+  assert.equal(context.storage.getAlarm(), early * 1000);
+
+  context.storage.deleteAlarm();
+  const reopened = restart();
+  await context.ready();
+  assert.equal(context.storage.getAlarm(), early * 1000);
+  call = workerCall(reopened, origin, fixture);
+  clock = early;
+  await context.runAlarm(reopened);
+  assert.equal(wire.get(1).wire, null);
+  assert.equal(wire.get(2).wire, second);
+  assert.equal(context.storage.getAlarm(), late * 1000);
+  assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: 1, expired: true }]);
+  assert.deepEqual(await call(1, "ack", { seq: 1 }), [200, { ok: true }]);
+  assert.deepEqual(await call(1, "pull", { after: 1 }), [200, { seq: 2, wire: second }]);
+  assert.deepEqual(await call(1, "ack", { seq: 2 }), [200, { ok: true }]);
+  assert.equal(wire.get(2).wire, second);
+
+  clock = late;
+  await context.runAlarm(reopened);
+  assert.equal(wire.get(2).wire, null);
+  assert.equal(context.storage.getAlarm(), null);
+});
 
 for (const retention of [undefined, "persistent"]) {
   test(`relay reports live sender status and applies ${retention ?? "default ephemeral"} retention`, async (t) => {

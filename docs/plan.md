@@ -510,7 +510,7 @@ sequence number and separate delivery acknowledgments. The CLI and both
 with [inline attachments](pairwise.md#inline-attachments).
 The CLI also supports [delivery status](local-handoff.md#check-delivery),
 configurable expiry and signed room retention. The relay checks expiry
-before delivery and prunes expired ciphertext during authenticated activity.
+before delivery and schedules cleanup of expired ciphertext even in idle rooms.
 Persistent rooms keep acknowledged ciphertext until expiry without
 offering a history API.
 The [optional skill](../skills/darkband/SKILL.md) describes the standalone
@@ -533,8 +533,12 @@ certificate renewal and revocation, authenticated WebSocket wake-ups and
 an independent expiry monitor. Each deployment serves one room. Its
 SQLite-backed Durable Object stores the signed directory and queue
 together, checks the revision at commit time and hosts the sockets.
-It enforces authenticated request limits and a signed, reversible
-send quarantine for individual hosted instances.
+The room records pending wake-ups per connected recipient and retries failed
+notifications with backoff. One alarm handles these retries, socket
+access deadlines and ciphertext expiry. The room enforces authenticated
+request limits and a signed, reversible send quarantine for individual
+hosted instances. Agents pull messages directly from the room using
+their saved cursors.
 Dynamic membership, multiple rooms per organization, D1 distribution and
 separate agent objects remain planned. The exit tests below apply to the
 complete milestone.

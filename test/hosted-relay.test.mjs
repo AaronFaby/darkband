@@ -17,9 +17,22 @@ import { authenticate, decode, encode, issue, prove, readRoomManifest } from "..
 import { makeControl } from "../src/session-control.ts";
 
 import { post, start } from "./fixtures/hosted-relay.mjs";
+import { sqliteRoomContext } from "./fixtures/sqlite-room.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
 const randomId = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+
+async function loadWorker(t) {
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== "cloudflare:workers") return next(specifier, context);
+      const mock = "export class DurableObject { constructor(ctx) { this.ctx = ctx; } }";
+      return { url: `data:text/javascript,${encodeURIComponent(mock)}`, shortCircuit: true };
+    },
+  });
+  t.after(() => hooks.deregister());
+  return import("../relay/worker.mjs");
+}
 
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 30000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
@@ -274,15 +287,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await roomCall(reviewer, "pull", { after: 0 }), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await memberCall("directory", reviewer), [200, { directory: latest }]);
 
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier !== "cloudflare:workers") return next(specifier, context);
-      const mock = "export class DurableObject { constructor(ctx) { this.ctx = ctx; } }";
-      return { url: `data:text/javascript,${encodeURIComponent(mock)}`, shortCircuit: true };
-    },
-  });
-  t.after(() => hooks.deregister());
-  const { Room, default: worker } = await import("../relay/worker.mjs");
+  const { Room, default: worker } = await loadWorker(t);
   const health = (url, env) => worker.fetch(new Request(`${url}/health`), env);
   assert.equal((await health(origin, {})).status, 503);
   assert.equal((await health("https://relay.example", { DARKBAND_MASTER_SHA256: `${pin}\n` })).status, 503);
@@ -299,27 +304,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   let beforeTransaction;
-  const roomContext = (db) => ({ storage: {
-    sql: {
-      exec(query, ...bindings) {
-        if (query.includes("CREATE TABLE")) return db.exec(query);
-        const rows = db.prepare(query).all(...bindings);
-        return { toArray: () => rows };
-      },
-    },
-    transactionSync(callback) {
-      beforeTransaction?.();
-      db.exec("BEGIN");
-      try {
-        const result = callback();
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    },
-  } });
+  const roomContext = (db) => sqliteRoomContext(db, { beforeTransaction: () => beforeTransaction?.() });
   const roomEnv = { DARKBAND_MASTER_SHA256: pin };
   const room = new Room(roomContext(db), roomEnv);
   const activeAt = now();
@@ -539,4 +524,358 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     assert.deepEqual(await call(author, "status", { id: messageId, digest }), { status: 409, result: { error: "expired_message" } });
     assert.equal(stored.get(seq).wire, null);
   });
+});
+
+async function hostedAlarmRoom(t, faults = {}) {
+  const { Room } = await loadWorker(t);
+  let clock = now() * 1000 + 750;
+  t.mock.method(Date, "now", () => clock);
+  const origin = "https://relay.example.com";
+  const [master, admin, revoker, ...peers] = Array.from({ length: 5 }, () => generateSigningKeyPair());
+  const pin = createHash("sha256").update(master.publicKey).digest("hex");
+  const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+  const grants = peers.map(() => ({
+    master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now() + 600,
+  }));
+  const proofs = grants.map((grant, i) => prove(grant, peers[i].privateSeed, now()));
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now());
+  const directory = await createDirectory(manifest, authority, now());
+  const room = await verifyDirectory(directory, pin, now());
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const sockets = [];
+  const context = sqliteRoomContext(db, {
+    sockets, beforeCommit: () => faults.beforeCommit?.(db), sync: () => faults.sync?.(),
+  });
+  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin });
+  let worker = reopen();
+  db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
+  db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(directory));
+  async function call(caller, operation, input) {
+    const path = `/v1/${room.id}/${operation}`;
+    const body = JSON.stringify(input);
+    const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, now());
+    const { status, result } = await worker.request(path, origin, { auth, body });
+    return [status, result];
+  }
+  async function stage(expiry) {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+    secretKey.fill(0);
+    const record = await signPrekey(publicKey, "one-time", now(), now() + 600, peers[1].privateSeed);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [encode(record)] }), [200, { ok: true, available: 1 }]);
+    const msg_id = randomId();
+    assert.deepEqual(await call(0, "claim", { id: msg_id }), [200, { record: encode(record) }]);
+    const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record };
+    const { wire, states: [session] } = await sealSessions(room.trust, [{ pair, acknowledged: false }],
+      peers[0].privateSeed, "durable ciphertext", now(), expiry, decode(msg_id));
+    return { wire, msg_id, session };
+  }
+  const priorPair = Object.getOwnPropertyDescriptor(globalThis, "WebSocketPair");
+  globalThis.WebSocketPair = class {
+    constructor() {
+      let attachment;
+      const server = {
+        readyState: WebSocket.OPEN, sends: [], attempts: 0, failures: 0,
+        deserializeAttachment: () => attachment,
+        serializeAttachment(value) { attachment = value; },
+        close(code) { this.closeCode = code; this.readyState = WebSocket.CLOSED; },
+        send(data) {
+          this.attempts++;
+          if (this.failures > 0) { this.failures--; throw new Error("Test wake send failure"); }
+          this.sends.push(data);
+        },
+      };
+      this[0] = { server };
+      this[1] = server;
+    }
+  };
+  t.after(() => {
+    if (priorPair) Object.defineProperty(globalThis, "WebSocketPair", priorPair);
+    else delete globalThis.WebSocketPair;
+  });
+  // Node's Response does not support the Workers WebSocket upgrade response.
+  t.mock.property(globalThis, "Response", class extends Response {
+    constructor(body, init) {
+      if (init?.status === 101) return { status: init.status, webSocket: init.webSocket };
+      super(body, init);
+    }
+  });
+  async function subscribe(caller) {
+    const path = `/v1/${room.id}/events`;
+    const auth = await authenticate(path, "", grants[caller].instanceId, peers[caller].privateSeed, now());
+    const response = await worker.fetch(new Request(origin + path, { headers: {
+      upgrade: "websocket", "sec-websocket-protocol": `darkband.v1, ${encode(Buffer.from(JSON.stringify(auth)))}`,
+    } }));
+    assert.equal(response.status, 101);
+    return response.webSocket.server;
+  }
+  return {
+    authority, db, directory, grants, peers, pin, room, call, stage, subscribe,
+    scheduled: () => context.storage.getAlarm(),
+    async close(socket) {
+      if (socket.readyState !== WebSocket.CLOSED) socket.close(1000);
+      await worker.webSocketClose(socket, 1000, "", true);
+    },
+    error: (socket) => worker.webSocketError(socket, new Error("Test abrupt socket failure")),
+    async restart() { worker = reopen(); await context.ready(); },
+    publish: (directory) => worker.directoryRequest("publish", origin, { directory }),
+    advance(seconds) { clock = seconds * 1000; },
+    async alarm() {
+      const at = context.storage.getAlarm();
+      assert.ok(at !== null && at >= clock, "Expected a scheduled alarm");
+      clock = at;
+      await context.runAlarm(worker);
+    },
+  };
+}
+
+test("hosted wakes survive committed append interruption, coalesce during backoff, and stop offline", async (t) => {
+  let rollback = false;
+  let interrupt = false;
+  const fixture = await hostedAlarmRoom(t, {
+    beforeCommit(db) {
+      if (rollback && db.prepare("SELECT 1 FROM messages").get()) throw new Error("Test roll back append");
+    },
+    sync() {
+      if (interrupt) { interrupt = false; throw new Error("Test interrupt after commit"); }
+    },
+  });
+  const { db, room, call, stage, subscribe, close, scheduled, alarm, restart } = fixture;
+  t.mock.method(console, "error", () => {});
+  const reviewer = await subscribe(1);
+  const expiry = room.cutoff + 60;
+  const first = await stage(expiry);
+  const send = ({ wire }) => call(0, "send", { wire });
+  const count = (table) => db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
+  rollback = true;
+  assert.deepEqual(await send(first), [500, { error: "relay_failure" }]);
+  rollback = false;
+  for (const table of ["messages", "deliveries", "wake_intents"]) assert.equal(count(table), 0);
+  assert.equal(reviewer.attempts, 0);
+
+  interrupt = true;
+  assert.deepEqual(await send(first), [500, { error: "relay_failure" }]);
+  for (const table of ["messages", "deliveries", "wake_intents"]) assert.equal(count(table), 1);
+  assert.equal(reviewer.attempts, 0);
+  assert.equal(scheduled(), Date.now() + 1000);
+  await restart();
+  reviewer.failures = 1;
+  await alarm();
+  assert.equal(reviewer.attempts, 1);
+  assert.deepEqual(reviewer.sends, []);
+  const retryAt = scheduled();
+  assert.equal(retryAt, Date.now() + 1000);
+  assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
+  const second = await stage(expiry);
+  assert.deepEqual(await send(second), [200, { seq: 2, msg_id: second.msg_id }]);
+  assert.equal(count("messages"), 2);
+  assert.equal(count("wake_intents"), 1);
+  assert.equal(reviewer.attempts, 1);
+  assert.equal(scheduled(), retryAt);
+  await alarm();
+  assert.deepEqual(reviewer.sends, ["wake"]);
+  assert.equal(count("wake_intents"), 0);
+
+  reviewer.failures = 1;
+  const third = await stage(expiry);
+  assert.deepEqual(await send(third), [200, { seq: 3, msg_id: third.msg_id }]);
+  assert.equal(count("wake_intents"), 1);
+  const attempts = reviewer.attempts;
+  await close(reviewer);
+  assert.equal(count("wake_intents"), 0);
+  assert.equal(reviewer.attempts, attempts);
+  assert.equal(scheduled(), expiry * 1000);
+});
+
+test("hosted wake exhaustion reschedules past the closed socket cutoff and authenticates reconnect", async (t) => {
+  const { room, call, stage, subscribe, scheduled, alarm } = await hostedAlarmRoom(t);
+  const first = await stage(now() + 120);
+  const send = ({ wire }) => call(0, "send", { wire });
+  assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
+  const [status, delivered] = await call(1, "pull", { after: 0 });
+  assert.equal(status, 200);
+  assert.deepEqual(delivered, { seq: 1, wire: first.wire });
+  const cursor = delivered.seq;
+  assert.deepEqual(await call(1, "ack", { seq: cursor }), [200, { ok: true }]);
+
+  const expiry = room.cutoff + 60;
+  const missed = await stage(expiry);
+  const exhausted = await subscribe(1);
+  exhausted.failures = 6;
+  assert.deepEqual(await send(missed), [200, { seq: 2, msg_id: missed.msg_id }]);
+  for (const delay of [1, 2, 4, 8, 16]) {
+    assert.equal(scheduled(), Date.now() + delay * 1000);
+    await alarm();
+  }
+  assert.equal(exhausted.attempts, 6);
+  assert.equal(exhausted.closeCode, 1011);
+  assert.deepEqual(exhausted.sends, []);
+  assert.equal(scheduled(), expiry * 1000);
+
+  const reconnected = await subscribe(1);
+  assert.deepEqual(await call(1, "pull", { after: cursor }), [200, { seq: 2, wire: missed.wire }]);
+  assert.deepEqual(await call(1, "ack", { seq: 2 }), [200, { ok: true }]);
+  const next = await stage(expiry);
+  assert.deepEqual(await send(next), [200, { seq: 3, msg_id: next.msg_id }]);
+  assert.deepEqual(reconnected.sends, ["wake"]);
+});
+
+test("hosted reconnect starts a fresh wake retry but an overlapping connection preserves retry work", async (t) => {
+  const { call, stage, subscribe, close, scheduled, alarm } = await hostedAlarmRoom(t);
+  const old = await subscribe(1);
+  old.failures = 5;
+  const first = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: first.wire }), [200, { seq: 1, msg_id: first.msg_id }]);
+  for (const delay of [1, 2, 4, 8]) {
+    assert.equal(scheduled(), Date.now() + delay * 1000);
+    await alarm();
+  }
+  assert.equal(old.attempts, 5);
+  assert.equal(scheduled(), Date.now() + 16_000);
+  old.close(1000);
+  const reconnected = await subscribe(1);
+  const next = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: next.wire }), [200, { seq: 2, msg_id: next.msg_id }]);
+  assert.deepEqual(reconnected.sends, ["wake"]);
+  reconnected.failures = 1;
+  const following = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: following.wire }), [200, { seq: 3, msg_id: following.msg_id }]);
+  assert.equal(reconnected.attempts, 2);
+  assert.equal(reconnected.readyState, WebSocket.OPEN);
+  const retry = Date.now() + 1000;
+  assert.equal(scheduled(), retry);
+
+  await close(old);
+  assert.equal(scheduled(), retry);
+  const overlap = await subscribe(1);
+  assert.equal(scheduled(), retry);
+  assert.equal(reconnected.attempts, 2);
+  await alarm();
+  assert.deepEqual(reconnected.sends, ["wake", "wake"]);
+  assert.deepEqual(overlap.sends, ["wake"]);
+});
+
+test("hosted reconnect after an interrupted renewal discards the old certificate's wake retry", async (t) => {
+  let interrupt = false;
+  const { authority, db, directory, call, stage, subscribe, scheduled, publish } = await hostedAlarmRoom(t, {
+    sync() {
+      if (interrupt) { interrupt = false; throw new Error("Test interrupt after renewal commit"); }
+    },
+  });
+  t.mock.method(console, "error", () => {});
+  const old = await subscribe(1);
+  old.failures = 1;
+  const first = await stage(now() + 120);
+  const send = ({ wire }) => call(0, "send", { wire });
+  assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
+  const retry = Date.now() + 1000;
+  assert.equal(scheduled(), retry);
+  const next = await stage(now() + 120);
+
+  const renewed = await reviseDirectory(directory, authority, "renew", 1, now());
+  interrupt = true;
+  assert.deepEqual(await publish(renewed), { status: 500, result: { error: "relay_failure" } });
+  assert.deepEqual(JSON.parse(db.prepare("SELECT snapshot FROM directory").get().snapshot), renewed);
+  const pending = db.prepare("SELECT due FROM wake_intents WHERE recipient = 1");
+  assert.equal(pending.get().due, retry);
+  assert.equal(old.readyState, WebSocket.OPEN);
+
+  const replacement = await subscribe(1);
+  assert.equal(old.closeCode, 1008);
+  assert.equal(pending.get(), undefined);
+  assert.deepEqual(await send(next), [200, { seq: 2, msg_id: next.msg_id }]);
+  assert.deepEqual(replacement.sends, ["wake"]);
+  assert.deepEqual(old.sends, []);
+});
+
+test("hosted socket errors discard unshared wake retries and their socket deadline", async (t) => {
+  const { db, room, call, stage, subscribe, scheduled, error } = await hostedAlarmRoom(t);
+  const socket = await subscribe(1);
+  socket.failures = 1;
+  const expiry = room.cutoff + 60;
+  const { wire, msg_id } = await stage(expiry);
+  assert.deepEqual(await call(0, "send", { wire }), [200, { seq: 1, msg_id }]);
+  assert.equal(scheduled(), Date.now() + 1000);
+
+  await error(socket);
+  assert.equal(socket.readyState, WebSocket.CLOSED);
+  assert.equal(db.prepare("SELECT 1 FROM wake_intents WHERE recipient = 1").get(), undefined);
+  assert.equal(scheduled(), expiry * 1000);
+});
+
+test("hosted session and directory wakes coalesce and never notify a revoked socket", async (t) => {
+  const { authority, db, room, grants, peers, directory, call, stage, subscribe, scheduled, publish, alarm } = await hostedAlarmRoom(t);
+  const recipient = await subscribe(1);
+  const sender = await subscribe(0);
+  const expiry = now() + 120;
+  const message = await stage(expiry);
+  assert.deepEqual(await call(0, "send", { wire: message.wire }), [200, { seq: 1, msg_id: message.msg_id }]);
+  assert.deepEqual(recipient.sends, ["wake"]);
+  const control = (action) => makeControl(action, {
+    room: room.id, sender: grants[0].instanceId, recipient: grants[1].instanceId,
+    session_id: message.session.sessionId, iat: now(), exp: now() + 120,
+  }, peers[1].privateSeed);
+  sender.failures = 1;
+  assert.deepEqual(await call(1, "session-ack", control("ack")), [200, { ok: true }]);
+  const retryAt = scheduled();
+  assert.equal(sender.attempts, 1);
+  assert.deepEqual(await call(1, "session-reset", control("reset")), [200, { ok: true }]);
+  assert.equal(sender.attempts, 1);
+  assert.equal(scheduled(), retryAt);
+  await alarm();
+  assert.deepEqual(sender.sends, ["wake"]);
+
+  recipient.failures = 1;
+  const refreshed = await reviseDirectory(directory, authority, "refresh", undefined, now());
+  assert.deepEqual(await publish(refreshed), { status: 200, result: { ok: true, version: 2 } });
+  assert.equal(recipient.attempts, 2);
+  assert.deepEqual(recipient.sends, ["wake"]);
+  const revoked = await reviseDirectory(refreshed, authority, "revoke", 1, now());
+  assert.deepEqual(await publish(revoked), { status: 200, result: { ok: true, version: 3 } });
+  assert.equal(recipient.readyState, WebSocket.CLOSED);
+  assert.equal(recipient.attempts, 2);
+  assert.deepEqual(recipient.sends, ["wake"]);
+  assert.equal(db.prepare("SELECT 1 FROM wake_intents WHERE recipient = 1").get(), undefined);
+  assert.equal(scheduled(), expiry * 1000);
+});
+
+test("hosted alarm keeps the earliest ciphertext and socket deadlines and erases wires under a stale directory", async (t) => {
+  const { authority, db, room, directory, pin, call, stage, subscribe, scheduled, publish, alarm, advance, restart } = await hostedAlarmRoom(t);
+  const socket = await subscribe(1);
+  const early = now() + 30;
+  const late = room.cutoff + 60;
+  const first = await stage(early);
+  const second = await stage(late);
+  assert.deepEqual(await call(0, "send", { wire: first.wire }), [200, { seq: 1, msg_id: first.msg_id }]);
+  assert.deepEqual(await call(0, "send", { wire: second.wire }), [200, { seq: 2, msg_id: second.msg_id }]);
+  assert.equal(scheduled(), early * 1000);
+  advance(now() + 5);
+  const refreshed = await reviseDirectory(directory, authority, "refresh", undefined, now());
+  const current = await verifyDirectory(refreshed, pin, now(), directory);
+  assert.deepEqual(await publish(refreshed), { status: 200, result: { ok: true, version: 2 } });
+  assert.equal(scheduled(), early * 1000);
+  await alarm();
+  const stored = db.prepare("SELECT wire FROM messages WHERE seq = ?");
+  assert.equal(stored.get(1).wire, null);
+  assert.equal(stored.get(2).wire, second.wire);
+  assert.equal(scheduled(), current.cutoff * 1000);
+  db.prepare("INSERT INTO wake_intents (recipient,due) VALUES (1, ?)").run(current.cutoff * 1000);
+  const deliveredWakes = [...socket.sends];
+  await alarm();
+  assert.equal(socket.readyState, WebSocket.CLOSED);
+  assert.deepEqual(socket.sends, deliveredWakes);
+  assert.equal(scheduled(), late * 1000);
+  await restart();
+  await alarm();
+  assert.equal(stored.get(2).wire, null);
+  assert.equal(scheduled(), null);
+  assert.deepEqual(await call(1, "pull", { after: 0 }), [403, { error: "stale_directory" }]);
+
+  const recovered = await reviseDirectory(refreshed, authority, "refresh", undefined, now());
+  assert.deepEqual(await publish(recovered), { status: 200, result: { ok: true, version: 3 } });
+  for (const seq of [1, 2]) {
+    assert.deepEqual(await call(1, "pull", { after: seq - 1 }), [200, { seq, expired: true }]);
+    assert.deepEqual(await call(1, "ack", { seq }), [200, { ok: true }]);
+  }
+  assert.deepEqual(await call(1, "pull", { after: 2 }), [200, {}]);
 });

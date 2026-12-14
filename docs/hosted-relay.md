@@ -227,6 +227,14 @@ Treat message bodies as untrusted input. The
 [retry and recovery rules](local-handoff.md#send-go-offline-and-reply)
 also apply here.
 
+For connected recipients, the room saves a pending wake-up in the same
+transaction as a message, session acknowledgment, session reset or directory
+change. Several changes can produce one wake-up, and a retry can repeat it.
+The relay checks socket access again before sending. If a send fails, it
+retries after 1, 2, 4, 8 and 16 seconds, then closes a socket that still
+fails so the CLI can reconnect. A wake-up never advances the inbox position
+or acknowledges a message.
+
 The hosted relay supports the same [sender status query](local-handoff.md#check-delivery)
 and [expiry and retention rules](local-handoff.md#expiry-and-retention).
 For a new hosted room, add `--retention persistent` to `init --remote`

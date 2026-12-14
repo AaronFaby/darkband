@@ -15,6 +15,8 @@ const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
+const MAX_WAKE_ATTEMPTS = 6;
+const WAKE_RECOVERY_DELAY_MS = 1000;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
@@ -127,6 +129,9 @@ export class Room extends DurableObject {
       CREATE TABLE IF NOT EXISTS request_rates (
         scope TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS wake_intents (
+        recipient INTEGER PRIMARY KEY, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS directory (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL,
         origin TEXT NOT NULL, snapshot TEXT NOT NULL
@@ -216,6 +221,13 @@ export class Room extends DurableObject {
         this.sql.exec("ALTER TABLE prekeys ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0");
       });
     }
+    const deadline = this.#nextAlarm();
+    if (Number.isFinite(deadline)) {
+      ctx.blockConcurrencyWhile(async () => {
+        const scheduled = await ctx.storage.getAlarm();
+        if (scheduled === null || deadline < scheduled) await ctx.storage.setAlarm(deadline);
+      });
+    }
   }
 
   first(query, ...bindings) {
@@ -248,30 +260,59 @@ export class Room extends DurableObject {
     };
   }
 
-  #refreshSockets(room, wake = []) {
-    const now = nowSeconds();
+  #openSockets() {
+    return this.ctx.getWebSockets?.().filter((socket) => socket.readyState === WebSocket.OPEN) ?? [];
+  }
+
+  #clearWakeIfOffline(caller) {
+    if (caller !== undefined && !this.#openSockets().some((socket) => socket.deserializeAttachment()?.caller === caller)) {
+      this.sql.exec("DELETE FROM wake_intents WHERE recipient = ?", caller);
+    }
+  }
+
+  #socketDeadline() {
     let deadline = Infinity;
-    for (const socket of this.ctx.getWebSockets()) {
-      if (socket.readyState !== WebSocket.OPEN) continue;
-      const { caller, serial } = socket.deserializeAttachment() ?? {};
-      const peer = room?.peers[caller];
-      const cert = peer && certificateMetadata(peer.chain.instance);
-      const revocations = room?.trust.revocations;
-      const cutoff = cert && Math.min(room.cutoff, cert.expiresAt);
+    for (const socket of this.#openSockets()) {
+      const at = socket.deserializeAttachment()?.deadline;
+      deadline = Math.min(deadline, at ?? nowSeconds());
+    }
+    return deadline;
+  }
+
+  #nextAlarm() {
+    const expires = this.first("SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
+    const wake = this.first("SELECT MIN(due) AS due FROM wake_intents").due;
+    return Math.min((expires ?? Infinity) * 1000, wake ?? Infinity, this.#socketDeadline() * 1000);
+  }
+
+  #scheduleAlarm() {
+    const deadline = this.#nextAlarm();
+    return Number.isFinite(deadline) ? this.ctx.storage.setAlarm(deadline) : this.ctx.storage.deleteAlarm();
+  }
+
+  #refreshSockets(room, now) {
+    const sockets = new Map();
+    for (const socket of this.#openSockets()) {
       try {
+        const { caller, serial, deadline: previous } = socket.deserializeAttachment() ?? {};
+        const peer = room?.peers[caller];
+        const cert = peer && certificateMetadata(peer.chain.instance);
+        const revocations = room?.trust.revocations;
+        const cutoff = cert && Math.min(room.cutoff, cert.expiresAt);
         if (!cert || now < cert.validFrom || now >= cutoff || serial !== encode(cert.serial) ||
           revocations.deniedInstanceIds.some((id) => encode(id) === encode(peer.instanceId)) ||
           revocations.revokedSerials.some((revoked) => encode(revoked.serial) === serial)) {
           socket.close(1008, "access changed");
         } else {
-          deadline = Math.min(deadline, cutoff);
-          if (wake.includes(caller)) socket.send("wake");
+          if (previous !== cutoff) socket.serializeAttachment({ caller, serial, deadline: cutoff });
+          if (!sockets.has(caller)) sockets.set(caller, []);
+          sockets.get(caller).push({ socket, cutoff });
         }
       } catch {
         // A disconnected subscriber can recover through signed pull after reconnecting.
       }
     }
-    return deadline;
+    return sockets;
   }
 
   async fetch(request) {
@@ -297,12 +338,15 @@ export class Room extends DurableObject {
         checkAccess(current);
         this.#acceptRoomRequest(room, caller, auth, current);
       });
-      const { serial } = certificateMetadata(room.peers[caller].chain.instance);
+      const { serial, expiresAt } = certificateMetadata(room.peers[caller].chain.instance);
+      this.#refreshSockets(room, nowSeconds());
+      checkAccess(nowSeconds());
+      // A reconnect starts with a pull. Preserve any wake another open listener still needs.
+      this.#clearWakeIfOffline(caller);
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({ caller, serial: encode(serial) });
-      const deadline = this.#refreshSockets(room);
-      if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
+      server.serializeAttachment({ caller, serial: encode(serial), deadline: Math.min(room.cutoff, expiresAt) });
+      await this.#scheduleAlarm();
       return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": EVENTS_PROTOCOL } });
     } catch (error) {
       const { status, result } = failure(error, "events");
@@ -314,22 +358,67 @@ export class Room extends DurableObject {
     socket.close(1008, "unexpected message");
   }
 
-  webSocketClose(socket) {
+  async webSocketClose(socket) {
+    const caller = socket.deserializeAttachment()?.caller;
     if (socket.readyState !== WebSocket.CLOSED) socket.close();
+    this.#clearWakeIfOffline(caller);
+    await this.#scheduleAlarm();
+  }
+
+  webSocketError(socket) {
+    return this.webSocketClose(socket);
   }
 
   async alarm() {
-    if (!this.ctx.getWebSockets().length) return;
-    const revision = this.#directory();
+    this.#expireWires(nowSeconds());
+    await this.#dispatchWakes();
+  }
+
+  #queueWakes(recipients) {
+    const connected = new Set(this.#openSockets().map((socket) => socket.deserializeAttachment()?.caller));
+    const due = Date.now() + WAKE_RECOVERY_DELAY_MS;
+    for (const recipient of recipients) {
+      if (connected.has(recipient)) {
+        this.sql.exec("INSERT OR IGNORE INTO wake_intents (recipient,due) VALUES (?,?)", recipient, due);
+      }
+    }
+  }
+
+  async #dispatchWakes(fast = false) {
+    const revision = this.#openSockets().length && this.#directory();
     let room;
     try {
       if (revision) ({ room } = await this.#roomForDirectory(revision.version, nowSeconds()));
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 403 && error.status !== 409) throw error;
     }
-    if (this.#directory()?.version !== revision?.version) return;
-    const deadline = this.#refreshSockets(room);
-    if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
+    if (revision && this.#directory()?.version !== revision.version) return this.#scheduleAlarm();
+    const now = nowSeconds();
+    const sockets = this.#refreshSockets(room, now);
+    // Re-read intents after authorization. Sending and updating these rows do not yield.
+    for (const { recipient, due, attempts } of this.sql.exec("SELECT recipient,due,attempts FROM wake_intents").toArray()) {
+      const listeners = sockets.get(recipient);
+      if (listeners && due > Date.now() && !(fast && attempts === 0)) continue;
+      let retryAt;
+      for (const { socket, cutoff } of listeners ?? []) {
+        if (Date.now() >= cutoff * 1000) continue;
+        try {
+          socket.send("wake");
+        } catch {
+          if (attempts + 1 < MAX_WAKE_ATTEMPTS) {
+            retryAt = Date.now() + 1000 * 2 ** attempts;
+          } else {
+            try { socket.close(1011, "wake delivery failed"); } catch {}
+          }
+        }
+      }
+      if (retryAt !== undefined) {
+        this.sql.exec("UPDATE wake_intents SET due = ?, attempts = attempts + 1 WHERE recipient = ?", retryAt, recipient);
+      } else {
+        this.sql.exec("DELETE FROM wake_intents WHERE recipient = ?", recipient);
+      }
+    }
+    await this.#scheduleAlarm();
   }
 
   async #recipientAccess(room, caller, now) {
@@ -443,16 +532,11 @@ export class Room extends DurableObject {
         this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
         this.sql.exec("INSERT INTO directory VALUES (1, ?, ?, ?)", version, origin, snapshot);
       }
+      this.#queueWakes(room.peers.keys());
       return { ok: true, version };
     });
     this.#verifiedRoom = { version, directory, room };
-    if (this.ctx.getWebSockets?.().length) {
-      await this.ctx.storage.sync();
-      if (this.#directory().version === version) {
-        const deadline = this.#refreshSockets(room, room.peers.map((_, index) => index));
-        if (Number.isFinite(deadline)) await this.ctx.storage.setAlarm(deadline * 1000);
-      }
-    }
+    await this.#scheduleAndWake();
     return result;
   }
 
@@ -560,6 +644,10 @@ export class Room extends DurableObject {
     }
   }
 
+  #expireWires(now) {
+    this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
+  }
+
   #pruneExpired(now, room) {
     // Keep the fingerprint after the longest message that could depend on this claim expires.
     this.sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
@@ -569,7 +657,7 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE sessions SET ack = NULL WHERE ack_exp <= ? AND ack IS NOT NULL", now);
     this.sql.exec("DELETE FROM sessions WHERE opened <= ?", now - MAX_MESSAGE_AGE - CLOCK_SKEW);
     this.sql.exec("DELETE FROM send_plans WHERE expires <= ?", now);
-    this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
+    this.#expireWires(now);
     const denied = new Set(room.trust.revocations.deniedInstanceIds.map(encode));
     const gapRecipients = [];
     for (const [index, { instanceId }] of room.peers.entries()) {
@@ -655,12 +743,12 @@ export class Room extends DurableObject {
           result = this.pull(fields(input, ["after"]).after, caller, checkAccess);
           break;
         case "ack":
-          result = this.ack(fields(input, ["seq"]).seq, caller, checkAccess, room.retention);
+          result = await this.ack(fields(input, ["seq"]).seq, caller, checkAccess, room.retention);
           break;
         case "session-ack":
         case "session-reset":
           result = await this.sessionControl(operation === "session-ack" ? "ack" : "reset", input,
-            room, caller, hosted, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
+            room, caller, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
           break;
       }
       return { status: 200, result };
@@ -871,7 +959,7 @@ export class Room extends DurableObject {
     });
   }
 
-  async sessionControl(kind, input, room, caller, hosted, { recipients, check }, checkAccess) {
+  async sessionControl(kind, input, room, caller, { recipients, check }, checkAccess) {
     const now = nowSeconds();
     require(verifyControl(kind, input, room.keys[caller], now), 400, "invalid_session_control");
     const sender = room.peers.findIndex(({ instanceId }) => encode(instanceId) === input.sender);
@@ -896,16 +984,19 @@ export class Room extends DurableObject {
           sender, caller, committedAt);
         this.sql.exec("UPDATE sessions SET retired = 1, ack = NULL WHERE sender = ? AND recipient = ?", sender, caller);
       }
+      this.#queueWakes([sender]);
       return true;
     });
-    if (wake) await this.#wake(room, hosted, [sender]);
+    if (wake) await this.#scheduleAndWake();
     return { ok: true };
   }
 
-  async #wake(room, hosted, recipients) {
-    if (hosted && this.ctx.getWebSockets?.().length) {
+  async #scheduleAndWake() {
+    // Schedule in the same turn as the SQLite writes, before the first await.
+    await this.#scheduleAlarm();
+    if (this.#openSockets().length) {
       await this.ctx.storage.sync();
-      if (this.#directory().version === hosted.version) this.#refreshSockets(room, recipients);
+      await this.#dispatchWakes(true);
     }
   }
 
@@ -1031,10 +1122,11 @@ export class Room extends DurableObject {
         this.sql.exec("INSERT INTO send_results VALUES (?,?)", seq, JSON.stringify(results));
         this.sql.exec("DELETE FROM send_plans WHERE sender = ? AND message_id = ?", caller, id);
       }
+      this.#queueWakes(addressed.keys());
       isNew = true;
       return { seq, msg_id: id, ...(plan ? { recipients: results } : {}) };
     });
-    if (isNew) await this.#wake(room, hosted, [...addressed.keys()]);
+    if (isNew) await this.#scheduleAndWake();
     return receipt;
   }
 
@@ -1083,9 +1175,9 @@ export class Room extends DurableObject {
     });
   }
 
-  ack(seq, caller, checkAccess, retention) {
+  async ack(seq, caller, checkAccess, retention) {
     require(Number.isSafeInteger(seq) && seq > 0, 400, "invalid_cursor");
-    return this.ctx.storage.transactionSync(() => {
+    this.ctx.storage.transactionSync(() => {
       checkAccess(nowSeconds());
       const delivery = this.first("SELECT delivered FROM deliveries WHERE seq = ? AND recipient = ?", seq, caller);
       require(delivery?.delivered === 1, 404, "unknown_delivery");
@@ -1094,8 +1186,9 @@ export class Room extends DurableObject {
         this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = ? AND acked = 0)",
           seq, seq);
       }
-      return { ok: true };
     });
+    await this.#scheduleAlarm();
+    return { ok: true };
   }
 }
 
