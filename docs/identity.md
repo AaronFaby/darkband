@@ -86,7 +86,8 @@ extension at each epoch and checks current credentials for the signer
 and any newly added or promoted member.
 
 Invitations use the separate context `asm/v1/room-invite`. They attest to
-a specific head for 24 hours. The CLI checks the entire signed history,
+a specific head for 24 hours. The recipient allows the inviter's clock to
+run up to five minutes ahead. Expiry remains strict. The CLI checks the entire signed history,
 the inviter's current administrator role, both parties' current credentials,
 the intended recipient and the exact head. It saves the verified history
 and rejects rollback or forks. Later changes require current credentials

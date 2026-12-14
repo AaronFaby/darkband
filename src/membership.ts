@@ -1,5 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
+import { CLOCK_SKEW } from './crypto/identity.ts';
 import { ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { encode, fields, type Room, type RoomMembership } from './local.ts';
@@ -116,7 +117,7 @@ export function membershipSigner(log: readonly SignedMembership[]): number {
   return recordSigner(log?.at(-1)?.body);
 }
 
-async function verifyLiveMembers(room: Room, indexes: readonly number[], now: number): Promise<void> {
+export async function verifyLiveMembers(room: Room, indexes: readonly number[], now: number): Promise<void> {
   requireInteger(now);
   const sequence = room.trust.sequence;
   await Promise.all([...new Set(indexes)].map(async (index) => {
@@ -244,7 +245,7 @@ export async function verifyRoomInvite(room: Room, invite: unknown, recipient: n
   const expected = invitationBody(room, inviter, recipient, iat);
   if (input.head !== expected.head || input.epoch !== expected.epoch) throw new Error('Room invitation does not match the current membership head');
   if (!equalBytes(bytes, utf8.encode(JSON.stringify(expected)))) throw new Error('Invalid canonical room invitation');
-  if (now < iat || now >= expected.exp) throw new Error('Room invitation is outside its validity interval');
+  if (iat - now > CLOCK_SKEW || now >= expected.exp) throw new Error('Room invitation is outside its validity interval');
   if (!verify(INVITE_CONTEXT, bytes, decodeField(signature, ML_DSA_SIGNATURE_BYTES), room.keys[inviter])) {
     throw new Error('Invalid room invitation signature');
   }

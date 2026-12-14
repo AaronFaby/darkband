@@ -1,12 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { decode, fields, type Room } from '../src/local.ts';
-import { changeRoom, createRoom, createRoomInvite, verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog } from '../src/membership.ts';
+import { changeRoom, createRoom, createRoomInvite, verifyLiveMembers, verifyMembership, verifyNewSigners, verifyRoomInvite,
+  type RoomLog } from '../src/membership.ts';
 import { roleIndex } from './hosted-admin.ts';
 import type { HostedEnrollment } from './hosted-agent.ts';
 import { nowSeconds, requireAlias, roles, type PinnedRoom } from './provision.ts';
-import { discoverHostedRooms, listedProject, pinHostedProject, post, prepareProject, refill, rememberProject, requireOperational, resolveHostedRoot,
-  type HostedRoot, type ProjectRoom } from './relay.ts';
+import { discoverHostedRooms, listedProject, pinHostedProject, post, prepareProject, refill, RelayResponseError, rememberProject,
+  requireOperational, resolveHostedRoot, type HostedRoot, type ProjectRoom } from './relay.ts';
 import { metadata, readDocument, setMetadata, transaction, writeDocument } from './state.ts';
 
 type RoomChange = 'add' | 'remove' | 'promote' | 'demote';
@@ -59,6 +60,7 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   let log = metadata<RoomLog>(db, key);
   const retry = log !== undefined;
   if (!log) {
+    await verifyLiveMembers(root.room, members, nowSeconds());
     const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
     try {
       const created = await createRoom(root.room, root.own, members, seed);
@@ -81,7 +83,19 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   let project = retry ? (await discoverHostedRooms(root)).get(room.id) : undefined;
   if (project instanceof Error) throw project;
   if (!project) {
-    await publishMembership(root, room, log);
+    try {
+      await publishMembership(root, room, log);
+    } catch (error) {
+      if (error instanceof RelayResponseError && ((error.status === 403 && error.code === 'invalid_member')
+        || (error.status === 409 && error.code === 'project_directory_full'))) {
+        transaction(db, () => {
+          if (JSON.stringify(metadata<RoomLog>(db, key)) !== JSON.stringify(log)
+            || db.prepare('SELECT 1 FROM rooms WHERE id = ? OR alias = ?').get(room.id, alias)) return;
+          db.prepare('DELETE FROM metadata WHERE name = ?').run(key);
+        });
+      }
+      throw error;
+    }
     project = { room, log, seq: 0 };
   } else {
     await verifyMembership(root.room, project.log, log);
@@ -107,6 +121,7 @@ export async function inviteHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
   if (!row) throw new Error('No room is pinned under that alias');
   const root = await resolveHostedRoot(db, enrollment);
+  if (row.id === root.room.id) throw new Error('Room invitations require a project room');
   const project = listedProject(await discoverHostedRooms(root), String(row.id));
   await rememberProject(db, root, project);
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);

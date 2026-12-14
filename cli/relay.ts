@@ -29,7 +29,7 @@ export class ProjectUnavailableError extends Error {
   constructor(message = 'Project room is unavailable to this member', options?: ErrorOptions) { super(message, options); }
 }
 export type Prekey = { key_id: string; record: string; seed: Uint8Array };
-export type RoomEvents = { readonly connected: boolean; wait(timeout: number): Promise<void>; close(): void };
+export type RoomEvents = { readonly connected: boolean; wait(timeout: number, pinnedRoomsChanged: () => boolean): Promise<void>; close(): void };
 const poolSize = 100;
 const day = 86400;
 
@@ -260,15 +260,24 @@ export async function subscribeRoom(context: PreparedRoom): Promise<RoomEvents |
   }, 30000);
   return {
     get connected() { return !closed && socket.readyState === WebSocket.OPEN; },
-    async wait(timeout: number) {
+    async wait(timeout: number, pinnedRoomsChanged: () => boolean) {
       if (!closed && !dirty) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, timeout);
-          notify = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let localPoll: ReturnType<typeof setInterval> | undefined;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            timer = setTimeout(resolve, timeout);
+            notify = resolve;
+            localPoll = setInterval(() => {
+              try {
+                if (pinnedRoomsChanged()) resolve();
+              } catch (error) { reject(error); }
+            }, 1000);
+          });
+        } finally {
+          clearTimeout(timer);
+          clearInterval(localPoll);
+        }
       }
       notify = undefined;
       dirty = false;

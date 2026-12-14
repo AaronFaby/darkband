@@ -339,17 +339,20 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
   let events: RoomEvents | undefined;
   try {
     const listRooms = db.prepare('SELECT * FROM rooms ORDER BY id');
+    const countRooms = db.prepare('SELECT COUNT(*) AS count FROM rooms');
+    const dataVersion = db.prepare('PRAGMA data_version');
     const resumed = new Set<string>();
     const lastRefill = new Map<string, number>();
     const unavailable = new Set<string>();
     for (;;) {
       pruneSecrets(db, nowSeconds());
+      const version = dataVersion.get()?.data_version;
       const rooms = listRooms.all() as unknown as PinnedRoom[];
-      let recheckAt = nowSeconds() + 30;
+      let recheckAt = Infinity;
       const cache: RoomCache = {};
       if (!follow && rooms.length === 0) throw new Error('Accept a room before reading the inbox');
       for (const room of rooms) {
-        let project = false;
+        let project = enrollment.hosted && room.alias !== enrollment.alias;
         try {
           let context = await resolveRoom(db, room, enrollment, cache);
           project = context.room.membership !== undefined;
@@ -411,8 +414,9 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
         }
       }
       if (!follow) break;
-      if (events?.connected && recheckAt > 0) {
-        await events.wait(Math.max(0, recheckAt - nowSeconds()) * 1000);
+      if (events?.connected && Number.isFinite(recheckAt)) {
+        await events.wait(Math.max(0, recheckAt - nowSeconds()) * 1000, () => countRooms.get()?.count !== rooms.length
+          || (unavailable.size > 0 && dataVersion.get()?.data_version !== version));
         if (events.connected) continue;
       }
       events?.close();

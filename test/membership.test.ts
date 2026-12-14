@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { Receiver, sealRoom, type Pair } from '../src/crypto/pairwise.ts';
@@ -113,8 +114,13 @@ test('room invitations pin the exact project head and require a live room admin 
     root: root.id, creator: 0, room: room.id, head: room.id, epoch: 1, inviter: 0, recipient: 1, iat: now, exp: now + 86400,
   });
   await verifyRoomInvite(room, invitation, 1, now);
-  await assert.rejects(verifyRoomInvite(room, invitation, 1, now + 86400), /validity interval/);
-  await assert.rejects(verifyRoomInvite(room, invitation, 1, now - 1), /validity interval/);
+  await verifyRoomInvite(room, invitation, 1, now - CLOCK_SKEW);
+  await assert.rejects(verifyRoomInvite(room, invitation, 1, now - CLOCK_SKEW - 1), /validity interval/);
+  const lastSecond = now + 86400 - 1;
+  const refreshed = await reviseDirectory(directory, authority, 'refresh', undefined, lastSecond);
+  const refreshedRoom = await verifyMembership(await verifyDirectory(refreshed, pin, lastSecond, directory), initial);
+  await verifyRoomInvite(refreshedRoom, invitation, 1, lastSecond);
+  await assert.rejects(verifyRoomInvite(refreshedRoom, invitation, 1, lastSecond + 1), /validity interval/);
   await assert.rejects(verifyRoomInvite(room, invitation, 2, now), /different member/);
   await assert.rejects(verifyRoomInvite(room, { ...invitation, signature: initial[0].signature }, 1, now), /invitation signature/);
   await assert.rejects(createRoomInvite(room, 1, 2, now, seed(5)), /current room admin/);

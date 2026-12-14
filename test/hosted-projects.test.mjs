@@ -9,10 +9,10 @@ import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { sealRoom } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove } from "../src/local.ts";
-import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
+import { changeRoom, createRoom, MAX_MEMBERSHIP_ENTRIES, verifyMembership } from "../src/membership.ts";
 import { post, start } from "./fixtures/hosted-relay.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -34,7 +34,8 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   }));
   const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, issued));
   const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, issued);
-  const directory = await createDirectory(manifest, { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) }, issued);
+  const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+  const directory = await createDirectory(manifest, authority, issued);
   const root = await verifyDirectory(directory, pin, now());
   for (const [i, grant] of grants.entries()) {
     const body = JSON.stringify({ invite: invite(grant, master.privateSeed), proof: proofs[i] });
@@ -56,6 +57,8 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   const firstRoom = await verifyMembership(root, first);
   const denied = [401, { error: "invalid_auth" }];
   const changed = [409, { error: "membership_changed" }];
+  assert.deepEqual(await membership(0, Array(MAX_MEMBERSHIP_ENTRIES).fill(first[0])), changed);
+  assert.deepEqual(await membership(0, Array(MAX_MEMBERSHIP_ENTRIES + 1).fill(first[0])), [400, { error: "invalid_membership" }]);
   assert.deepEqual(await membership(1, first), [403, { error: "invalid_membership_signer" }]);
   assert.deepEqual(await membership(0, first), [200, { ok: true, id: firstRoom.id, epoch: 1 }]);
   assert.deepEqual(await list(3), [200, { rooms: [] }]);
@@ -80,21 +83,26 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   assert.deepEqual(await publish(1, keys.slice(1, 4), room), [200, { ok: true, available: 3 }]);
   assert.deepEqual(await publish(2, keys.slice(4, 6), room), [200, { ok: true, available: 2 }]);
   assert.deepEqual(await publish(3, [keys[6]], privateRoom), [200, { ok: true, available: 1 }]);
-  const draft = async (actor, project, messageId = randomId()) => {
+  const draft = async (actor, project, messageId = randomId(), planned = false) => {
     const { epoch } = project.membership;
-    const [status, reply] = await call(actor, "claim", { id: messageId, epoch }, project);
-    assert.equal(status, 200);
+    const exp = now() + 120;
+    const [status, reply] = await call(actor, "claim", {
+      id: messageId, epoch, ...(planned && { exp, sessions: [], reconcile: true }),
+    }, project);
+    assert.equal(status, 200, JSON.stringify(reply));
     const records = reply.records ?? [{ instance: grants[3].instanceId, record: reply.record }];
     const pairs = records.map(({ instance, record }) => ({
       room: decode(project.id), epoch, strict: true, sender: root.peers[actor],
       recipient: root.peers[grants.findIndex(({ instanceId }) => instance === instanceId)], prekey: decode(record),
     }));
-    const wire = await sealRoom(project.trust, pairs, peers[actor].privateSeed, "project", now(), now() + 120, decode(messageId));
-    return { wire, msg_id: messageId };
+    const wire = await sealRoom(project.trust, pairs, peers[actor].privateSeed, "project", now(), exp, decode(messageId));
+    return { wire, msg_id: messageId, records };
   };
   const fromRemoved = await draft(2, room);
   const retained = await draft(0, room);
-  const stale = await draft(0, room);
+  const stale = await draft(0, room, randomId(), true);
+  const staleDigest = createHash("sha256").update(stale.wire).digest("base64url");
+  assert.deepEqual(await call(0, "send", { id: stale.msg_id, digest: staleDigest }, room), [200, {}]);
   assert.deepEqual(await call(2, "send", { wire: fromRemoved.wire }, room), [200, { seq: 1, msg_id: fromRemoved.msg_id }]);
   const receipt = [200, { seq: 2, msg_id: retained.msg_id }];
   assert.deepEqual(await call(0, "send", { wire: retained.wire }, room), receipt);
@@ -143,6 +151,17 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   }
   assert.equal(await storedWire(2), null, "The removed member was the last pending delivery");
   assert.deepEqual(await call(0, "claim", { id: randomId(), epoch: 3 }, current), [409, { error: "pending" }]);
+  const freshKey = await key(1);
+  assert.deepEqual(await publish(1, [freshKey], current), [200, { ok: true, available: 1 }]);
+  const recovered = await draft(0, current, stale.msg_id, true);
+  assert.ok(stale.records.every(({ record }) => record !== freshKey));
+  assert.deepEqual(recovered.records, [{ instance: grants[1].instanceId, record: freshKey }]);
+  const recoveredReceipt = [200, { seq: 3, msg_id: stale.msg_id, recipients: [{ instance: grants[1].instanceId, status: "queued" }] }];
+  assert.deepEqual(await call(0, "send", { wire: recovered.wire }, current), recoveredReceipt);
+  assert.deepEqual(await call(0, "send", { wire: recovered.wire }, current), recoveredReceipt);
+  assert.deepEqual(await call(0, "send", { wire: retained.wire }, current), receipt);
+  assert.deepEqual(await call(1, "pull", { after: 2 }, current), [200, { seq: 3, wire: recovered.wire }]);
+  assert.deepEqual(await call(1, "ack", { seq: 3 }, current), [200, { ok: true }]);
   assert.deepEqual(await call(3, "pull", { after: 0 }, privateRoom), [200, { seq: 1, wire: isolated.wire }]);
   const readded = await change(removed, 0, "add", 2);
   assert.deepEqual(await membership(0, readded), [200, { ok: true, id: room.id, epoch: 4 }]);
@@ -154,15 +173,29 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
     assert.deepEqual(await publish(member, [await key(member)], joined), [200, { ok: true, available: 1 }]);
   }
   const prior = await draft(0, joined);
-  assert.deepEqual(await call(0, "send", { wire: prior.wire }, joined), [200, { seq: 3, msg_id: prior.msg_id }]);
-  assert.deepEqual(await call(1, "pull", { after: 2 }, joined), [200, { seq: 3, wire: prior.wire }]);
-  assert.deepEqual(await call(1, "ack", { seq: 3 }, joined), [200, { ok: true }]);
-  assert.equal(await storedWire(3), prior.wire);
+  assert.deepEqual(await call(0, "send", { wire: prior.wire }, joined), [200, { seq: 4, msg_id: prior.msg_id }]);
+  assert.deepEqual(await call(1, "pull", { after: 3 }, joined), [200, { seq: 4, wire: prior.wire }]);
+  assert.deepEqual(await call(1, "ack", { seq: 4 }, joined), [200, { ok: true }]);
+  assert.equal(await storedWire(4), prior.wire);
   const removal = await change(readded, 0, "remove", 2);
   const rejoin = await change(removal, 0, "add", 2);
   assert.deepEqual(await membership(0, removal), [200, { ok: true, id: room.id, epoch: 5 }]);
   assert.deepEqual(await membership(0, rejoin), [200, { ok: true, id: room.id, epoch: 6 }]);
   assert.deepEqual(await list(2), [200, { rooms: [{ log: rejoin, seq: 0 }] }]);
   assert.deepEqual(await call(2, "pull", { after: 0 }, joined), [200, {}]);
-  assert.equal(await storedWire(3), null);
+  assert.equal(await storedWire(4), null);
+
+  const third = await createRoom(root, 0, [0, 1], peers[0].privateSeed);
+  const thirdRoom = await verifyMembership(root, third);
+  assert.deepEqual(await membership(0, third), [200, { ok: true, id: thirdRoom.id, epoch: 1 }]);
+  assert.deepEqual(await membership(0, await createRoom(root, 0, [0, 1], peers[0].privateSeed)),
+    [409, { error: "project_directory_full" }]);
+
+  const add = await change(privateLog, 0, "add", 2);
+  const promote = await change(rejoin, 0, "promote", 2);
+  const invalidMember = [403, { error: "invalid_member" }];
+  const revoked = await reviseDirectory(directory, authority, "revoke", 2, now());
+  assert.deepEqual(await post(origin, "/v1/hosted/publish", { directory: revoked }), [200, { ok: true, version: 2 }]);
+  assert.deepEqual(await membership(0, add), invalidMember);
+  assert.deepEqual(await membership(0, promote), invalidMember);
 });

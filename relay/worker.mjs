@@ -29,6 +29,11 @@ const nowSeconds = () => Math.floor(Date.now() / 1000);
 const roomEpoch = (room) => room.membership?.epoch ?? 1;
 const roomSize = (room) => room.membership?.members.length ?? room.peers.length;
 
+function deliveryAudience(room, members) {
+  const eligible = members.map(() => "(recipient = ? AND messages.epoch >= ?)").join(" OR ");
+  return [` AND (${eligible || "0"})`, members.flatMap((recipient) => [recipient, memberSince(room, recipient)])];
+}
+
 class HttpError extends Error {
   constructor(status, code) {
     super(code);
@@ -308,6 +313,7 @@ export class Room extends DurableObject {
     const now = nowSeconds();
     const { directory, room: root } = await this.#roomForDirectory(revision.version, now);
     require(origin === revision.origin, 403, "invalid_origin");
+    require(now < root.cutoff, 403, "stale_directory");
     const { body, auth } = envelope;
     const caller = await verified(() => verifyRequest(path, body, auth, { ...root, id }, now), 401, "invalid_auth");
     require(this.first("SELECT 1 FROM project_members WHERE room = ? AND recipient = ?", id, caller), 401, "invalid_auth");
@@ -327,28 +333,37 @@ export class Room extends DurableObject {
   }
 
   async projectRequest(path, origin, envelope, directory, log, ticket) {
-    const [, id] = routes.exec(path);
-    const now = nowSeconds();
-    const root = await verified(() => verifyDirectory(directory, this.pin, now), 403, "stale_directory");
-    const room = await verified(() => verifyMembership(root, log), 403, "invalid_membership");
-    require(room.id === id && room.relay === origin, 403, "invalid_room");
-    this.ctx.storage.transactionSync(() => {
-      const saved = this.#projectState();
-      require(!saved || saved.room === id && (!saved.root || saved.root === root.id), 403, "invalid_room");
-      require(!saved || ticket > saved.ticket && roomEpoch(room) >= saved.epoch, 409, "membership_changed");
-      if (saved && saved.epoch && roomEpoch(room) > saved.epoch) {
-        this.sql.exec("DELETE FROM sessions");
-        this.sql.exec("DELETE FROM send_plans");
-        this.sql.exec("UPDATE prekeys SET record = '',withdrawn = 1 WHERE claimant IS NOT NULL AND record <> ''");
-        this.sql.exec("DELETE FROM fallback_claims");
-        this.#clearAckedWires(room);
-      }
-      this.sql.exec("INSERT INTO project_state VALUES (1,?,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
-        "root = excluded.root,ticket = excluded.ticket,epoch = excluded.epoch", id, root.id, ticket, roomEpoch(room));
-      this.sql.exec("INSERT OR IGNORE INTO room VALUES (1,?)", JSON.stringify(directory.manifest));
-    });
-    const response = await this.request(path, origin, envelope, { room, directory, ticket });
-    return { response, notices: this.sql.exec("SELECT recipient,ticket,epoch,seq,seq_epoch FROM project_notices").toArray() };
+    try {
+      const [, id] = routes.exec(path);
+      const now = nowSeconds();
+      const root = await verified(() => verifyDirectory(directory, this.pin, now), 403, "stale_directory");
+      const room = await verified(() => verifyMembership(root, log), 403, "invalid_membership");
+      require(room.id === id && room.relay === origin, 403, "invalid_room");
+      this.ctx.storage.transactionSync(() => {
+        const saved = this.#projectState();
+        require(!saved || saved.room === id && (!saved.root || saved.root === root.id), 403, "invalid_room");
+        require(!saved || ticket > saved.ticket && roomEpoch(room) >= saved.epoch, 409, "membership_changed");
+        if (saved && saved.epoch && roomEpoch(room) > saved.epoch) {
+          this.sql.exec("DELETE FROM sessions");
+          this.sql.exec("DELETE FROM send_plans");
+          this.sql.exec("UPDATE prekeys SET record = '',withdrawn = 1 WHERE claimant IS NOT NULL AND (record <> '' OR withdrawn = 0)");
+          // Offer a different key for an interrupted send while protecting receipts for accepted messages.
+          this.sql.exec(`UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE claimant IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = prekeys.claimant AND msg_id = prekeys.message_id)`);
+          this.sql.exec(`DELETE FROM fallback_claims
+            WHERE NOT EXISTS (SELECT 1 FROM messages WHERE sender = fallback_claims.sender AND msg_id = fallback_claims.message_id)`);
+          this.#clearAckedWires(room);
+        }
+        this.sql.exec("INSERT INTO project_state VALUES (1,?,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
+          "root = excluded.root,ticket = excluded.ticket,epoch = excluded.epoch", id, root.id, ticket, roomEpoch(room));
+        this.sql.exec("INSERT OR IGNORE INTO room VALUES (1,?)", JSON.stringify(directory.manifest));
+      });
+      const response = await this.request(path, origin, envelope, { room, directory, ticket });
+      return { response, notices: this.sql.exec("SELECT recipient,ticket,epoch,seq,seq_epoch FROM project_notices").toArray() };
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      return { response: failure(error, "room"), notices: [] };
+    }
   }
 
   #listProjects(caller) {
@@ -883,11 +898,10 @@ export class Room extends DurableObject {
   #clearAckedWires(room, seq) {
     if (room.retention === "persistent") return;
     const active = room.membership?.members;
-    const current = active ? " AND (" + active.map(() => "(recipient = ? AND messages.epoch >= ?)").join(" OR ") + ")" : "";
+    const [audience, bindings] = active ? deliveryAudience(room, active) : ["", []];
     const scope = seq === undefined ? "" : " AND seq = ?";
-    const bindings = active?.flatMap((recipient) => [recipient, memberSince(room, recipient)]) ?? [];
     this.sql.exec("UPDATE messages SET wire = NULL WHERE wire IS NOT NULL" + scope +
-      " AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0" + current + ")",
+      " AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0" + audience + ")",
     ...(seq === undefined ? [] : [seq]), ...bindings);
   }
 
@@ -913,15 +927,15 @@ export class Room extends DurableObject {
         gapRecipients.push(index);
       }
     }
-    // A denied instance will never pull its gap. Keep the last ACKs and guard live claims.
+    const [audience, bindings] = deliveryAudience(room, gapRecipients);
+    // Keep gaps for eligible deliveries, the last ACKs, and receipts protected by live claims.
     this.sql.exec(`DELETE FROM messages WHERE expires <= ?
-      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0
-        AND recipient IN (${gapRecipients.map(() => "?").join(", ")}))
+      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0${audience})
       AND seq NOT IN (SELECT MAX(seq) FROM deliveries WHERE acked = 1 GROUP BY recipient)
       AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
         AND message_id = messages.msg_id AND expires > ?)
       AND NOT EXISTS (SELECT 1 FROM fallback_claims WHERE sender = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)`, now, ...gapRecipients, now, now);
+        AND message_id = messages.msg_id AND expires > ?)`, now, ...bindings, now, now);
   }
 
   async request(path, origin, envelope, project) {
