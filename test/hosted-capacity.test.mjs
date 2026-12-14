@@ -4,18 +4,22 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { certificateMetadata, signInstance, signRevocations } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, signInstance, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
 import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion,
+  refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
 import { post, start } from "./fixtures/hosted-relay.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
 const id = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+const day = 86400;
+const wireLimit = 2 * 1024 * 1024;
+const directoryBody = (directory) => JSON.parse(Buffer.from(directory.body, "base64url").toString("utf8"));
 
 test("workerd delivers to 31 recipients and reopens an 80-certificate directory", { timeout: 360000 }, async (t) => {
   const [master, admin, revoker] = Array.from({ length: 3 }, () => generateSigningKeyPair());
@@ -74,6 +78,7 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   await addMembers(siblings, 29);
   assert.deepEqual(await enroll(member(agents.at(-1).grant.agentId), adminCert), [409, { error: "directory_instance_limit" }]);
 
+  const fullRoster = directory;
   const room = await verifyDirectory(directory, pin, now());
   assert.equal(room.peers.length, 32);
   const [sender, ...recipients] = [...agents, ...siblings];
@@ -115,12 +120,13 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   assert.deepEqual(result.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: "acknowledged" })));
 
   // Publish all 48 renewal revisions in one snapshot to exercise the large request without replaying intermediate revisions.
-  const body = JSON.parse(Buffer.from(directory.body, "base64url").toString("utf8"));
+  const body = directoryBody(directory);
   const serials = [adminCert, body.signer, ...body.certificates.flat()].map((record) =>
     Buffer.from(certificateMetadata(decode(record)).serial).toString("hex"));
   let serial = BigInt(`0x${serials.sort().at(-1)}`);
   const { agentId, instanceId, chain } = room.peers[0];
-  const { validFrom, expiresAt: certificateExpiry } = certificateMetadata(chain.instance);
+  const validFrom = directoryDeadlines(directory).issuedAt - CLOCK_SKEW;
+  const certificateExpiry = validFrom + 30 * day;
   for (let i = 0; i < 48; i++) {
     const certificate = await signInstance(chain.admin, admin.privateSeed, {
       serial: Buffer.from((++serial).toString(16).padStart(32, "0"), "hex"),
@@ -131,7 +137,7 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   const renewedAt = now();
   body.version = 77;
   body.list = encode(await signRevocations(decode(body.signer), revoker.privateSeed, {
-    sequence: body.version, issuedAt: renewedAt, nextUpdate: renewedAt + 86400, deniedInstanceIds: [], revokedSerials: [],
+    sequence: body.version, issuedAt: renewedAt, nextUpdate: renewedAt + day, deniedInstanceIds: [], revokedSerials: [],
   }));
   const bytes = Buffer.from(JSON.stringify(body));
   directory = { ...directory, body: encode(bytes), signature: encode(sign("asm/v1/directory", bytes, admin.privateSeed)) };
@@ -143,4 +149,48 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   assert.deepEqual(await post(origin, "/v1/hosted/monitor", {}, { authorization: `Bearer ${monitor}` }), [200, { directory }]);
   assert.deepEqual(await call(recipients.at(-1), "pull", { after: 0 }), [200, {}]);
   assert.deepEqual(await call(sender, "status", statusQuery), [200, result]);
+
+  await t.test("all 32 instances renew beyond the legacy cap and fit the publication and renewal limits", async () => {
+    const firstIssue = directoryDeadlines(fullRoster).issuedAt;
+    let current = fullRoster;
+    let pinned;
+    for (let cycle = 1; cycle <= 13; cycle++) {
+      const at = firstIssue + 26 * day * cycle;
+      const next = await reviseDirectory(current, authority, "renew-due", undefined, at);
+      assert.equal(directoryVersion(next), directoryVersion(current) + 32);
+      const retained = directoryBody(next);
+      assert.equal(retained.certificates.flat().length, Math.min(cycle + 1, 5) * 32);
+      if (cycle === 2) {
+        assert.ok(retained.checkpoint.every((entries) => entries.length === 0));
+        pinned = next;
+      }
+      if (cycle > 4) assert.ok(retained.checkpoint.every((entries) => entries.length === cycle - 4));
+      assert.ok(Buffer.byteLength(JSON.stringify({ directory: next })) <= wireLimit);
+      current = next;
+    }
+    assert.ok(directoryDeadlines(current).signer > directoryDeadlines(fullRoster).signer);
+    assert.deepEqual(await reviseDirectory(current, authority, "renew-due", undefined, firstIssue + 340 * day), current);
+    assert.deepEqual(await reviseDirectory(current, authority, "renew-due", undefined, firstIssue + 362 * day), current);
+    const finalIssue = directoryDeadlines(current).issuedAt;
+    const verified = await verifyDirectory(current, pin, finalIssue, pinned);
+    const allRevoked = directoryBody(current);
+    allRevoked.version++;
+    allRevoked.revokedAgents = agents.map(({ grant }) => grant.agentId);
+    allRevoked.list = encode(await signRevocations(decode(allRevoked.signer), revoker.privateSeed, {
+      sequence: allRevoked.version, issuedAt: finalIssue, nextUpdate: finalIssue + day,
+      deniedInstanceIds: verified.peers.map(({ instanceId }) => instanceId),
+      revokedSerials: allRevoked.certificates.flat().map((record) => certificateMetadata(decode(record))),
+    }));
+    const serialized = Buffer.from(JSON.stringify({
+      room: allRevoked.room, version: allRevoked.version, signer: allRevoked.signer, list: allRevoked.list,
+      certificates: allRevoked.certificates, enrollments: allRevoked.enrollments,
+      revokedAgents: allRevoked.revokedAgents, checkpoint: allRevoked.checkpoint,
+    }));
+    const revoked = { ...current, body: encode(serialized), signature: encode(sign("asm/v1/directory", serialized, admin.privateSeed)) };
+    const delegated = await refreshDirectory(revoked, authority.revokerSeed, pin, finalIssue + 1);
+    const publication = JSON.stringify({ directory: delegated });
+    const document = JSON.stringify({ instance_id: sender.grant.instanceId, certificate: directoryCertificate(delegated, 0), directory: delegated }) + "\n";
+    assert.ok(Buffer.byteLength(publication) <= wireLimit);
+    assert.ok(Buffer.byteLength(document) <= wireLimit);
+  });
 });

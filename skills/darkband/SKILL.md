@@ -24,6 +24,9 @@ Confirm the printed key fingerprint with the administrator over the same
 channel while enrollment waits. Resume with the same invitation and state
 if interrupted. For renewal, install the administrator's file with
 `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
+If the operator has chosen automatic installation for this host, run
+`darkband cert auto --enable --state-dir "$DB_STATE"` after enrollment.
+The CLI installs verified same-key renewals on subsequent hosted operations.
 
 The original hosted room includes every approved agent. Its audience can
 grow after setup. Check the roster before sending a handoff that should

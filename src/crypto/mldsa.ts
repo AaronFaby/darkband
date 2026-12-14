@@ -10,6 +10,7 @@ const contexts = new Set([
   'asm/v1/request',
   'asm/v1/cert',
   'asm/v1/directory',
+  'asm/v1/directory-refresh',
   'asm/v1/prekey',
   'asm/v1/membership',
   'asm/v1/revocation',

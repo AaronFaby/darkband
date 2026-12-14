@@ -9,8 +9,10 @@ import { createDirectory, directoryCertificate, directoryDeadlines, directoryMem
   type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof, type Retention } from '../src/local.ts';
-import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
+import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
+import { adminDirectoryState, clearAdminEnrollmentDraft, directoryKey, enrollmentPublicationKey, postDirectory,
+  publicationKey, setAdminDirectoryState } from './signer.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
@@ -28,10 +30,7 @@ type EnrollmentInvite = { invite: Invite; output: string; denied?: true };
 class StagedListCutoffError extends Error {}
 
 const adminKey = 'hosted:admin';
-const directoryKey = 'hosted:admin-directory';
-const publicationKey = 'hosted:published-version';
 const enrollmentInvitesKey = 'hosted:sibling-invites';
-const enrollmentPublicationKey = 'hosted:sibling-publication';
 const day = 86400;
 
 export function roleIndex(role: string | undefined): number {
@@ -212,7 +211,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
       return existing;
     }
     const pendingInvites = activeInvitations(saved, members, revoked, now);
-    requireDirectoryCertificateCapacity(publishableDirectory(db), pendingInvites.length + 1);
+    requireDirectoryCertificateCapacity(publishableDirectory(db), pendingInvites.length + 1, now);
     if (newAgent) {
       const pendingAgents = pendingInvites.filter(({ invite }) => invite.grant.name !== undefined);
       if (agentId !== undefined || pendingAgents.some(({ invite }) => invite.grant.name === name)) {
@@ -287,14 +286,14 @@ export async function denyEnrollment(db: DatabaseSync, instance: string, newAgen
 }
 
 function wantedDirectory(db: DatabaseSync): Directory {
-  const current = metadata<Directory>(db, directoryKey);
+  const current = adminDirectoryState<Directory>(db, directoryKey);
   if (!current) throw new Error('Approve hosted enrollment first');
   return current;
 }
 
 function publishableDirectory(db: DatabaseSync): Directory {
   const directory = wantedDirectory(db);
-  if (metadata(db, enrollmentPublicationKey) || (metadata<number>(db, publicationKey) ?? 0) !== directoryVersion(directory)) {
+  if (adminDirectoryState(db, enrollmentPublicationKey) || (adminDirectoryState<number>(db, publicationKey) ?? 0) !== directoryVersion(directory)) {
     throw new Error('Run publish to resolve the staged directory first');
   }
   return directory;
@@ -346,19 +345,18 @@ export async function listAgents(db: DatabaseSync, json: boolean): Promise<void>
 }
 
 async function publishDirectory(admin: Admin, directory: Directory): Promise<void> {
-  const output = await hostedRequest(admin.relay, 'publish', { directory });
-  if (output.ok !== true || output.version !== directoryVersion(directory)) throw new Error('Invalid directory publication response');
+  await postDirectory(admin.relay, directory);
 }
 
 async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayResponseError | undefined> {
-  const draft = metadata<Directory>(db, enrollmentPublicationKey);
+  const draft = adminDirectoryState<Directory>(db, enrollmentPublicationKey);
   if (!draft) return;
   let rejected: RelayResponseError | undefined;
   try {
     // Replaying the exact draft can recover a committed approval after the invite expires.
     await publishDirectory(admin, draft);
   } catch (error) {
-    if (metadata<Directory>(db, enrollmentPublicationKey)?.signature !== draft.signature) return;
+    if (adminDirectoryState<Directory>(db, enrollmentPublicationKey)?.signature !== draft.signature) return;
     if (!(error instanceof RelayResponseError)
       || !(error.status === 403 && ['enrollment_expired', 'enrollment_denied', 'stale_directory', 'agent_revoked', 'unknown_agent'].includes(String(error.code))
         || error.status === 409 && ['missing_enrollment_proof', 'agent_name_conflict', 'directory_agent_limit',
@@ -366,12 +364,12 @@ async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayR
     rejected = error;
   }
   transaction(db, () => {
-    if (metadata<Directory>(db, enrollmentPublicationKey)?.signature !== draft.signature) return;
+    if (adminDirectoryState<Directory>(db, enrollmentPublicationKey)?.signature !== draft.signature) return;
     if (!rejected) {
-      setMetadata(db, directoryKey, draft);
-      setMetadata(db, publicationKey, directoryVersion(draft));
+      setAdminDirectoryState(db, directoryKey, draft);
+      setAdminDirectoryState(db, publicationKey, directoryVersion(draft));
     }
-    db.prepare('DELETE FROM metadata WHERE name = ?').run(enrollmentPublicationKey);
+    clearAdminEnrollmentDraft(db);
   });
   return rejected;
 }
@@ -395,9 +393,9 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     const draft = await reviseDirectory(previous, admin, 'enroll', undefined, nowSeconds(), proof);
     const staged = transaction(db, () => {
       const version = directoryVersion(previous);
-      if (metadata(db, enrollmentPublicationKey) || directoryVersion(wantedDirectory(db)) !== version
-        || metadata<number>(db, publicationKey) !== version) return false;
-      storeMetadata(db, enrollmentPublicationKey, draft);
+      if (adminDirectoryState(db, enrollmentPublicationKey) || directoryVersion(wantedDirectory(db)) !== version
+        || adminDirectoryState<number>(db, publicationKey) !== version) return false;
+      setAdminDirectoryState(db, enrollmentPublicationKey, draft);
       return true;
     });
     if (!staged) continue;
@@ -411,21 +409,22 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
   for (;;) {
     const directory = wantedDirectory(db);
     const version = directoryVersion(directory);
-    if ((metadata<number>(db, publicationKey) ?? 0) >= version) break;
+    if ((adminDirectoryState<number>(db, publicationKey) ?? 0) >= version) break;
     const now = nowSeconds();
     try {
       await verifyDirectory(directory, admin.masterHash, now);
       await publishDirectory(admin, directory);
     } catch (error) {
       if (directoryVersion(wantedDirectory(db)) > version) continue;
-      if ((metadata<number>(db, publicationKey) ?? 0) >= version) break;
-      if (error instanceof RevocationListFreshnessError && now >= directoryDeadlines(directory).list - CLOCK_SKEW) {
+      if ((adminDirectoryState<number>(db, publicationKey) ?? 0) >= version) break;
+      if ((error instanceof RevocationListFreshnessError && now >= directoryDeadlines(directory).list - CLOCK_SKEW)
+        || (error instanceof RelayResponseError && error.status === 403 && error.code === 'stale_directory')) {
         throw new StagedListCutoffError('The staged revocation list reached its cutoff. Run refresh to sign and publish the latest state', { cause: error });
       }
       throw error;
     }
     transaction(db, () => {
-      if ((metadata<number>(db, publicationKey) ?? 0) < version) setMetadata(db, publicationKey, version);
+      if ((adminDirectoryState<number>(db, publicationKey) ?? 0) < version) setAdminDirectoryState(db, publicationKey, version);
     });
   }
   const rejected = await publishEnrollment(db, admin);
@@ -440,7 +439,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
       if (publicKeyFingerprint(member.publicKey) !== expected[index]) throw new Error(`Confirmed ${roles[index]} fingerprint does not match`);
     }
   };
-  const current = metadata<Directory>(db, directoryKey);
+  const current = adminDirectoryState<Directory>(db, directoryKey);
   if (current) {
     check(directoryMembers(current));
   } else {
@@ -456,7 +455,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
         admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
-        const concurrent = metadata<Directory>(db, directoryKey);
+        const concurrent = adminDirectoryState<Directory>(db, directoryKey);
         if (concurrent) check(directoryMembers(concurrent));
         else storeMetadata(db, directoryKey, issued);
       });
@@ -494,18 +493,27 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
     return saved;
   };
   for (;;) {
-    await publishEnrollment(db, admin);
+    const rejected = await publishEnrollment(db, admin);
+    if (rejected && action === 'renew-due') throw rejected;
     const saved = transaction(db, readRevision);
     if (saved) return saved;
     const previous = wantedDirectory(db);
-    const directory = await reviseDirectory(previous, admin, action, target, nowSeconds());
+    const now = nowSeconds();
+    const renewing = action === 'renew' || action === 'renew-due';
+    const members = renewing ? directoryMembers(previous) : [];
+    const revoked = renewing ? directoryRevokedAgents(previous) : [];
+    const reserved = () => activeInvitations(enrollmentInvites(db), members, revoked, now).length;
+    const reservations = renewing ? reserved() : undefined;
+    const directory = await reviseDirectory(previous, admin, action, target, now, undefined, reservations);
     const revision: Revision = action === 'renew' && target !== undefined
       ? { directory, target, certificate: directoryCertificate(directory, target) } : { directory };
     const committed = transaction(db, () => {
       const concurrent = readRevision();
       if (concurrent) return concurrent;
-      if (metadata(db, enrollmentPublicationKey) || directoryVersion(wantedDirectory(db)) !== directoryVersion(previous)) return undefined;
-      setMetadata(db, directoryKey, revision.directory);
+      const version = directoryVersion(previous);
+      if (adminDirectoryState(db, enrollmentPublicationKey) || directoryVersion(wantedDirectory(db)) !== version
+        || (renewing && reserved() !== reservations)) return undefined;
+      if (directoryVersion(directory) !== version) setAdminDirectoryState(db, directoryKey, revision.directory);
       if (id) storeMetadata(db, id, revision);
       return revision;
     });
@@ -531,7 +539,7 @@ export async function renewHosted(db: DatabaseSync, instance: string, output: st
     await room.trust.verify(member.chain, member.agentId, member.instanceId, now);
     const written = transaction(db, () => {
       const version = directoryVersion(current);
-      if (directoryVersion(wantedDirectory(db)) !== version || (metadata<number>(db, publicationKey) ?? 0) < version) return false;
+      if (directoryVersion(wantedDirectory(db)) !== version || (adminDirectoryState<number>(db, publicationKey) ?? 0) < version) return false;
       const saved = metadata<Directory>(db, id + ':document') ?? current;
       setMetadata(db, id + ':document', saved);
       writeDocument(file, { instance_id: encode(member.instanceId), certificate: issued.certificate, directory: saved },
@@ -539,6 +547,29 @@ export async function renewHosted(db: DatabaseSync, instance: string, output: st
       return true;
     });
     if (written) return;
+  }
+}
+
+export async function renewDueHosted(db: DatabaseSync, follow: boolean): Promise<void> {
+  for (;;) {
+    try {
+      try {
+        await publishHosted(db);
+      } catch (error) {
+        if (!(error instanceof StagedListCutoffError)) throw error;
+        // Renew the list while preserving every change in the unconfirmed directory.
+        await revise(db, 'refresh');
+        await publishHosted(db);
+      }
+      await revise(db, 'renew-due');
+      await publishHosted(db);
+    } catch (error) {
+      if (!follow || !(error instanceof RelayUnavailableError || error instanceof StagedListCutoffError)) throw error;
+      await sleep(5000);
+      continue;
+    }
+    if (!follow) return;
+    await sleep(12 * 3600 * 1000);
   }
 }
 

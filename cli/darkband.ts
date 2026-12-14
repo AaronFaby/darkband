@@ -3,15 +3,16 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
-import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
+import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, inviteEnrollment, listAgents, listInstances, pending,
-  pendingEnrollments, publishHosted, refreshHosted, renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine } from './hosted-admin.ts';
+  pendingEnrollments, publishHosted, refreshHosted, renewDueHosted, renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine } from './hosted-admin.ts';
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
+import { connectBoundSigner, initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
@@ -22,12 +23,13 @@ const usage: Record<string, string> = {
   deny: 'deny {author|reviewer|tester|operator}',
   agent: 'agent {invite|pending|approve|deny|list|revoke} ...',
   instance: 'instance {invite|pending|approve|deny|list} ...',
-  renew: 'renew {NAME|INSTANCE_ID} --out RENEWAL_FILE',
-  cert: 'cert install --from RENEWAL_FILE',
+  renew: 'renew {NAME|INSTANCE_ID} --out RENEWAL_FILE | renew --due [--follow]',
+  cert: 'cert {install --from RENEWAL_FILE | auto {--enable|--disable}}',
   revoke: 'revoke {NAME|INSTANCE_ID}',
   quarantine: 'quarantine {NAME|INSTANCE_ID}',
   release: 'release {NAME|INSTANCE_ID}',
   refresh: 'refresh [--follow]',
+  signer: 'signer {init --out SIGNER_STATE | refresh [--follow]} --state-dir PATH',
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
@@ -39,7 +41,7 @@ const usage: Record<string, string> = {
 
 const allowed: Record<string, string[]> = {
   init: ['remote', 'members', 'fallback-days', 'retention', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
-  pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
+  pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
@@ -52,6 +54,8 @@ const instanceOptions: Record<string, string[]> = {
   invite: ['out'], pending: [], approve: ['fingerprint'], deny: [], list: ['json'],
 };
 const agentOptions: Record<string, string[]> = { ...instanceOptions, revoke: [] };
+const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
+const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['follow'] };
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
@@ -64,6 +68,7 @@ const optionDefinitions = {
   sender: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
+  due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
 } as const;
 
 const dashIdOptions = new Set(['--request-id', '--retry', '--sender', '--session']);
@@ -88,7 +93,7 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${command === 'monitor' ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${command === 'monitor' || command === 'signer' ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
@@ -103,7 +108,10 @@ function help(command?: string) {
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
-    console.log('Run refresh at least every 12 hours to keep revocations current, and publish to retry a staged revision.');
+    console.log('Use renew --due to renew eligible certificates within four days of expiry, including expired certificates.');
+    console.log('renew --due --follow checks immediately and every 12 hours. Use refresh --follow separately to keep the revocation list current.');
+    console.log('Agents can opt in with cert auto --enable to install same-key renewals on their next hosted operation.');
+    console.log('Use cert auto --disable to require explicit installation for future renewals. Use publish to retry a staged revision.');
   }
   if (!command || ['agent', 'instance', 'renew', 'revoke', 'quarantine', 'release', 'room'].includes(command)) {
     console.log('\nFor renew, revoke, quarantine, release and room invite, an agent name or initial role selects its original instance.');
@@ -133,6 +141,10 @@ function help(command?: string) {
     console.log('\nMonitor reads DARKBAND_MONITOR_TOKEN and requires a dedicated --state-dir.');
     console.log('It reports list freshness, signer-chain expiry and transport separately.');
     console.log('A one-shot check exits nonzero for warnings, critical alerts or relay failures.');
+  }
+  if (command === 'signer' || !command) {
+    console.log('\nRun signer init with administrator state and a separate --out directory.');
+    console.log('Run signer refresh using the signer state directory. --follow publishes every 12 hours.');
   }
   if (command === 'send' || !command) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
@@ -178,7 +190,7 @@ async function main() {
   }
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
   const subcommands = command === 'room' ? roomOptions : command === 'agent' ? agentOptions
-    : command === 'instance' ? instanceOptions : undefined;
+    : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions : command === 'signer' ? signerOptions : undefined;
   const commandOptions = subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
   if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
@@ -189,25 +201,34 @@ async function main() {
     }
     options.add(token.name);
   }
-  const hasTarget = command === 'deny' || command === 'renew' || command === 'revoke' || command === 'quarantine' || command === 'release';
-  const subcommand = command === 'cert' ? 'install' : undefined;
+  const hasTarget = command === 'deny' || (command === 'renew' && !values.due) || command === 'revoke'
+    || command === 'quarantine' || command === 'release';
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
-  const subcommandOperands = operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
+  const subcommandOperands = command === 'cert' || command === 'signer' || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
-    : extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
+    : extra.length > 0 || (hasOperand ? operand === undefined : operand !== undefined)) {
+    throw new Error(`Usage: darkband ${usage[command]}`);
+  }
+  if ((command === 'renew' && (values.due ? values.out !== undefined : values.follow))
+    || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];
   if (requestId !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
   const type = values.type ?? 'text/plain';
   if (type !== 'text/plain' && type !== 'application/json') throw new Error('Unsupported input type. Use text/plain or application/json');
-  if (command === 'monitor') required(values['state-dir'], 'state-dir');
+  if (command === 'monitor' || command === 'signer') required(values['state-dir'], 'state-dir');
 
-  const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'), true, true);
-  const db = openState(workspace, command === 'monitor' ? 'monitor' : 'agent-or-admin');
+  const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'),
+    command !== 'signer', true);
+  const db = openState(workspace, command === 'monitor' ? 'monitor' : command === 'signer' && operand === 'refresh' ? 'signer' : 'agent-or-admin');
   try {
-    if (command === 'init') {
+    if (command !== 'monitor' && command !== 'signer') connectBoundSigner(db);
+    if (command === 'signer') {
+      if (operand === 'init') await initializeSigner(db, workspace, required(values.out, 'out'));
+      else await refreshSigner(db, values.follow === true);
+    } else if (command === 'init') {
       const origin = required(values.relay, 'relay');
       const output = required(values.out, 'out');
       if (values.members !== undefined && !/^[234]$/.test(values.members)) throw new Error('Choose 2, 3 or 4 room members');
@@ -252,7 +273,8 @@ async function main() {
     } else if (command === 'publish') {
       await publishHosted(db);
     } else if (command === 'renew') {
-      await renewHosted(db, operand!, required(values.out, 'out'));
+      if (values.due) await renewDueHosted(db, values.follow === true);
+      else await renewHosted(db, operand!, required(values.out, 'out'));
     } else if (command === 'revoke') {
       await revokeHosted(db, operand!);
     } else if (command === 'quarantine' || command === 'release') {
@@ -267,7 +289,8 @@ async function main() {
       const enrollment = requireEnrollment(db);
       if (command === 'cert') {
         if (!enrollment.hosted) throw new Error('Certificate installation requires hosted enrollment');
-        await installCertificate(db, enrollment, required(values.from, 'from'));
+        if (operand === 'auto') setCertificateAutoRenew(db, enrollment, values.enable === true);
+        else await installCertificate(db, enrollment, required(values.from, 'from'));
       } else if (command === 'room') {
         if (operand === 'accept') {
           const source = required(values.from, 'from');

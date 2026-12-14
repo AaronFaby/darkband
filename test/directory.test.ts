@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { certificateMetadata, RevokedCertificateError, signInstance, signRevocations } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, RevokedCertificateError, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
-  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
+import { createDirectory, deliveryRoom, directoryBaseline, directoryCertificate, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
 import { decode, encode, issue, prove, readRoomManifest, relayOrigin, requireAgentName, type Grant, type Proof } from '../src/local.ts';
@@ -34,6 +34,8 @@ const fixture = (async () => {
 
 function resign(directory: Directory, change: (body: {
   list: string; certificates: string[][]; quarantined?: unknown; enrollments?: { proof: Proof; enrolledAt: number }[]; revokedAgents?: unknown;
+  signer: string; version: number; checkpoint?: [string, string, number, number][][];
+  refresh?: { version: number; list: string; signature: string };
 }) => void) {
   const data = JSON.parse(new TextDecoder().decode(decode(directory.body)));
   change(data);
@@ -44,6 +46,54 @@ function resign(directory: Directory, change: (body: {
 function sibling(value: number, grant: Grant = grants[0], key = value) {
   return prove({ ...grant, instanceId: encode(id(value)), nonce: encode(id(value)), expiresAt: now + 60 }, seed(key), now);
 }
+
+test('delegated freshness preserves the admin baseline and exact revocation entries', async () => {
+  const initial = await fixture;
+  const refresh = (directory: Directory, at: number) => refreshDirectory(directory, authority.revokerSeed, masterHash, at);
+  const fresh = await refresh(initial, now + day);
+  assert.deepEqual(directoryBaseline(fresh), initial);
+  const revoked = await reviseDirectory(fresh, authority, 'revoke', 1, now + day + 1);
+  assert.deepEqual(directoryBaseline(revoked), revoked);
+  const after = await refresh(revoked, now + day + 2);
+  const latest = await refresh(after, now + 2 * day);
+  assert.deepEqual(directoryBaseline(latest), revoked);
+  assert.equal(directoryVersion(latest), directoryVersion(revoked) + 2);
+  const verified = await verifyDirectory(latest, masterHash, now + 2 * day, after);
+  assert.deepEqual(verified.trust.revocations!.deniedInstanceIds.map(encode), [grants[1].instanceId]);
+  assert.equal(verified.trust.revocations!.revokedSerials.length, 1);
+  const alternate = resign(revoked, () => {});
+  await verifyDirectory(alternate, masterHash, now + day + 1);
+  await assert.rejects(verifyDirectory({ ...latest, signature: alternate.signature }, masterHash, now + 2 * day),
+    /directory refresh signature/i);
+
+  const altered = JSON.parse(Buffer.from(decode(latest.body)).toString('utf8'));
+  const { version } = altered;
+  altered.list = encode(await signRevocations(decode(altered.signer), seed(3), {
+    sequence: version, issuedAt: now + 2 * day, nextUpdate: now + 3 * day, deniedInstanceIds: [], revokedSerials: [],
+  }));
+  const withEditedList = () => ({ ...latest, body: encode(Buffer.from(JSON.stringify(altered))) });
+  await assert.rejects(verifyDirectory(withEditedList(), masterHash, now + 2 * day), /directory refresh signature/i);
+  altered.refresh.signature = encode(sign('asm/v1/directory-refresh',
+    Buffer.from(JSON.stringify({ adminSignature: latest.signature, version, list: altered.list })), seed(3)));
+  await assert.rejects(verifyDirectory(withEditedList(), masterHash, now + 2 * day), /changed the admin-approved revocation list/);
+  await assert.rejects(refreshDirectory(revoked, authority.adminSeed, masterHash, now + day + 2), /signing seed does not match/i);
+});
+
+test('a delegated refresh cannot restore an older quarantine state', async () => {
+  const initial = await fixture;
+  const quarantine = await reviseDirectory(initial, authority, 'quarantine', 0, now + 1);
+  const older = await refreshDirectory(initial, authority.revokerSeed, masterHash, now + 1);
+  const higher = await refreshDirectory(older, authority.revokerSeed, masterHash, now + 2);
+  assert.ok(directoryVersion(higher) > directoryVersion(quarantine));
+  await assert.rejects(verifyDirectory(higher, masterHash, now + 2, quarantine), /directory revision rollback/i);
+
+  const expiry = directoryDeadlines(initial).signer;
+  await assert.rejects(refreshDirectory(initial, authority.revokerSeed, masterHash, expiry - CLOCK_SKEW), /administrator refresh/i);
+  const rotated = await reviseDirectory(initial, authority, 'refresh', undefined, expiry - CLOCK_SKEW);
+  const afterRotation = await refreshDirectory(rotated, authority.revokerSeed, masterHash, expiry);
+  assert.ok(directoryDeadlines(afterRotation).signer > expiry);
+  await verifyDirectory(afterRotation, masterHash, expiry, rotated);
+});
 
 test('hosted enrollment pins the master, authenticates immutable genesis and accepts only canonical relay origins', async () => {
   assert.equal(relayOrigin(relay), relay);
@@ -402,6 +452,10 @@ test('signed same-version forks and certificates changing the enrolled identity 
   await assert.rejects(verifyDirectory(refresh, masterHash, now + 1, fork), /history rollback or conflict/);
   const refreshed = await reviseDirectory(initial, authority, 'refresh', undefined, now + 2);
   await assert.rejects(verifyDirectory(refresh, masterHash, now + 2, refreshed), /same revision/);
+  const advanced = await reviseDirectory(refreshed, authority, 'renew', 0, now + 3);
+  const backdated = resign(advanced, (body) => { body.certificates[0][1] = directoryCertificate(renewal, 0); });
+  await verifyDirectory(backdated, masterHash, now + 3);
+  await assert.rejects(verifyDirectory(backdated, masterHash, now + 3, refreshed), /certificate time precedes the previous revision/);
 
   const current = await verifyDirectory(renewal, masterHash, now + 1);
   const { agentId, instanceId, chain } = current.peers[0];
@@ -475,17 +529,114 @@ test('repeating instance revocation preserves the signed directory and requires 
 
 test('certificate history has a bound that leaves room for revocation and refresh snapshots', async () => {
   const initial = await fixture;
+  const room = await verifyDirectory(initial, masterHash, now);
+  const { admin, signer, members } = readRoomManifest(initial.manifest).data;
+  const { agentId, instanceId, chain } = room.peers[0];
+  const serials = [admin, signer, ...members.map(({ instance }) => instance)]
+    .map((certificate) => Buffer.from(certificateMetadata(decode(certificate)).serial).toString('hex')).sort();
+  const first = BigInt(`0x${serials.at(-1)}`);
+  const history = await Promise.all(Array.from({ length: 78 }, async (_, index) => encode(await signInstance(chain.admin, seed(2), {
+    ...certificateMetadata(chain.instance), serial: Buffer.from((first + BigInt(index + 1)).toString(16).padStart(32, '0'), 'hex'),
+    publicKey: room.keys[0], agentId, instanceId, kind: 'agent', coHosted: false,
+  }))));
+  const list = encode(await signRevocations(decode(signer), seed(3), {
+    sequence: 79, issuedAt: now, nextUpdate: now + day, deniedInstanceIds: [], revokedSerials: [],
+  }));
   const full = resign(initial, (body) => {
-    body.certificates[0] = Array(79).fill(body.certificates[0][0]);
+    body.version = 79;
+    body.list = list;
+    body.certificates[0].push(...history);
   });
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial));
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 78));
   assert.throws(() => requireDirectoryCertificateCapacity(initial, 79), /history is full/);
   assert.throws(() => requireDirectoryCertificateCapacity(full), /history is full/);
-  await assert.rejects(reviseDirectory(full, authority, 'renew', 0, now), /history is full/);
   await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56)), /history is full/);
-  const oversized = resign(initial, (body) => {
-    body.certificates[0] = Array(80).fill(body.certificates[0][0]);
+  const upgraded = await reviseDirectory(full, authority, 'renew', 0, now + 1);
+  assert.equal(directoryVersion(upgraded), 80);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(upgraded, 79));
+  assert.throws(() => requireDirectoryCertificateCapacity(upgraded, 80), /history is full/);
+  const oversized = resign(upgraded, (body) => {
+    delete body.checkpoint;
   });
-  await assert.rejects(verifyDirectory(oversized, masterHash, now), /history exceeds 80 records/);
+  await assert.rejects(verifyDirectory(oversized, masterHash, now + 1), /history exceeds 80 records/);
+});
+
+test('checkpoint compaction retains the verification window and catches up across missed revisions', async () => {
+  const initial = await fixture;
+  const due = (directory: Directory, elapsed: number) => reviseDirectory(directory, authority, 'renew-due', undefined, now + elapsed * day);
+  assert.deepEqual(await due(initial, 25), initial);
+  const first = await due(initial, 26);
+  assert.equal(directoryVersion(first), 3);
+  const second = await due(first, 52);
+  const third = await due(second, 78);
+  const signerDue = directoryDeadlines(third).signer - 4 * day;
+  assert.deepEqual(await reviseDirectory(third, authority, 'renew-due', undefined, signerDue - 1), third);
+  const signerOnly = await reviseDirectory(third, authority, 'renew-due', undefined, signerDue);
+  assert.equal(directoryVersion(signerOnly), directoryVersion(third) + 1);
+  assert.ok(directoryDeadlines(signerOnly).signer > directoryDeadlines(third).signer);
+  assert.equal(directoryCertificate(signerOnly, 0), directoryCertificate(third, 0));
+  const sentAt = now + 103 * day;
+  const senderSnapshot = await reviseDirectory(signerOnly, authority, 'refresh', undefined, sentAt);
+  const senderRoom = await verifyDirectory(senderSnapshot, masterHash, sentAt);
+  const prekeySeed = seed(50);
+  const prekey = await signPrekey(generateKeyPair(XWING_SUITE, prekeySeed).publicKey, 'one-time', sentAt, sentAt + day, seed(5));
+  const pair = { room: decode(senderRoom.id), epoch: 1, strict: true, sender: senderRoom.peers[0], recipient: senderRoom.peers[1], prekey };
+  const wire = await new Sender(senderRoom.trust, pair, seed(4)).seal('retained across compaction', sentAt, sentAt + 20 * day);
+  const fourth = await due(senderSnapshot, 104);
+  const expiresAt = certificateMetadata(decode(directoryCertificate(first, 0))).expiresAt;
+  const boundary = expiresAt + MAX_HISTORICAL_AGE + 2 * CLOCK_SKEW;
+  const refresh = (directory: Directory, at: number) => reviseDirectory(directory, authority, 'refresh', undefined, at);
+  const retained = await refresh(fourth, boundary);
+  const compacted = await refresh(retained, boundary + 1);
+  const checkpoint = JSON.parse(Buffer.from(decode(compacted.body)).toString('utf8')).checkpoint;
+  assert.deepEqual(checkpoint.map((entries: unknown[]) => entries.length), [1, 1]);
+  const parsed = JSON.parse(Buffer.from(decode(compacted.body)).toString('utf8'));
+  assert.equal(parsed.certificates[0][0], directoryCertificate(initial, 0));
+  assert.equal(directoryCertificate(compacted, 0), directoryCertificate(fourth, 0));
+  assert.ok(!parsed.certificates[0].includes(directoryCertificate(first, 0)));
+  const premature = resign(retained, (body) => {
+    body.checkpoint = checkpoint;
+    for (const history of body.certificates) history.splice(1, 1);
+  });
+  await assert.rejects(verifyDirectory(premature, masterHash, boundary, fourth), /historical verification window/);
+  const version = directoryVersion(premature) + 1;
+  const list = encode(await signRevocations(decode(parsed.signer), seed(3), {
+    sequence: version, issuedAt: boundary + 1, nextUpdate: boundary + 1 + day, deniedInstanceIds: [], revokedSerials: [],
+  }));
+  const binding = Buffer.from(JSON.stringify({ adminSignature: premature.signature, version, list }));
+  const delegated = { ...resign(premature, (body) => {
+    body.refresh = { version: body.version, list: body.list, signature: encode(sign('asm/v1/directory-refresh', binding, seed(3))) };
+    body.version = version;
+    body.list = list;
+  }), signature: premature.signature };
+  await assert.rejects(verifyDirectory(delegated, masterHash, boundary + 1, fourth), /historical verification window/);
+  const current = await verifyDirectory(compacted, masterHash, boundary + 1 - CLOCK_SKEW, first);
+  const historical = await deliveryRoom(compacted, current, wire, boundary + 1 - CLOCK_SKEW);
+  assert.equal(await new Receiver(historical.trust, { ...pair, sender: historical.peers[0], recipient: historical.peers[1] },
+    prekeySeed).open(wire, boundary + 1 - CLOCK_SKEW), 'retained across compaction');
+
+  const fifth = await due(compacted, 130);
+  const sixth = await due(fifth, 156);
+  for (const pinned of [initial, first, second, retained, compacted]) await verifyDirectory(sixth, masterHash, now + 156 * day, pinned);
+  const changed = resign(sixth, (body) => { body.checkpoint![0][0][0] = encode(new Uint8Array(32)); });
+  await assert.rejects(verifyDirectory(changed, masterHash, now + 156 * day, first), /history rollback or conflict/);
+  const resurrected = resign(sixth, (body) => {
+    body.checkpoint![0].pop();
+    body.certificates[0].splice(1, 0, directoryCertificate(second, 0));
+  });
+  await assert.rejects(verifyDirectory(resurrected, masterHash, now + 156 * day, sixth), /history rollback or conflict/);
+  const duplicate = resign(sixth, (body) => {
+    body.checkpoint![0][0][1] = encode(certificateMetadata(decode(directoryCertificate(initial, 1))).serial);
+  });
+  await assert.rejects(verifyDirectory(duplicate, masterHash, now + 156 * day), /serial/);
+});
+
+test('automatic renewal reports exhausted admin credentials at the final usable list cutoff', async () => {
+  const due = (directory: Directory, at: number) => reviseDirectory(directory, authority, 'renew-due', undefined, at);
+  const capped = await due(await fixture, now + 340 * day);
+  const cutoff = directoryDeadlines(capped).admin - CLOCK_SKEW;
+  assert.deepEqual(await due(capped, cutoff - 1), capped);
+  await assert.rejects(due(capped, cutoff), /requires a fresh admin certificate/);
+  await assert.rejects(due(capped, cutoff + CLOCK_SKEW), /requires a fresh admin certificate/);
 });

@@ -20,7 +20,7 @@ import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/
 import { sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
-import { createDirectory, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { createDirectory, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 
@@ -179,6 +179,185 @@ async function buildLoopbackWorker() {
   });
   return text;
 }
+
+async function clockedHosted(t) {
+  const harness = await workspace(t);
+  const { cwd, origin, launch, cli } = harness;
+  const clock = join(cwd, 'clock');
+  const bundle = await buildLoopbackWorker();
+  let now = seconds();
+  const setTime = (value) => {
+    now = value;
+    writeFileSync(clock + '.next', String(now));
+    renameSync(clock + '.next', clock);
+  };
+  setTime(now);
+  const run = (args, options) => cli(args, { ...options, clock });
+  const start = (args, env) => launch(args, { env, clock });
+  const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants']);
+  const [, pin] = await init.match('stderr', masterPin);
+  assert.equal((await init.done).status, 0);
+  unlinkSync(join(cwd, 'admin/master.json'));
+  const startRelay = () => startWorkerd(harness, bundle, pin, { now });
+  const relay = await startRelay();
+  const agents = [author, reviewer].map((state) => start([...state, 'enroll', '--from', `grants/${state[1]}.json`, '--as', 'review']));
+  const [[, authorKey], [, reviewerKey]] = await Promise.all(agents.map((agent) => agent.match('stderr', fingerprint)));
+  await eventually(async () => JSON.parse(await run([...admin, 'pending'])).every(({ fingerprint }) => fingerprint),
+    'Enrollment proofs did not arrive');
+  await run([...admin, 'approve', '--author', authorKey, '--reviewer', reviewerKey]);
+  for (const { status, stderr } of await Promise.all(agents.map(({ done }) => done))) assert.equal(status, 0, stderr);
+  return { ...harness, run, start, setTime, startRelay, relay, pin };
+}
+
+test('hosted CLI renews due certificates and installs them only on opted-in agents', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { cwd, meta, run, start, setTime, startRelay, relay: originalRelay } = await clockedHosted(t);
+  let relay = originalRelay;
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  const published = () => meta('admin', 'hosted:published-version');
+  const installed = (state) => meta(state[1], 'hosted:enrollment').installed;
+  const expires = (snapshot) => certificateMetadata(decode(directoryCertificate(snapshot, 0))).expiresAt;
+  const auto = (setting) => [...author, 'cert', 'auto', setting];
+  const renew = [...admin, 'renew', '--due'];
+  const genesis = directory();
+  await run([...renew, 'author'], { failure: /Usage: darkband renew/ });
+  await run([...author, 'cert', 'auto'], { failure: /Usage: darkband cert/ });
+  await run(renew);
+  assert.deepEqual(directory(), genesis);
+
+  await relay.stop();
+  await run(auto('--enable'));
+  setTime(expires(genesis) - 4 * 86400);
+  await run(renew, { failure: /fetch failed/ });
+  const staged = directory();
+  assert.equal(directoryVersion(staged), directoryVersion(genesis) + 2);
+  assert.equal(published(), directoryVersion(genesis));
+  assert.equal(installed(author), directoryCertificate(genesis, 0));
+  const rejection = join(cwd, 'publish-rejection');
+  writeFileSync(rejection, '401');
+  await run([...renew, '--follow'], { env: { DARKBAND_TEST_PUBLISH_GATE: rejection }, failure: /HTTP 401/ });
+  assert.deepEqual(directory(), staged);
+  assert.equal(published(), directoryVersion(genesis));
+  setTime(directoryDeadlines(staged).list - CLOCK_SKEW);
+  relay = await startRelay();
+  await run(renew);
+  const first = directory();
+  assert.equal(published(), directoryVersion(staged) + 1);
+  for (const index of [0, 1]) assert.equal(directoryCertificate(first, index), directoryCertificate(staged, index));
+  await run(inbox(author));
+  assert.equal(installed(author), directoryCertificate(first, 0));
+  await run(inbox(reviewer), { failure: /cert install/ });
+  assert.equal(installed(reviewer), directoryCertificate(genesis, 1));
+
+  const following = start([...inbox(author), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
+  await following.match('stderr', /\/pull HTTP 200/);
+  await relay.stop();
+  setTime(expires(first) + 1);
+  relay = await startRelay();
+  const supervisor = start([...renew, '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
+  await supervisor.match('stderr', /\/v1\/hosted\/publish HTTP 200/);
+  await eventually(() => published() === directoryVersion(first) + 2, 'Renewal supervisor did not confirm publication');
+  const second = directory();
+  await eventually(() => installed(author) === directoryCertificate(second, 0), 'Following inbox did not install the renewed certificate');
+  await supervisor.stop();
+  await following.stop();
+  await run(inbox(reviewer), { failure: /cert install/ });
+  assert.equal(installed(reviewer), directoryCertificate(genesis, 1));
+
+  await run(auto('--disable'));
+  await run([...admin, 'renew', 'author', '--out', 'renewal.json']);
+  await run(inbox(author), { failure: /cert install/ });
+  assert.equal(installed(author), directoryCertificate(second, 0));
+  await run(auto('--enable'));
+  await run([...admin, 'revoke', 'author']);
+  await run(inbox(author), { failure: /Revoked instance/ });
+  assert.equal(installed(author), directoryCertificate(second, 0));
+  await relay.stop();
+});
+
+test('hosted CLI delegates list refresh to isolated signer state and keeps administering the roster', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { cwd, origin, meta, query, run, start, setTime, startRelay, relay: originalRelay, pin } = await clockedHosted(t);
+  let relay = originalRelay;
+  const signer = ['--state-dir', 'signer'];
+  const setup = [...admin, 'signer', 'init', '--out', 'signer'];
+  const refresh = [...signer, 'signer', 'refresh'];
+  const current = (name = 'signer') => meta(name, 'hosted:admin-directory');
+  const published = () => meta('signer', 'hosted:published-version');
+  const genesis = current('admin');
+  await run([...admin, 'signer', 'refresh'], { failure: /dedicated state directory/ });
+  await run([...setup.slice(0, -1), 'admin'], { failure: /separate from administrator state/ });
+  await run(setup);
+  await run(setup);
+  assert.deepEqual(current(), genesis);
+  const { adminSeed, revokerSeed } = meta('admin', 'hosted:admin');
+  assert.deepEqual(meta('signer', 'signer:identity'), { masterHash: pin, relay: origin, revokerSeed });
+  assert.equal(query('signer', 'SELECT count(*) AS matches FROM metadata WHERE instr(value, ?) > 0', adminSeed).matches, 0);
+  assert.equal(existsSync(join(cwd, 'signer/master.json')), false);
+  await run([...signer, 'revoke', 'reviewer'], { failure: /dedicated state directory/ });
+
+  await run(refresh);
+  const delegated = current();
+  assert.deepEqual(directoryBaseline(delegated), genesis);
+  assert.deepEqual(current('admin'), genesis);
+  assert.equal(published(), directoryVersion(genesis) + 1);
+  await run(inbox(author));
+  assert.deepEqual(meta('author', 'hosted:accepted-directory'), delegated);
+
+  const sibling = ['--state-dir', 'sibling'];
+  const invite = 'grants/sibling.json';
+  const instance = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', invite])).trim();
+  const enrollment = start([...sibling, 'enroll', '--from', invite, '--as', 'review']);
+  const [, siblingKey] = await enrollment.match('stderr', fingerprint);
+  await eventually(async () => JSON.parse(await run([...admin, 'instance', 'pending']))
+    .some(({ instance_id, fingerprint }) => instance_id === instance && fingerprint === siblingKey), 'Sibling proof did not arrive');
+  const gate = join(cwd, 'signer-enrollment-stage');
+  writeFileSync(gate, '503');
+  await run([...admin, 'instance', 'approve', '--fingerprint', siblingKey, '--', instance], {
+    env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/,
+  });
+  await run(refresh, { failure: /finish the pending enrollment/ });
+  assert.deepEqual(current(), delegated);
+  await run([...admin, 'publish']);
+  const { status, stderr } = await enrollment.done;
+  assert.equal(status, 0, stderr);
+  assert.equal(published(), directoryVersion(delegated) + 1);
+
+  await run([...admin, 'revoke', '--', instance]);
+  const revoked = current();
+  assert.deepEqual(current('admin'), revoked);
+  assert.equal(published(), directoryVersion(revoked));
+  await relay.stop();
+  await run(refresh, { failure: /fetch failed/ });
+  const staged = current();
+  assert.deepEqual(directoryBaseline(staged), revoked);
+  assert.equal(published(), directoryVersion(revoked));
+  relay = await startRelay();
+  const following = start([...refresh, '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1', DARKBAND_TEST_PUBLISH_GATE: gate });
+  await following.match('stderr', /\/v1\/hosted\/publish HTTP 200/);
+  await eventually(() => published() === directoryVersion(staged), 'Signer did not confirm the staged refresh');
+  await following.stop();
+  assert.deepEqual(current(), staged);
+  await run(inbox(sibling), { failure: /Revoked instance/ });
+
+  await relay.stop();
+  const signerExpiry = directoryDeadlines(genesis).signer;
+  setTime(signerExpiry + 1);
+  relay = await startRelay();
+  await run(refresh, { failure: /administrator refresh to renew the revocation signer chain/ });
+  await run([...admin, 'refresh']);
+  const rotated = current();
+  assert.ok(directoryDeadlines(rotated).signer > signerExpiry);
+  assert.equal(published(), directoryVersion(rotated));
+  await run(refresh);
+  const latest = current();
+  assert.deepEqual(directoryBaseline(latest), rotated);
+  const room = await verifyDirectory(latest, pin, signerExpiry + 1, staged);
+  assert.deepEqual(room.trust.revocations.deniedInstanceIds.map(encode), [instance]);
+  await relay.stop();
+});
 
 test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox deliveries' + transport,
   { timeout: 90000 }, async (t) => {

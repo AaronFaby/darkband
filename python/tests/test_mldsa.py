@@ -22,6 +22,13 @@ class MLDSATest(unittest.TestCase):
         self.assertFalse(verify(context, message + b"\0", first, public_key))
         self.assertFalse(verify(context, message, first, other_key.public_key))
 
+    def test_directory_refresh_context_is_distinct_from_admin_directory(self):
+        private_seed, public_key = generate_signing_keypair()
+        message = b"directory refresh binding"
+        signature = sign("asm/v1/directory-refresh", message, private_seed)
+        self.assertTrue(verify("asm/v1/directory-refresh", message, signature, public_key))
+        self.assertFalse(verify("asm/v1/directory", message, signature, public_key))
+
     def test_rejects_unsupported_contexts_for_sign_and_verify(self):
         keypair = generate_signing_keypair()
         signature = sign("asm/v1/prekey", b"message", keypair.private_seed)

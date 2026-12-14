@@ -18,6 +18,7 @@ export interface HostedEnrollment {
   alias: string;
   invite?: Invite;
   installed?: string;
+  autoRenew?: true;
 }
 
 const enrollmentKey = 'hosted:enrollment';
@@ -80,16 +81,23 @@ async function applyDirectory(
       assertValidity();
       const saved = hostedEnrollment(db);
       if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
-      if (install === 'renewal' || (install === 'bootstrap' && saved.invite)) {
-        setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
-      } else if (install !== 'observe' && saved.installed !== certificate) {
-        throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+      if (install !== 'observe' && saved.installed !== certificate) {
+        if (install === 'renewal' || (install === 'bootstrap' && saved.invite)
+          || (!saved.invite && saved.installed && saved.autoRenew === true)) {
+          setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
+        } else {
+          throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+        }
       }
       return true;
     });
     if (!authorized) continue;
 
     const assertCurrent = () => {
+      const saved = hostedEnrollment(db);
+      if (saved?.proof.signature !== enrollment.proof.signature || saved.installed !== certificate) {
+        throw new HostedDirectoryChangedError(new Error('The installed certificate changed during this operation. Retry with current trust'));
+      }
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) {
         throw new HostedDirectoryChangedError(new Error('The verified directory changed during this operation. Retry with current trust'));
       }
@@ -97,6 +105,17 @@ async function applyDirectory(
     };
     return { room, directory: candidate, assertCurrent };
   }
+}
+
+export function setCertificateAutoRenew(db: DatabaseSync, enrollment: HostedEnrollment, enable: boolean): void {
+  transaction(db, () => {
+    const saved = hostedEnrollment(db);
+    if (!saved || saved.proof.signature !== enrollment.proof.signature || saved.invite || !saved.installed) {
+      throw new Error('Complete hosted enrollment before changing certificate installation settings');
+    }
+    const { autoRenew, ...retained } = saved;
+    if ((autoRenew === true) !== enable) setMetadata(db, enrollmentKey, enable ? { ...retained, autoRenew: true } : retained);
+  });
 }
 
 export async function currentHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment) {
