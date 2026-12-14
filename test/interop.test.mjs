@@ -161,10 +161,10 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
   }
 }
 
-test("Node and Python can resume each other's ratchets with mixed setup and setup-free wraps", async () => {
+test("Node and Python can resume each other's epoch 2 ratchets with mixed setup and setup-free wraps", async () => {
   const keys = await Promise.all([run(python, "generateSigned"), run(node, "generateSigned")]);
   const room = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })));
-  const input = { ...room, persist: true };
+  const input = { ...room, contexts: room.contexts.map((context) => ({ ...context, epoch: 2 })), persist: true };
   const first = await run(node, "roomSeal", input);
   const id = () => Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
   const second = await run(python, "roomSeal", { ...input, states: first.states, messageId: id() });
@@ -175,7 +175,7 @@ test("Node and Python can resume each other's ratchets with mixed setup and setu
   const third = await run(node, "roomSeal", {
     ...input, states: second.states, acknowledged: [true, false], messageId: id(), message: "resumed",
   });
-  assert.deepEqual(parseEnvelopes(third.wire).map(({ hasSetup, n }) => [hasSetup, n]), [[false, 2], [true, 2]]);
+  assert.deepEqual(parseEnvelopes(third.wire).map(({ epoch, hasSetup, n }) => [epoch, hasSetup, n]), [[2, false, 2], [2, true, 2]]);
   for (const [index, [adapter, saved]] of [[node, savedPython], [python, savedNode]].entries()) {
     const received = await run(adapter, "pairwiseOpen", {
       context: input.contexts[index], wires: [first.wire, third.wire], state: saved.state, typed: true,

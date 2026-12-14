@@ -42,12 +42,12 @@ const DEFAULT_MESSAGE_TTL = 7 * 86400;
 
 function claimChanged(error: unknown): boolean {
   return error instanceof RelayResponseError && error.status === 409
-    && (error.code === 'recipients_changed' || error.code === 'session_changed');
+    && (error.code === 'recipients_changed' || error.code === 'session_changed' || error.code === 'membership_changed');
 }
 
 function directoryChanged(error: unknown): boolean {
   return error instanceof RelayUnavailableError && error.cause instanceof RelayResponseError
-    && error.cause.status === 409 && error.cause.code === 'directory_changed';
+    && error.cause.status === 409 && (error.cause.code === 'directory_changed' || error.cause.code === 'membership_changed');
 }
 
 function readAttachment(path: string, bytes: Buffer, limit: number): number | undefined {
@@ -128,8 +128,8 @@ async function readInput(type: Payload['type'], paths: readonly string[]): Promi
   }
 }
 
-function savedSend(db: DatabaseSync, id: string): SendRecord | undefined {
-  return db.prepare('SELECT * FROM sends WHERE request_id = ?').get(id) as unknown as SendRecord | undefined;
+function savedSend(db: DatabaseSync, room: string, id: string): SendRecord | undefined {
+  return db.prepare('SELECT * FROM sends WHERE room_id = ? AND request_id = ?').get(room, id) as unknown as SendRecord | undefined;
 }
 
 function pinnedRoom(db: DatabaseSync, alias: string): PinnedRoom {
@@ -146,7 +146,7 @@ const wireDigest = (wire: string) => createHash('sha256').update(wire).digest('b
 const expiredSend = () => new Error('Send expired');
 
 function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
-  const current = savedSend(db, record.request_id);
+  const current = savedSend(db, record.room_id, record.request_id);
   if (current?.message_id !== record.message_id || current.expires_at <= nowSeconds()) throw expiredSend();
   return current;
 }
@@ -192,7 +192,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     const now = nowSeconds();
     const { eligible, skipped } = await recipientEligibility(room, own, now);
     if (!eligible.length) {
-      if (room.peers.length === 2) throw skipped[0].error;
+      if ((room.membership?.members.length ?? room.peers.length) === 2 && skipped.length) throw skipped[0].error;
       throw new NoEligibleRecipientsError();
     }
     encodePlaintext(payload, eligible.length).fill(0);
@@ -200,7 +200,8 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     const instances = eligible.map((index) => encode(room.peers[index].instanceId));
     const sessions = new Map(before.flatMap(({ recipient_id, session_id, state, acknowledged }) => {
       const value = JSON.parse(state) as SendState;
-      return instances.includes(recipient_id) && value.openedAt <= now && now - value.openedAt < SESSION_AGE
+      return value.epoch === (room.membership?.epoch ?? 1) && instances.includes(recipient_id)
+        && value.openedAt <= now && now - value.openedAt < SESSION_AGE
         ? [[value.sessionId, { state: value, acknowledged: acknowledged === 1, opening: session_id !== null }] as const] : [];
     }));
     const offers = new Map<string, SessionOffer>([...sessions].map(([id, { state, acknowledged }]) => [id, {
@@ -211,6 +212,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
       const at = nowSeconds();
       const result = await postSend(context, 'claim', {
         id: record.message_id, exp: record.expires_at, reconcile: true, sessions,
+        ...(room.membership && { epoch: room.membership.epoch }),
       }, record, at);
       return { at, result };
     };
@@ -240,7 +242,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     const active = activeClaims(claimed.active, instances);
     const { targets, unavailable } = claimedTargets(context, eligible, claimed.records, sessions, active, record.expires_at);
     const dispositions = room.peers.flatMap<Recipient>((peer, index) => {
-      if (index === own) return [];
+      if (index === own || (room.membership && !room.membership.members.includes(index))) return [];
       const instance_id = encode(peer.instanceId);
       const reason = skipped.find((entry) => entry.index === index)?.reason ?? (unavailable.has(index) ? 'no_prekey' : undefined);
       return [reason ? { instance_id, status: 'skipped', reason } : { instance_id, status: 'queued' }];
@@ -279,8 +281,8 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
           discard.run(room.id, recipient_id, session_id);
         }
       }
-      db.prepare('UPDATE sends SET wire = ?, recipients = ? WHERE request_id = ?')
-        .run(proposed.wire, JSON.stringify(dispositions), record.request_id);
+      db.prepare('UPDATE sends SET wire = ?, recipients = ? WHERE room_id = ? AND request_id = ?')
+        .run(proposed.wire, JSON.stringify(dispositions), record.room_id, record.request_id);
       return proposed.wire;
     });
     if (staged !== undefined) return staged ?? undefined;
@@ -402,10 +404,10 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
   const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
     db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
-    const existing = savedSend(db, id);
+    const existing = savedSend(db, row.id, id);
     if (retry !== undefined) {
       if (!existing) return;
-      if (existing.room_id !== row.id || existing.digest !== input.digest) {
+      if (existing.digest !== input.digest) {
         throw new Error('Retry room, input type or stdin content changed, or attachments differ');
       }
       return existing;
@@ -467,7 +469,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
   const sequence = accepted.seq;
   const receipt = transaction(db, (): Receipt => {
     requireOperational(context);
-    const current = savedSend(db, id);
+    const current = savedSend(db, row.id, id);
     if (current?.message_id !== record.message_id || acceptedWire !== current.wire) throw new Error('Saved send changed');
     const envelopes = parseEnvelopes(acceptedWire);
     const receipt: Receipt = {
@@ -478,7 +480,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     const encoded = JSON.stringify(receipt);
     if (current.receipt !== null && current.receipt !== encoded) throw new Error('Conflicting relay receipt');
     confirmSessions(db, row.id, envelopes, sequence);
-    db.prepare('UPDATE sends SET receipt = ? WHERE request_id = ?').run(encoded, id);
+    db.prepare('UPDATE sends SET receipt = ? WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
     return receipt;
   });
   writeReceipt(receipt, json);
@@ -506,8 +508,8 @@ export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias
   requireRequestId(id);
   pruneSecrets(db, nowSeconds());
   const row = pinnedRoom(db, alias);
-  const record = savedSend(db, id);
-  if (!record || record.room_id !== row.id) throw new Error('Send request ID is missing or expired for this room');
+  const record = savedSend(db, row.id, id);
+  if (!record) throw new Error('Send request ID is missing or expired for this room');
   if (record.expires_at <= nowSeconds()) throw expiredSend();
   if (!record.receipt) throw new Error(`Send has no saved acceptance. Retry with --retry=${id} and the original input`);
   if (!record.wire) throw new Error('Accepted send is missing its saved envelope');

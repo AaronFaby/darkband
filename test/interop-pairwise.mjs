@@ -32,7 +32,7 @@ async function restore(context) {
     agentId: raw(agentId), instanceId: raw(instanceId), chain: { admin, instance: raw(certificate) },
   });
   const pair = {
-    room: raw(context.room), epoch: 1, sender: peer(context.sender), recipient: peer(context.recipient),
+    room: raw(context.room), epoch: context.epoch ?? 1, sender: peer(context.sender), recipient: peer(context.recipient),
     prekey: raw(context.prekey), strict: context.strict ?? true,
   };
   return { trust, pair };

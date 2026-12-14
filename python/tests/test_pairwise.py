@@ -256,6 +256,8 @@ class PairwiseTest(unittest.TestCase):
         args = (self.send_key.private_seed, "room payload", _NOW, _NOW + 500, token_bytes(16))
         with self.assertRaisesRegex(ValueError, "distinct recipients"):
             seal_room(self.trust, [first, first], *args)
+        with self.assertRaisesRegex(ValueError, "same sender, policy"):
+            seal_room(self.trust, [first, second._replace(epoch=2)], *args)
         wire = seal_room(self.trust, [first, second], *args)
         receiver = Receiver(self.trust, first, self.kem.private_seed)
         outer = json.loads(wire)

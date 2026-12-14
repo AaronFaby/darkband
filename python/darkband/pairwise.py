@@ -490,10 +490,10 @@ def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
     prekeys = [entry["prekey_id"] for entry in entries if "prekey_id" in entry]
     if len(instances) != len(entries) or pair.sender.instance_id in instances or len(set(prekeys)) != len(prekeys):
         raise ValueError("Room envelope requires distinct recipients and prekeys")
-    if len(entries) > 1 and (pair.epoch != 1 or len({
+    if len(entries) > 1 and (pair.epoch == 0 or len({
         entry["sender_cert_hash"] for entry in entries if entry["n"] == 0
     }) > 1):
-        raise ValueError("Room envelope requires epoch 1 and one sender certificate for new sessions")
+        raise ValueError("Room envelope requires a positive epoch and one sender certificate for new sessions")
     for entry in entries:
         if entry["instance"] == pair.recipient.instance_id:
             return entry
@@ -529,8 +529,8 @@ def seal_sessions(
         _validate_pair(pair)
         if type(acknowledged) is not bool or (acknowledged and state is None):
             raise ValueError("Invalid acknowledgment")
-        if pair.strict != first.strict or pair.epoch != 1 or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
-            raise ValueError("Room envelope requires the same sender, policy and epoch 1 room")
+        if pair.strict != first.strict or pair.epoch == 0 or pair.epoch != first.epoch or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
+            raise ValueError("Room envelope requires the same sender, policy and positive room epoch")
     if len({target.pair.recipient.instance_id for target in targets}) != len(targets):
         raise ValueError("Room envelope requires distinct recipients")
 

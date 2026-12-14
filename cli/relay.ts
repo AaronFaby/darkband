@@ -6,20 +6,28 @@ import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import type { Directory } from '../src/directory.ts';
-import { authenticate, decode, encode, relayOrigin, type Manifest, type Room } from '../src/local.ts';
-import { loadRoom, nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { pruneSecrets, SESSION_AGE, transaction } from './state.ts';
+import { authenticate, decode, encode, fields, relayOrigin, type Manifest, type Room } from '../src/local.ts';
+import { memberSince, membershipId, verifyMembership, verifyNewSigners, type RoomLog } from '../src/membership.ts';
+import { loadRoom, nowSeconds, pinRoom, type Enrollment, type PinnedRoom } from './provision.ts';
+import { metadata, pruneSecrets, SESSION_AGE, setMetadata, transaction } from './state.ts';
 import { currentHostedRoom } from './hosted-agent.ts';
 import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
 
 export { RelayResponseError, RelayUnavailableError } from './http.ts';
 
-type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'session-reset';
+type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'session-reset' | 'rooms' | 'membership';
 type RecordFields = Record<string, unknown>;
 export type PreparedRoom = {
   room: Room; manifest: Manifest; enrollment: Enrollment; own: number;
   directory?: Directory; assertCurrent?: () => void; refreshedAt: number;
 };
+export type HostedRoot = PreparedRoom & { directory: Directory; assertCurrent: () => void };
+export type ProjectRoom = { room: Room; log: RoomLog; seq: number };
+type RoomListing = Map<string, ProjectRoom | Error>;
+export type RoomCache = { root?: Promise<HostedRoot>; rooms?: Promise<RoomListing> };
+export class ProjectUnavailableError extends Error {
+  constructor(message = 'Project room is unavailable to this member', options?: ErrorOptions) { super(message, options); }
+}
 export type Prekey = { key_id: string; record: string; seed: Uint8Array };
 export type RoomEvents = { readonly connected: boolean; wait(timeout: number): Promise<void>; close(): void };
 const poolSize = 100;
@@ -41,23 +49,127 @@ function prepare(room: Room, manifest: Manifest, enrollment: Enrollment,
   return { room, manifest, enrollment, own, refreshedAt: nowSeconds(), ...details };
 }
 
-export async function resolveRoom(db: DatabaseSync, row: PinnedRoom, enrollment: Enrollment): Promise<PreparedRoom> {
+export async function resolveHostedRoot(db: DatabaseSync, enrollment: Extract<Enrollment, { hosted: true }>): Promise<HostedRoot> {
+  const context = await currentHostedRoom(db, enrollment);
+  return { ...prepare(context.room, context.directory.manifest, enrollment, context),
+    directory: context.directory, assertCurrent: context.assertCurrent };
+}
+
+const projectKey = (id: string) => `hosted:room-log:${id}`;
+
+export async function rememberProject(db: DatabaseSync, root: HostedRoot, { room, log }: ProjectRoom): Promise<void> {
+  const key = projectKey(room.id);
+  for (;;) {
+    const previous = metadata<RoomLog>(db, key);
+    requireProjectPrefix(previous, log);
+    if (previous?.length === log.length) return;
+    await verifyNewSigners(root.room, log, previous?.length ?? 0, nowSeconds());
+    if (transaction(db, () => {
+      requireOperational(root);
+      if (metadata<RoomLog>(db, key)?.length !== previous?.length) return false;
+      storeProjectLog(db, root.own, room, log);
+      return true;
+    })) return;
+  }
+}
+
+function requireProjectPrefix(previous: RoomLog | undefined, log: RoomLog): void {
+  if (previous && (previous.length > log.length || previous.some(({ body, signature }, index) =>
+    body !== log[index].body || signature !== log[index].signature))) {
+    throw new Error('Room membership rollback or fork');
+  }
+}
+
+function storeProjectLog(db: DatabaseSync, own: number, room: Room, log: RoomLog): void {
+  const key = projectKey(room.id);
+  const previous = metadata<RoomLog>(db, key);
+  requireProjectPrefix(previous, log);
+  if (previous?.length === log.length) return;
+  const joined = memberSince(room, own);
+  if (previous && (joined === undefined || joined > previous.length)) {
+    db.prepare('UPDATE rooms SET cursor = 0 WHERE id = ?').run(room.id);
+    db.prepare('DELETE FROM pending_output WHERE room_id = ?').run(room.id);
+    db.prepare('DELETE FROM session_acks WHERE room_id = ?').run(room.id);
+  }
+  setMetadata(db, key, log);
+}
+
+export async function discoverHostedRooms(root: HostedRoot): Promise<RoomListing> {
+  const { rooms } = fields(await post(root, 'rooms', {}), 'rooms');
+  if (!Array.isArray(rooms)) throw new Error('Invalid relay room listing');
+  const projects: RoomListing = new Map();
+  for (const entry of rooms) {
+    let id: string | undefined;
+    try {
+      const { log, seq } = fields(entry, 'log', 'seq');
+      if (!Array.isArray(log)) throw new Error('Invalid relay room listing');
+      id = await membershipId(log);
+      if ((seq !== 0 && !positiveSequence(seq)) || projects.has(id)) throw new Error('Invalid relay room listing');
+      const room = await verifyMembership(root.room, log);
+      if (!room.membership?.members.includes(root.own)) throw new Error('Invalid relay room membership');
+      projects.set(id, { room, log, seq });
+    } catch (error) {
+      projects.set(id ?? '', new ProjectUnavailableError('Invalid signed project room listing', { cause: error }));
+    }
+  }
+  requireOperational(root);
+  return projects;
+}
+
+export function listedProject(projects: RoomListing, id: string): ProjectRoom {
+  const project = projects.get(id);
+  if (!project) throw new ProjectUnavailableError();
+  if (project instanceof Error) throw project;
+  return project;
+}
+
+export function pinHostedProject(db: DatabaseSync, root: HostedRoot, project: ProjectRoom, alias: string): PreparedRoom {
+  const context = prepareProject(db, root, project);
+  pinRoom(db, project.room, root.manifest, alias, () => {
+    requireOperational(root);
+    storeProjectLog(db, root.own, project.room, project.log);
+  });
+  return context;
+}
+
+export function prepareProject(db: DatabaseSync, root: HostedRoot, project: ProjectRoom): PreparedRoom {
+  if (!project.room.membership?.members.includes(root.own)) throw new ProjectUnavailableError();
+  return { ...root, room: project.room, assertCurrent: () => {
+    root.assertCurrent();
+    if (metadata<RoomLog>(db, projectKey(project.room.id))?.length !== project.log.length) {
+      throw new RelayUnavailableError(new RelayResponseError('membership', 409, 'membership_changed'));
+    }
+  } };
+}
+
+export async function resolveRoom(db: DatabaseSync, row: PinnedRoom, enrollment: Enrollment, cache: RoomCache = {}): Promise<PreparedRoom> {
   const manifest = JSON.parse(row.manifest) as Manifest;
   if (enrollment.hosted) {
-    const context = await currentHostedRoom(db, enrollment);
-    if (context.room.id !== row.id || context.directory.manifest.body !== manifest.body
-      || context.directory.manifest.signature !== manifest.signature) throw new Error('Pinned hosted room manifest mismatch');
-    return prepare(context.room, manifest, enrollment, context);
+    const root = await (cache.root ??= resolveHostedRoot(db, enrollment));
+    if (root.manifest.body !== manifest.body || root.manifest.signature !== manifest.signature) {
+      throw new Error('Pinned hosted room manifest mismatch');
+    }
+    if (root.room.id === row.id) return root;
+    const projects = await (cache.rooms ??= discoverHostedRooms(root));
+    const project = listedProject(projects, row.id);
+    try {
+      await rememberProject(db, root, project);
+    } catch (error) {
+      if (error instanceof RelayUnavailableError) throw error;
+      throw new ProjectUnavailableError('Unable to verify room membership update. Ask a room administrator for a current invitation', { cause: error });
+    }
+    return prepareProject(db, root, project);
   }
   const room = await loadRoom(manifest, enrollment, nowSeconds());
   if (room.id !== row.id) throw new Error('Pinned room ID mismatch');
   return prepare(room, manifest, enrollment);
 }
 
-export function pairFor(context: PreparedRoom, sender: number, recipient: number, record: Uint8Array): Pair {
+export function pairFor(context: PreparedRoom, sender: number, recipient: number, record: Uint8Array,
+  epoch = context.room.membership?.epoch ?? 1): Pair {
   const { room } = context;
   return {
-    room: decode(room.id, 32), epoch: 1, strict: room.strict,
+    room: decode(room.id, 32), epoch, strict: room.strict,
     sender: room.peers[sender], recipient: room.peers[recipient], prekey: record,
   };
 }
@@ -97,7 +209,7 @@ export async function post(context: PreparedRoom, operation: Operation, input: o
 }
 
 export async function subscribeRoom(context: PreparedRoom): Promise<RoomEvents | undefined> {
-  const path = `/v1/${context.room.id}/events`;
+  const path = `/v1/${context.room.membership?.root ?? context.room.id}/events`;
   const auth = await signRoomRequest(context, path, '');
   const url = new URL(path, relayOrigin(context.room.relay));
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';

@@ -7,6 +7,7 @@ import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign
 import { EnvelopeError } from './crypto/pairwise.ts';
 import { decodeField, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, MAX_ROOM_MEMBERS, readRoomManifest, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
+import { memberSince, membershipAt, membershipRoot } from './membership.ts';
 
 export type Directory = { manifest: Manifest; body: string; signature: string };
 export type Authority = { adminSeed: string; revokerSeed: string };
@@ -376,7 +377,8 @@ export class NoEligibleRecipientsError extends Error {
 
 export async function recipientEligibility(room: Room, sender: number, now: number) {
   const from = room.peers[sender];
-  if (!Number.isInteger(sender) || !from) throw new TypeError('Invalid room sender');
+  const members = room.membership?.members;
+  if (!Number.isInteger(sender) || !from || (members && !members.includes(sender))) throw new TypeError('Invalid room sender');
   const sequence = room.trust.sequence;
   await room.trust.verify(from.chain, from.agentId, from.instanceId, now);
   const eligible: number[] = [];
@@ -384,7 +386,7 @@ export async function recipientEligibility(room: Room, sender: number, now: numb
     index: number; reason: 'revoked' | 'expired'; error: RevokedCertificateError | CertificateValidityError;
   }[] = [];
   for (const [index, { chain, agentId, instanceId }] of room.peers.entries()) {
-    if (index === sender) continue;
+    if (index === sender || (members && !members.includes(index))) continue;
     try {
       await room.trust.verify(chain, agentId, instanceId, now);
       eligible.push(index);
@@ -406,14 +408,14 @@ export async function recipientEligibility(room: Room, sender: number, now: numb
 export async function eligibleRecipients(room: Room, sender: number, now: number): Promise<number[]> {
   const { eligible, skipped } = await recipientEligibility(room, sender, now);
   if (!eligible.length) {
-    if (room.peers.length === 2) throw skipped[0].error;
+    if ((room.membership?.members.length ?? room.peers.length) === 2) throw skipped[0].error;
     throw new NoEligibleRecipientsError();
   }
   return eligible;
 }
 
 export async function deliveryRoom(directory: Directory, room: Room, wire: string, now: number, recipientIndex?: number): Promise<Room> {
-  const snapshot = verified.get(room);
+  const snapshot = verified.get(membershipRoot(room) ?? room);
   if (!snapshot || snapshot.body !== directory.body || snapshot.version !== room.trust.sequence) {
     throw new Error('Delivery requires the verified directory snapshot');
   }
@@ -425,16 +427,19 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
   }
   const { room: roomId, epoch, senderInstance, senderAgent, ts } = envelopes[0];
   const sender = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, senderInstance));
-  if (encode(roomId) !== room.id || epoch !== 1 || sender === -1 || !equalBytes(room.peers[sender].agentId, senderAgent)) {
+  const members = membershipAt(room, epoch)?.members;
+  if (encode(roomId) !== room.id || !members?.includes(sender) || !equalBytes(room.peers[sender].agentId, senderAgent)) {
     throw new EnvelopeError('Envelope does not match the room peers');
   }
   const recipients = envelopes.map((entry) => {
     const index = room.peers.findIndex(({ instanceId }) => equalBytes(instanceId, entry.recipientInstance));
-    if (index < 0 || index === sender) throw new EnvelopeError('Envelope does not match the room peers');
+    if (!members.includes(index) || index === sender) throw new EnvelopeError('Envelope does not match the room peers');
     return { index, entry };
   });
   const selected = recipientIndex === undefined ? recipients : recipients.filter(({ index }) => index === recipientIndex);
-  if (!selected.length) throw new EnvelopeError('Envelope does not match the room peers');
+  if (!selected.length || (recipientIndex !== undefined && (memberSince(room, recipientIndex) ?? Infinity) > epoch)) {
+    throw new EnvelopeError('Envelope does not match the room peers');
+  }
 
   const sequence = room.trust.sequence;
   if (room.trust.revocations!.deniedInstanceIds.some((id) => equalBytes(id, senderInstance))) {

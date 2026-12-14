@@ -337,7 +337,13 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   let savedWire;
   try {
     legacy.exec(`
-      ALTER TABLE sends DROP COLUMN recipients;
+      ALTER TABLE sends RENAME TO staged_sends;
+      CREATE TABLE sends (
+        request_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT
+      ) STRICT;
+      INSERT INTO sends SELECT request_id, room_id, digest, message_id, expires_at, wire, receipt FROM staged_sends;
+      DROP TABLE staged_sends;
       ALTER TABLE prekeys DROP COLUMN retired;
       ALTER TABLE prekeys DROP COLUMN fallback_from;
       DELETE FROM metadata WHERE name = 'state:role';
@@ -363,6 +369,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
     const saved = upgraded.prepare('SELECT wire, receipt, recipients FROM sends').get();
     assert.equal(saved.wire, savedWire);
     assert.equal(saved.recipients, null);
+    assert.equal(upgraded.prepare('PRAGMA table_info(sends)').all().find(({ name }) => name === 'room_id').pk, 1);
     assert.equal(upgraded.prepare('SELECT COUNT(*) AS count FROM prekeys WHERE fallback_from IS NOT NULL OR retired <> 0').get().count, 0);
     assert.deepEqual(JSON.parse(saved.receipt), receipt);
     assert.equal(upgraded.prepare("SELECT value FROM metadata WHERE name = 'state:role'").get().value, '"agent-or-admin"');

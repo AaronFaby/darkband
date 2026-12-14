@@ -6,6 +6,7 @@ import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
 import { approveHosted, deny, initializeHosted, pending, publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex,
   setSenderQuarantine } from './hosted-admin.ts';
+import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
@@ -27,7 +28,7 @@ const usage: Record<string, string> = {
   refresh: 'refresh [--follow]',
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
-  room: 'room accept --from ROOM_FILE --as ALIAS',
+  room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
   send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
@@ -38,8 +39,12 @@ const allowed: Record<string, string[]> = {
   init: ['remote', 'members', 'fallback-days', 'retention', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out'], cert: ['from'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
-  room: ['from', 'as'], send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
+  send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+};
+
+const roomOptions: Record<string, string[]> = {
+  accept: ['from', 'as'], create: ['members'], invite: ['out'], add: [], remove: [], promote: [], demote: [], list: ['json'],
 };
 
 const optionDefinitions = {
@@ -115,6 +120,13 @@ function help(command?: string) {
   if (command === 'session-reset') {
     console.log('\nRequest a new session from a sender after losing the saved receive state.');
   }
+  if (!command || command === 'room') {
+    console.log('\nroom accept --from FILE --as ALIAS accepts a local room manifest or a signed hosted invitation.');
+    console.log('room create ALIAS --members author,reviewer[,tester,operator] creates a hosted project room.');
+    console.log('room invite ALIAS ROLE --out FILE writes a signed invitation for a current project member.');
+    console.log('room add|remove|promote|demote ALIAS ROLE changes hosted project membership.');
+    console.log('room list [--json] lists available hosted rooms.');
+  }
   if (command === 'inbox' || !command) {
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
@@ -138,18 +150,22 @@ async function main() {
     return;
   }
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
+  const commandOptions = command === 'room' && operand && Object.hasOwn(roomOptions, operand) ? roomOptions[operand] : allowed[command];
+  if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
   for (const token of tokens) {
     if (token.kind !== 'option') continue;
-    if ((options.has(token.name) && token.name !== 'attach') || (token.name !== 'state-dir' && !allowed[command].includes(token.name))) {
+    if ((options.has(token.name) && token.name !== 'attach') || (token.name !== 'state-dir' && !commandOptions.includes(token.name))) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
     options.add(token.name);
   }
   const hasRole = command === 'deny' || command === 'renew' || command === 'revoke' || command === 'quarantine' || command === 'release';
-  const subcommand = command === 'room' ? 'accept' : command === 'cert' ? 'install' : undefined;
+  const subcommand = command === 'cert' ? 'install' : undefined;
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasRole;
-  if (extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
+  const roomOperands = operand === 'list' || operand === 'accept' ? 0 : operand === 'create' ? 1 : 2;
+  if (command === 'room' ? extra.length !== roomOperands
+    : extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];
@@ -215,9 +231,23 @@ async function main() {
         if (!enrollment.hosted) throw new Error('Certificate installation requires hosted enrollment');
         await installCertificate(db, enrollment, required(values.from, 'from'));
       } else if (command === 'room') {
-        if (enrollment.hosted) throw new Error('Hosted enrollment already binds the room alias');
-        const pinned = await acceptRoom(db, enrollment, required(values.from, 'from'), required(values.as, 'as'));
-        await publishRoom(db, pinned.room, pinned.manifest, enrollment);
+        if (operand === 'accept') {
+          const source = required(values.from, 'from');
+          const alias = required(values.as, 'as');
+          if (enrollment.hosted) await acceptHostedRoom(db, enrollment, source, alias);
+          else {
+            const pinned = await acceptRoom(db, enrollment, source, alias);
+            await publishRoom(db, pinned.room, pinned.manifest, enrollment);
+          }
+        } else {
+          if (!enrollment.hosted) throw new Error('This room command requires hosted enrollment');
+          if (operand === 'list') await listHostedRooms(db, enrollment, values.json === true);
+          else if (operand === 'create') await createHostedRoom(db, enrollment, extra[0], required(values.members, 'members'));
+          else if (operand === 'invite') await inviteHostedRoom(db, enrollment, extra[0], extra[1], required(values.out, 'out'));
+          else if (operand === 'add' || operand === 'remove' || operand === 'promote' || operand === 'demote') {
+            await changeHostedRoom(db, enrollment, extra[0], extra[1], operand);
+          }
+        }
       } else if (command === 'send') {
         let ttl: number | undefined;
         if (values.ttl !== undefined) {

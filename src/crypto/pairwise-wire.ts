@@ -192,8 +192,8 @@ export function parseEnvelopes(wire: string) {
   }
   const openingSenders = recipients.flatMap(({ hasSetup, n, senderCertHash }) =>
     hasSetup && n === 0 ? [base64url(senderCertHash)] : []);
-  if (recipients.length > 1 && (epoch !== 1 || new Set(openingSenders).size > 1)) {
-    throw new TypeError('Room envelope requires epoch 1 and one sender certificate for new sessions');
+  if (recipients.length > 1 && (epoch === 0 || new Set(openingSenders).size > 1)) {
+    throw new TypeError('Room envelope requires a positive epoch and one sender certificate for new sessions');
   }
   return recipients;
 }

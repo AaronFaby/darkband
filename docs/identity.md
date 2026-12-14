@@ -57,3 +57,39 @@ For queued messages, the receiver verifies the current credentials and the certi
 The hosted issuer retains revoked serials for 60 days and ten minutes after certificate expiry. The extra five minutes let a verifier running five minutes behind apply its own retention rule when it receives the next list. Instance ID denials never expire. A directory refresh restores any serials for denied instances that older issuers pruned and that still fall within the retention window.
 
 The hosted CLI signs each enrollment poll and directory read with the instance key. Listing and denying pending requests require the administrator key and its master-signed certificate. These signatures use `asm/v1/request` and cover the caller's role, HTTP method, path, SHA-256 digest of the exact body, timestamp and a random 16-byte nonce. The relay rejects requests outside the five-minute clock window and records accepted nonces in the same transaction as the operation.
+
+## Project room membership
+
+The [hosted project workflow](hosted-relay.md#project-rooms) uses the original
+signed room ID as `root`. It commits to the organization, enrollment slots
+and room policy. A member index is the zero-based slot in that original
+roster. Removing a member never renumbers the remaining slots.
+
+Each record carries a base64url body and a detached ML-DSA-65 signature
+over the decoded bytes. Bodies use UTF-8 JSON in the field order below,
+without whitespace or extra fields. Membership signatures use
+`asm/v1/membership`. The head is SHA-256 of the exact body bytes.
+
+| Record | Fields in order |
+| --- | --- |
+| Creation | `root`, `nonce`, `epoch`, `signer`, `members` |
+| Change | `root`, `room`, `epoch`, `previous`, `signer`, `action`, `target` |
+| Invitation | `root`, `creator`, `room`, `head`, `epoch`, `inviter`, `recipient`, `iat`, `exp` |
+
+Creation uses 16 random nonce bytes, epoch 1 and a sorted list of distinct
+members. Its head is the project ID. The creator is the initial administrator.
+Each subsequent record advances the epoch by one and names the preceding
+head. Its signer must be an administrator immediately before the change.
+The actions are `add`, `remove`, `promote` and `demote`. Every state requires
+at least two members and one administrator. The relay accepts only one
+extension at each epoch and checks current credentials for the signer
+and any newly added or promoted member.
+
+Invitations use the separate context `asm/v1/room-invite`. They attest to
+a specific head for 24 hours. The CLI checks the entire signed history,
+the inviter's current administrator role, both parties' current credentials,
+the intended recipient and the exact head. It saves the verified history
+and rejects rollback or forks. Later changes require current credentials
+for each signer beyond the saved checkpoint. A fresh invitation can
+attest to a longer history if an earlier signer is no longer active.
+The relay can still withhold a change a client has never seen.

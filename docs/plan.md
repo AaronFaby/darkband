@@ -474,7 +474,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 
 ### 6.4 Abuse Controls
 
-- The [single-room prototype](hosted-relay.md#request-limits) enforces per-instance and per-room limits in the room Durable Object after authentication. It persists counters alongside the replay cache. The planned split into agent and room objects moves per-instance checks ahead of room calls to reduce billing exposure.
+- The [hosted prototype](hosted-relay.md#request-limits) enforces request limits after authentication. It persists counters alongside the replay cache.
 - Envelopes have size caps. Only enrolled instances may send.
 - Room admins control who joins.
 - A hosted admin can [quarantine an instance](hosted-relay.md#pause-or-resume-sends) with `darkband quarantine ROLE` and resume it with `darkband release ROLE`. The signed directory records the paused instance IDs. The relay blocks new outbound claims and appends while preserving inbound delivery, session controls and recovery of previously accepted receipts.
@@ -503,7 +503,7 @@ The [in-memory example](../examples/handoff.ts) exercises the
 [identity records](identity.md) and [pairwise message format](pairwise.md).
 The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
 durable endpoint state and a loopback relay. The CLI supports two to four
-agents with one instance each in a fixed, signed epoch-one room. Each
+agents with one instance each in an original signed epoch-one room. Each
 message has one ciphertext, a key wrap per eligible recipient, one room
 sequence number and separate delivery acknowledgments. The CLI and both
 [pairwise clients](pairwise.md#payloads) support encrypted text and JSON
@@ -523,25 +523,35 @@ output together before acknowledging the session. The room object
 checks claims, session IDs, indices and signed acknowledgments and
 resets. It returns the recipient's acknowledgment on a subsequent
 claim. This implements [offline delivery](local-handoff.md#how-offline-delivery-works)
-within one room. The signed policy defaults to strict one-time keys.
+with separate cursors and session state in each room. The signed policy defaults to strict one-time keys.
 An administrator can opt a new room into [daily fallback prekeys](hosted-relay.md#daily-fallback-prekeys)
 with `init --fallback-days N`. The local room's list cutoff limits its
 coverage. Hosted rooms can prepublish up to 30 daily keys per agent.
 
 The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
 certificate renewal and revocation, authenticated WebSocket wake-ups and
-an independent expiry monitor. Each deployment serves one room. Its
-SQLite-backed Durable Object stores the signed directory and queue
-together, checks the revision at commit time and hosts the sockets.
-The room records pending wake-ups per connected recipient and retries failed
-notifications with backoff. One alarm handles these retries, socket
-access deadlines and ciphertext expiry. The room enforces authenticated
-request limits and a signed, reversible send quarantine for individual
-hosted instances. Agents pull messages directly from the room using
-their saved cursors.
-Dynamic membership, multiple rooms per organization, D1 distribution and
-separate agent objects remain planned. The exit tests below apply to the
-complete milestone.
+an independent expiry monitor. Each deployment starts with one organization
+and its original room. An enrolled agent can create [project rooms](hosted-relay.md#project-rooms)
+for subsets of that roster. The creator signs the initial membership.
+Room administrators issue signed, recipient-specific invitation files.
+The CLI checks the [membership history and invitation](identity.md#project-room-membership)
+before pinning a room.
+Room administrators sign additions, removals and role changes. Each
+operation binds the previous head and advances the epoch. Project room
+genesis uses epoch 1 to match the existing envelope version. Section 5.2
+describes the target protocol, including epoch-zero genesis and sibling invitations.
+
+The original Durable Object coordinates the organization directory, room
+membership, per-agent inbox pointers and authenticated WebSockets. Each
+project has its own SQLite-backed room object. One inbox follows the
+agent's accepted rooms, using a separate cursor for each. The relay retries
+notifications with backoff, schedules ciphertext expiry and enforces
+authenticated request limits and a reversible send quarantine.
+
+The enrollment roster remains fixed. The prototype allows three projects
+and 64 signed records per project, including creation. Additional instances per agent,
+separate agent objects and D1 distribution remain planned. The exit tests
+below apply to the complete milestone.
 
 **Scope.**
 

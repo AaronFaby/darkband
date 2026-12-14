@@ -14,6 +14,7 @@ import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
 import { makeControl } from "../src/session-control.ts";
 
 import { post, start } from "./fixtures/hosted-relay.mjs";
@@ -547,26 +548,27 @@ async function hostedAlarmRoom(t, faults = {}) {
   const context = sqliteRoomContext(db, {
     sockets, beforeCommit: () => faults.beforeCommit?.(db), sync: () => faults.sync?.(),
   });
-  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin });
+  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: faults.rooms });
   let worker = reopen();
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
   db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(directory));
-  async function call(caller, operation, input) {
-    const path = `/v1/${room.id}/${operation}`;
+  async function call(caller, operation, input, target = room) {
+    const path = `/v1/${target.id}/${operation}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, now());
     const { status, result } = await worker.request(path, origin, { auth, body });
     return [status, result];
   }
-  async function stage(expiry) {
+  async function stage(expiry, target = room) {
     const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
     secretKey.fill(0);
     const record = await signPrekey(publicKey, "one-time", now(), now() + 600, peers[1].privateSeed);
-    assert.deepEqual(await call(1, "publish", { manifest, records: [encode(record)] }), [200, { ok: true, available: 1 }]);
+    assert.deepEqual(await call(1, "publish", { manifest, records: [encode(record)] }, target), [200, { ok: true, available: 1 }]);
     const msg_id = randomId();
-    assert.deepEqual(await call(0, "claim", { id: msg_id }), [200, { record: encode(record) }]);
-    const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record };
-    const { wire, states: [session] } = await sealSessions(room.trust, [{ pair, acknowledged: false }],
+    const epoch = target.membership?.epoch;
+    assert.deepEqual(await call(0, "claim", { id: msg_id, ...(epoch ? { epoch } : {}) }, target), [200, { record: encode(record) }]);
+    const pair = { room: decode(target.id), epoch: epoch ?? 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: record };
+    const { wire, states: [session] } = await sealSessions(target.trust, [{ pair, acknowledged: false }],
       peers[0].privateSeed, "durable ciphertext", now(), expiry, decode(msg_id));
     return { wire, msg_id, session };
   }
@@ -612,6 +614,7 @@ async function hostedAlarmRoom(t, faults = {}) {
   return {
     authority, db, directory, grants, peers, pin, room, call, stage, subscribe,
     scheduled: () => context.storage.getAlarm(),
+    projectNotify: (...args) => worker.projectNotify(...args),
     async close(socket) {
       if (socket.readyState !== WebSocket.CLOSED) socket.close(1000);
       await worker.webSocketClose(socket, 1000, "", true);
@@ -628,6 +631,84 @@ async function hostedAlarmRoom(t, faults = {}) {
     },
   };
 }
+
+test("project pointers recover an interrupted send and reject an abandoned request after membership changes", async (t) => {
+  const { Room } = await loadWorker(t);
+  let fixture;
+  let child;
+  let rejectNotice = true;
+  let interrupted;
+  let delayed;
+  const rooms = {
+    getByName(name) {
+      if (name.startsWith("hosted:")) return {
+        projectNotify(...args) {
+          if (rejectNotice) throw new Error("Test pointer destination failure");
+          return fixture.projectNotify(...args);
+        },
+      };
+      return {
+        projectFence: (...args) => child.projectFence(...args),
+        async projectRequest(...args) {
+          if (interrupted === "before") {
+            delayed = args;
+            throw new Error("Test delayed child request");
+          }
+          const result = await child.projectRequest(...args);
+          if (interrupted === "after") throw new Error("Test lost child response");
+          return result;
+        },
+      };
+    },
+  };
+  fixture = await hostedAlarmRoom(t, { rooms });
+  const { authority, room: root, peers, pin, call, stage, advance, restart } = fixture;
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const context = sqliteRoomContext(db);
+  child = new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const log = await createRoom(root, 0, [0, 1], peers[0].privateSeed);
+  const room = await verifyMembership(root, log);
+  const reviewer = await fixture.subscribe(1);
+  assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: room.id, epoch: 1 }]);
+  const staged = await stage(now() + 120, room);
+  const relayFailure = [500, { error: "relay_failure" }];
+  t.mock.method(console, "error", () => {});
+  interrupted = "after";
+  assert.deepEqual(await call(0, "send", { wire: staged.wire }, room), relayFailure);
+  interrupted = undefined;
+  const list = (log, seq) => [200, { rooms: [{ log, seq }] }];
+  assert.deepEqual(await call(1, "rooms", {}), list(log, 0));
+  const wakeCount = reviewer.sends.length;
+  const pending = db.prepare("SELECT seq,attempts FROM project_notices");
+  assert.equal(pending.get().seq, 1);
+  const fire = async () => {
+    advance(context.storage.getAlarm() / 1000);
+    await context.runAlarm(child);
+  };
+  await fire();
+  assert.equal(pending.get().attempts, 1);
+  assert.equal(context.storage.getAlarm(), Date.now() + 1000);
+  assert.equal(reviewer.sends.length, wakeCount);
+
+  await restart();
+  const promoted = await changeRoom(root, log, 0, "promote", 1, peers[0].privateSeed);
+  assert.deepEqual(await call(0, "membership", { log: promoted }), [200, { ok: true, id: room.id, epoch: 2 }]);
+  assert.deepEqual(await call(1, "rooms", {}), list(promoted, 0));
+  rejectNotice = false;
+  await fire();
+  assert.equal(pending.get(), undefined);
+  assert.deepEqual(await call(1, "rooms", {}), list(promoted, 1));
+  assert.equal(reviewer.sends.length, wakeCount + 2);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), [200, { seq: 1, wire: staged.wire }]);
+
+  interrupted = "before";
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), relayFailure);
+  interrupted = undefined;
+  const demoted = await changeRoom(root, promoted, 0, "demote", 1, peers[0].privateSeed);
+  assert.deepEqual(await call(0, "membership", { log: demoted }), [200, { ok: true, id: room.id, epoch: 3 }]);
+  await assert.rejects(child.projectRequest(...delayed), /membership_changed/);
+});
 
 test("hosted wakes survive committed append interruption, coalesce during backoff, and stop offline", async (t) => {
   let rollback = false;

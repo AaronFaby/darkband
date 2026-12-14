@@ -1,0 +1,146 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import { decode, fields, type Room } from '../src/local.ts';
+import { changeRoom, createRoom, createRoomInvite, verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog } from '../src/membership.ts';
+import { roleIndex } from './hosted-admin.ts';
+import type { HostedEnrollment } from './hosted-agent.ts';
+import { nowSeconds, requireAlias, roles, type PinnedRoom } from './provision.ts';
+import { discoverHostedRooms, listedProject, pinHostedProject, post, prepareProject, refill, rememberProject, requireOperational, resolveHostedRoot,
+  type HostedRoot, type ProjectRoom } from './relay.ts';
+import { metadata, readDocument, setMetadata, transaction, writeDocument } from './state.ts';
+
+type RoomChange = 'add' | 'remove' | 'promote' | 'demote';
+
+async function publishMembership(root: HostedRoot, room: Room, log: RoomLog): Promise<void> {
+  const { ok, id, epoch } = fields(await post(root, 'membership', { log }), 'ok', 'id', 'epoch');
+  if (ok !== true || id !== room.id || epoch !== room.membership?.epoch) throw new Error('Invalid room publication response');
+}
+
+async function pinProject(db: DatabaseSync, root: HostedRoot, project: ProjectRoom, alias: string): Promise<void> {
+  await refill(db, pinHostedProject(db, root, project, alias));
+}
+
+export async function listHostedRooms(db: DatabaseSync, enrollment: HostedEnrollment, json: boolean): Promise<void> {
+  const root = await resolveHostedRoot(db, enrollment);
+  const projects = await discoverHostedRooms(root);
+  const pinned = new Map((db.prepare('SELECT id, alias, cursor FROM rooms').all() as unknown as PinnedRoom[])
+    .map((row) => [row.id, row]));
+  const view = [{ room: root.room, seq: null as number | null }];
+  for (const [id, project] of projects) {
+    try {
+      if (project instanceof Error) throw project;
+      const pin = pinned.get(id);
+      if (pin) {
+        await rememberProject(db, root, project);
+        pin.cursor = Number(db.prepare('SELECT cursor FROM rooms WHERE id = ?').get(id)?.cursor ?? 0);
+      }
+      view.push(project);
+    } catch {
+      console.error(`Unable to verify listed project room${id ? ` ${id}` : ''}. Ask a room administrator for a current invitation`);
+    }
+  }
+  const records = view.map(({ room, seq }) => ({
+    id: room.id, alias: pinned.get(room.id)?.alias ?? null,
+    roles: (room.membership?.members ?? room.peers.map((_, index) => index)).map((index) => roles[index]),
+    admins: (room.membership?.admins ?? []).map((index) => roles[index]), epoch: room.membership?.epoch ?? 1,
+    head: room.membership?.head ?? null, seq, cursor: pinned.get(room.id)?.cursor ?? null,
+  }));
+  if (json) console.log(JSON.stringify(records));
+  else for (const record of records) console.log(`${record.alias ?? '(unpinned)'} ${record.id} epoch=${record.epoch} seq=${record.seq ?? '-'} ${record.roles.join(',')}`);
+}
+
+export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, names: string): Promise<void> {
+  requireAlias(alias);
+  const members = names.split(',').map(roleIndex).sort((a, b) => a - b);
+  const root = await resolveHostedRoot(db, enrollment);
+  if (members.some((index) => !root.room.peers[index])) throw new Error('Choose configured organization roles');
+  if (!members.includes(root.own)) throw new Error('The room members must include the creator');
+  const key = `hosted:room-create:${alias}`;
+  let log = metadata<RoomLog>(db, key);
+  const retry = log !== undefined;
+  if (!log) {
+    const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+    try {
+      const created = await createRoom(root.room, root.own, members, seed);
+      log = transaction(db, () => {
+        requireOperational(root);
+        const saved = metadata<RoomLog>(db, key);
+        if (saved) return saved;
+        if (db.prepare('SELECT 1 FROM rooms WHERE alias = ?').get(alias)) throw new Error('Room alias is already pinned');
+        setMetadata(db, key, created);
+        return created;
+      });
+    } finally {
+      seed.fill(0);
+    }
+  }
+  const room = await verifyMembership(root.room, log);
+  if (JSON.stringify(room.membership!.members) !== JSON.stringify(members)) {
+    throw new Error('Room alias already has a creation request with different members');
+  }
+  let project = retry ? (await discoverHostedRooms(root)).get(room.id) : undefined;
+  if (project instanceof Error) throw project;
+  if (!project) {
+    await publishMembership(root, room, log);
+    project = { room, log, seq: 0 };
+  } else {
+    await verifyMembership(root.room, project.log, log);
+    await verifyNewSigners(root.room, project.log, log.length, nowSeconds());
+  }
+  await pinProject(db, root, project, alias);
+  console.log(project.room.id);
+}
+
+export async function acceptHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, source: string, alias: string) {
+  requireAlias(alias);
+  const { id, invite } = fields(readDocument(source), 'id', 'invite');
+  if (typeof id !== 'string') throw new Error('Invalid project room ID');
+  decode(id, 32);
+  const root = await resolveHostedRoot(db, enrollment);
+  const project = listedProject(await discoverHostedRooms(root), id);
+  await verifyRoomInvite(project.room, invite, root.own, nowSeconds());
+  await pinProject(db, root, project, alias);
+}
+
+export async function inviteHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, role: string, out: string) {
+  const target = roleIndex(role);
+  const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
+  if (!row) throw new Error('No room is pinned under that alias');
+  const root = await resolveHostedRoot(db, enrollment);
+  const project = listedProject(await discoverHostedRooms(root), String(row.id));
+  await rememberProject(db, root, project);
+  const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+  try {
+    const invite = await createRoomInvite(project.room, root.own, target, nowSeconds(), seed);
+    transaction(db, () => {
+      requireOperational(prepareProject(db, root, project));
+      writeDocument(out, { id: project.room.id, invite });
+    });
+  } finally {
+    seed.fill(0);
+  }
+}
+
+export async function changeHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, role: string, action: RoomChange) {
+  const target = roleIndex(role);
+  const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
+  if (!row) throw new Error('No room is pinned under that alias');
+  const root = await resolveHostedRoot(db, enrollment);
+  if (!root.room.peers[target]) throw new Error('Choose a configured organization role');
+  if (row.id === root.room.id) throw new Error('Membership changes require a project room');
+  const project = listedProject(await discoverHostedRooms(root), String(row.id));
+  await rememberProject(db, root, project);
+  const { members, admins } = project.room.membership!;
+  if (!admins.includes(root.own)) throw new Error('Only a room administrator can change membership');
+  if ((action === 'add' && members.includes(target)) || (action === 'remove' && !members.includes(target))
+    || (action === 'promote' && admins.includes(target)) || (action === 'demote' && members.includes(target) && !admins.includes(target))) return;
+  const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
+  try {
+    const log = await changeRoom(root.room, project.log, root.own, action, target, seed);
+    const room = await verifyMembership(root.room, log, project.log);
+    await publishMembership(root, room, log);
+    await rememberProject(db, root, { room, log, seq: project.seq });
+  } finally {
+    seed.fill(0);
+  }
+}

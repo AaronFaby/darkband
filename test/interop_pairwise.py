@@ -26,7 +26,7 @@ def _restore(context, now=NOW):
         )
 
     pair = Pair(
-        raw(context["room"]), 1, peer(context["sender"]), peer(context["recipient"]),
+        raw(context["room"]), context.get("epoch", 1), peer(context["sender"]), peer(context["recipient"]),
         raw(context["prekey"]), context.get("strict", True),
     )
     return trust, pair
