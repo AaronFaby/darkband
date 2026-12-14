@@ -1,0 +1,106 @@
+import { CLOCK_SKEW } from "../src/crypto/identity.ts";
+import { require } from "./http.mjs";
+
+export const MAX_PREKEYS = 100;
+
+export class PrekeyPool {
+  #sql;
+
+  constructor(sql) {
+    this.#sql = sql;
+  }
+
+  #first(query, ...bindings) {
+    return this.#sql.exec(query, ...bindings).toArray()[0];
+  }
+
+  publish(caller, batch, withdraw, fallbackDays, now) {
+    for (const id of withdraw) {
+      const retired = this.#first("UPDATE prekeys SET withdrawn = 1 WHERE owner = ? AND key_id = ? " +
+        "AND fallback = 1 RETURNING key_id", caller, id);
+      require(retired, 409, "prekey_conflict");
+    }
+    for (const { record, id, validFrom, expires, fallback } of batch) {
+      const existing = this.#first("SELECT record,valid_from,expires,fallback FROM prekeys WHERE owner = ? AND key_id = ?",
+        caller, id);
+      if (existing) {
+        const same = existing.fallback === fallback && (existing.record === record ||
+          (existing.record === "" && existing.valid_from === validFrom && existing.expires === expires));
+        require(same, 409, "prekey_conflict");
+      } else {
+        require(expires > now, 400, "expired_prekey");
+        this.#sql.exec("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) VALUES (?,?,?,?,?,?)",
+          caller, id, record, validFrom, expires, fallback);
+      }
+    }
+    const active = "FROM prekeys WHERE owner = ? AND claimant IS NULL AND withdrawn = 0 AND expires > ? AND record <> ''";
+    const pool = this.#first(`SELECT COUNT(CASE WHEN fallback = 0 THEN 1 END) AS total,
+      COUNT(CASE WHEN fallback = 0 AND valid_from <= ? THEN 1 END) AS available,
+      COUNT(CASE WHEN fallback = 1 THEN 1 END) AS fallbacks ${active}`, now, caller, now);
+    require(pool.total <= MAX_PREKEYS, 409, "prekey_pool_full");
+    if (pool.fallbacks > fallbackDays) {
+      require(pool.fallbacks === fallbackDays + 1, 409, "fallback_pool_full");
+      // A recipient's clock may reach rollover before the relay's clock.
+      const [ending, ...later] = this.#sql.exec(`SELECT valid_from,expires ${active}
+        AND fallback = 1 ORDER BY expires,key_id`, caller, now).toArray();
+      require(ending.expires <= now + CLOCK_SKEW && later.every(({ valid_from }) => valid_from >= ending.expires),
+        409, "fallback_pool_full");
+    }
+    return { ok: true, available: pool.available };
+  }
+
+  claimed(caller, id, recipient) {
+    return this.#first("SELECT key_id,record,valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
+      caller, id, recipient) ?? this.#first(`SELECT prekeys.key_id,record,valid_from,prekeys.expires FROM fallback_claims
+      JOIN prekeys USING (owner,key_id) WHERE sender = ? AND fallback_claims.message_id = ? AND owner = ?`,
+      caller, id, recipient);
+  }
+
+  available(recipient, now, ts, strict) {
+    return this.#first(
+      `SELECT key_id,record,expires,fallback FROM prekeys WHERE owner = ? AND claimant IS NULL
+        AND valid_from <= ? AND expires > ? AND withdrawn = 0 AND record <> '' AND fallback <= ?
+        ORDER BY fallback,expires,key_id LIMIT 1`,
+      recipient, Math.min(now, ts), Math.max(now, ts), strict ? 0 : 1,
+    );
+  }
+
+  recordClaim(caller, id, recipient, key, now) {
+    const window = Math.floor(now / 600);
+    const { count } = this.#sql.exec(
+      "INSERT INTO claim_rates VALUES (?,?,?,1) ON CONFLICT (sender,recipient) DO UPDATE SET " +
+      "count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END, window = excluded.window RETURNING count",
+      caller, recipient, window,
+    ).one();
+    require(count <= 120, 429, "claim_rate_limited");
+    if (key.fallback) {
+      this.#sql.exec("INSERT INTO fallback_claims VALUES (?,?,?,?,?)", caller, id, recipient, key.key_id, key.expires);
+    } else {
+      this.#sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
+        caller, id, recipient, key.key_id);
+    }
+  }
+
+  invalidateClaims() {
+    this.#sql.exec("UPDATE prekeys SET record = '',withdrawn = 1 WHERE claimant IS NOT NULL AND (record <> '' OR withdrawn = 0)");
+    // Offer a different key for an interrupted send while protecting receipts for accepted messages.
+    this.#sql.exec(`UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE claimant IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = prekeys.claimant AND msg_id = prekeys.message_id)`);
+    this.#sql.exec(`DELETE FROM fallback_claims
+      WHERE NOT EXISTS (SELECT 1 FROM messages WHERE sender = fallback_claims.sender AND msg_id = fallback_claims.message_id)`);
+  }
+
+  expire(now, claimCutoff) {
+    // Keep the fingerprint after the longest message that could depend on this claim expires.
+    this.#sql.exec("UPDATE prekeys SET record = '' WHERE expires <= ? AND record <> ''", now);
+    this.#sql.exec("UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE expires <= ? AND claimant IS NOT NULL",
+      claimCutoff);
+    this.#sql.exec("DELETE FROM fallback_claims WHERE expires <= ?", claimCutoff);
+  }
+
+  pruneDeniedOwner(index, now) {
+    this.#sql.exec(`DELETE FROM prekeys WHERE owner = ? AND (expires <= ? OR
+      (claimant IS NULL AND NOT EXISTS (SELECT 1 FROM fallback_claims
+        WHERE owner = prekeys.owner AND key_id = prekeys.key_id)))`, index, now);
+  }
+}
