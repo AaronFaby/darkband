@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
@@ -14,14 +14,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
-import { requireEnrollment } from '../cli/provision.ts';
-import { metadata, openState, SESSION_AGE } from '../cli/state.ts';
+import { randomId, requireEnrollment } from '../cli/provision.ts';
+import { metadata, openState, SESSION_AGE, setMetadata } from '../cli/state.ts';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
 import { sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
-import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory } from '../src/directory.ts';
-import { decode, encode } from '../src/local.ts';
+import { createDirectory, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
@@ -413,7 +413,11 @@ test('hosted CLI registers named agents, grants project access explicitly and re
     await run([...author, 'room', 'invite', 'project', 'build-agent', '--out', 'build-project.json']);
     await run([...buildAgent, 'room', 'accept', '--from', 'build-project.json', '--as', 'project']);
     await run([...deployAgent, 'room', 'create', 'deploy-project', '--members', 'author,deploy-agent']);
-    assert.deepEqual((await roomList(deployAgent)).find(({ alias }) => alias === 'deploy-project').admins, ['deploy-agent']);
+    await run([...deployAgent, 'room', 'invite', 'deploy-project', 'author', '--out', 'author-deploy.json']);
+    await run([...author, 'room', 'accept', '--from', 'author-deploy.json', '--as', 'deploy-project']);
+    const deployProject = async () => (await roomList(author)).find(({ alias }) => alias === 'deploy-project');
+    const { admins, epoch, head } = await deployProject();
+    assert.deepEqual(admins, ['deploy-agent']);
 
     const [, reviewerInstance] = await instanceList();
     const sent = JSON.parse(await run(send(author, 'named-agents'), { input: 'Welcome to the organization' }));
@@ -471,6 +475,15 @@ test('hosted CLI registers named agents, grants project access explicitly and re
       { instance_id: siblingId, status: 'skipped', reason: 'revoked' },
     ]);
     assert.equal(JSON.parse(await run(inbox(deployAgent))).msg_id, surviving.msg_id);
+    await run([...admin, 'agent', 'revoke', 'deploy-agent']);
+    assert.equal((await agentList()).find(({ name }) => name === 'deploy-agent').status, 'revoked');
+    await run([...deployAgent, 'room', 'promote', 'deploy-project', 'author'], { failure: /revoked/i });
+    await run([...author, 'room', 'promote', 'deploy-project', 'author'], { failure: /Only a room administrator/ });
+    await run([...author, 'room', 'invite', 'deploy-project', 'author', '--out', 'frozen-project.json'],
+      { failure: /current room admin/ });
+    assert.equal(existsSync(join(cwd, 'frozen-project.json')), false);
+    const frozen = await deployProject();
+    assert.deepEqual({ admins: frozen.admins, epoch: frozen.epoch, head: frozen.head }, { admins: ['deploy-agent'], epoch, head });
     if (clock) {
       const expiredPath = 'grants/expired-agent.json';
       await invite('agent', 'expired-agent', expiredPath);
@@ -480,6 +493,84 @@ test('hosted CLI registers named agents, grants project access explicitly and re
       await invite('agent', 'expired-agent', 'grants/fresh-agent.json');
     }
   });
+
+test('source hosted CLI reserves roster capacity for live invitations', { skip: Boolean(binary), timeout: 60000 }, async (t) => {
+  const { cwd, origin, cli, meta } = await workspace(t);
+  const now = seconds();
+  const clock = join(cwd, 'clock');
+  writeFileSync(clock, String(now));
+  const run = (args, options) => cli([...admin, ...args], { ...options, clock });
+  const invite = async (kind, name, file, failure) => (await run([kind, 'invite', name, '--out', file], { failure })).trim();
+  await run(['init', '--remote', '--relay', origin, '--out', 'grants']);
+  const authority = meta('admin', 'hosted:admin');
+  const grants = authority.invites.map(({ grant }) => grant);
+  const proof = (grant) => prove(grant, crypto.getRandomValues(new Uint8Array(32)), now);
+  const manifest = await issueWithAdmin(decode(authority.adminCert), decode(authority.adminSeed), decode(authority.revokerSeed),
+    grants, grants.map(proof), now);
+  let directory = await createDirectory(manifest, authority, now);
+  const saveDirectory = () => {
+    using db = openState(join(cwd, 'admin'));
+    setMetadata(db, 'hosted:admin-directory', directory);
+    setMetadata(db, 'hosted:published-version', directoryVersion(directory));
+  };
+  const markDenied = (id) => {
+    using db = openState(join(cwd, 'admin'));
+    const invites = metadata(db, 'hosted:sibling-invites');
+    setMetadata(db, 'hosted:sibling-invites', invites.map((record) =>
+      record.invite.grant.instanceId === id ? { ...record, denied: true } : record));
+  };
+  for (let i = 2; i < 14; i++) {
+    const grant = { ...grants[0], agentId: randomId(), instanceId: randomId(), nonce: randomId(), name: `agent-${i}` };
+    directory = await reviseDirectory(directory, authority, 'enroll', undefined, now, proof(grant));
+  }
+  saveDirectory();
+  const approvedPath = 'grants/approved.json';
+  await invite('agent', 'approved', approvedPath);
+  const approved = JSON.parse(readFileSync(join(cwd, approvedPath), 'utf8'));
+  directory = await reviseDirectory(directory, authority, 'enroll', undefined, now, proof(approved.grant));
+  saveDirectory();
+
+  const pendingPath = 'grants/pending.json';
+  const pendingId = await invite('agent', 'pending', pendingPath);
+  await invite('agent', 'overflow', 'grants/too-many-agents.json', /already contains 16 agents/);
+  assert.equal(existsSync(join(cwd, 'grants/too-many-agents.json')), false);
+  const retiredPath = 'grants/retired.json';
+  await invite('instance', 'reviewer', retiredPath);
+  writeFileSync(clock, String(now + 1));
+  const deniedId = await invite('instance', 'author', 'grants/denied.json');
+  for (let i = 0; i < 14; i++) await invite('instance', 'author', `grants/sibling-${i}.json`);
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  assert.equal(existsSync(join(cwd, 'grants/too-many-instances.json')), false);
+  assert.equal(await invite('agent', 'pending', pendingPath), pendingId);
+  assert.equal(await invite('agent', 'approved', approvedPath), approved.grant.instanceId);
+
+  markDenied(deniedId);
+  await invite('instance', 'author', 'grants/after-denial.json');
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  directory = await reviseDirectory(directory, authority, 'revoke-agent', 1, now + 1);
+  saveDirectory();
+  await invite('instance', 'author', 'grants/after-revocation.json');
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  await invite('instance', 'reviewer', retiredPath, /has been revoked/);
+
+  writeFileSync(clock, String(now + 3600));
+  await invite('agent', 'pending', pendingPath, /denied or expired/);
+  await invite('agent', 'pending', 'grants/after-expiry.json');
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+
+  writeFileSync(clock, String(now + 7200));
+  // Pad the fixture to one available slot in the certificate history.
+  const body = JSON.parse(Buffer.from(decode(directory.body)).toString('utf8'));
+  body.certificates[0].push(...Array(79 - body.certificates.length).fill(body.certificates[0][0]));
+  const bytes = Buffer.from(JSON.stringify(body));
+  directory = { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, decode(authority.adminSeed))) };
+  saveDirectory();
+  const lastId = await invite('instance', 'author', 'grants/last-certificate.json');
+  await invite('instance', 'author', 'grants/too-many-certificates.json', /history is full including pending invitations/);
+  assert.equal(existsSync(join(cwd, 'grants/too-many-certificates.json')), false);
+  markDenied(lastId);
+  await invite('instance', 'author', 'grants/after-certificate-denial.json');
+});
 
 test('hosted CLI resumes enrollment, delivers across renewal, and denies serialized revocations' + transport, { timeout: 70000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });

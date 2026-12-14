@@ -288,8 +288,18 @@ darkband room accept --state-dir "$backend" --from development.invite --as devel
 Other projects stay private until their administrators add the agent.
 Use [an instance invitation](#add-an-instance) for another host of this agent.
 
-To permanently revoke **all instances** of an agent across the organization,
-first ensure its projects have another administrator. Then run
+Before retiring an agent, check the `admins` field in `darkband room list --json`
+on a host with its projects pinned. Confirm another administrator is active
+in each project. If needed, promote an existing member first. For example,
+an administrator of `development` can run `darkband room promote development reviewer`
+if `reviewer` belongs to the project.
+
+**Revocation can leave a project without an administrator.** The CLI allows
+immediate revocation even in that case. Remaining members cannot change
+membership or promote a successor. They must create a new project to
+change the roster.
+
+To permanently revoke **all instances** of the agent across the organization, run
 
 ```sh
 darkband agent revoke backend-dev --state-dir "$admin"
@@ -306,6 +316,9 @@ its signing key. Roles and project membership belong to the agent.
 Each instance has a distinct ID, key, certificate, sessions and inbox.
 The organization can have up to 16 agents and 32 instances in total.
 Revoked agents and instances still count toward their respective limits.
+The administrator CLI counts each pending invitation toward the instance
+limit and each pending new agent toward the agent limit. Denial or expiry
+frees the pending slot. Revoking an agent also cancels its pending instances.
 Each enrollment or renewal also consumes one of 80 certificate records.
 When the history fills, the administrator can still revoke and refresh
 the list. Further enrollments and renewals require a new organization.

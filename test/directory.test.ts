@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { certificateMetadata, RevokedCertificateError, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
@@ -464,12 +465,22 @@ test('directory quarantine requires a signed, canonical list of enrolled instanc
     /directory signature/);
 });
 
+test('repeating instance revocation preserves the signed directory and requires both authority seeds', async () => {
+  const revoked = await reviseDirectory(await fixture, authority, 'revoke', 0, now + 1);
+  const repeated = await reviseDirectory(revoked, authority, 'revoke', 0, now + 2);
+  assert.ok(isDeepStrictEqual(repeated, revoked), 'Repeated revocation must preserve the signed directory');
+  await assert.rejects(reviseDirectory(revoked, { ...authority, adminSeed: encode(seed(99)) }, 'revoke', 0, now + 2), /Admin seed/);
+  await assert.rejects(reviseDirectory(revoked, { ...authority, revokerSeed: encode(seed(99)) }, 'revoke', 0, now + 2), /Revocation seed/);
+});
+
 test('certificate history has a bound that leaves room for revocation and refresh snapshots', async () => {
   const initial = await fixture;
   const full = resign(initial, (body) => {
     body.certificates[0] = Array(79).fill(body.certificates[0][0]);
   });
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial));
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 78));
+  assert.throws(() => requireDirectoryCertificateCapacity(initial, 79), /history is full/);
   assert.throws(() => requireDirectoryCertificateCapacity(full), /history is full/);
   await assert.rejects(reviseDirectory(full, authority, 'renew', 0, now), /history is full/);
   await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56)), /history is full/);

@@ -174,6 +174,12 @@ function enrollmentInvites(db: DatabaseSync): EnrollmentInvite[] {
   return metadata<EnrollmentInvite[]>(db, enrollmentInvitesKey) ?? [];
 }
 
+function activeInvitations(saved: EnrollmentInvite[], members: ReturnType<typeof directoryMembers>, revoked: readonly string[], now: number) {
+  const enrolled = new Set(members.map(({ grant }) => grant.instanceId));
+  return saved.filter(({ invite: { grant }, denied }) => !denied && grant.expiresAt > now
+    && !enrolled.has(grant.instanceId) && !revoked.includes(grant.agentId));
+}
+
 export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean): void {
   const admin = requireAdmin(db);
   const name = newAgent ? requireAgentName(value) : value;
@@ -186,8 +192,9 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     const members = directoryMembers(directory);
     const agents = directoryAgents(members);
     const agentId = [...agents].find(([, agent]) => agent.name === name)?.[0];
+    const revoked = directoryRevokedAgents(directory);
     if (!newAgent && agentId === undefined) throw new Error('Choose a configured organization role or named agent');
-    if (agentId !== undefined && directoryRevokedAgents(directory).includes(agentId)) {
+    if (agentId !== undefined && revoked.includes(agentId)) {
       throw new Error(`The agent ${name} has been revoked`);
     }
     const saved = enrollmentInvites(db);
@@ -204,15 +211,19 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
       }
       return existing;
     }
-    requireDirectoryCertificateCapacity(publishableDirectory(db));
+    const pendingInvites = activeInvitations(saved, members, revoked, now);
+    requireDirectoryCertificateCapacity(publishableDirectory(db), pendingInvites.length + 1);
     if (newAgent) {
-      if (agentId !== undefined || saved.some(({ invite, denied }) => invite.grant.name === name && !denied && invite.grant.expiresAt > now)) {
+      const pendingAgents = pendingInvites.filter(({ invite }) => invite.grant.name !== undefined);
+      if (agentId !== undefined || pendingAgents.some(({ invite }) => invite.grant.name === name)) {
         throw new Error(`The agent name ${name} already has an enrollment or pending invitation`);
       }
-      if (agents.size >= MAX_DIRECTORY_AGENTS) throw new Error(`The directory already contains ${MAX_DIRECTORY_AGENTS} agents`);
+      if (agents.size + pendingAgents.length >= MAX_DIRECTORY_AGENTS) {
+        throw new Error(`The directory already contains ${MAX_DIRECTORY_AGENTS} agents including pending invitations`);
+      }
     }
-    if (members.length >= MAX_DIRECTORY_INSTANCES) {
-      throw new Error(`The directory already contains ${MAX_DIRECTORY_INSTANCES} instances`);
+    if (members.length + pendingInvites.length >= MAX_DIRECTORY_INSTANCES) {
+      throw new Error(`The directory already contains ${MAX_DIRECTORY_INSTANCES} instances including pending invitations`);
     }
     if (existsSync(file)) throw new Error('Choose a new path for the enrollment invitation');
     const { master, relay } = admin.invites[0].grant;
@@ -237,13 +248,11 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
   const directory = wantedDirectory(db);
   const members = directoryMembers(directory);
   const agents = directoryAgents(members);
-  const enrolled = new Set(members.map(({ grant }) => grant.instanceId));
   const revoked = directoryRevokedAgents(directory);
   const entries = [];
-  for (const { invite, denied } of enrollmentInvites(db)) {
+  for (const { invite } of activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())) {
     const { agentId, instanceId, expiresAt, name } = invite.grant;
-    if (newAgent !== (name !== undefined) || denied || enrolled.has(instanceId)
-      || revoked.includes(agentId) || expiresAt <= nowSeconds()) continue;
+    if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds()) continue;
     let proof;
     try {
       [proof] = await enrollmentProofs(admin, [invite]);

@@ -6,12 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { certificateMetadata, CLOCK_SKEW, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, deliveryRoom, directoryMembers, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
 import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
@@ -815,6 +816,100 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
 
 test("a relay upgrade preserves unread deliveries and inherited project membership and rejects a stale legacy send plan", (t) =>
   verifySiblingEnrollment(t, true));
+
+async function legacyDirectoryFixture(t, origin, at) {
+  const [master, admin, revoker, ...peers] = Array.from({ length: 6 }, (_, i) =>
+    generateSigningKeyPair(new Uint8Array(32).fill(i + 1)));
+  const pin = createHash("sha256").update(master.publicKey).digest("hex");
+  const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+  const id = (value) => encode(new Uint8Array(16).fill(value));
+  const grants = peers.map((_, i) => ({
+    master: encode(master.publicKey), relay: origin, agentId: id(i === 2 ? 10 : 10 + i),
+    instanceId: id(20 + i), nonce: id(30 + i), expiresAt: at + 600,
+  }));
+  let draws = 0;
+  const entropy = t.mock.method(crypto, "getRandomValues", (bytes) => bytes.fill(++draws));
+  try {
+    const proofs = grants.map((grant, i) => prove(grant, peers[i].privateSeed, at));
+    const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants.slice(0, 2), proofs.slice(0, 2), at);
+    const initial = await createDirectory(manifest, authority, at);
+    const room = await verifyDirectory(initial, pin, at);
+    const log = await createRoom(room, 0, [0, 1], peers[0].privateSeed);
+    const directory = await reviseDirectory(initial, authority, "enroll", undefined, at + 1, proofs[2]);
+    const project = await verifyMembership(await verifyDirectory(directory, pin, at + 1), log);
+    return { admin, authority, directory, grants, log, peers, pin, project, proofs, room };
+  } finally {
+    entropy.mock.restore();
+  }
+}
+
+test("a pre-named-agent directory accepts a named agent without changing old identities or projects", async (t) => {
+  const { Room } = await loadWorker(t);
+  const origin = "https://relay.example.com";
+  const at = 1_800_000_000;
+  t.mock.method(Date, "now", () => (at + 2) * 1000);
+  const { admin, authority, directory, grants, log, peers, pin, project, proofs, room } = await legacyDirectoryFixture(t, origin, at);
+  // Signed snapshots and proofs produced by main at 9552557 using these seeds, time and entropy.
+  assert.equal(createHash("sha256").update(JSON.stringify([directory, log, proofs])).digest("hex"),
+    "0522893e8b8144696982c00194fb0272c4b3b4010a025e120f61a66611479d5b");
+  assert.deepEqual(project.membership.members, [0, 1, 2]);
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const context = sqliteRoomContext(db);
+  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin });
+  reopen();
+  db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(directory.manifest));
+  db.prepare("INSERT INTO directory VALUES (1, 2, ?, ?)").run(origin, JSON.stringify(directory));
+  db.prepare("INSERT INTO projects VALUES (?, 1, ?)").run(project.id, JSON.stringify(log));
+  for (const [i, proof] of proofs.entries()) {
+    const { grant } = proof;
+    db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved,sibling) VALUES (?,?,?,?,1,?)")
+      .run(grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof), Number(i === 2));
+    db.prepare("INSERT INTO project_members (room,recipient,joined) VALUES (?, ?, 1)").run(project.id, i);
+  }
+  const worker = reopen();
+  await context.ready();
+  async function hosted(operation, input, key) {
+    const body = JSON.stringify(input);
+    const auth = await signHostedRequest(operation, body, key.privateSeed, now());
+    return worker.directoryRequest(operation, origin, { body, auth });
+  }
+  async function rooms(grant, key) {
+    const path = `/v1/${room.id}/rooms`;
+    const auth = await authenticate(path, "{}", grant.instanceId, key.privateSeed, now());
+    return worker.request(path, origin, { auth, body: "{}" });
+  }
+  const legacyRooms = { status: 200, result: { rooms: [{ log, seq: 0 }] } };
+  assert.deepEqual(await rooms(grants[2], peers[2]), legacyRooms);
+
+  const key = generateSigningKeyPair();
+  const grant = { ...grants[0], agentId: randomId(), instanceId: randomId(), nonce: randomId(), name: "build-agent" };
+  const proof = prove(grant, key.privateSeed, now());
+  const adminCert = readRoomManifest(directory.manifest).data.admin;
+  const signedInvite = invite(grant, admin.privateSeed, adminCert);
+  assert.deepEqual(await hosted("enroll", { invite: signedInvite, proof }, key), { status: 200, result: { status: "pending" } });
+  const pending = await hosted("pending", { invites: [signedInvite], adminCert }, admin);
+  assert.equal(pending.status, 200, pending.result.error);
+  assert.ok(isDeepStrictEqual(pending.result.proofs, [proof]), "Pending proof must match the submitted proof");
+  const next = await reviseDirectory(directory, authority, "enroll", undefined, now(), pending.result.proofs[0]);
+  assert.deepEqual(await worker.directoryRequest("publish", origin, { directory: next }), { status: 200, result: { ok: true, version: 3 } });
+  assert.ok(isDeepStrictEqual(directoryMembers(next), [...directoryMembers(directory), { grant, publicKey: proof.publicKey }]),
+    "The new agent must append to the original directory roster");
+  const expanded = await verifyDirectory(next, pin, now(), directory);
+  assert.equal(expanded.id, room.id);
+  const unchanged = await verifyMembership(expanded, log);
+  assert.equal(unchanged.id, project.id);
+  assert.deepEqual(unchanged.membership, project.membership);
+  for (const [i, memberProof] of [...proofs, proof].entries()) {
+    const memberKey = i === proofs.length ? key : peers[i];
+    const response = await hosted("directory", { proof: memberProof }, memberKey);
+    assert.equal(response.status, 200, response.result.error);
+    assert.ok(isDeepStrictEqual(response.result.directory, next), "Enrolled members must receive the published directory");
+  }
+  for (const [i, legacyGrant] of grants.entries()) assert.deepEqual(await rooms(legacyGrant, peers[i]), legacyRooms);
+  assert.deepEqual(await rooms(grant, key), { status: 200, result: { rooms: [] } });
+});
 
 test("named enrollment joins the root, inherits project membership for siblings, and closes on agent revocation", async (t) => {
   const { admin, authority, db, directory, grants, peers, pin, room, call, stage, hosted, publish } = await hostedAlarmRoom(t);

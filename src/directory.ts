@@ -92,12 +92,14 @@ function certificateCount(certificates: string[][]): number {
   return certificates.reduce((total, history) => total + history.length, 0);
 }
 
-function requireCertificateCapacity(certificates: string[][]): void {
-  if (certificateCount(certificates) === MAX_CERTIFICATES) throw new Error('Directory certificate history is full');
+function requireCertificateCapacity(certificates: string[][], required = 1): void {
+  if (certificateCount(certificates) + required > MAX_CERTIFICATES) {
+    throw new Error(`Directory certificate history is full${required > 1 ? ' including pending invitations' : ''}`);
+  }
 }
 
-export function requireDirectoryCertificateCapacity(directory: Directory): void {
-  requireCertificateCapacity(directoryBody(directory).certificates);
+export function requireDirectoryCertificateCapacity(directory: Directory, required = 1): void {
+  requireCertificateCapacity(directoryBody(directory).certificates, required);
 }
 
 export function directoryVersion(directory: Directory): number {
@@ -420,6 +422,11 @@ export async function reviseDirectory(
   const adminSeed = decode(authority.adminSeed, ML_DSA_SEED_BYTES);
   const revokerSeed = decode(authority.revokerSeed, ML_DSA_SEED_BYTES);
   try {
+    const unchanged = () => {
+      requireSignerSeed(adminSeed, admin, 'Admin');
+      requireSignerSeed(revokerSeed, signer);
+      return previous;
+    };
     if (proof) {
       const { agentId, instanceId } = proof.grant;
       const serial = crypto.getRandomValues(new Uint8Array(16));
@@ -446,16 +453,13 @@ export async function reviseDirectory(
         body.certificates[target].push(encode(instance));
         used.add(encode(serial));
       } else if (action === 'revoke') {
+        if (denied.has(id)) return unchanged();
         denied.add(id);
         quarantined.delete(id);
       } else if (action === 'revoke-agent') {
         const revokedAgents = new Set(body.revokedAgents);
         const agent = encode(agentId);
-        if (revokedAgents.has(agent)) {
-          requireSignerSeed(adminSeed, admin, 'Admin');
-          requireSignerSeed(revokerSeed, signer);
-          return previous;
-        }
+        if (revokedAgents.has(agent)) return unchanged();
         revokedAgents.add(agent);
         const agents = new Set<string>();
         for (const peer of room.peers) {
@@ -471,11 +475,7 @@ export async function reviseDirectory(
       } else {
         if (denied.has(id)) throw new Error('Cannot change quarantine for a denied instance');
         const block = action === 'quarantine';
-        if (quarantined.has(id) === block) {
-          requireSignerSeed(adminSeed, admin, 'Admin');
-          requireSignerSeed(revokerSeed, signer);
-          return previous;
-        }
+        if (quarantined.has(id) === block) return unchanged();
         if (block) quarantined.add(id);
         else quarantined.delete(id);
       }
