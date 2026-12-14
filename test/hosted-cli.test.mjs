@@ -216,16 +216,19 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
       assert.ok(meta('admin', 'hosted:sibling-publication'));
     };
 
-    const denied = await inviteSibling('grants/denied.json');
-    const deniedEnrollment = enroll(['--state-dir', 'denied'], 'grants/denied.json');
-    const deniedFp = await fp(deniedEnrollment);
-    await pendingSibling(denied, deniedFp);
-    if (clock) await failPublication(approveSibling(denied, deniedFp));
-    await run([...admin, 'instance', 'deny', '--', denied]);
-    assert.match((await deniedEnrollment.done).stderr, /enrollment_denied/);
-    await run([...admin, 'refresh']);
-    assert.equal(meta('admin', 'hosted:sibling-publication'), undefined);
-    assert.equal((await instanceList()).length, 2);
+    for (const command of clock ? ['publish', 'refresh'] : ['refresh']) {
+      const grant = `grants/denied-${command}.json`;
+      const denied = await inviteSibling(grant);
+      const deniedEnrollment = enroll(['--state-dir', `denied-${command}`], grant);
+      const deniedFp = await fp(deniedEnrollment);
+      await pendingSibling(denied, deniedFp);
+      if (clock) await failPublication(approveSibling(denied, deniedFp));
+      await run([...admin, 'instance', 'deny', '--', denied]);
+      assert.match((await deniedEnrollment.done).stderr, /enrollment_denied/);
+      await run([...admin, command], { failure: command === 'publish' ? /enrollment_denied/ : undefined });
+      assert.equal(meta('admin', 'hosted:sibling-publication'), undefined);
+      assert.deepEqual(await instanceList(), [authorInstance, reviewerInstance]);
+    }
 
     await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer']);
     await run([...author, 'room', 'invite', 'project', 'reviewer', '--out', 'reviewer-project.json']);
@@ -623,9 +626,14 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await followingInbox.stop();
 
   await relay.stop();
+  const instanceStatuses = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']))
+    .map(({ status }) => status);
+  setTime(directoryDeadlines(directory()).list + 1);
+  assert.deepEqual(await instanceStatuses(), ['active', 'active']);
   const expiresAt = Math.max(...[0, 1].map((index) =>
     certificateMetadata(Buffer.from(directoryCertificate(genesis, index), 'base64url')).expiresAt));
   setTime(expiresAt + 1);
+  assert.deepEqual(await instanceStatuses(), ['expired', 'expired']);
   relay = await restart();
   await run(inbox(author), { failure: /Revocation list is not current/ });
   await run(refresh);

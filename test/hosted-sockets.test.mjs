@@ -35,7 +35,7 @@ function changeWrap(wire, index, field, value, key) {
   return JSON.stringify(envelope);
 }
 
-test("hosted group commits one wire, tracks each ACK and wakes authenticated sockets", { timeout: 65000 }, async (t) => {
+test("hosted group tracks each instance ACK and keeps sibling sockets active after revocation", { timeout: 65000 }, async (t) => {
   const [master, admin, revoker] = Array.from({ length: 3 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
   const monitor = "a5".repeat(32);
@@ -51,19 +51,24 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   const { origin } = server;
   const enrolledAt = now() - 60;
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
-  const [author, reviewer, editor, observer, spare] = Array.from({ length: 5 }, () => {
+  function member(agentId = id(), adminCert) {
     const key = generateSigningKeyPair();
     const grant = {
       master: encode(master.publicKey), relay: origin,
-      agentId: id(), instanceId: id(), nonce: id(), expiresAt: enrolledAt + 1200,
+      agentId, instanceId: id(), nonce: id(), expiresAt: enrolledAt + 1200,
     };
-    return { key, grant, invite: invite(grant, master.privateSeed), proof: prove(grant, key.privateSeed, enrolledAt) };
-  });
+    return {
+      key, grant, invite: invite(grant, adminCert ? admin.privateSeed : master.privateSeed, adminCert),
+      proof: prove(grant, key.privateSeed, enrolledAt),
+    };
+  }
+  const [author, reviewer, editor, observer, spare] = Array.from({ length: 5 }, () => member());
   const members = [author, reviewer, editor, observer];
   const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed,
     members.map(({ grant }) => grant), members.map(({ proof }) => proof), enrolledAt);
-  const directory = await createDirectory(manifest, authority, enrolledAt);
-  const room = await verifyDirectory(directory, pin, now());
+  let directory = await createDirectory(manifest, authority, enrolledAt);
+  let version = 1;
+  const { id: roomId } = await verifyDirectory(directory, pin, now());
   const hosted = (action, input, headers) => post(origin, `/v1/hosted/${action}`, input, headers);
   const monitorCall = (token, input = {}) => hosted("monitor", input, token ? { authorization: `Bearer ${token}` } : undefined);
   async function signedHosted(action, input, key) {
@@ -71,7 +76,7 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
     return hosted(action, { body, auth: await signHostedRequest(action, body, key.privateSeed, now()) });
   }
   async function call(member, action, input) {
-    const path = `/v1/${room.id}/${action}`;
+    const path = `/v1/${roomId}/${action}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, member.grant.instanceId, member.key.privateSeed, now());
     return post(origin, path, { auth, body });
@@ -90,11 +95,18 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   assert.deepEqual(await enroll(spare), [403, { error: "enrollment_denied" }]);
   for (const member of members) assert.deepEqual(await enroll(member), [200, { status: "pending" }]);
   assert.deepEqual(await signedHosted("pending", { invites, adminCert }, admin), [200, { proofs: members.map(({ proof }) => proof) }]);
-  await publish(directory, 1);
-  assert.deepEqual(await monitorCall(monitor, { room: room.id }), [400, { error: "invalid_request" }]);
+  await publish(directory, version);
+  assert.deepEqual(await monitorCall(monitor, { room: roomId }), [400, { error: "invalid_request" }]);
   assert.deepEqual(await monitorCall(monitor), [200, { directory }]);
 
-  const path = `/v1/${room.id}/events`;
+  const siblings = members.map(({ grant }) => member(grant.agentId, adminCert));
+  for (const sibling of siblings) {
+    assert.deepEqual(await enroll(sibling), [200, { status: "pending" }]);
+    directory = await reviseDirectory(directory, authority, "enroll", undefined, now(), sibling.proof);
+    await publish(directory, ++version);
+  }
+  const room = await verifyDirectory(directory, pin, now());
+  const path = `/v1/${roomId}/events`;
   const wsUrl = origin.replace(/^http/, "ws") + path;
   const protocols = async ({ grant, key }, signedPath = path, time = now()) => [
     "darkband.v1", encode(utf8.encode(JSON.stringify(await authenticate(signedPath, "", grant.instanceId, key.privateSeed, time)))),
@@ -121,6 +133,8 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   await rejectSocket(originalProtocols);
   const editSocket = await openSocket(await protocols(editor));
   const observeSocket = await openSocket(await protocols(observer));
+  const observerSibling = siblings[3];
+  const siblingSocket = await openSocket(await protocols(observerSibling));
   const authorSocket = await openSocket(await protocols(author));
   const unexpected = [];
   authorSocket.addEventListener("message", ({ data }) => unexpected.push(data));
@@ -128,23 +142,27 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   reviewSocket.send("ping");
   assert.equal((await pong).data, "pong");
 
-  const recipients = [reviewer, editor, observer];
-  const keys = await Promise.all(recipients.map(async ({ key }) => {
+  const recipients = [reviewer, editor, observer, ...siblings];
+  async function prepareKey({ key }) {
     const prekey = generateKeyPair(XWING_SUITE);
     return { prekey, record: await signPrekey(prekey.publicKey, "one-time", enrolledAt, enrolledAt + 1200, key.privateSeed) };
-  }));
-  const publishKey = (index) => call(recipients[index], "publish", { manifest, records: [encode(keys[index].record)] });
-  assert.deepEqual(await publishKey(0), [200, { ok: true, available: 1 }]);
+  }
+  async function publishKey(member, { record }) {
+    assert.deepEqual(await call(member, "publish", { manifest, records: [encode(record)] }), [200, { ok: true, available: 1 }]);
+  }
+  const keys = await Promise.all(recipients.map(prepareKey));
+  await publishKey(recipients[0], keys[0]);
   assert.deepEqual(await call(author, "claim", { id: id() }), [409, { error: "pending" }]);
-  await Promise.all([1, 2].map(async (index) => assert.deepEqual(await publishKey(index), [200, { ok: true, available: 1 }])));
+  await Promise.all(recipients.slice(1).map((member, index) => publishKey(member, keys[index + 1])));
   const msgId = id();
   const claim = [200, { records: recipients.map(({ grant }, i) => ({ instance: grant.instanceId, record: encode(keys[i].record) })) }];
   assert.deepEqual(await call(author, "claim", { id: msgId }), claim);
   assert.deepEqual(await call(author, "claim", { id: msgId }), claim);
-  const pairs = keys.map(({ record }, i) => ({
-    room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[i + 1], prekey: record,
-  }));
-  const message = "one encrypted body for three recipients";
+  const pairFor = (current, index, { record }) => ({
+    room: decode(roomId), epoch: 1, strict: true, sender: current.peers[0], recipient: current.peers[index], prekey: record,
+  });
+  const pairs = keys.map((key, i) => pairFor(room, i + 1, key));
+  const message = "one encrypted body for seven recipient instances";
   const seal = (pairs) => sealRoom(room.trust, pairs, author.key.privateSeed, message, now(), now() + 600, decode(msgId));
   assert.deepEqual(await call(author, "send", { wire: await seal(pairs.slice(0, 2)) }), [409, { error: "recipients_changed" }]);
   const wire = await seal(pairs);
@@ -157,10 +175,10 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   await delay(11000);
   const observerNotifications = [];
   observeSocket.addEventListener("message", ({ data }) => observerNotifications.push(data));
-  const wakes = Promise.all([reviewSocket, editSocket, observeSocket].map((socket) => awaitEvent(socket, "message")));
+  const wakes = Promise.all([reviewSocket, editSocket, observeSocket, siblingSocket].map((socket) => awaitEvent(socket, "message")));
   const receipt = [200, { seq: 1, msg_id: msgId }];
   assert.deepEqual(await call(author, "send", { wire }), receipt);
-  assert.deepEqual((await wakes).map(({ data }) => data), ["wake", "wake", "wake"]);
+  assert.deepEqual((await wakes).map(({ data }) => data), ["wake", "wake", "wake", "wake"]);
   assert.deepEqual(await call(author, "send", { wire }), receipt);
   const retryPong = awaitEvent(observeSocket, "message");
   observeSocket.send("ping");
@@ -170,6 +188,14 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   assert.deepEqual(await call(author, "pull", { after: 0 }), [200, {}]);
   assert.deepEqual(await call(editor, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);
   const pulled = [200, { seq: 1, wire }];
+  const digest = createHash("sha256").update(wire).digest("base64url");
+  async function assertStatus(acknowledged) {
+    const [httpStatus, result] = await call(author, "status", { id: msgId, digest });
+    assert.equal(httpStatus, 200);
+    assert.deepEqual(result.recipients, recipients.map(({ grant }, index) => ({
+      instance_id: grant.instanceId, status: index < acknowledged ? "acknowledged" : "queued",
+    })));
+  }
   for (const [index, member] of recipients.entries()) {
     assert.deepEqual(await call(member, "pull", { after: 0 }), pulled);
     const authenticated = await deliveryRoom(directory, room, wire, now(), index + 1);
@@ -177,7 +203,9 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
     assert.equal(await new Receiver(authenticated.trust, pair, keys[index].prekey.secretKey).open(wire, now()), message);
     assert.deepEqual(await call(member, "ack", { seq: 1 }), [200, { ok: true }]);
     assert.deepEqual(await call(member, "pull", { after: 0 }), [200, {}]);
+    if (member === observer) await assertStatus(index + 1);
   }
+  await assertStatus(recipients.length);
   const sessionId = encode(parseEnvelopes(wire)[0].sessionId);
   const ack = makeControl("ack", {
     room: room.id, sender: author.grant.instanceId, recipient: reviewer.grant.instanceId, session_id: sessionId,
@@ -188,40 +216,68 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
   assert.equal((await ackWake).data, "wake");
 
   const renewClose = awaitEvent(reviewSocket, "close");
+  const siblingRenewWake = awaitEvent(siblingSocket, "message");
   const renewed = await reviseDirectory(directory, authority, "renew", 1, now());
-  await publish(renewed, 2);
+  await publish(renewed, ++version);
   assert.equal((await renewClose).code, 1008);
+  assert.equal((await siblingRenewWake).data, "wake");
   const reopened = await openSocket(await protocols(reviewer));
   const revokeClose = awaitEvent(observeSocket, "close");
+  const siblingRevokeWake = awaitEvent(siblingSocket, "message");
   const revoked = await reviseDirectory(renewed, authority, "revoke", 3, now());
-  await publish(revoked, 3);
-  assert.equal((await revokeClose).code, 1008);
+  await publish(revoked, ++version);
+  const { code, reason } = await revokeClose;
+  assert.equal(code, 1008);
+  assert.equal(reason, "access changed");
+  assert.equal((await siblingRevokeWake).data, "wake");
   await rejectSocket(await protocols(observer));
-  const digest = createHash("sha256").update(wire).digest("base64url");
+  assert.equal(siblingSocket.readyState, WebSocket.OPEN);
   assert.deepEqual(await call(author, "send", { id: msgId, digest }), receipt);
   assert.deepEqual(await call(author, "send", { id: id(), digest }), [200, {}]);
   assert.deepEqual(await call(observer, "send", { id: msgId, digest }), [401, { error: "invalid_auth" }]);
-  assert.deepEqual(await call(author, "claim", { id: msgId }), [200, { records: claim[1].records.slice(0, 2) }]);
-  const [reviewSession, editSession] = parseEnvelopes(wire).map(({ recipientInstance, sessionId }) => ({
+  const survivors = recipients.filter((member) => member !== observer);
+  const survived = ({ instance }) => instance !== observer.grant.instanceId;
+  assert.deepEqual(await call(author, "claim", { id: msgId }), [200, { records: claim[1].records.filter(survived) }]);
+  const [reviewSession, ...otherSessions] = parseEnvelopes(wire).map(({ recipientInstance, sessionId }) => ({
     instance: encode(recipientInstance), session_id: encode(sessionId),
-  }));
-  assert.deepEqual(await call(author, "claim", { id: id(), sessions: [
-    { ...reviewSession, next: 1 }, { ...editSession, next: 1 },
-  ] }), [200, { records: [{ ...reviewSession, ack }, editSession] }]);
+  })).filter(survived);
+  assert.deepEqual(await call(author, "claim", { id: id(), sessions:
+    [reviewSession, ...otherSessions].map((session) => ({ ...session, next: 1 })),
+  }), [200, { records: [{ ...reviewSession, ack }, ...otherSessions] }]);
+
+  const current = await verifyDirectory(revoked, pin, now());
+  const nextKeys = await Promise.all(survivors.map(prepareKey));
+  await Promise.all(survivors.map((member, index) => publishKey(member, nextKeys[index])));
+  const nextId = id();
+  assert.deepEqual(await call(author, "claim", { id: nextId }), [200, { records: survivors.map(({ grant }, index) => ({
+    instance: grant.instanceId, record: encode(nextKeys[index].record),
+  })) }]);
+  const nextPairs = survivors.map((member, index) => pairFor(current, recipients.indexOf(member) + 1, nextKeys[index]));
+  const nextMessage = "message after observer revocation";
+  const sentAt = now();
+  const nextWire = await sealRoom(current.trust, nextPairs, author.key.privateSeed, nextMessage, sentAt, sentAt + 600, decode(nextId));
+  const siblingWake = awaitEvent(siblingSocket, "message");
+  assert.deepEqual(await call(author, "send", { wire: nextWire }), [200, { seq: 2, msg_id: nextId }]);
+  assert.equal((await siblingWake).data, "wake");
+  assert.deepEqual(await call(observerSibling, "pull", { after: 1 }), [200, { seq: 2, wire: nextWire }]);
+  assert.deepEqual(await call(observer, "pull", { after: 1 }), [401, { error: "invalid_auth" }]);
+  const siblingIndex = survivors.indexOf(observerSibling);
+  const siblingReceiver = new Receiver(current.trust, nextPairs[siblingIndex], nextKeys[siblingIndex].prekey.secretKey);
+  assert.equal(await siblingReceiver.open(nextWire, now()), nextMessage);
 
   const cutoffClose = Promise.all([reopened, authorSocket].map((socket) => awaitEvent(socket, "close", 25000)));
   const shortened = await reviseDirectory(revoked, authority, "refresh", undefined, now());
   const body = JSON.parse(Buffer.from(shortened.body, "base64url").toString("utf8"));
-  const current = await verifyDirectory(shortened, pin, now());
+  const refreshed = await verifyDirectory(shortened, pin, now());
   const issuedAt = now();
-  const revocations = current.trust.revocations;
+  const revocations = refreshed.trust.revocations;
   body.list = encode(await signRevocations(decode(body.signer), revoker.privateSeed, {
-    sequence: 4, issuedAt, nextUpdate: issuedAt + CLOCK_SKEW + 6,
+    sequence: ++version, issuedAt, nextUpdate: issuedAt + CLOCK_SKEW + 6,
     deniedInstanceIds: revocations.deniedInstanceIds, revokedSerials: revocations.revokedSerials,
   }));
   const bytes = utf8.encode(JSON.stringify(body));
   const expiring = { ...shortened, body: encode(bytes), signature: encode(sign("asm/v1/directory", bytes, admin.privateSeed)) };
-  await publish(expiring, 4);
+  await publish(expiring, version);
   assert.deepEqual((await cutoffClose).map(({ code }) => code), [1008, 1008]);
   assert.deepEqual(await call(reviewer, "pull", { after: 1 }), [403, { error: "stale_directory" }]);
   assert.deepEqual(await monitorCall(monitor), [200, { directory: expiring }]);

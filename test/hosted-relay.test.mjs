@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { certificateMetadata, signAdmin } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
@@ -552,10 +552,10 @@ async function hostedAlarmRoom(t, faults = {}) {
   let worker = reopen();
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
   db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(directory));
-  async function call(caller, operation, input, target = room) {
+  async function call(caller, operation, input, target = room, ts = now()) {
     const path = `/v1/${target.id}/${operation}`;
     const body = JSON.stringify(input);
-    const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, now());
+    const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, ts);
     const { status, result } = await worker.request(path, origin, { auth, body });
     return [status, result];
   }
@@ -656,15 +656,43 @@ test("hosted project membership rejects expired targets while the signer remains
   for (const log of [add, promote]) assert.deepEqual(await submit(log), [403, { error: "invalid_member" }]);
 });
 
-test("delegated sibling enrollment preserves project identity, recipient checks, and prior deliveries", async (t) => {
+test("a hosted send can skip the recipient whose prekey was too new for the claim timestamp", async (t) => {
+  const { call, directory, grants, peers, room } = await hostedAlarmRoom(t, { memberCount: 3 });
+  const ts = now() - 30;
+  const records = [];
+  for (const [owner, validFrom] of [[1, ts], [2, now() - 10]]) {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+    secretKey.fill(0);
+    const record = await signPrekey(publicKey, "one-time", validFrom, now() + 600, peers[owner].privateSeed);
+    assert.deepEqual(await call(owner, "publish", { manifest: directory.manifest, records: [encode(record)] }),
+      [200, { ok: true, available: 1 }]);
+    records.push(record);
+  }
+  const msg_id = randomId();
+  const recipient = grants[1].instanceId;
+  const skipped = grants[2].instanceId;
+  assert.deepEqual(await call(0, "claim", { id: msg_id, sessions: [] }, room, ts), [200, {
+    records: [{ instance: recipient, record: encode(records[0]) }, { instance: skipped, pending: true }],
+  }]);
+  const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[1], prekey: records[0] };
+  const { wire } = await sealSessions(room.trust, [{ pair, acknowledged: false }], peers[0].privateSeed,
+    "lagging sender", ts, ts + 120, decode(msg_id));
+  assert.deepEqual(await call(0, "send", { wire }, room, ts), [200, { seq: 1, msg_id, recipients: [
+    { instance: recipient, status: "queued" }, { instance: skipped, status: "skipped", reason: "no_prekey" },
+  ] }]);
+});
+
+async function verifySiblingEnrollment(t, upgrade) {
   const { Room } = await loadWorker(t);
   let child;
   const rooms = { getByName: () => child };
-  const { admin, authority, directory, grants, peers, pin, room, call, stage, hosted, advance, publish } =
-    await hostedAlarmRoom(t, { rooms, memberCount: 3 });
+  const { admin, authority, db: rootDb, directory, grants, peers, pin, room, call, stage, hosted, advance, publish, restart } =
+    await hostedAlarmRoom(t, { rooms, memberCount: 4 });
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  child = new Room(sqliteRoomContext(db), { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const context = sqliteRoomContext(db);
+  const reopen = () => new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  child = reopen();
   const log = await createRoom(room, 0, [0, 1], peers[0].privateSeed);
   const project = await verifyMembership(room, log);
   assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: project.id, epoch: 1 }]);
@@ -673,6 +701,38 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
   const first = await stage(now() + 120, project);
   const firstReceipt = [200, { seq: 1, msg_id: first.msg_id }];
   assert.deepEqual(await call(0, "send", { wire: first.wire }, project), firstReceipt);
+
+  const { manifest } = directory;
+  async function prekey(owner) {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+    const record = await signPrekey(publicKey, "one-time", now() - CLOCK_SKEW, now() + 600, peers[owner].privateSeed);
+    assert.deepEqual(await call(owner, "publish", { manifest, records: [encode(record)] }, project),
+      [200, { ok: true, available: 1 }]);
+    return { record, secretKey };
+  }
+  const reviewer = await prekey(1);
+  const msg_id = randomId();
+  const planned = { id: msg_id, epoch: 1, sessions: [] };
+  const recipient = { instance: grants[1].instanceId, record: encode(reviewer.record) };
+  assert.deepEqual(await call(0, "claim", planned, project), [200, { records: [recipient] }]);
+  function draft(view, recipients) {
+    const targets = recipients.map(([index, { record }]) => ({
+      pair: { room: decode(view.id), epoch: 1, strict: true, sender: view.peers[0], recipient: view.peers[index], prekey: record },
+      acknowledged: false,
+    }));
+    return sealSessions(view.trust, targets, peers[0].privateSeed, "sibling handoff", now(), now() + 120, decode(msg_id));
+  }
+  const staged = await draft(project, [[1, reviewer]]);
+  if (upgrade) {
+    // Reopen the saved state using the schema and plan shape from before sibling enrollment.
+    rootDb.exec("ALTER TABLE enrollments DROP COLUMN sibling");
+    assert.equal(db.prepare("UPDATE send_plans SET openings = json_remove(openings, '$.room_size') " +
+      "WHERE sender = 0 AND message_id = ? AND json_type(openings, '$.room_size') = 'integer'").run(msg_id).changes, 1);
+    await restart();
+    child = reopen();
+    await context.ready();
+  }
+
   const adminCert = readRoomManifest(directory.manifest).data.admin;
   const sibling = (agentId = grants[0].agentId) => {
     const key = generateSigningKeyPair();
@@ -700,27 +760,6 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
   assert.deepEqual(await hosted("directory", { proof: joining.input.proof }, joining.key), [404, { error: "unknown_enrollment" }]);
   assert.deepEqual(await call(ownSibling, "rooms", {}), [401, { error: "invalid_auth" }]);
 
-  const { manifest } = directory;
-  async function prekey(owner) {
-    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
-    const record = await signPrekey(publicKey, "one-time", now(), now() + 600, peers[owner].privateSeed);
-    assert.deepEqual(await call(owner, "publish", { manifest, records: [encode(record)] }, project),
-      [200, { ok: true, available: 1 }]);
-    return { record, secretKey };
-  }
-  const reviewer = await prekey(1);
-  const msg_id = randomId();
-  const planned = { id: msg_id, epoch: 1, sessions: [] };
-  const recipient = { instance: grants[1].instanceId, record: encode(reviewer.record) };
-  assert.deepEqual(await call(0, "claim", planned, project), [200, { records: [recipient] }]);
-  function draft(view, recipients) {
-    const targets = recipients.map(([index, { record }]) => ({
-      pair: { room: decode(view.id), epoch: 1, strict: true, sender: view.peers[0], recipient: view.peers[index], prekey: record },
-      acknowledged: false,
-    }));
-    return sealSessions(view.trust, targets, peers[0].privateSeed, "sibling handoff", now(), now() + 120, decode(msg_id));
-  }
-  const staged = await draft(project, [[1, reviewer]]);
   advance(now() + 5);
   const expandedDirectory = await signDirectory(joining);
   const approved = { status: 200, result: { ok: true, version: 2 } };
@@ -730,6 +769,7 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
   assert.deepEqual(await enroll(joining), [200, { status: "approved", directory: expandedDirectory }]);
   assert.deepEqual(await call(ownSibling, "rooms", {}), [200, { rooms: [{ log, seq: 0 }] }]);
   assert.deepEqual(await call(ownSibling, "pull", { after: 0 }, project), [200, {}]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, project), [200, { seq: 1, wire: first.wire }]);
 
   const changed = [409, { error: "recipients_changed" }];
   assert.deepEqual(await call(0, "send", { wire: staged.wire }, project), changed);
@@ -756,7 +796,13 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
   assert.deepEqual(await publish(revoked), { status: 200, result: { ok: true, version: 3 } });
   assert.deepEqual(await call(ownSibling, "pull", { after: 0 }, project), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await call(0, "send", { wire: first.wire }, project), firstReceipt);
-});
+}
+
+test("delegated sibling enrollment preserves project identity, recipient checks, and prior deliveries", (t) =>
+  verifySiblingEnrollment(t, false));
+
+test("a relay upgrade preserves unread deliveries and inherited project membership and rejects a stale legacy send plan", (t) =>
+  verifySiblingEnrollment(t, true));
 
 test("project pointers recover an interrupted send and reject an abandoned request after membership changes", async (t) => {
   const { Room } = await loadWorker(t);

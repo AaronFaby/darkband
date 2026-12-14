@@ -255,7 +255,7 @@ export async function listInstances(db: DatabaseSync, json: boolean): Promise<vo
   const admin = requireAdmin(db);
   const directory = publishableDirectory(db);
   const now = nowSeconds();
-  const room = await verifyDirectory(directory, admin.masterHash, now);
+  const room = await verifyDirectory(directory, admin.masterHash, directoryDeadlines(directory).issuedAt);
   const denied = new Set(room.trust.revocations?.deniedInstanceIds.map(encode));
   const entries = directoryMembers(directory).map(({ grant, publicKey }, index) => {
     const { expiresAt } = certificateMetadata(room.peers[index].chain.instance);
@@ -353,7 +353,8 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
       if ((metadata<number>(db, publicationKey) ?? 0) < version) setMetadata(db, publicationKey, version);
     });
   }
-  await publishSibling(db, admin);
+  const rejected = await publishSibling(db, admin);
+  if (rejected) throw rejected;
 }
 
 export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[]): Promise<void> {

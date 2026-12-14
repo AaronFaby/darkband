@@ -1425,11 +1425,10 @@ export class Room extends DurableObject {
             opening?.unusable !== active.session_id &&
             !(opening?.needsAck === active.session_id && exp - active.prekey_expiry > MAX_MESSAGE_AGE &&
               !this.#validAck(active, ts, acceptedAt)) && this.#hasNextIndex(caller, recipient);
-          const eligibilityTime = hosted ? Math.max(ts, acceptedAt) : ts;
-          const validClaim = key?.record && key.valid_from <= Math.min(eligibilityTime, acceptedAt) &&
-            key.expires > Math.max(eligibilityTime, acceptedAt);
+          const validClaim = key?.record && key.valid_from <= Math.min(ts, acceptedAt) &&
+            key.expires > Math.max(ts, acceptedAt);
           require(!usable && !validClaim &&
-            !this.#availableKey(recipient, acceptedAt, eligibilityTime, room.strict), 409, "recipients_changed");
+            !this.#availableKey(recipient, acceptedAt, ts, room.strict), 409, "recipients_changed");
           results.push({ instance, status: "skipped", reason: "no_prekey" });
           continue;
         }
