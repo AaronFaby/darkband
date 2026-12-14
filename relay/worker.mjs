@@ -16,6 +16,7 @@ const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const MAX_WAKE_ATTEMPTS = 6;
+const WAKE_RECOVERY_DELAY_MS = 1000;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
@@ -263,6 +264,12 @@ export class Room extends DurableObject {
     return this.ctx.getWebSockets?.().filter((socket) => socket.readyState === WebSocket.OPEN) ?? [];
   }
 
+  #clearWakeIfOffline(caller) {
+    if (caller !== undefined && !this.#openSockets().some((socket) => socket.deserializeAttachment()?.caller === caller)) {
+      this.sql.exec("DELETE FROM wake_intents WHERE recipient = ?", caller);
+    }
+  }
+
   #socketDeadline() {
     let deadline = Infinity;
     for (const socket of this.#openSockets()) {
@@ -272,20 +279,19 @@ export class Room extends DurableObject {
     return deadline;
   }
 
-  #nextAlarm(socketDeadline = this.#socketDeadline()) {
+  #nextAlarm() {
     const expires = this.first("SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
     const wake = this.first("SELECT MIN(due) AS due FROM wake_intents").due;
-    return Math.min((expires ?? Infinity) * 1000, wake ?? Infinity, socketDeadline * 1000);
+    return Math.min((expires ?? Infinity) * 1000, wake ?? Infinity, this.#socketDeadline() * 1000);
   }
 
-  #scheduleAlarm(socketDeadline) {
-    const deadline = this.#nextAlarm(socketDeadline);
+  #scheduleAlarm() {
+    const deadline = this.#nextAlarm();
     return Number.isFinite(deadline) ? this.ctx.storage.setAlarm(deadline) : this.ctx.storage.deleteAlarm();
   }
 
   #refreshSockets(room, now) {
     const sockets = new Map();
-    let deadline = Infinity;
     for (const socket of this.#openSockets()) {
       try {
         const { caller, serial, deadline: previous } = socket.deserializeAttachment() ?? {};
@@ -301,13 +307,12 @@ export class Room extends DurableObject {
           if (previous !== cutoff) socket.serializeAttachment({ caller, serial, deadline: cutoff });
           if (!sockets.has(caller)) sockets.set(caller, []);
           sockets.get(caller).push({ socket, cutoff });
-          deadline = Math.min(deadline, cutoff);
         }
       } catch {
         // A disconnected subscriber can recover through signed pull after reconnecting.
       }
     }
-    return { sockets, deadline };
+    return sockets;
   }
 
   async fetch(request) {
@@ -332,12 +337,15 @@ export class Room extends DurableObject {
         const current = nowSeconds();
         checkAccess(current);
         this.#acceptRoomRequest(room, caller, auth, current);
+        // A reconnect starts with a pull. Preserve any wake another open listener still needs.
+        this.#clearWakeIfOffline(caller);
       });
       const { serial, expiresAt } = certificateMetadata(room.peers[caller].chain.instance);
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment({ caller, serial: encode(serial), deadline: Math.min(room.cutoff, expiresAt) });
-      await this.#scheduleAlarm(this.#refreshSockets(room, nowSeconds()).deadline);
+      this.#refreshSockets(room, nowSeconds());
+      await this.#scheduleAlarm();
       return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": EVENTS_PROTOCOL } });
     } catch (error) {
       const { status, result } = failure(error, "events");
@@ -349,8 +357,11 @@ export class Room extends DurableObject {
     socket.close(1008, "unexpected message");
   }
 
-  webSocketClose(socket) {
+  async webSocketClose(socket) {
+    const caller = socket.deserializeAttachment()?.caller;
     if (socket.readyState !== WebSocket.CLOSED) socket.close();
+    this.#clearWakeIfOffline(caller);
+    await this.#scheduleAlarm();
   }
 
   async alarm() {
@@ -360,14 +371,15 @@ export class Room extends DurableObject {
 
   #queueWakes(recipients) {
     const connected = new Set(this.#openSockets().map((socket) => socket.deserializeAttachment()?.caller));
+    const due = Date.now() + WAKE_RECOVERY_DELAY_MS;
     for (const recipient of recipients) {
       if (connected.has(recipient)) {
-        this.sql.exec("INSERT OR IGNORE INTO wake_intents (recipient,due) VALUES (?,?)", recipient, Date.now());
+        this.sql.exec("INSERT OR IGNORE INTO wake_intents (recipient,due) VALUES (?,?)", recipient, due);
       }
     }
   }
 
-  async #dispatchWakes() {
+  async #dispatchWakes(fast = false) {
     const revision = this.#openSockets().length && this.#directory();
     let room;
     try {
@@ -377,11 +389,11 @@ export class Room extends DurableObject {
     }
     if (revision && this.#directory()?.version !== revision.version) return this.#scheduleAlarm();
     const now = nowSeconds();
-    const { sockets, deadline } = this.#refreshSockets(room, now);
+    const sockets = this.#refreshSockets(room, now);
     // Re-read intents after authorization. Sending and updating these rows do not yield.
     for (const { recipient, due, attempts } of this.sql.exec("SELECT recipient,due,attempts FROM wake_intents").toArray()) {
       const listeners = sockets.get(recipient);
-      if (listeners && due > Date.now()) continue;
+      if (listeners && due > Date.now() && !(fast && attempts === 0)) continue;
       let retryAt;
       for (const { socket, cutoff } of listeners ?? []) {
         if (Date.now() >= cutoff * 1000) continue;
@@ -401,7 +413,7 @@ export class Room extends DurableObject {
         this.sql.exec("DELETE FROM wake_intents WHERE recipient = ?", recipient);
       }
     }
-    await this.#scheduleAlarm(deadline);
+    await this.#scheduleAlarm();
   }
 
   async #recipientAccess(room, caller, now) {
@@ -979,7 +991,7 @@ export class Room extends DurableObject {
     await this.#scheduleAlarm();
     if (this.#openSockets().length) {
       await this.ctx.storage.sync();
-      await this.#dispatchWakes();
+      await this.#dispatchWakes(true);
     }
   }
 

@@ -4,6 +4,7 @@ export function sqliteRoomContext(db, { sockets = [], beforeTransaction, beforeC
   let scheduled = null;
   let startup = Promise.resolve();
   return {
+    acceptWebSocket(socket) { sockets.push(socket); },
     getWebSockets: () => sockets,
     blockConcurrencyWhile(callback) { startup = startup.then(callback); },
     ready: () => startup,
@@ -30,7 +31,6 @@ export function sqliteRoomContext(db, { sockets = [], beforeTransaction, beforeC
       },
       transactionSync(callback) {
         beforeTransaction?.();
-        const priorAlarm = scheduled;
         let result;
         db.exec("BEGIN");
         try {
@@ -38,7 +38,6 @@ export function sqliteRoomContext(db, { sockets = [], beforeTransaction, beforeC
           beforeCommit?.();
           db.exec("COMMIT");
         } catch (error) {
-          scheduled = priorAlarm;
           db.exec("ROLLBACK");
           throw error;
         }

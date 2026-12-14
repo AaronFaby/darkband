@@ -570,26 +570,52 @@ async function hostedAlarmRoom(t, faults = {}) {
       peers[0].privateSeed, "durable ciphertext", now(), expiry, decode(msg_id));
     return { wire, msg_id, session };
   }
-  function subscribe(caller) {
-    const cert = certificateMetadata(room.peers[caller].chain.instance);
-    let attachment = { caller, serial: encode(cert.serial), deadline: Math.min(room.cutoff, cert.expiresAt) };
-    const socket = {
-      readyState: WebSocket.OPEN, sends: [], attempts: 0, failures: 0,
-      deserializeAttachment: () => attachment,
-      serializeAttachment(value) { attachment = value; },
-      close(code) { this.closeCode = code; this.readyState = WebSocket.CLOSED; },
-      send(data) {
-        this.attempts++;
-        if (this.failures > 0) { this.failures--; throw new Error("Test wake send failure"); }
-        this.sends.push(data);
-      },
-    };
-    sockets.push(socket);
-    return socket;
+  const priorPair = Object.getOwnPropertyDescriptor(globalThis, "WebSocketPair");
+  globalThis.WebSocketPair = class {
+    constructor() {
+      let attachment;
+      const server = {
+        readyState: WebSocket.OPEN, sends: [], attempts: 0, failures: 0,
+        deserializeAttachment: () => attachment,
+        serializeAttachment(value) { attachment = value; },
+        close(code) { this.closeCode = code; this.readyState = WebSocket.CLOSED; },
+        send(data) {
+          this.attempts++;
+          if (this.failures > 0) { this.failures--; throw new Error("Test wake send failure"); }
+          this.sends.push(data);
+        },
+      };
+      this[0] = { server };
+      this[1] = server;
+    }
+  };
+  t.after(() => {
+    if (priorPair) Object.defineProperty(globalThis, "WebSocketPair", priorPair);
+    else delete globalThis.WebSocketPair;
+  });
+  // Node's Response does not support the Workers WebSocket upgrade response.
+  t.mock.property(globalThis, "Response", class extends Response {
+    constructor(body, init) {
+      if (init?.status === 101) return { status: init.status, webSocket: init.webSocket };
+      super(body, init);
+    }
+  });
+  async function subscribe(caller) {
+    const path = `/v1/${room.id}/events`;
+    const auth = await authenticate(path, "", grants[caller].instanceId, peers[caller].privateSeed, now());
+    const response = await worker.fetch(new Request(origin + path, { headers: {
+      upgrade: "websocket", "sec-websocket-protocol": `darkband.v1, ${encode(Buffer.from(JSON.stringify(auth)))}`,
+    } }));
+    assert.equal(response.status, 101);
+    return response.webSocket.server;
   }
   return {
     authority, db, directory, grants, peers, pin, room, call, stage, subscribe,
     scheduled: () => context.storage.getAlarm(),
+    async close(socket) {
+      if (socket.readyState !== WebSocket.CLOSED) socket.close(1000);
+      await worker.webSocketClose(socket, 1000, "", true);
+    },
     async restart() { worker = reopen(); await context.ready(); },
     publish: (directory) => worker.directoryRequest("publish", origin, { directory }),
     advance(seconds) { clock = seconds * 1000; },
@@ -613,10 +639,10 @@ test("hosted wakes survive committed append interruption, coalesce during backof
       if (interrupt) { interrupt = false; throw new Error("Test interrupt after commit"); }
     },
   });
-  const { db, call, stage, subscribe, scheduled, alarm, restart } = fixture;
+  const { db, room, call, stage, subscribe, close, scheduled, alarm, restart } = fixture;
   t.mock.method(console, "error", () => {});
-  const reviewer = subscribe(1);
-  const expiry = now() + 120;
+  const reviewer = await subscribe(1);
+  const expiry = room.cutoff + 60;
   const first = await stage(expiry);
   const send = ({ wire }) => call(0, "send", { wire });
   const count = (table) => db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
@@ -630,6 +656,7 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   assert.deepEqual(await send(first), [500, { error: "relay_failure" }]);
   for (const table of ["messages", "deliveries", "wake_intents"]) assert.equal(count(table), 1);
   assert.equal(reviewer.attempts, 0);
+  assert.equal(scheduled(), Date.now() + 1000);
   await restart();
   reviewer.failures = 1;
   await alarm();
@@ -653,16 +680,28 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   assert.deepEqual(await send(third), [200, { seq: 3, msg_id: third.msg_id }]);
   assert.equal(count("wake_intents"), 1);
   const attempts = reviewer.attempts;
-  reviewer.close();
-  await alarm();
+  await close(reviewer);
   assert.equal(count("wake_intents"), 0);
   assert.equal(reviewer.attempts, attempts);
   assert.equal(scheduled(), expiry * 1000);
+});
 
-  const exhausted = subscribe(1);
+test("hosted wake exhaustion reschedules past the closed socket cutoff and authenticates reconnect", async (t) => {
+  const { room, call, stage, subscribe, scheduled, alarm } = await hostedAlarmRoom(t);
+  const first = await stage(now() + 120);
+  const send = ({ wire }) => call(0, "send", { wire });
+  assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
+  const [status, delivered] = await call(1, "pull", { after: 0 });
+  assert.equal(status, 200);
+  assert.deepEqual(delivered, { seq: 1, wire: first.wire });
+  const cursor = delivered.seq;
+  assert.deepEqual(await call(1, "ack", { seq: cursor }), [200, { ok: true }]);
+
+  const expiry = room.cutoff + 60;
+  const missed = await stage(expiry);
+  const exhausted = await subscribe(1);
   exhausted.failures = 6;
-  const fourth = await stage(expiry);
-  assert.deepEqual(await send(fourth), [200, { seq: 4, msg_id: fourth.msg_id }]);
+  assert.deepEqual(await send(missed), [200, { seq: 2, msg_id: missed.msg_id }]);
   for (const delay of [1, 2, 4, 8, 16]) {
     assert.equal(scheduled(), Date.now() + delay * 1000);
     await alarm();
@@ -670,15 +709,57 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   assert.equal(exhausted.attempts, 6);
   assert.equal(exhausted.closeCode, 1011);
   assert.deepEqual(exhausted.sends, []);
-  assert.equal(count("wake_intents"), 0);
   assert.equal(scheduled(), expiry * 1000);
+
+  const reconnected = await subscribe(1);
+  assert.deepEqual(await call(1, "pull", { after: cursor }), [200, { seq: 2, wire: missed.wire }]);
+  assert.deepEqual(await call(1, "ack", { seq: 2 }), [200, { ok: true }]);
+  const next = await stage(expiry);
+  assert.deepEqual(await send(next), [200, { seq: 3, msg_id: next.msg_id }]);
+  assert.deepEqual(reconnected.sends, ["wake"]);
+});
+
+test("hosted reconnect starts a fresh wake retry but an overlapping connection preserves retry work", async (t) => {
+  const { call, stage, subscribe, close, scheduled, alarm } = await hostedAlarmRoom(t);
+  const old = await subscribe(1);
+  old.failures = 5;
+  const first = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: first.wire }), [200, { seq: 1, msg_id: first.msg_id }]);
+  for (const delay of [1, 2, 4, 8]) {
+    assert.equal(scheduled(), Date.now() + delay * 1000);
+    await alarm();
+  }
+  assert.equal(old.attempts, 5);
+  assert.equal(scheduled(), Date.now() + 16_000);
+  old.close(1000);
+  const reconnected = await subscribe(1);
+  const next = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: next.wire }), [200, { seq: 2, msg_id: next.msg_id }]);
+  assert.deepEqual(reconnected.sends, ["wake"]);
+  reconnected.failures = 1;
+  const following = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: following.wire }), [200, { seq: 3, msg_id: following.msg_id }]);
+  assert.equal(reconnected.attempts, 2);
+  assert.equal(reconnected.readyState, WebSocket.OPEN);
+  const retry = Date.now() + 1000;
+  assert.equal(scheduled(), retry);
+
+  await close(old);
+  assert.equal(scheduled(), retry);
+  const overlap = await subscribe(1);
+  assert.equal(scheduled(), retry);
+  assert.equal(reconnected.attempts, 2);
+  await alarm();
+  assert.deepEqual(reconnected.sends, ["wake", "wake"]);
+  assert.deepEqual(overlap.sends, ["wake"]);
 });
 
 test("hosted session and directory wakes coalesce and never notify a revoked socket", async (t) => {
-  const { authority, room, grants, peers, directory, call, stage, subscribe, scheduled, publish, alarm } = await hostedAlarmRoom(t);
-  const recipient = subscribe(1);
-  const sender = subscribe(0);
-  const message = await stage(now() + 120);
+  const { authority, db, room, grants, peers, directory, call, stage, subscribe, scheduled, publish, alarm } = await hostedAlarmRoom(t);
+  const recipient = await subscribe(1);
+  const sender = await subscribe(0);
+  const expiry = now() + 120;
+  const message = await stage(expiry);
   assert.deepEqual(await call(0, "send", { wire: message.wire }), [200, { seq: 1, msg_id: message.msg_id }]);
   assert.deepEqual(recipient.sends, ["wake"]);
   const control = (action) => makeControl(action, {
@@ -702,15 +783,16 @@ test("hosted session and directory wakes coalesce and never notify a revoked soc
   assert.deepEqual(recipient.sends, ["wake"]);
   const revoked = await reviseDirectory(refreshed, authority, "revoke", 1, now());
   assert.deepEqual(await publish(revoked), { status: 200, result: { ok: true, version: 3 } });
-  await alarm();
   assert.equal(recipient.readyState, WebSocket.CLOSED);
   assert.equal(recipient.attempts, 2);
   assert.deepEqual(recipient.sends, ["wake"]);
+  assert.equal(db.prepare("SELECT 1 FROM wake_intents WHERE recipient = 1").get(), undefined);
+  assert.equal(scheduled(), expiry * 1000);
 });
 
 test("hosted alarm keeps the earliest ciphertext and socket deadlines and erases wires under a stale directory", async (t) => {
   const { authority, db, room, directory, pin, call, stage, subscribe, scheduled, publish, alarm, advance, restart } = await hostedAlarmRoom(t);
-  const socket = subscribe(1);
+  const socket = await subscribe(1);
   const early = now() + 30;
   const late = room.cutoff + 60;
   const first = await stage(early);
