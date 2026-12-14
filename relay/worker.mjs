@@ -337,14 +337,15 @@ export class Room extends DurableObject {
         const current = nowSeconds();
         checkAccess(current);
         this.#acceptRoomRequest(room, caller, auth, current);
-        // A reconnect starts with a pull. Preserve any wake another open listener still needs.
-        this.#clearWakeIfOffline(caller);
       });
       const { serial, expiresAt } = certificateMetadata(room.peers[caller].chain.instance);
+      this.#refreshSockets(room, nowSeconds());
+      checkAccess(nowSeconds());
+      // A reconnect starts with a pull. Preserve any wake another open listener still needs.
+      this.#clearWakeIfOffline(caller);
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment({ caller, serial: encode(serial), deadline: Math.min(room.cutoff, expiresAt) });
-      this.#refreshSockets(room, nowSeconds());
       await this.#scheduleAlarm();
       return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": EVENTS_PROTOCOL } });
     } catch (error) {
@@ -362,6 +363,10 @@ export class Room extends DurableObject {
     if (socket.readyState !== WebSocket.CLOSED) socket.close();
     this.#clearWakeIfOffline(caller);
     await this.#scheduleAlarm();
+  }
+
+  webSocketError(socket) {
+    return this.webSocketClose(socket);
   }
 
   async alarm() {

@@ -616,6 +616,7 @@ async function hostedAlarmRoom(t, faults = {}) {
       if (socket.readyState !== WebSocket.CLOSED) socket.close(1000);
       await worker.webSocketClose(socket, 1000, "", true);
     },
+    error: (socket) => worker.webSocketError(socket, new Error("Test abrupt socket failure")),
     async restart() { worker = reopen(); await context.ready(); },
     publish: (directory) => worker.directoryRequest("publish", origin, { directory }),
     advance(seconds) { clock = seconds * 1000; },
@@ -752,6 +753,54 @@ test("hosted reconnect starts a fresh wake retry but an overlapping connection p
   await alarm();
   assert.deepEqual(reconnected.sends, ["wake", "wake"]);
   assert.deepEqual(overlap.sends, ["wake"]);
+});
+
+test("hosted reconnect after an interrupted renewal discards the old certificate's wake retry", async (t) => {
+  let interrupt = false;
+  const { authority, db, directory, call, stage, subscribe, scheduled, publish } = await hostedAlarmRoom(t, {
+    sync() {
+      if (interrupt) { interrupt = false; throw new Error("Test interrupt after renewal commit"); }
+    },
+  });
+  t.mock.method(console, "error", () => {});
+  const old = await subscribe(1);
+  old.failures = 1;
+  const first = await stage(now() + 120);
+  const send = ({ wire }) => call(0, "send", { wire });
+  assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
+  const retry = Date.now() + 1000;
+  assert.equal(scheduled(), retry);
+  const next = await stage(now() + 120);
+
+  const renewed = await reviseDirectory(directory, authority, "renew", 1, now());
+  interrupt = true;
+  assert.deepEqual(await publish(renewed), { status: 500, result: { error: "relay_failure" } });
+  assert.deepEqual(JSON.parse(db.prepare("SELECT snapshot FROM directory").get().snapshot), renewed);
+  const pending = db.prepare("SELECT due FROM wake_intents WHERE recipient = 1");
+  assert.equal(pending.get().due, retry);
+  assert.equal(old.readyState, WebSocket.OPEN);
+
+  const replacement = await subscribe(1);
+  assert.equal(old.closeCode, 1008);
+  assert.equal(pending.get(), undefined);
+  assert.deepEqual(await send(next), [200, { seq: 2, msg_id: next.msg_id }]);
+  assert.deepEqual(replacement.sends, ["wake"]);
+  assert.deepEqual(old.sends, []);
+});
+
+test("hosted socket errors discard unshared wake retries and their socket deadline", async (t) => {
+  const { db, room, call, stage, subscribe, scheduled, error } = await hostedAlarmRoom(t);
+  const socket = await subscribe(1);
+  socket.failures = 1;
+  const expiry = room.cutoff + 60;
+  const { wire, msg_id } = await stage(expiry);
+  assert.deepEqual(await call(0, "send", { wire }), [200, { seq: 1, msg_id }]);
+  assert.equal(scheduled(), Date.now() + 1000);
+
+  await error(socket);
+  assert.equal(socket.readyState, WebSocket.CLOSED);
+  assert.equal(db.prepare("SELECT 1 FROM wake_intents WHERE recipient = 1").get(), undefined);
+  assert.equal(scheduled(), expiry * 1000);
 });
 
 test("hosted session and directory wakes coalesce and never notify a revoked socket", async (t) => {
