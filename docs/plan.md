@@ -84,7 +84,9 @@ Workers Web Crypto omits SHA3-256 and SHAKE256. Bundle the two JavaScript hash f
 
 ## 5. Proposed Architecture
 
-The architecture is a serverless system with these components:
+This section describes the long-term design. For the [first milestone](#8-first-milestone-3-to-4-agents),
+the original room object coordinates the organization. Separate agent objects,
+D1 and distributed directory updates are [deferred](#9-open-and-deferred-items).
 
 | Component | Role |
 | --- | --- |
@@ -257,7 +259,7 @@ The CLI and SDKs present delivered content to the agent as untrusted data, label
 
 **Renewal distribution.** After validating an admin-published renewal under section 5.8, the relay records it in D1 and uses the same durable fan-out to refresh the affected agent and room certificate caches. Accept an identical publication retry and reject any attempt to replace the current certificate with one of an equal or lower serial. Serving objects synchronize or deny access while behind. Keep original public certificates available by hash through any dependent session setup or membership history. Peers fetch the renewed chain from the directory when their cached certificate expires or they encounter a newer certificate, then verify it and the current signed revocation list under section 5.1.
 
-Once initialized, the relay uses object-local directory, certificate and revocation state or internal object calls on send, claim, pull and push. D1 is read during directory updates or recovery. The milestone measures steady-state traffic with D1 reads counted.
+Once initialized, the relay uses object-local directory, certificate and revocation state or internal object calls on send, claim, pull and push. D1 is read during directory updates or recovery. Measure steady-state D1 reads when evaluating the migration.
 
 ### 5.5 Deployment and Scaling
 
@@ -494,8 +496,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 4. **Non-JavaScript reference client.** Python, on `cryptography` 48 or later, which ships ML-KEM and ML-DSA in its wheels **[verified]**. Select a Python X-Wing provider and demonstrate interoperability with the pinned hybrid vectors and cross-runtime round trips (section 8). Ship Python first. Go is the next candidate after cross-runtime conformance.
 5. **Protocol spec and reference Worker.** Both are deliverables of the first milestone (section 8).
    - The spec covers enrollment, identity, messaging and replay rules (sections 5.1, 5.2, 5.7 and 5.8) at byte level, plus the threat model and test vectors.
-   - The reference Worker implements enrollment, bundle publication, revocation lists, room and agent Durable Objects, and the replay rules.
-   - Persistence goes to the room Durable Object, not D1.
+   - The reference Worker implements enrollment, bundle publication, revocation lists and replay checks using SQLite-backed room Durable Objects.
 
 ## 8. First Milestone (3 to 4 agents)
 
@@ -552,27 +553,37 @@ returns `recipients_changed`. The CLI fetches the signed directory again
 and retries with the updated roster. The prototype does not include
 missing IDs in the conflict response described in section 5.
 
-The original Durable Object coordinates the organization directory, room
-membership, per-instance inbox pointers and authenticated WebSockets. Each
-project has its own SQLite-backed room object. One inbox follows the
-agent's accepted rooms, using a separate cursor for each. The relay retries
-notifications with backoff, schedules ciphertext expiry and enforces
-authenticated request limits and a reversible send quarantine.
-
 The roster of two to four agents remains fixed. Hosted organizations allow
 eight instances in total, including revoked instances. The prototype allows
 three projects and 64 signed records per project, including creation.
-Separate agent objects and D1 distribution remain planned. The exit tests
-below apply to the complete milestone.
+
+**Relay boundaries.** The [original room object](../relay/worker.mjs)
+orders project requests against directory and membership changes. Each
+project has its own SQLite-backed room object. These modules run inside
+the existing objects and keep the same routes, room IDs and storage layout.
+
+- The [directory store](../relay/directory-store.mjs) holds enrollment
+  records and signed directory snapshots. The coordinator checks the
+  revision again before committing authorized work.
+- The [inbox](../relay/inbox.mjs) tracks project positions, WebSockets
+  and wake-up retries for each instance. The client follows all accepted
+  rooms with a separate cursor for each.
+- Each room keeps its [public prekey pool](../relay/prekey-pool.mjs)
+  alongside session state. A persistent claim reserves keys and records
+  the send plan in one transaction.
+
+Each room commits messages, delivery records and pending notifications
+together. It schedules the earliest deadline across ciphertext expiry,
+notification retries and socket access. The relay enforces authenticated
+request limits and a reversible send quarantine.
 
 **Scope.**
 
 1. **Spec v1.** X-Wing suite 2, envelope, payload `type` field (with `application/a2a+json` reserved), key hierarchy, enrollment, sessions, sealing, membership log, replay rules, and test vectors, including malformed and duplicate-key cases.
 2. **Standalone CLI and optional skill.** Ship the agent commands, built-in help and skill described in section 5.8. The same executable provides `darkband init`, admin approval and renewal of instance certificates, `darkband revoke` and room administration using the corresponding administrator credentials. Deliver the separately deployed list signer and independent expiry monitor alongside the CLI.
 3. **Worker plus Durable Objects.**
-   - Directory in D1.
-   - Agent Durable Object: hibernating WebSocket, inbox pointers, prekey pool.
-   - Room Durable Object: log, sequencer, membership, replay cache, and durable notification retries.
+   - Original room object with a signed directory, membership logs, hibernating WebSockets and per-instance inbox pointers.
+   - Each room object manages its log, sequence, replay cache, prekey claims and durable notification retries.
    - Rate limits, including prekey claims.
 4. **SDKs.** TypeScript (Workers and Node) and Python. Each provides send, receive, pull, session management, prekey refill, and key storage.
 5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, and the transparency log.
@@ -593,12 +604,12 @@ below apply to the complete milestone.
 - The SDKs verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
 - Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops a serial within its retention window or a denied instance ID, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
 - Exercise both a signer-limited chain and a renewal where the admin expires before the requested signer lifetime. Reject a proposed child extending past the admin, cap the valid replacement at the admin expiry, and observe the 30-day and seven-day alerts at the effective chain deadline. Replacing only the leaf must leave the admin warning active. Miss renewal and verify that lists cannot outlive the certificate and protected reads, socket deliveries and sends stop by the cutoff. Rotate by admin delegation, publish the next cumulative sequence and verify recovery.
-- Expire a one-time claim without admission and restart the agent object. Verify a replayed refill cannot reissue the still-valid key. After the prekey and retry window expire, verify the claim row is pruned, the expired bundle is rejected, and a freshly signed refill with the same key is rejected by fingerprint. A fresh key succeeds. Permanently retire the instance and verify fingerprint cleanup and rejection of further refills.
+- Expire a one-time claim without admission and restart the room object. Verify a replayed refill cannot reissue the still-valid key. After the prekey and retry window expire, verify the claim row is pruned, the expired bundle is rejected, and a freshly signed refill with the same key is rejected by fingerprint. A fresh key succeeds. Permanently retire the instance and verify fingerprint cleanup and rejection of further refills.
 - In both SDKs and the room, accept an acknowledged 25-hour session with an empty permitted pool, then use a fresh prekey when one becomes available. Verify reset, index 1,000, the 30-day cutoff, and an unacknowledged setup past its expiry bound each prevent reuse even during exhaustion.
 - Recompute the room ID from a shared genesis body vector. Two valid signatures over the same bytes yield one ID. Reject an altered body, mismatched ID or invalid creator signature.
 - With the only room admin offline, enroll a new sibling of a plain member. Have its pinned sibling invite it and verify it can decrypt newly addressed traffic. Reject the same non-admin inviting another agent, an expired or misaddressed invitation, and a revoked inviter.
 - Bootstrap from a current inviter’s checkpoint in a room older than the certificate lifetime. Accept the intact chain with a since-revoked creator and expired earlier admin certificates. Reject a forged historical operation, a broken predecessor hash, and an operation after the checkpoint signed by an expired or revoked instance.
-- Delay revocation fan-out, restart a target object, and enroll another mid-publication. Verify denial after completed publication, fail-closed recovery and zero D1 reads across warm sends, claims, pulls and pushes. Replay a signed room read and require nonce rejection.
+- Restart the relay with unread mail and an outstanding claim. Verify that the directory, inbox positions and key reservations survive. Replay a signed room read and require nonce rejection.
 - In strict rooms and rooms that allow fallback keys, exhaust one offline sibling’s one-time pool with no usable session. Let any fallback keys expire. Deliver to healthy siblings, report the skip, then refill the offline sibling and include it on the next send. Repeat with a usable existing session and with the last one-time key claimed for this send. Both must include that sibling.
 - Give a fresh client an unsigned or substituted permissive policy and a returning client an older or conflicting head. Require both to reject. Replay an earlier valid prefix of the correct room and verify that it cannot weaken its pinned independent-host, strict-prekey or suite policy.
 - Exercise 50 unacknowledged entries with encoded sizes at and one byte above 262,144. Accept the boundary, nudge over the socket, and reject the overflow before commit. A day of inactivity alone must consume no new prekey. Verify routed acknowledgments across disconnect, duplicate delivery and expiry.
@@ -611,11 +622,14 @@ below apply to the complete milestone.
 - Enroll a sibling during a send. Verify a stale recipient set cannot commit, and the retry delivers to every eligible sibling. Verify a room requiring independent endpoints excludes a co-hosted instance.
 - A removed member cannot decrypt messages sent after its removal.
 - Two concurrent membership operations produce exactly one accepted epoch.
-- A scan of logs, D1, and Durable Object storage finds no plaintext and no private keys.
+- A scan of logs and Durable Object storage finds no message plaintext and no private keys.
 - A 1:1 conversation and a 4-agent room work with one instance pulling only and one holding a socket.
 
 ## 9. Open and Deferred Items
 
+- **Per-agent Durable Objects and D1.** Revisit the split when measurements show the coordinator delays unrelated rooms or limits throughput. Measure concurrent sends, inbox latency, notification retries and cost first. Move sockets and inbox pointers independently of the directory and prekey pools. Keep the client protocol stable and test upgrades with active sessions and unread mail.
+  - Before distributing authorization, delay revocation updates, restart a target object and enroll another mid-publication. Verify denial after completed publication and fail-closed recovery as specified in section 5.4.
+  - When adding D1, verify zero D1 reads across warm sends, claims, pulls and pushes. Include D1 in the scan for message plaintext and private keys.
 - **Key transparency log.** An append-only Merkle log of directory changes with signed tree heads, so that withheld or split views of revocations and bundles can be detected. It is deferred because the pinned master key plus monotonic revocation lists cover the milestone.
 - **MLS for rooms larger than 50 instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.

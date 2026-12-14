@@ -731,6 +731,9 @@ async function verifySiblingEnrollment(t, upgrade) {
     await restart();
     child = reopen();
     await context.ready();
+    const [status, { rooms: savedRooms }] = await call(1, "rooms", {});
+    assert.equal(status, 200);
+    assert.deepEqual(savedRooms.sort((a, b) => b.seq - a.seq), [{ log, seq: 1 }, { log: outside, seq: 0 }]);
   }
 
   const adminCert = readRoomManifest(directory.manifest).data.admin;
@@ -907,6 +910,7 @@ test("hosted multi-agent room upgrades an unread delivery on restart", async (t)
   assert.equal(db.prepare("SELECT epoch FROM messages WHERE seq = 1").get().epoch, 1);
   const stored = db.prepare("SELECT wire FROM messages WHERE seq = 1");
   for (const recipient of [1, 2]) {
+    assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);
     assert.deepEqual(await call(recipient, "pull", { after: 0 }), [200, { seq: 1, wire }]);
     assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [200, { ok: true }]);
     assert.equal(stored.get().wire, recipient === 1 ? wire : null);
@@ -961,6 +965,7 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   const reviewer = await subscribe(1);
   const expiry = room.cutoff + 60;
   const first = await stage(expiry);
+  const second = await stage(expiry);
   const send = ({ wire }) => call(0, "send", { wire });
   const count = (table) => db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
   rollback = true;
@@ -982,7 +987,10 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   const retryAt = scheduled();
   assert.equal(retryAt, Date.now() + 1000);
   assert.deepEqual(await send(first), [200, { seq: 1, msg_id: first.msg_id }]);
-  const second = await stage(expiry);
+  assert.deepEqual(await call(0, "claim", { id: randomId() }), [409, { error: "pending" }]);
+  const firstDelivery = [200, { seq: 1, wire: first.wire }];
+  assert.deepEqual(await call(1, "pull", { after: 0 }), firstDelivery);
+  assert.deepEqual(await call(1, "pull", { after: 1 }), [200, {}]);
   assert.deepEqual(await send(second), [200, { seq: 2, msg_id: second.msg_id }]);
   assert.equal(count("messages"), 2);
   assert.equal(count("wake_intents"), 1);
@@ -991,6 +999,10 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   await alarm();
   assert.deepEqual(reviewer.sends, ["wake"]);
   assert.equal(count("wake_intents"), 0);
+  assert.deepEqual(await call(1, "ack", { seq: 2 }), [404, { error: "unknown_delivery" }]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }), firstDelivery);
+  assert.deepEqual(await call(1, "ack", { seq: 1 }), [200, { ok: true }]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: 2, wire: second.wire }]);
 
   reviewer.failures = 1;
   const third = await stage(expiry);
