@@ -1,6 +1,5 @@
 import { certificateMetadata } from "../src/crypto/identity.ts";
 import { encode } from "../src/local.ts";
-import { json } from "./http.mjs";
 
 const MAX_WAKE_ATTEMPTS = 6;
 export const WAKE_RECOVERY_DELAY_MS = 1000;
@@ -86,24 +85,6 @@ export class Inbox {
     const caller = socket.deserializeAttachment()?.caller;
     if (socket.readyState !== WebSocket.CLOSED) socket.close();
     this.#clearWakeIfOffline(caller);
-  }
-
-  listProjects(caller) {
-    const rooms = this.#sql.exec("SELECT projects.log,project_members.seq FROM project_members JOIN projects ON projects.id = project_members.room " +
-      "WHERE recipient = ? ORDER BY projects.id", caller).toArray();
-    return { rooms: rooms.map(({ log, seq }) => ({ log: json(log), seq })) };
-  }
-
-  recordProjectNotices(id, notices) {
-    const recipients = [];
-    for (const { recipient, ticket, epoch, seq, seq_epoch } of notices) {
-      const saved = this.#sql.exec(`UPDATE project_members SET ticket = ?, seq = MAX(seq,CASE WHEN ? >= joined THEN ? ELSE 0 END)
-        WHERE room = ? AND recipient = ? AND ? >= joined AND ticket < ? RETURNING recipient`,
-      ticket, seq_epoch, seq, id, recipient, epoch, ticket).toArray()[0];
-      if (saved) recipients.push(recipient);
-    }
-    this.queue(recipients);
-    return recipients.length > 0;
   }
 
   queue(recipients) {

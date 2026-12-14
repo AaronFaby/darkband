@@ -5,7 +5,7 @@ import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SE
 import type { Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 
-export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
+export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number; name?: string };
 export type Proof = { grant: Grant; publicKey: string; signature: string };
 export type Manifest = { body: string; signature: string };
 export type Retention = 'ephemeral' | 'persistent';
@@ -63,13 +63,24 @@ export function relayOrigin(input: string): string {
   return input;
 }
 
+export function requireAgentName(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 21 || /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.exec(value)?.[0] !== value
+    || ['author', 'reviewer', 'tester', 'operator'].includes(value)) {
+    throw new TypeError('Agent name must be a nonreserved lowercase kebab-case slug of 1–21 characters starting with a letter');
+  }
+  return value;
+}
+
 export function requireGrant(value: unknown): Grant {
-  const { master, relay, agentId, instanceId, nonce, expiresAt } = fields(value, 'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt');
+  const named = Object.hasOwn(value ?? {}, 'name');
+  const { master, relay, agentId, instanceId, nonce, expiresAt, name } = fields(value,
+    'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt', ...(named ? ['name'] : []));
   if (typeof relay !== 'string') throw new TypeError('Expected a relay origin');
   requireInteger(expiresAt);
   return {
     master: encodedField(master, KEY_BYTES), relay: relayOrigin(relay), agentId: encodedField(agentId, ID_BYTES),
     instanceId: encodedField(instanceId, ID_BYTES), nonce: encodedField(nonce, ID_BYTES), expiresAt,
+    ...(named ? { name: requireAgentName(name) } : {}),
   };
 }
 
@@ -114,6 +125,7 @@ export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
 
 function requireDistinctMembers(grants: Grant[]) {
   const [first] = grants;
+  if (grants.some(({ name }) => name !== undefined)) throw new Error('Genesis enrollment grants cannot name agents');
   if (grants.some(({ master, relay }) => master !== first.master || relay !== first.relay)) {
     throw new Error('Enrollment grants disagree on the organization or relay');
   }

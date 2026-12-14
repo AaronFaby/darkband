@@ -315,6 +315,172 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     assert.equal(JSON.parse(await run(inbox(reviewer))).msg_id, surviving.msg_id);
   });
 
+test('hosted CLI registers named agents, grants project access explicitly and revokes every instance' + transport,
+  { timeout: 90000 }, async (t) => {
+    const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
+    const { cwd, origin, launch, cli, meta } = harness;
+    const clock = binary ? undefined : join(cwd, 'clock');
+    if (clock) writeFileSync(clock, String(seconds()));
+    const run = (args, options) => cli(args, { ...options, clock });
+    const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
+    const fp = async (child) => (await child.match('stderr', fingerprint))[1];
+    const invite = async (command, name, file) => (await run([...admin, command, 'invite', name, '--out', file])).trim();
+    const approve = (command, id, digest) => [...admin, command, 'approve', '--fingerprint', digest, '--', id];
+    const pending = async (command, id, digest) => eventually(async () =>
+      JSON.parse(await run([...admin, command, 'pending'])).find(({ instance_id, fingerprint }) =>
+        instance_id === id && fingerprint === digest), `${command} proof did not arrive`);
+    const agentList = async () => JSON.parse(await run([...admin, 'agent', 'list', '--json']));
+    const instanceList = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']));
+    const roomList = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json']));
+    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock });
+    const [, pin] = await init.match('stderr', masterPin);
+    assert.equal((await init.done).status, 0);
+    await run([...admin, 'agent', 'invite', 'build-agent', '--out', 'grants/pre-approval.json'],
+      { failure: /Approve hosted enrollment first/ });
+    await startWorkerd(harness, workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker(), pin);
+    const originals = [enroll(author, 'grants/author.json'), enroll(reviewer, 'grants/reviewer.json')];
+    const [authorFp, reviewerFp] = await Promise.all(originals.map(fp));
+    await eventually(async () => JSON.parse(await run([...admin, 'pending'])).every((entry) => entry.fingerprint),
+      'Original enrollment proofs did not arrive');
+    await run([...admin, 'approve', '--author', authorFp, '--reviewer', reviewerFp]);
+    for (const { status, stderr } of await Promise.all(originals.map(({ done }) => done))) assert.equal(status, 0, stderr);
+    unlinkSync(join(cwd, 'admin/master.json'));
+    await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer']);
+
+    for (const name of ['tester', 'operator', 'Build-agent', '-build', 'a'.repeat(22)]) {
+      await run([...admin, 'agent', 'invite', '--out', 'grants/invalid.json', '--', name], { failure: /agent name/i });
+    }
+    const deniedPath = 'grants/denied.json';
+    const deniedId = await invite('agent', 'build-agent', deniedPath);
+    assert.equal(await invite('agent', 'build-agent', deniedPath), deniedId);
+    const denied = enroll(['--state-dir', 'denied'], deniedPath);
+    const deniedFp = await fp(denied);
+    assert.equal((await pending('agent', deniedId, deniedFp)).name, 'build-agent');
+    assert.deepEqual(JSON.parse(await run([...admin, 'instance', 'pending'])), []);
+    await run(approve('instance', deniedId, deniedFp), { failure: /Unknown instance invitation/ });
+    await run([...admin, 'instance', 'deny', '--', deniedId], { failure: /Unknown instance invitation/ });
+    await run([...admin, 'agent', 'deny', '--', deniedId]);
+    assert.match((await denied.done).stderr, /enrollment_denied/);
+    await run([...admin, 'agent', 'invite', 'build-agent', '--out', deniedPath], { failure: /Choose a new output path/ });
+    assert.deepEqual(JSON.parse(await run([...admin, 'agent', 'pending'])), []);
+
+    const buildAgent = ['--state-dir', 'build-agent'];
+    const deployAgent = ['--state-dir', 'deploy-agent'];
+    const buildPath = 'grants/build-agent.json';
+    const buildId = await invite('agent', 'build-agent', buildPath);
+    assert.notEqual(buildId, deniedId);
+    await run([...admin, 'agent', 'invite', 'build-agent', '--out', 'grants/duplicate.json'],
+      { failure: /already has an enrollment or pending invitation/ });
+    const deployPath = 'grants/deploy-agent.json';
+    const deployId = await invite('agent', 'deploy-agent', deployPath);
+    assert.deepEqual(JSON.parse(await run([...admin, 'agent', 'pending'])).map(({ name, status }) => [name, status]),
+      [['build-agent', 'awaiting_enrollment'], ['deploy-agent', 'awaiting_enrollment']]);
+    const buildEnrollment = enroll(buildAgent, buildPath);
+    const deployEnrollment = enroll(deployAgent, deployPath);
+    const buildFp = await fp(buildEnrollment);
+    const deployFp = await fp(deployEnrollment);
+    const { agent_id: buildAgentId } = await pending('agent', buildId, buildFp);
+    const { agent_id: deployAgentId } = await pending('agent', deployId, deployFp);
+    assert.notEqual(buildAgentId, deployAgentId);
+    await run(approve('agent', buildId, '0'.repeat(64)), { failure: /fingerprint does not match/ });
+    if (clock) {
+      const gate = join(cwd, 'publish-gate');
+      writeFileSync(gate, '503');
+      await run(approve('agent', buildId, buildFp), { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
+      assert.ok(meta('admin', 'hosted:sibling-publication'));
+      await run([...admin, 'publish']);
+    }
+    await run(approve('agent', buildId, buildFp));
+    await run(approve('agent', deployId, deployFp));
+    for (const { status, stderr } of await Promise.all([buildEnrollment.done, deployEnrollment.done])) assert.equal(status, 0, stderr);
+    assert.deepEqual(JSON.parse(await run([...admin, 'agent', 'pending'])), []);
+    assert.deepEqual((await instanceList()).map(({ role }) => role), ['author', 'reviewer', 'build-agent', 'deploy-agent']);
+    assert.deepEqual((await agentList()).slice(2), [
+      { name: 'build-agent', agent_id: buildAgentId, status: 'active', instance_count: 1, active_instances: 1 },
+      { name: 'deploy-agent', agent_id: deployAgentId, status: 'active', instance_count: 1, active_instances: 1 },
+    ]);
+    await run([...admin, 'instance', 'invite', 'tester', '--out', 'grants/tester.json'], { failure: /tester role is not configured/ });
+    await run([...admin, 'renew', 'operator', '--out', 'invalid.json'], { failure: /operator role is not configured/ });
+    await run([...admin, 'agent', 'revoke', 'tester'], { failure: /configured organization role/ });
+    await run([...author, 'room', 'create', 'invalid', '--members', 'author,tester'], { failure: /configured organization role/ });
+    await run([...author, 'room', 'add', 'project', 'operator'], { failure: /configured organization role/ });
+    assert.deepEqual((await roomList(buildAgent)).map(({ alias, roles }) => [alias, roles]),
+      [['review', ['author', 'reviewer', 'build-agent', 'deploy-agent']]]);
+    await run([...author, 'room', 'invite', 'project', 'build-agent', '--out', 'build-project.json'],
+      { failure: /current room member/ });
+    await run([...author, 'room', 'add', 'project', 'build-agent']);
+    assert.deepEqual((await roomList(buildAgent)).find(({ alias }) => alias === null).roles, ['author', 'reviewer', 'build-agent']);
+    await run([...author, 'room', 'invite', 'project', 'build-agent', '--out', 'build-project.json']);
+    await run([...buildAgent, 'room', 'accept', '--from', 'build-project.json', '--as', 'project']);
+    await run([...deployAgent, 'room', 'create', 'deploy-project', '--members', 'author,deploy-agent']);
+    assert.deepEqual((await roomList(deployAgent)).find(({ alias }) => alias === 'deploy-project').admins, ['deploy-agent']);
+
+    const [, reviewerInstance] = await instanceList();
+    const sent = JSON.parse(await run(send(author, 'named-agents'), { input: 'Welcome to the organization' }));
+    assert.deepEqual(sent.recipients.map(({ instance_id }) => instance_id), [reviewerInstance.instance_id, buildId, deployId]);
+    assert.equal(JSON.parse(await run(inbox(buildAgent))).msg_id, sent.msg_id);
+    assert.equal(JSON.parse(await run(inbox(deployAgent))).msg_id, sent.msg_id);
+
+    const sibling = ['--state-dir', 'build-sibling'];
+    const siblingPath = 'grants/build-sibling.json';
+    const siblingId = await invite('instance', 'build-agent', siblingPath);
+    assert.equal(JSON.parse(readFileSync(join(cwd, siblingPath), 'utf8')).grant.name, undefined);
+    const siblingEnrollment = enroll(sibling, siblingPath);
+    const siblingFp = await fp(siblingEnrollment);
+    const siblingPending = await pending('instance', siblingId, siblingFp);
+    assert.equal(siblingPending.role, 'build-agent');
+    assert.equal(siblingPending.agent_id, buildAgentId);
+    await run(approve('agent', siblingId, siblingFp), { failure: /Unknown agent invitation/ });
+    await run(approve('instance', siblingId, siblingFp));
+    const siblingResult = await siblingEnrollment.done;
+    assert.equal(siblingResult.status, 0, siblingResult.stderr);
+    await run([...admin, 'renew', 'build-agent', '--out', 'build-renewal.json']);
+    await run(install(buildAgent, 'build-renewal.json'));
+    await run([...admin, 'revoke', 'build-agent']);
+    await run(inbox(buildAgent), { failure: /revoked/i });
+    assert.deepEqual((await agentList()).find(({ name }) => name === 'build-agent'),
+      { name: 'build-agent', agent_id: buildAgentId, status: 'active', instance_count: 2, active_instances: 1 });
+    assert.equal((await instanceList()).find(({ instance_id }) => instance_id === siblingId).status, 'active');
+    await run([...author, 'room', 'invite', 'project', '--out', 'sibling-project.json', '--', siblingId]);
+    await run([...sibling, 'room', 'accept', '--from', 'sibling-project.json', '--as', 'project']);
+
+    const latePath = 'grants/build-late.json';
+    const lateId = await invite('instance', 'build-agent', latePath);
+    const lateEnrollment = enroll(['--state-dir', 'build-late'], latePath);
+    const lateFp = await fp(lateEnrollment);
+    await pending('instance', lateId, lateFp);
+    await run([...admin, 'agent', 'revoke', 'build-agent']);
+    const retiredVersion = directoryVersion(meta('admin', 'hosted:admin-directory'));
+    await run([...admin, 'agent', 'revoke', 'build-agent']);
+    assert.equal(directoryVersion(meta('admin', 'hosted:admin-directory')), retiredVersion);
+    assert.match((await lateEnrollment.done).stderr, /agent_revoked/);
+    assert.deepEqual(JSON.parse(await run([...admin, 'instance', 'pending'])), []);
+    await run(approve('instance', lateId, lateFp), { failure: /agent has been revoked/ });
+    await run([...admin, 'agent', 'invite', 'build-agent', '--out', 'grants/recreate.json'], { failure: /agent build-agent has been revoked/ });
+    await run([...admin, 'instance', 'invite', 'build-agent', '--out', 'grants/unretire.json'], { failure: /agent build-agent has been revoked/ });
+    await run(inbox(sibling), { failure: /revoked/i });
+    assert.deepEqual((await agentList()).find(({ name }) => name === 'build-agent'),
+      { name: 'build-agent', agent_id: buildAgentId, status: 'revoked', instance_count: 2, active_instances: 0 });
+    assert.deepEqual((await instanceList()).filter(({ agent_id }) => agent_id === buildAgentId).map(({ status }) => status),
+      ['revoked', 'revoked']);
+    const surviving = JSON.parse(await run(send(author, 'after-agent-revocation'), { input: 'Other agents remain' }));
+    assert.deepEqual(surviving.recipients, [
+      { instance_id: reviewerInstance.instance_id, status: 'queued' },
+      { instance_id: buildId, status: 'skipped', reason: 'revoked' },
+      { instance_id: deployId, status: 'queued' },
+      { instance_id: siblingId, status: 'skipped', reason: 'revoked' },
+    ]);
+    assert.equal(JSON.parse(await run(inbox(deployAgent))).msg_id, surviving.msg_id);
+    if (clock) {
+      const expiredPath = 'grants/expired-agent.json';
+      await invite('agent', 'expired-agent', expiredPath);
+      const { expiresAt } = JSON.parse(readFileSync(join(cwd, expiredPath), 'utf8')).grant;
+      writeFileSync(clock, String(expiresAt));
+      await run([...admin, 'agent', 'invite', 'expired-agent', '--out', expiredPath], { failure: /Choose a new output path/ });
+      await invite('agent', 'expired-agent', 'grants/fresh-agent.json');
+    }
+  });
+
 test('hosted CLI resumes enrollment, delivers across renewal, and denies serialized revocations' + transport, { timeout: 70000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;

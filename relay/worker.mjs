@@ -4,18 +4,21 @@ import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnve
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, verifyDirectory } from "../src/directory.ts";
+import { deliveryRoom, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership } from "../src/membership.ts";
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 import { DirectoryStore } from "./directory-store.mjs";
-import { decodeInput, HttpError, json, require, verified } from "./http.mjs";
+import { HttpError, json, require, verified } from "./http.mjs";
 import { Inbox, WAKE_RECOVERY_DELAY_MS } from "./inbox.mjs";
 import { MAX_PREKEYS, PrekeyPool } from "./prekey-pool.mjs";
+import { first } from "./sql.mjs";
 
 const MAX_POST_BYTES = 1024 * 1024;
+const MAX_DIRECTORY_POST_BYTES = 2 * MAX_POST_BYTES;
 // Reserve room-list space for every project's complete signed history.
 const MAX_PROJECTS = Math.floor((MAX_POST_BYTES - 12) / (MAX_MEMBERSHIP_ENTRIES * 5000 + 64));
 const MAX_MESSAGE_AGE = 30 * 86400;
@@ -59,7 +62,15 @@ function hostedEnvelope(input) {
   return { auth, body, data: json(body) };
 }
 
-async function readRequest(request) {
+function decodeInput(value, length) {
+  try {
+    return decode(value, length);
+  } catch {
+    throw new HttpError(400, "invalid_encoding");
+  }
+}
+
+async function readRequest(request, limit) {
   const reader = request.body?.getReader();
   require(reader, 400, "invalid_request");
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -70,7 +81,7 @@ async function readRequest(request) {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      require(size <= MAX_POST_BYTES, 413, "request_too_large");
+      require(size <= limit, 413, "request_too_large");
       chunks.push(decoder.decode(value, { stream: true }));
     }
     chunks.push(decoder.decode());
@@ -101,7 +112,6 @@ export class Room extends DurableObject {
     this.sql = ctx.storage.sql;
     this.#directory = new DirectoryStore(this.sql, this.pin);
     this.#inbox = new Inbox(ctx, Boolean(this.pin));
-    this.#prekeys = new PrekeyPool(this.sql);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS nonces (
@@ -146,21 +156,11 @@ export class Room extends DurableObject {
         openings TEXT NOT NULL, PRIMARY KEY (sender, message_id)
       );
       CREATE INDEX IF NOT EXISTS send_plan_expiry ON send_plans (expires);
-      CREATE TABLE IF NOT EXISTS claim_rates (
-        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
-        PRIMARY KEY (sender, recipient)
-      );
       CREATE TABLE IF NOT EXISTS reset_rates (
         sender INTEGER NOT NULL, recipient INTEGER NOT NULL, accepted INTEGER NOT NULL,
         PRIMARY KEY (sender, recipient)
       );
     `);
-    const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
-        owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
-        valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
-        fallback INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (owner, key_id)
-      );`;
     const messages = `CREATE TABLE IF NOT EXISTS messages (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL,
         msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
@@ -173,44 +173,26 @@ export class Room extends DurableObject {
       );`;
     // Existing pairs keep their receipt sequence, outstanding claims and per-recipient delivery state.
     if (this.sql.exec("PRAGMA table_info(messages)").toArray().some(({ name }) => name === "recipient")) {
-      ctx.storage.transactionSync(() => this.sql.exec(`
-        ALTER TABLE prekeys RENAME TO prekeys_v1;
-        ALTER TABLE messages RENAME TO messages_v1;
-        ${prekeys}
-        ${messages}
-        ${deliveries}
-        INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id)
-          SELECT owner,key_id,record,valid_from,expires,claimant,message_id FROM prekeys_v1;
-        INSERT INTO messages (seq,sender,msg_id,digest,expires,wire)
-          SELECT seq,sender,msg_id,digest,expires,wire FROM messages_v1;
-        INSERT INTO deliveries SELECT seq,recipient,delivered,acked FROM messages_v1;
-        DROP TABLE prekeys_v1;
-        DROP TABLE messages_v1;
-      `));
+      ctx.storage.transactionSync(() => {
+        PrekeyPool.migrateV1(this.sql);
+        this.sql.exec(`ALTER TABLE messages RENAME TO messages_v1;
+          ${messages}
+          ${deliveries}
+          INSERT INTO messages (seq,sender,msg_id,digest,expires,wire)
+            SELECT seq,sender,msg_id,digest,expires,wire FROM messages_v1;
+          INSERT INTO deliveries SELECT seq,recipient,delivered,acked FROM messages_v1;
+          DROP TABLE messages_v1;
+        `);
+      });
     }
-    this.sql.exec(`${prekeys}${messages}${deliveries}
-      CREATE TABLE IF NOT EXISTS fallback_claims (
-        sender INTEGER NOT NULL, message_id TEXT NOT NULL, owner INTEGER NOT NULL,
-        key_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sender, message_id, owner),
-        FOREIGN KEY (owner, key_id) REFERENCES prekeys(owner, key_id) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS fallback_claim_key ON fallback_claims (owner,key_id);
-      CREATE INDEX IF NOT EXISTS fallback_claim_expiry ON fallback_claims (expires);
+    this.#prekeys = new PrekeyPool(ctx.storage);
+    this.sql.exec(`${messages}${deliveries}
       CREATE TABLE IF NOT EXISTS send_results (
         seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE, recipients TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
-      CREATE INDEX IF NOT EXISTS prekey_claim_expiry ON prekeys (expires) WHERE claimant IS NOT NULL;
-      CREATE UNIQUE INDEX IF NOT EXISTS prekey_claim ON prekeys (claimant, message_id, owner) WHERE claimant IS NOT NULL;
       CREATE INDEX IF NOT EXISTS recipient_seq ON deliveries (recipient, seq) WHERE acked = 0;
       CREATE INDEX IF NOT EXISTS wire_expiry ON messages (expires) WHERE wire IS NOT NULL;
     `);
-    if (!this.sql.exec("PRAGMA table_info(prekeys)").toArray().some(({ name }) => name === "fallback")) {
-      ctx.storage.transactionSync(() => {
-        this.sql.exec("ALTER TABLE prekeys ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0");
-        this.sql.exec("ALTER TABLE prekeys ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0");
-      });
-    }
     if (!this.sql.exec("PRAGMA table_info(messages)").toArray().some(({ name }) => name === "epoch")) {
       this.sql.exec("ALTER TABLE messages ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1");
     }
@@ -223,12 +205,8 @@ export class Room extends DurableObject {
     }
   }
 
-  first(query, ...bindings) {
-    return this.sql.exec(query, ...bindings).toArray()[0];
-  }
-
   #projectState() {
-    return this.first("SELECT room,root,ticket,epoch FROM project_state WHERE singleton = 1");
+    return first(this.sql, "SELECT room,root,ticket,epoch FROM project_state WHERE singleton = 1");
   }
 
   #projectObject(id) {
@@ -248,7 +226,7 @@ export class Room extends DurableObject {
   }
 
   async #fenceProject(id) {
-    const outstanding = this.first("SELECT ticket FROM project_requests WHERE room = ? AND pending = 1", id);
+    const outstanding = first(this.sql, "SELECT ticket FROM project_requests WHERE room = ? AND pending = 1", id);
     if (!outstanding) return;
     await this.#projectObject(id).projectFence(id, outstanding.ticket + 1);
     this.sql.exec("UPDATE project_requests SET pending = 0 WHERE room = ?", id);
@@ -262,7 +240,7 @@ export class Room extends DurableObject {
   }
 
   async #forwardProject(path, origin, envelope, id) {
-    const saved = this.first("SELECT log FROM projects WHERE id = ?", id);
+    const saved = first(this.sql, "SELECT log FROM projects WHERE id = ?", id);
     require(saved, 404, "unknown_room");
     const revision = this.#directory.revision();
     const now = nowSeconds();
@@ -271,11 +249,11 @@ export class Room extends DurableObject {
     require(now < root.cutoff, 403, "stale_directory");
     const { body, auth } = envelope;
     const caller = await verified(() => verifyRequest(path, body, auth, { ...root, id }, now), 401, "invalid_auth");
-    require(this.first("SELECT 1 FROM project_members WHERE room = ? AND recipient = ?", id, caller), 401, "invalid_auth");
+    require(first(this.sql, "SELECT 1 FROM project_members WHERE room = ? AND recipient = ?", id, caller), 401, "invalid_auth");
     const checkAccess = this.#requestAccess(root, caller, auth, now, revision);
     await this.#fenceProject(id);
     checkAccess(nowSeconds());
-    const { ticket } = this.first(
+    const { ticket } = first(this.sql,
       "INSERT INTO project_requests VALUES (?,2,1) ON CONFLICT (room) DO UPDATE SET ticket = ticket + 2,pending = 1 RETURNING ticket",
       id,
     );
@@ -301,7 +279,7 @@ export class Room extends DurableObject {
         if (saved && saved.epoch && roomEpoch(room) > saved.epoch) {
           this.sql.exec("DELETE FROM sessions");
           this.sql.exec("DELETE FROM send_plans");
-          this.#prekeys.invalidateClaims();
+          this.#prekeys.invalidateClaims("SELECT sender,msg_id FROM messages");
           this.#clearAckedWires(room);
         }
         this.sql.exec("INSERT INTO project_state VALUES (1,?,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
@@ -324,7 +302,7 @@ export class Room extends DurableObject {
       return { body, signature };
     });
     const id = await verified(() => membershipId(log), 400, "invalid_membership");
-    const saved = this.first("SELECT epoch,log FROM projects WHERE id = ?", id);
+    const saved = first(this.sql, "SELECT epoch,log FROM projects WHERE id = ?", id);
     const snapshot = JSON.stringify(log);
     const same = saved?.log === snapshot;
     require(same || log.length === (saved?.epoch ?? 0) + 1, 409, "membership_changed");
@@ -347,8 +325,8 @@ export class Room extends DurableObject {
       const committedAt = nowSeconds();
       checkAccess(committedAt);
       require(certificates.every(({ validFrom, expiresAt }) => validFrom <= committedAt && committedAt < expiresAt), 403, "invalid_member");
-      require(this.first("SELECT log FROM projects WHERE id = ?", id)?.log === saved?.log, 409, "membership_changed");
-      if (!saved) require(this.first("SELECT COUNT(*) AS count FROM projects").count < MAX_PROJECTS, 409, "project_directory_full");
+      require(first(this.sql, "SELECT log FROM projects WHERE id = ?", id)?.log === saved?.log, 409, "membership_changed");
+      if (!saved) require(first(this.sql, "SELECT COUNT(*) AS count FROM projects").count < MAX_PROJECTS, 409, "project_directory_full");
       this.sql.exec("INSERT INTO projects VALUES (?,?,?) ON CONFLICT (id) DO UPDATE SET epoch = excluded.epoch,log = excluded.log",
         id, epoch, snapshot);
       for (const [index] of room.peers.entries()) {
@@ -374,8 +352,8 @@ export class Room extends DurableObject {
   }
 
   #nextAlarm() {
-    const expires = this.first("SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
-    const notice = this.first("SELECT MIN(due) AS due FROM project_notices").due;
+    const expires = first(this.sql, "SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
+    const notice = first(this.sql, "SELECT MIN(due) AS due FROM project_notices").due;
     return Math.min((expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline());
   }
 
@@ -459,7 +437,17 @@ export class Room extends DurableObject {
 
   async #recordNotices(id, notices) {
     if (!notices.length) return;
-    const accepted = this.ctx.storage.transactionSync(() => this.#inbox.recordProjectNotices(id, notices));
+    const accepted = this.ctx.storage.transactionSync(() => {
+      const recipients = [];
+      for (const { recipient, ticket, epoch, seq, seq_epoch } of notices) {
+        const saved = first(this.sql, `UPDATE project_members SET ticket = ?, seq = MAX(seq,CASE WHEN ? >= joined THEN ? ELSE 0 END)
+          WHERE room = ? AND recipient = ? AND ? >= joined AND ticket < ? RETURNING recipient`,
+        ticket, seq_epoch, seq, id, recipient, epoch, ticket);
+        if (saved) recipients.push(recipient);
+      }
+      this.#inbox.queue(recipients);
+      return recipients.length > 0;
+    });
     if (accepted) await this.#scheduleAndWake();
   }
 
@@ -516,13 +504,13 @@ export class Room extends DurableObject {
     require(Math.abs(ts - now) <= CLOCK_SKEW, 401, "invalid_auth");
     this.sql.exec("DELETE FROM nonces WHERE expires < ?", now);
     // Hosted scopes use text keys alongside the existing integer room member slots.
-    const replay = this.first("SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, nonce);
+    const replay = first(this.sql, "SELECT 1 FROM nonces WHERE caller = ? AND nonce = ?", caller, nonce);
     require(!replay, replayStatus, "replay");
     this.sql.exec("INSERT INTO nonces VALUES (?, ?, ?)", caller, nonce, ts + CLOCK_SKEW);
   }
 
   #limitRequest(scope, now, limit, error) {
-    const { count } = this.first(
+    const { count } = first(this.sql,
       "INSERT INTO request_rates VALUES (?,?,1) ON CONFLICT (scope) DO UPDATE SET " +
       "count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END, window = excluded.window RETURNING count",
       scope, Math.floor(now / 60),
@@ -556,12 +544,29 @@ export class Room extends DurableObject {
     return grants;
   }
 
-  #siblingInvite(invite, grant, directory) {
+  #checkDelegatedInvite(invite, grant, directory) {
     require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
     require(grant.relay === directory.origin, 403, "invalid_origin");
-    const { data } = readRoomManifest(json(directory.snapshot).manifest);
+    const snapshot = json(directory.snapshot);
+    const { data } = readRoomManifest(snapshot.manifest);
     require(invite.adminCert === data.admin, 403, "invalid_invite");
-    require(data.members.some((member) => member.grant.agentId === grant.agentId), 403, "unknown_agent");
+    return snapshot;
+  }
+
+  #checkEnrollmentAgent(grant, snapshot, operation) {
+    const members = directoryMembers(snapshot);
+    const agent = members.find((member) => member.grant.agentId === grant.agentId);
+    require(agent || grant.name !== undefined, 403, "unknown_agent");
+    if (operation === "deny") return;
+    require(!directoryRevokedAgents(snapshot).includes(grant.agentId), 403, "agent_revoked");
+    if (operation !== "enroll") return;
+    if (agent) {
+      require(grant.name === undefined, 409, "agent_name_conflict");
+    } else {
+      require(!members.some((member) => member.grant.name === grant.name), 409, "agent_name_conflict");
+      require(new Set(members.map((member) => member.grant.agentId)).size < MAX_DIRECTORY_AGENTS, 409, "directory_agent_limit");
+    }
+    require(members.length < MAX_DIRECTORY_INSTANCES, 409, "directory_instance_limit");
   }
 
   async #publishDirectory(input, origin) {
@@ -609,13 +614,14 @@ export class Room extends DurableObject {
         require(!row?.denied, 403, "enrollment_denied");
         require(row?.proof && (!saved || row.sibling) && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
         this.#directory.approve(grant.nonce);
-        if (saved) {
+        const agent = membershipAgent(room, index);
+        if (saved && agent !== index) {
           this.sql.exec("INSERT INTO project_members (room,recipient,joined) SELECT room,?,joined FROM project_members WHERE recipient = ?",
-            index, membershipAgent(room, index));
+            index, agent);
         }
       }
       if (!current) this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
-      this.#directory.publish(version, origin, snapshot, current);
+      this.#directory.publish(version, origin, snapshot);
       if (current) this.#pruneExpired(committedAt, room);
       this.#inbox.queue(room.peers.keys());
       return { ok: true, version };
@@ -646,13 +652,14 @@ export class Room extends DurableObject {
       if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
       this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
       if (enrolling) {
-        const sibling = Object.hasOwn(invite, "adminCert");
-        if (sibling || directory && !row?.approved) {
-          this.#siblingInvite(invite, grant, directory);
+        const delegated = Object.hasOwn(invite, "adminCert");
+        if (delegated || directory && !row?.approved) {
+          const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
           const { validFrom, expiresAt } = certificateMetadata(decode(invite.adminCert));
           require(row?.approved || now >= validFrom && now < expiresAt, 403, "invalid_invite");
+          if (!row?.approved) this.#checkEnrollmentAgent(grant, snapshot, operation);
         }
-        this.#directory.recordEnrollment(grant, proof, sibling, row);
+        this.#directory.recordEnrollment(grant, proof, delegated, row);
       }
       this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
       if (directory && row?.approved) {
@@ -684,8 +691,11 @@ export class Room extends DurableObject {
       this.#acceptNonce(`admin:${encode(certificate.serial)}`, signed, committedAt, 401);
       const directory = this.#directory.current();
       if (grants.length === 1) {
-        this.#siblingInvite(invites[0], grants[0], directory);
+        const snapshot = this.#checkDelegatedInvite(invites[0], grants[0], directory);
         require(invites[0].adminCert === adminCert, 401, "invalid_auth");
+        if (denying || !this.#directory.enrollment(grants[0])?.approved) {
+          this.#checkEnrollmentAgent(grants[0], snapshot, operation);
+        }
       }
       if (!denying) return { proofs: grants.map((grant) => {
         const row = this.#directory.enrollment(grant);
@@ -769,10 +779,7 @@ export class Room extends DurableObject {
     this.sql.exec(`DELETE FROM messages WHERE expires <= ?
       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0${audience})
       AND seq NOT IN (SELECT MAX(seq) FROM deliveries WHERE acked = 1 GROUP BY recipient)
-      AND NOT EXISTS (SELECT 1 FROM prekeys WHERE claimant = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)
-      AND NOT EXISTS (SELECT 1 FROM fallback_claims WHERE sender = messages.sender
-        AND message_id = messages.msg_id AND expires > ?)`, now, ...bindings, now, now);
+      AND NOT ${PrekeyPool.hasLiveClaim("messages.sender", "messages.msg_id")}`, now, ...bindings, now, now);
   }
 
   async request(path, origin, envelope, project) {
@@ -780,7 +787,7 @@ export class Room extends DurableObject {
       const [, roomId, operation] = routes.exec(path);
       const { auth, body } = fields(envelope, ["auth", "body"]);
       const input = json(body);
-      const saved = this.first("SELECT manifest FROM room WHERE singleton = 1");
+      const saved = first(this.sql, "SELECT manifest FROM room WHERE singleton = 1");
       const revision = !project && this.pin && this.#directory.revision();
       require(this.pin ? saved && (project || revision) : saved || operation === "publish", 404, "unknown_room");
       require(!revision || revision.origin === origin, 403, "invalid_origin");
@@ -820,10 +827,13 @@ export class Room extends DurableObject {
 
       let result;
       switch (operation) {
-        case "rooms":
+        case "rooms": {
           fields(input, []);
-          result = this.#inbox.listProjects(caller);
+          const rooms = this.sql.exec("SELECT projects.log,project_members.seq FROM project_members JOIN projects ON projects.id = project_members.room " +
+            "WHERE recipient = ? ORDER BY projects.id", caller).toArray();
+          result = { rooms: rooms.map(({ log, seq }) => ({ log: json(log), seq })) };
           break;
+        }
         case "membership":
           result = await this.#orderedProject(() => this.#publishMembership(input, room, caller, checkAccess));
           break;
@@ -890,7 +900,7 @@ export class Room extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
       checkAccess(now);
-      const saved = this.first("SELECT manifest FROM room WHERE singleton = 1");
+      const saved = first(this.sql, "SELECT manifest FROM room WHERE singleton = 1");
       require(!saved || saved.manifest === manifest, 409, "manifest_conflict");
       if (!saved) this.sql.exec("INSERT INTO room VALUES (1, ?)", manifest);
       return this.#prekeys.publish(caller, verified, withdraw, room.fallbackDays, now);
@@ -898,7 +908,7 @@ export class Room extends DurableObject {
   }
 
   #activeSession(caller, recipient) {
-    return this.first("SELECT * FROM sessions WHERE sender = ? AND recipient = ?", caller, recipient);
+    return first(this.sql, "SELECT * FROM sessions WHERE sender = ? AND recipient = ?", caller, recipient);
   }
 
   #usableSession(session, ts, exp = ts) {
@@ -911,7 +921,7 @@ export class Room extends DurableObject {
   }
 
   #hasNextIndex(caller, recipient, next = MAX_SESSION_MESSAGES - 1) {
-    return !this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n IN (?, ?) LIMIT 1",
+    return !first(this.sql, "SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n IN (?, ?) LIMIT 1",
       caller, recipient, next, MAX_SESSION_MESSAGES - 1);
   }
 
@@ -1035,7 +1045,7 @@ export class Room extends DurableObject {
         this.sql.exec("UPDATE sessions SET ack_iat = ?, ack_exp = ?, ack = ? WHERE sender = ? AND recipient = ?",
           input.iat, input.exp, JSON.stringify(input), sender, caller);
       } else {
-        const last = this.first("SELECT accepted FROM reset_rates WHERE sender = ? AND recipient = ?", sender, caller);
+        const last = first(this.sql, "SELECT accepted FROM reset_rates WHERE sender = ? AND recipient = ?", sender, caller);
         require(!last || committedAt - last.accepted >= 60, 429, "reset_rate_limited");
         this.sql.exec("INSERT INTO reset_rates VALUES (?,?,?) ON CONFLICT (sender,recipient) DO UPDATE SET accepted = excluded.accepted",
           sender, caller, committedAt);
@@ -1058,7 +1068,7 @@ export class Room extends DurableObject {
   }
 
   #message(caller, id, digest, now) {
-    const saved = this.first("SELECT seq,digest,expires,recipients FROM messages LEFT JOIN send_results USING (seq) " +
+    const saved = first(this.sql, "SELECT seq,digest,expires,recipients FROM messages LEFT JOIN send_results USING (seq) " +
       "WHERE sender = ? AND msg_id = ?", caller, id);
     if (!saved) return;
     require(saved.expires > now, 409, "expired_message");
@@ -1144,13 +1154,16 @@ export class Room extends DurableObject {
       require(ts >= acceptedAt - CLOCK_SKEW, 400, "stale_envelope_timestamp");
       require(ts <= acceptedAt + CLOCK_SKEW, 400, "invalid_envelope_time_or_setup");
       require(exp > acceptedAt, 409, "expired_message");
-      const plan = this.first("SELECT openings FROM send_plans WHERE sender = ? AND message_id = ? AND expires > ?",
+      const plan = first(this.sql, "SELECT openings FROM send_plans WHERE sender = ? AND message_id = ? AND expires > ?",
         caller, id, acceptedAt);
       const openings = plan && json(plan.openings);
       if (openings) {
-        // Older plans were made with one instance per agent.
-        const members = room.membership?.members ?? [...room.peers.keys()];
-        const plannedSize = openings.room_size ?? members.filter((index) => membershipAgent(room, index) === index).length;
+        // Plans without a saved size predate directory enrollments.
+        let plannedSize = openings.room_size;
+        if (plannedSize === undefined) {
+          const originalSize = hosted ? readRoomManifest(hosted.directory.manifest).data.members.length : room.peers.length;
+          plannedSize = room.membership?.members.filter((index) => index < originalSize).length ?? originalSize;
+        }
         require(plannedSize === roomSize(room), 409, "recipients_changed");
       } else {
         require(addressed.size === recipients.length, group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
@@ -1216,7 +1229,7 @@ export class Room extends DurableObject {
       this.sql.exec("INSERT INTO sessions (sender,recipient,session_id,opened,prekey_expiry) VALUES (?,?,?,?,?)",
         caller, recipient, session, openedAt, key.expires);
     }
-    require(!this.first("SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n = ?", caller, recipient, n),
+    require(!first(this.sql, "SELECT 1 FROM session_indices WHERE sender = ? AND recipient = ? AND n = ?", caller, recipient, n),
       409, "session_changed");
     this.sql.exec("INSERT INTO session_indices VALUES (?,?,?)", caller, recipient, n);
   }
@@ -1226,7 +1239,7 @@ export class Room extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
       checkAccess(now);
-      const next = this.first(
+      const next = first(this.sql,
         "SELECT seq,wire,expires FROM deliveries JOIN messages USING (seq) " +
           "WHERE recipient = ? AND seq > ? AND acked = 0 AND epoch >= ? ORDER BY seq LIMIT 1",
         caller, after, since,
@@ -1243,7 +1256,7 @@ export class Room extends DurableObject {
     require(Number.isSafeInteger(seq) && seq > 0, 400, "invalid_cursor");
     this.ctx.storage.transactionSync(() => {
       checkAccess(nowSeconds());
-      const delivery = this.first("SELECT delivered FROM deliveries JOIN messages USING (seq) WHERE seq = ? AND recipient = ? AND epoch >= ?",
+      const delivery = first(this.sql, "SELECT delivered FROM deliveries JOIN messages USING (seq) WHERE seq = ? AND recipient = ? AND epoch >= ?",
         seq, caller, memberSince(room, caller));
       require(delivery?.delivered === 1, 404, "unknown_delivery");
       this.sql.exec("UPDATE deliveries SET acked = 1 WHERE seq = ? AND recipient = ?", seq, caller);
@@ -1280,7 +1293,7 @@ export default {
         const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.get("Authorization") ?? "")?.[1];
         require(secret && token && crypto.subtle.timingSafeEqual(utf8.encode(secret), utf8.encode(token)), 401, "invalid_auth");
       }
-      const envelope = await readRequest(request);
+      const envelope = await readRequest(request, hosted?.[1] === "publish" ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
         ? await stub.directoryRequest(hosted[1], url.origin, envelope)

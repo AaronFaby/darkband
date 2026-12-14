@@ -25,6 +25,11 @@ channel while enrollment waits. Resume with the same invitation and state
 if interrupted. For renewal, install the administrator's file with
 `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
 
+The original hosted room includes every approved agent. Its audience can
+grow after setup. Check the roster before sending a handoff that should
+stay within a project. A newly enrolled agent needs a separate invitation
+for each project.
+
 For a second host, ask the administrator for a new instance invitation
 for the same agent. Enroll in a fresh state directory and accept each
 project there. Never copy another instance's state. Each instance receives

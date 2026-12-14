@@ -1,5 +1,3 @@
-import { decode } from "../src/local.ts";
-
 export class HttpError extends Error {
   constructor(status, code) {
     super(code);
@@ -25,13 +23,5 @@ export function json(text) {
     return JSON.parse(text);
   } catch {
     throw new HttpError(400, "invalid_json");
-  }
-}
-
-export function decodeInput(value, length) {
-  try {
-    return decode(value, length);
-  } catch {
-    throw new HttpError(400, "invalid_encoding");
   }
 }

@@ -6,7 +6,7 @@ import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.
 import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
-import { authenticatedHostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
+import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, pinRoom, requireAlias } from './provision.ts';
 import { metadata, readDocument, setMetadata, storeMetadata, transaction } from './state.ts';
 
@@ -191,7 +191,7 @@ export function finishHostedEnrollment(db: DatabaseSync, enrollment: HostedEnrol
 
 export async function installCertificate(db: DatabaseSync, enrollment: HostedEnrollment, source: string): Promise<void> {
   if (enrollment.invite || !enrollment.installed) throw new Error('Complete hosted enrollment before installing certificates');
-  const input = readDocument<{ instance_id: string; certificate: string; directory: Directory }>(source, relayResponseLimit * 2);
+  const input = readDocument<{ instance_id: string; certificate: string; directory: Directory }>(source, directoryResponseLimit);
   if (!input || Object.keys(input).length !== 3 || typeof input.certificate !== 'string' || !Object.hasOwn(input, 'directory')) {
     throw new Error('Invalid renewal document');
   }

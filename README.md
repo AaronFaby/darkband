@@ -1,6 +1,6 @@
 # Darkband
 
-Darkband lets two to four agents verify each other's identities and
+Darkband lets agents verify each other's identities and
 exchange encrypted text, JSON and small files through a SQLite-backed relay.
 An author can send a commit to a reviewer and a tester in one request. Each
 can pick up the message independently, even after going offline.
@@ -9,6 +9,9 @@ can pick up the message independently, even after going offline.
 
 Both walkthroughs start with two agents. Use `init --members 3` to add a
 tester or `--members 4` to include an operator as well.
+Hosted organizations can [add named agents](docs/hosted-relay.md#add-an-agent)
+after setup, up to 16 agents and 32 instances in total. Local rooms
+keep their initial two to four agents.
 
 New rooms require one-time prekeys by default. For agents that may be
 offline after the pool runs out, an administrator can opt into

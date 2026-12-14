@@ -7,7 +7,7 @@ import {
   base64url, decodePayload, encodePlaintext, envelopeSignatureInput, parseEnvelope,
   parseJsonBody, type Payload, uint32, utf8,
 } from '../src/crypto/pairwise-wire.ts';
-import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, sealSessions, Sender, sessionId,
+import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, sealRoom, sealSessions, Sender, sessionId,
   type SendState,
 } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
@@ -312,6 +312,21 @@ test('pairwise envelopes reject malformed field names, encoding, times and size'
   const overlong = ' '.repeat(262144 - wire.length + 1) + wire;
   await assert.rejects(receiver.open(overlong, now), /wire size/);
   assert.equal(await receiver.open(wire, now), 'valid');
+});
+
+test('room send and envelope parsing reject 32 recipients', async () => {
+  const { trust, forward, now } = await setup();
+  const expiresAt = now + 1800;
+  await assert.rejects(sealRoom(trust, Array(32).fill(forward.pair), forward.signingSeed, 'oversized roster', now, expiresAt,
+    new Uint8Array(16)), /requires 1 to 31 recipients/);
+  const sender = new Sender(trust, forward.pair, forward.signingSeed);
+  const wire = await sender.seal('one recipient', now, expiresAt);
+  const oversized = alterHeader(wire, (text) => {
+    const header = JSON.parse(text);
+    header.recipients = Array(32).fill(header.recipients[0]);
+    return JSON.stringify(header);
+  });
+  assert.throws(() => parseEnvelope(oversized), /requires 1 to 31 recipients/);
 });
 
 test('only authenticated future envelopes matching the session are eligible for retry', async () => {

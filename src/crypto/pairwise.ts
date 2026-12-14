@@ -337,7 +337,7 @@ export async function sealSessions(trust: Trust, targets: { pair: Pair; state?: 
   requireBytes(messageId, 16, 'Message ID');
   if (outsideValidityWindow(now, expiresAt, now, now)) throw new RangeError('Envelope is outside its validity window');
   if (!Array.isArray(targets) || targets.length < 1 || targets.length > MAX_RECIPIENTS) {
-    throw new TypeError('Room envelope requires one to seven recipients');
+    throw new TypeError(`Room envelope requires 1 to ${MAX_RECIPIENTS} recipients`);
   }
   const peers = targets.map(({ pair, state, acknowledged }) => {
     if (typeof acknowledged !== 'boolean' || (acknowledged && state === undefined)) throw new TypeError('Invalid acknowledgment');

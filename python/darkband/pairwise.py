@@ -30,7 +30,7 @@ _CLOCK_SKEW = 300
 _MAX_MESSAGES = 1000
 _MAX_WIRE = 262144
 _BLOCK = 1024
-_MAX_RECIPIENTS = 7
+_MAX_RECIPIENTS = 31
 _MAX_JSON_DEPTH = 64
 _INVALID_ATTACHMENT_NAME = re.compile(r"[/\\\x00-\x1f\x7f\ud800-\udfff]")
 
@@ -459,7 +459,7 @@ def _seal_envelope(
 def _read_recipient(header: dict, pair: Pair, ts: int) -> dict:
     recipients = header["recipients"]
     if not isinstance(recipients, list) or not 1 <= len(recipients) <= _MAX_RECIPIENTS:
-        raise ValueError("Envelope requires one to seven recipients")
+        raise ValueError(f"Envelope requires 1 to {_MAX_RECIPIENTS} recipients")
     fixed = {"instance": 16, "session_id": 32, "wrapped_key": 60}
     setup = {"prekey_id": 32, "kem_ct": 1120, "sender_cert_hash": 32, "recipient_cert_hash": 32}
     entries = []
@@ -506,7 +506,7 @@ def seal_room(
 ) -> str:
     """Seal one payload with an independent key wrap per room recipient."""
     if not isinstance(pairs, (list, tuple)):
-        raise ValueError("Room envelope requires one to seven recipients")
+        raise ValueError(f"Room envelope requires 1 to {_MAX_RECIPIENTS} recipients")
     return seal_sessions(trust, tuple(SessionTarget(pair) for pair in pairs), signing_seed, body, now, expires_at, message_id)[0]
 
 
@@ -522,7 +522,7 @@ def seal_sessions(
     if not now < expires_at <= now + _MAX_AGE:
         raise ValueError("Invalid message timestamp or expiry")
     if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= _MAX_RECIPIENTS:
-        raise ValueError("Room envelope requires one to seven recipients")
+        raise ValueError(f"Room envelope requires 1 to {_MAX_RECIPIENTS} recipients")
     targets = tuple(targets)
     first = targets[0].pair
     for pair, state, acknowledged in targets:

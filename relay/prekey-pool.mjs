@@ -1,27 +1,61 @@
 import { CLOCK_SKEW } from "../src/crypto/identity.ts";
 import { require } from "./http.mjs";
+import { first } from "./sql.mjs";
 
 export const MAX_PREKEYS = 100;
+const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
+  owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
+  valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
+  fallback INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (owner, key_id)
+);`;
 
 export class PrekeyPool {
   #sql;
 
-  constructor(sql) {
-    this.#sql = sql;
+  constructor(storage) {
+    this.#sql = storage.sql;
+    this.#sql.exec(`${prekeys}
+      CREATE TABLE IF NOT EXISTS claim_rates (
+        sender INTEGER NOT NULL, recipient INTEGER NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY (sender, recipient)
+      );
+      CREATE TABLE IF NOT EXISTS fallback_claims (
+        sender INTEGER NOT NULL, message_id TEXT NOT NULL, owner INTEGER NOT NULL,
+        key_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sender, message_id, owner),
+        FOREIGN KEY (owner, key_id) REFERENCES prekeys(owner, key_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS fallback_claim_key ON fallback_claims (owner,key_id);
+      CREATE INDEX IF NOT EXISTS fallback_claim_expiry ON fallback_claims (expires);
+      CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
+      CREATE INDEX IF NOT EXISTS prekey_claim_expiry ON prekeys (expires) WHERE claimant IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS prekey_claim ON prekeys (claimant, message_id, owner) WHERE claimant IS NOT NULL;
+    `);
+    if (!this.#sql.exec("PRAGMA table_info(prekeys)").toArray().some(({ name }) => name === "fallback")) {
+      storage.transactionSync(() => {
+        this.#sql.exec("ALTER TABLE prekeys ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0");
+        this.#sql.exec("ALTER TABLE prekeys ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0");
+      });
+    }
   }
 
-  #first(query, ...bindings) {
-    return this.#sql.exec(query, ...bindings).toArray()[0];
+  static migrateV1(sql) {
+    sql.exec(`ALTER TABLE prekeys RENAME TO prekeys_v1;
+      ${prekeys}
+      INSERT INTO prekeys (owner,key_id,record,valid_from,expires,claimant,message_id)
+        SELECT owner,key_id,record,valid_from,expires,claimant,message_id FROM prekeys_v1;
+      DROP TABLE prekeys_v1;
+    `);
   }
 
   publish(caller, batch, withdraw, fallbackDays, now) {
     for (const id of withdraw) {
-      const retired = this.#first("UPDATE prekeys SET withdrawn = 1 WHERE owner = ? AND key_id = ? " +
+      const retired = first(this.#sql, "UPDATE prekeys SET withdrawn = 1 WHERE owner = ? AND key_id = ? " +
         "AND fallback = 1 RETURNING key_id", caller, id);
       require(retired, 409, "prekey_conflict");
     }
     for (const { record, id, validFrom, expires, fallback } of batch) {
-      const existing = this.#first("SELECT record,valid_from,expires,fallback FROM prekeys WHERE owner = ? AND key_id = ?",
+      const existing = first(this.#sql, "SELECT record,valid_from,expires,fallback FROM prekeys WHERE owner = ? AND key_id = ?",
         caller, id);
       if (existing) {
         const same = existing.fallback === fallback && (existing.record === record ||
@@ -34,7 +68,7 @@ export class PrekeyPool {
       }
     }
     const active = "FROM prekeys WHERE owner = ? AND claimant IS NULL AND withdrawn = 0 AND expires > ? AND record <> ''";
-    const pool = this.#first(`SELECT COUNT(CASE WHEN fallback = 0 THEN 1 END) AS total,
+    const pool = first(this.#sql, `SELECT COUNT(CASE WHEN fallback = 0 THEN 1 END) AS total,
       COUNT(CASE WHEN fallback = 0 AND valid_from <= ? THEN 1 END) AS available,
       COUNT(CASE WHEN fallback = 1 THEN 1 END) AS fallbacks ${active}`, now, caller, now);
     require(pool.total <= MAX_PREKEYS, 409, "prekey_pool_full");
@@ -50,14 +84,14 @@ export class PrekeyPool {
   }
 
   claimed(caller, id, recipient) {
-    return this.#first("SELECT key_id,record,valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
-      caller, id, recipient) ?? this.#first(`SELECT prekeys.key_id,record,valid_from,prekeys.expires FROM fallback_claims
+    return first(this.#sql, "SELECT key_id,record,valid_from,expires FROM prekeys WHERE claimant = ? AND message_id = ? AND owner = ?",
+      caller, id, recipient) ?? first(this.#sql, `SELECT prekeys.key_id,record,valid_from,prekeys.expires FROM fallback_claims
       JOIN prekeys USING (owner,key_id) WHERE sender = ? AND fallback_claims.message_id = ? AND owner = ?`,
       caller, id, recipient);
   }
 
   available(recipient, now, ts, strict) {
-    return this.#first(
+    return first(this.#sql,
       `SELECT key_id,record,expires,fallback FROM prekeys WHERE owner = ? AND claimant IS NULL
         AND valid_from <= ? AND expires > ? AND withdrawn = 0 AND record <> '' AND fallback <= ?
         ORDER BY fallback,expires,key_id LIMIT 1`,
@@ -81,13 +115,18 @@ export class PrekeyPool {
     }
   }
 
-  invalidateClaims() {
+  invalidateClaims(receipts) {
     this.#sql.exec("UPDATE prekeys SET record = '',withdrawn = 1 WHERE claimant IS NOT NULL AND (record <> '' OR withdrawn = 0)");
     // Offer a different key for an interrupted send while protecting receipts for accepted messages.
     this.#sql.exec(`UPDATE prekeys SET claimant = NULL, message_id = NULL WHERE claimant IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = prekeys.claimant AND msg_id = prekeys.message_id)`);
+      AND NOT EXISTS (SELECT 1 FROM (${receipts}) AS saved WHERE saved.sender = prekeys.claimant AND saved.msg_id = prekeys.message_id)`);
     this.#sql.exec(`DELETE FROM fallback_claims
-      WHERE NOT EXISTS (SELECT 1 FROM messages WHERE sender = fallback_claims.sender AND msg_id = fallback_claims.message_id)`);
+      WHERE NOT EXISTS (SELECT 1 FROM (${receipts}) AS saved WHERE saved.sender = fallback_claims.sender AND saved.msg_id = fallback_claims.message_id)`);
+  }
+
+  static hasLiveClaim(sender, messageId) {
+    return `(EXISTS (SELECT 1 FROM prekeys WHERE claimant = ${sender} AND message_id = ${messageId} AND expires > ?)
+      OR EXISTS (SELECT 1 FROM fallback_claims WHERE sender = ${sender} AND message_id = ${messageId} AND expires > ?))`;
   }
 
   expire(now, claimCutoff) {

@@ -87,6 +87,9 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const outsiderSnapshot = await snapshot(outsider, [member(outsider), member(outsider)]);
   assert.deepEqual(await hosted("publish", { directory: outsiderSnapshot }), [400, { error: "invalid_directory" }]);
   const initialDirectory = await snapshot(master, [author, reviewer]);
+  const largeDirectory = { directory: { ...initialDirectory, body: "A".repeat(1024 * 1024) } };
+  assert.deepEqual(await hosted("publish", largeDirectory), [400, { error: "invalid_directory" }]);
+  assert.deepEqual(await hosted("directory", largeDirectory), [413, { error: "request_too_large" }]);
   const adminCert = readRoomManifest(initialDirectory.manifest).data.admin;
   const pending = { invites, adminCert };
   const denial = { invites: [author.invite, denied.invite], adminCert, target: 1 };
@@ -184,10 +187,16 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await hosted("publish", { directory: initialDirectory }), [409, { error: "directory_rollback" }]);
   assert.deepEqual(await roomCall(author, "send", { wire }), [200, { seq: 1, msg_id: msgId }]);
 
+  const pullPath = `/v1/${initial.id}/pull`;
+  const pullBody = JSON.stringify({ after: 0 });
+  const pullAuth = await authenticate(pullPath, pullBody, reviewer.grant.instanceId, reviewer.key.privateSeed, now());
+  const replayablePull = () => post(origin, pullPath, { auth: pullAuth, body: pullBody });
+  assert.deepEqual(await replayablePull(), [200, { seq: 1, wire }]);
   const port = new URL(origin).port;
   await server.stop();
   server = await start(profile, pin, port);
   assert.deepEqual(await hosted("directory", directoryAccess), replay);
+  assert.deepEqual(await replayablePull(), [409, { error: "replay" }]);
   assert.deepEqual(await memberCall("directory", author), [200, { directory: renewed }]);
   const refreshed = await verifyDirectory(renewed, pin, now(), initialDirectory, reviewer.proof);
   const delivery = await roomCall(reviewer, "pull", { after: 0 });
@@ -807,6 +816,64 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
 test("a relay upgrade preserves unread deliveries and inherited project membership and rejects a stale legacy send plan", (t) =>
   verifySiblingEnrollment(t, true));
 
+test("named enrollment joins the root, inherits project membership for siblings, and closes on agent revocation", async (t) => {
+  const { admin, authority, db, directory, grants, peers, pin, room, call, stage, hosted, publish } = await hostedAlarmRoom(t);
+  const adminCert = readRoomManifest(directory.manifest).data.admin;
+  let current = directory;
+  function member(agentId, name) {
+    const key = generateSigningKeyPair();
+    const grant = { ...grants[0], agentId, instanceId: randomId(), nonce: randomId(), ...(name === undefined ? {} : { name }) };
+    const proof = prove(grant, key.privateSeed, now());
+    const signedInvite = invite(grant, admin.privateSeed, adminCert);
+    return { key, grant, proof, signedInvite };
+  }
+  const enroll = ({ signedInvite, proof, key }) => hosted("enroll", { invite: signedInvite, proof }, key);
+  const options = ({ signedInvite }) => ({ invites: [signedInvite], adminCert });
+  async function approve(joining, version) {
+    assert.deepEqual(await enroll(joining), [200, { status: "pending" }]);
+    assert.deepEqual(await hosted("pending", options(joining), admin), [200, { proofs: [joining.proof] }]);
+    current = await reviseDirectory(current, authority, "enroll", undefined, now(), joining.proof);
+    assert.deepEqual(await publish(current), { status: 200, result: { ok: true, version } });
+    grants.push(joining.grant);
+    return peers.push(joining.key) - 1;
+  }
+
+  const log = await createRoom(room, 0, [0, 1], peers[0].privateSeed);
+  assert.equal((await call(0, "membership", { log }))[0], 200);
+  const staged = await stage(now() + 120);
+  assert.equal((await call(0, "claim", { id: staged.msg_id, sessions: [] }))[0], 200);
+  assert.equal(db.prepare("UPDATE send_plans SET openings = json_remove(openings, '$.room_size') WHERE message_id = ?")
+    .run(staged.msg_id).changes, 1);
+
+  const joining = member(randomId(), "build-agent");
+  const joined = await approve(joining, 2);
+  assert.deepEqual(await call(joined, "pull", { after: 0 }), [200, {}]);
+  assert.deepEqual(await call(joined, "rooms", {}), [200, { rooms: [] }]);
+  assert.deepEqual(await call(0, "send", { wire: staged.wire }), [409, { error: "recipients_changed" }]);
+  assert.deepEqual(await enroll(member(grants[0].agentId, "original-agent")), [409, { error: "agent_name_conflict" }]);
+  assert.deepEqual(await enroll(member(randomId(), joining.grant.name)), [409, { error: "agent_name_conflict" }]);
+
+  const root = await verifyDirectory(current, pin, now());
+  const updated = await changeRoom(root, log, 0, "add", joined, peers[0].privateSeed);
+  assert.equal((await call(0, "membership", { log: updated }))[0], 200);
+  const sibling = member(joining.grant.agentId);
+  const siblingIndex = await approve(sibling, 3);
+  assert.deepEqual(await call(siblingIndex, "rooms", {}), [200, { rooms: [{ log: updated, seq: 0 }] }]);
+  const pending = member(joining.grant.agentId);
+  assert.deepEqual(await enroll(pending), [200, { status: "pending" }]);
+  current = await reviseDirectory(current, authority, "revoke-agent", siblingIndex, now());
+  assert.deepEqual(await publish(current), { status: 200, result: { ok: true, version: 4 } });
+  for (const index of [joined, siblingIndex]) {
+    assert.deepEqual(await call(index, "rooms", {}), [401, { error: "invalid_auth" }]);
+  }
+  assert.deepEqual(await enroll(joining), [200, { status: "approved", directory: current }]);
+  assert.deepEqual(await hosted("directory", { proof: sibling.proof }, sibling.key), [200, { directory: current }]);
+  assert.deepEqual(await enroll(pending), [403, { error: "agent_revoked" }]);
+  assert.deepEqual(await hosted("pending", options(pending), admin), [403, { error: "agent_revoked" }]);
+  assert.deepEqual(await hosted("deny", { ...options(pending), target: 0 }, admin), [200, { ok: true }]);
+  assert.deepEqual(await enroll(pending), [403, { error: "enrollment_denied" }]);
+});
+
 test("project pointers recover an interrupted send and reject an abandoned request after membership changes", async (t) => {
   const { Room } = await loadWorker(t);
   let fixture;
@@ -915,6 +982,36 @@ test("hosted multi-agent room upgrades an unread delivery on restart", async (t)
     assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [200, { ok: true }]);
     assert.equal(stored.get().wire, recipient === 1 ? wire : null);
   }
+});
+
+test("the pair schema upgrade commits claims and per-recipient deliveries together", async (t) => {
+  const { Room } = await loadWorker(t);
+  using db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE prekeys (
+      owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
+      valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
+      PRIMARY KEY (owner, key_id)
+    );
+    CREATE TABLE messages (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL, recipient INTEGER NOT NULL,
+      msg_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, wire TEXT,
+      delivered INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0, UNIQUE (sender, msg_id)
+    );
+    INSERT INTO prekeys VALUES (1,'key','record',1,100,0,'message');
+    INSERT INTO messages VALUES (9,0,1,'message','digest',100,'wire',1,0);
+  `);
+  const rejected = sqliteRoomContext(db, { beforeCommit() { throw new Error("Test interrupted pair upgrade"); } });
+  assert.throws(() => new Room(rejected), /interrupted pair upgrade/);
+  assert.equal(db.prepare("SELECT recipient FROM messages WHERE seq = 9").get().recipient, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM pragma_table_info('prekeys') WHERE name = 'fallback'").get().count, 0);
+
+  const context = sqliteRoomContext(db);
+  new Room(context);
+  await context.ready();
+  assert.deepEqual({ ...db.prepare("SELECT claimant,message_id,fallback,withdrawn FROM prekeys WHERE key_id = 'key'").get() },
+    { claimant: 0, message_id: "message", fallback: 0, withdrawn: 0 });
+  assert.deepEqual({ ...db.prepare("SELECT seq,recipient,delivered,acked,wire,epoch FROM deliveries JOIN messages USING (seq)").get() },
+    { seq: 9, recipient: 1, delivered: 1, acked: 0, wire: "wire", epoch: 1 });
 });
 
 test("project expiry pruning respects continuous membership and protects ACKs and live claims", async (t) => {

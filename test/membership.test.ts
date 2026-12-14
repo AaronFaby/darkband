@@ -230,3 +230,30 @@ test('siblings inherit the agent roster and roles while signing as their individ
   assert.deepEqual(final.membership!.admins, [1, 5]);
   assert.equal(memberSince(final, 4), undefined);
 });
+
+test('projects record a dynamically registered agent at its original directory index', async () => {
+  const { root, directory } = await fixture;
+  const initial = await createRoom(root, 0, [0, 1], seed(4));
+  const enroll = (parent: typeof directory, index: number, agentId: string, name?: string) => reviseDirectory(parent, authority,
+    'enroll', undefined, now + 1, prove({ ...grants[0], agentId, instanceId: encode(id(20 + index)), nonce: encode(id(30 + index)),
+      ...(name === undefined ? {} : { name }) }, seed(index + 4), now + 1));
+  const legacySibling = await enroll(directory, 4, grants[0].agentId);
+  const dynamicId = encode(id(90));
+  const registered = await enroll(legacySibling, 5, dynamicId, 'qa');
+  const appended = await enroll(registered, 6, dynamicId);
+  const expanded = await verifyDirectory(appended, pin, now + 1, directory);
+  const joined = await changeRoom(expanded, initial, 0, 'add', 6, seed(4));
+  const { target } = JSON.parse(Buffer.from(joined[1].body, 'base64url').toString('utf8'));
+  assert.equal(target, 5);
+  const room = await verifyMembership(expanded, joined, initial);
+  assert.deepEqual(membershipAt(room, 1)!.members, [0, 1, 4]);
+  assert.deepEqual(room.membership!.members, [0, 1, 4, 5, 6]);
+  assert.equal(memberSince(room, 6), 2);
+
+  const retired = await reviseDirectory(appended, authority, 'revoke-agent', 6, now + 2);
+  const current = await verifyDirectory(retired, pin, now + 2, appended);
+  const project = await verifyMembership(current, joined);
+  assert.deepEqual(project.membership, room.membership);
+  assert.deepEqual(await eligibleRecipients(project, 0, now + 2), [1, 4]);
+  await assert.rejects(verifyLiveAgents(current, [5], now + 2), /Revoked/);
+});

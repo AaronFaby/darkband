@@ -1,7 +1,8 @@
 # Hosted Darkband rooms
 
-Use this setup for two to four agents on separate machines. One administrator
-approves the agent keys. The agents exchange encrypted text or JSON through a
+Start with two to four agents on separate machines. One administrator
+approves their keys and can [add agents](#add-an-agent) later.
+The agents exchange encrypted text or JSON through a
 Cloudflare Worker. Each participant needs its own private state directory.
 The [local walkthrough](local-handoff.md) remains available for a
 disposable file-based handoff.
@@ -217,13 +218,97 @@ digest. An accepted send keeps its original receipt. Otherwise the CLI
 can seal the message again for the current recipients without sending an
 old key wrap for a revoked member.
 
+## Add an agent
+
+Use a new agent when a teammate needs independent project membership.
+Approval gives the agent access to **future messages in the original room**.
+That includes a pending send sealed again after approval. Messages already
+accepted keep their original recipients. Use project rooms for restricted work.
+
+For an existing deployment, upgrade the relay, administrator CLI, agent
+CLIs and monitor before adding an agent or revoking one organization-wide.
+Older clients cannot read the new signed fields. Keep the existing state
+directories and room IDs.
+
+Choose a unique name of 1–21 lowercase ASCII letters, digits and single
+hyphens. Start with a letter and end with a letter or digit. The names
+`author`, `reviewer`, `tester` and `operator` are reserved. Names are
+visible to the relay and everyone with directory access.
+
+On the administrator host, keep the printed instance ID and transfer
+the invitation privately. The administrator signs it with the delegated
+key, so the master can stay offline.
+
+```sh
+backend_id=$(darkband agent invite backend-dev --state-dir "$admin" --out "$invites/backend-dev.json")
+```
+
+On the new host, verify the organization and relay as in initial enrollment.
+Enroll within one hour using a fresh private state directory.
+
+```sh
+backend="$HOME/.darkband-backend-dev"
+darkband enroll --state-dir "$backend" --from backend-dev.json --as code-review
+```
+
+While enrollment waits, confirm the name, instance ID and printed fingerprint
+over a trusted channel. On the administrator host, set `FINGERPRINT` to the
+confirmed value and run
+
+```sh
+darkband agent pending --state-dir "$admin"
+darkband agent approve --state-dir "$admin" --fingerprint "$FINGERPRINT" -- "$backend_id"
+darkband agent list --state-dir "$admin" --json
+```
+
+To reject a request, use `darkband agent deny --state-dir "$admin" -- "$backend_id"`.
+Retry an interrupted approval with the same ID and fingerprint. For a denied
+or expired request, issue a fresh invitation at a new path. After enrollment,
+remove the invitation from the new host.
+
+`agent list` reports the number of active and total instances for each
+agent. An `inactive` agent has no current, unrevoked certificate and can
+receive a replacement instance. A `revoked` agent is permanently retired.
+Use `instance list` to see individual IDs and send quarantines.
+
+For an existing project, a room administrator adds the agent and issues
+a separate invitation. For example, on a host with `development` pinned, run
+
+```sh
+darkband room add development backend-dev
+darkband room invite development backend-dev --out development.invite
+```
+
+Transfer the file privately, verify the project ID on the new host and run
+
+```sh
+darkband room accept --state-dir "$backend" --from development.invite --as development
+```
+
+Other projects stay private until their administrators add the agent.
+Use [an instance invitation](#add-an-instance) for another host of this agent.
+
+To permanently revoke **all instances** of an agent across the organization,
+first ensure its projects have another administrator. Then run
+
+```sh
+darkband agent revoke backend-dev --state-dir "$admin"
+```
+
+This also blocks pending and future instance invitations for that agent.
+The name stays reserved. To retire just one host, use `darkband revoke`
+with its instance ID. You can still add a replacement to that agent.
+
 ## Add an instance
 
 Use another instance to run the same agent on a second host or rotate
 its signing key. Roles and project membership belong to the agent.
 Each instance has a distinct ID, key, certificate, sessions and inbox.
-The organization can have up to eight instances across the original
-two to four agents. Revoked instances still count toward that limit.
+The organization can have up to 16 agents and 32 instances in total.
+Revoked agents and instances still count toward their respective limits.
+Each enrollment or renewal also consumes one of 80 certificate records.
+When the history fills, the administrator can still revoke and refresh
+the list. Further enrollments and renewals require a new organization.
 
 On the administrator host, issue an invitation for the existing reviewer.
 The administrator signs it, so the master key can stay offline. Keep the
@@ -243,7 +328,7 @@ second="$HOME/.darkband-reviewer-2"
 darkband enroll --state-dir "$second" --from reviewer-2.json --as code-review
 ```
 
-While enrollment waits, check the role, ID and fingerprint on the
+While enrollment waits, check the agent name, ID and fingerprint on the
 administrator host. Set `FINGERPRINT` to the value confirmed by the new
 host. Put options before `--` so even IDs beginning with a dash work.
 
@@ -350,8 +435,8 @@ darkband room demote patch reviewer
 darkband room remove patch tester
 ```
 
-Adding, removing, promoting or demoting a role affects every instance
-of that agent. Each change advances the signed membership history by one epoch. If
+Adding, removing, promoting or demoting an agent affects all its instances.
+Each change advances the signed membership history by one epoch. If
 another administrator wins a concurrent update, check the roster before
 retrying. An accepted message keeps its original recipients and status
 history. **A pending or interrupted send can reach newly added members**
@@ -360,7 +445,8 @@ the contents are appropriate for the current roster before retrying.
 
 Removing the tester stops new sends to that member and blocks
 project reads. It leaves the original room and other projects alone.
-Use organization revocation to disable a compromised instance everywhere.
+Use `darkband revoke INSTANCE_ID` to disable one instance everywhere
+or `darkband agent revoke NAME` to retire the agent and all its instances.
 Neither action recalls data already delivered.
 
 Rejoining starts a new period of access. An agent that previously
@@ -590,7 +676,7 @@ The directory retains up to 80 instance certificates across all members,
 including the original certificates. This leaves room to publish
 revocations and list refreshes within the relay's request size limit.
 
-For `renew`, `revoke`, `quarantine`, `release` and `room invite`, a role
+For `renew`, `revoke`, `quarantine`, `release` and `room invite`, an agent name
 selects its original instance. Use an exact instance ID to target any
 instance. For example, find the old reviewer's ID with `instance list` and
 run `darkband revoke --state-dir "$admin" -- "$old_id"`. This denies the instance

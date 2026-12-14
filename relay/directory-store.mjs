@@ -1,5 +1,6 @@
 import { verifyDirectory } from "../src/directory.ts";
 import { json, require, verified } from "./http.mjs";
+import { first } from "./sql.mjs";
 
 export class DirectoryStore {
   #sql;
@@ -25,37 +26,30 @@ export class DirectoryStore {
     }
   }
 
-  #first(query, ...bindings) {
-    return this.#sql.exec(query, ...bindings).toArray()[0];
-  }
-
   revision() {
-    return this.#first("SELECT version,origin FROM directory WHERE singleton = 1");
+    return first(this.#sql, "SELECT version,origin FROM directory WHERE singleton = 1");
   }
 
   current() {
-    return this.#first("SELECT version,origin,snapshot FROM directory WHERE singleton = 1");
+    return first(this.#sql, "SELECT version,origin,snapshot FROM directory WHERE singleton = 1");
   }
 
   checkRevision(version) {
-    require(this.#first("SELECT version FROM directory WHERE singleton = 1")?.version === version, 409, "directory_changed");
+    require(this.revision()?.version === version, 409, "directory_changed");
   }
 
   async verifiedRoom(version, now) {
     if (this.#verifiedRoom?.version === version) return this.#verifiedRoom;
-    const directory = json(this.#first("SELECT snapshot FROM directory WHERE singleton = 1").snapshot);
+    const directory = json(this.current().snapshot);
     const room = await verified(() => verifyDirectory(directory, this.#pin, now), 403, "stale_directory");
     this.checkRevision(version);
     this.#verifiedRoom = { version, directory, room };
     return this.#verifiedRoom;
   }
 
-  publish(version, origin, snapshot, current) {
-    if (current) {
-      this.#sql.exec("UPDATE directory SET version = ?, snapshot = ? WHERE singleton = 1", version, snapshot);
-    } else {
-      this.#sql.exec("INSERT INTO directory VALUES (1, ?, ?, ?)", version, origin, snapshot);
-    }
+  publish(version, origin, snapshot) {
+    this.#sql.exec("INSERT INTO directory VALUES (1,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
+      "version = excluded.version,snapshot = excluded.snapshot", version, origin, snapshot);
   }
 
   remember(version, directory, room) {
@@ -63,7 +57,7 @@ export class DirectoryStore {
   }
 
   enrollment(grant) {
-    const row = this.#first("SELECT grant_json,proof,denied,approved,sibling FROM enrollments WHERE nonce = ? OR instance = ?",
+    const row = first(this.#sql, "SELECT grant_json,proof,denied,approved,sibling FROM enrollments WHERE nonce = ? OR instance = ?",
       grant.nonce, grant.instanceId);
     require(!row || row.grant_json === JSON.stringify(grant), 409, "grant_conflict");
     return row;

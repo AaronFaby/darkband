@@ -15,13 +15,14 @@ export type Authority = { adminSeed: string; revokerSeed: string };
 const CONTEXT = 'asm/v1/directory';
 const DAY = 86400;
 export const MAX_DIRECTORY_INSTANCES = MAX_RECIPIENTS + 1;
-// shortcut: fit 80 certificates and sibling proofs in the relay's 1 MiB limit until history can be compacted.
+export const MAX_DIRECTORY_AGENTS = 16;
+// shortcut: fit 80 certificates and enrollment proofs in the relay's 2 MiB limit until history can be compacted.
 const MAX_CERTIFICATES = 80;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Enrollment = { proof: Proof; enrolledAt: number };
 type Body = {
   room: string; version: number; signer: string; list: string; certificates: string[][];
-  quarantined?: string[]; enrollments?: Enrollment[];
+  quarantined?: string[]; enrollments?: Enrollment[]; revokedAgents?: string[];
 };
 type Genesis = ReturnType<typeof readRoomManifest>['data'];
 type HistoricalCertificate = ReturnType<typeof certificateMetadata> & { record: Uint8Array<ArrayBuffer> };
@@ -32,8 +33,8 @@ function copyDirectory(directory: Directory): Directory {
   return { ...directory, manifest: { ...directory.manifest } };
 }
 
-function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments }: Body) {
-  return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments }));
+function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents }: Body) {
+  return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents }));
 }
 
 function directoryBody(directory: Directory): Body {
@@ -42,9 +43,10 @@ function directoryBody(directory: Directory): Body {
   const parsed = JSON.parse(decoder.decode(bytes));
   const hasQuarantine = Object.hasOwn(parsed ?? {}, 'quarantined');
   const hasEnrollments = Object.hasOwn(parsed ?? {}, 'enrollments');
-  const { room, version, signer, list, certificates, quarantined, enrollments } = fields(parsed,
+  const hasRevokedAgents = Object.hasOwn(parsed ?? {}, 'revokedAgents');
+  const { room, version, signer, list, certificates, quarantined, enrollments, revokedAgents } = fields(parsed,
     'room', 'version', 'signer', 'list', 'certificates', ...(hasQuarantine ? ['quarantined'] : []),
-    ...(hasEnrollments ? ['enrollments'] : []));
+    ...(hasEnrollments ? ['enrollments'] : []), ...(hasRevokedAgents ? ['revokedAgents'] : []));
   decodeField(room, 32);
   decodeField(signer, CERTIFICATE_BYTES);
   decodeField(list);
@@ -63,6 +65,12 @@ function directoryBody(directory: Directory): Body {
     }
     for (const id of quarantined) decodeField(id, 16);
   }
+  if (hasRevokedAgents) {
+    if (version === 1 || !Array.isArray(revokedAgents) || !revokedAgents.length || revokedAgents.length > MAX_DIRECTORY_AGENTS) {
+      throw new Error('Invalid directory revoked agent list');
+    }
+    for (const id of revokedAgents) decodeField(id, 16);
+  }
   let appended: Enrollment[] | undefined;
   if (hasEnrollments) {
     if (version === 1 || !Array.isArray(enrollments) || !enrollments.length || enrollments.length > certificates.length - 2) {
@@ -75,7 +83,7 @@ function directoryBody(directory: Directory): Body {
     });
   }
   for (const history of certificates) for (const record of history) decodeField(record, CERTIFICATE_BYTES);
-  const data = { room, version, signer, list, certificates, quarantined, enrollments: appended } as Body;
+  const data = { room, version, signer, list, certificates, quarantined, enrollments: appended, revokedAgents } as Body;
   if (!equalBytes(bytes, directoryBytes(data))) throw new Error('Noncanonical directory');
   return data;
 }
@@ -84,12 +92,24 @@ function certificateCount(certificates: string[][]): number {
   return certificates.reduce((total, history) => total + history.length, 0);
 }
 
+function requireCertificateCapacity(certificates: string[][]): void {
+  if (certificateCount(certificates) === MAX_CERTIFICATES) throw new Error('Directory certificate history is full');
+}
+
+export function requireDirectoryCertificateCapacity(directory: Directory): void {
+  requireCertificateCapacity(directoryBody(directory).certificates);
+}
+
 export function directoryVersion(directory: Directory): number {
   return directoryBody(directory).version;
 }
 
 export function directoryMembers(directory: Directory) {
   return roster(directoryBody(directory), readRoomManifest(directory.manifest).data);
+}
+
+export function directoryRevokedAgents(directory: Directory): readonly string[] {
+  return directoryBody(directory).revokedAgents ?? [];
 }
 
 function roster(body: Body, genesis: Genesis) {
@@ -133,6 +153,9 @@ function serialOrder(first: Uint8Array, second: Uint8Array) {
 
 function requireAppendOnly(next: Body, previous: Body) {
   if (next.version < previous.version) throw new Error('Directory revision rollback');
+  if (previous.revokedAgents?.some((id) => !next.revokedAgents?.includes(id))) {
+    throw new Error('Directory dropped a revoked agent');
+  }
   if (previous.enrollments?.some((entry, i) => JSON.stringify(entry) !== JSON.stringify(next.enrollments?.[i]))) {
     throw new Error('Directory enrollment history rollback or conflict');
   }
@@ -184,6 +207,7 @@ export async function verifyDirectory(
     throw new Error('Enrollment proof does not match this room');
   }
   const agentIds = new Set(genesis.members.map(({ grant }) => grant.agentId));
+  const names = new Set<string>();
   const instanceIds = new Set(genesis.members.map(({ grant }) => grant.instanceId));
   const nonces = new Set(genesis.members.map(({ grant }) => grant.nonce));
   const keys = new Set([master, encode(readCertificatePublicKey(admin)), encode(originalSignerKey), ...genesis.members.map(({ publicKey }) => publicKey)]);
@@ -191,9 +215,18 @@ export async function verifyDirectory(
   let lastEnrollment = genesisTime;
   for (const [i, { proof, enrolledAt }] of (data.enrollments ?? []).entries()) {
     const { grant, publicKey } = requireProof(proof);
-    const { agentId, instanceId, nonce, expiresAt } = grant;
-    if (grant.master !== master || grant.relay !== relay || !agentIds.has(agentId)) {
-      throw new Error('Directory enrollment must match the organization, relay and an existing agent');
+    const { agentId, instanceId, nonce, expiresAt, name } = grant;
+    if (grant.master !== master || grant.relay !== relay) {
+      throw new Error('Directory enrollment must match the organization and relay');
+    }
+    if (name === undefined) {
+      if (!agentIds.has(agentId)) throw new Error('Unnamed directory enrollment requires an existing agent');
+    } else {
+      if (agentIds.has(agentId)) throw new Error('Cannot name an existing agent');
+      if (names.has(name)) throw new Error('Agent name is already registered');
+      if (agentIds.size === MAX_DIRECTORY_AGENTS) throw new Error('Directory agent roster is full');
+      agentIds.add(agentId);
+      names.add(name);
     }
     if (instanceIds.has(instanceId) || nonces.has(nonce) || keys.has(publicKey)) {
       throw new Error('Directory enrollment requires a distinct instance ID, grant nonce and signing key');
@@ -235,9 +268,9 @@ export async function verifyDirectory(
       throw new Error('Directory enrollment time precedes the previous revision');
     }
     for (const [i, member] of members.entries()) {
-      if (previouslyDenied.has(member.grant.instanceId) && data.certificates[i].length > (prior.certificates[i]?.length ?? 0)) {
-        throw new Error('Directory issued a certificate to a denied instance');
-      }
+      if (data.certificates[i].length === (prior.certificates[i]?.length ?? 0)) continue;
+      if (prior.revokedAgents?.includes(member.grant.agentId)) throw new Error('Directory issued a certificate to a revoked agent');
+      if (previouslyDenied.has(member.grant.instanceId)) throw new Error('Directory issued a certificate to a denied instance');
     }
   }
   await room.trust.update(admin, signer, list, now);
@@ -245,7 +278,13 @@ export async function verifyDirectory(
   const revocations = room.trust.revocations!;
   const revoked = new Map(revocations.revokedSerials.map(({ serial, expiresAt }) => [encode(serial), expiresAt]));
   const denied = new Set(revocations.deniedInstanceIds.map(encode));
-  const { quarantined } = data;
+  const { quarantined, revokedAgents: revokedAgentIds } = data;
+  const revokedAgents = new Set(revokedAgentIds);
+  const orderedRevoked = [...agentIds].filter((id) => revokedAgents.has(id));
+  if (revokedAgentIds && (orderedRevoked.length !== revokedAgentIds.length
+    || orderedRevoked.some((id, index) => id !== revokedAgentIds[index]))) {
+    throw new Error('Invalid directory revoked agent membership or order');
+  }
   if (quarantined) {
     if (quarantined.some((id) => denied.has(id))) throw new Error('Directory quarantines a denied instance');
     const ordered = members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.includes(id));
@@ -264,6 +303,10 @@ export async function verifyDirectory(
   const histories = [];
   for (const [i, history] of data.certificates.entries()) {
     const peer = room.peers[i];
+    const retired = revokedAgents.has(members[i].grant.agentId);
+    const instanceDenied = denied.has(members[i].grant.instanceId);
+    if (retired && !instanceDenied) throw new Error('Directory revocation omitted an instance of a revoked agent');
+    const retainAfter = issuedAt - (retired ? MAX_HISTORICAL_AGE + 2 * CLOCK_SKEW : CLOCK_SKEW);
     let prior: HistoricalCertificate | undefined;
     const records = new Map<string, HistoricalCertificate>();
     for (const encoded of history) {
@@ -283,7 +326,7 @@ export async function verifyDirectory(
       serials.add(id);
       const revokedExpiry = revoked.get(id);
       if ((revokedExpiry !== undefined && revokedExpiry !== expiresAt)
-        || (denied.has(encode(peer.instanceId)) && issuedAt - CLOCK_SKEW < expiresAt && revokedExpiry === undefined)) {
+        || (instanceDenied && retainAfter < expiresAt && revokedExpiry === undefined)) {
         throw new Error('Directory revocation omitted a live serial or changed its expiry');
       }
       prior = { record, serial, validFrom, expiresAt };
@@ -337,22 +380,20 @@ function nextSerial(previous: Uint8Array, used: Set<string>) {
 }
 
 export async function reviseDirectory(
-  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh' | 'quarantine' | 'release' | 'enroll',
+  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'revoke-agent' | 'refresh' | 'quarantine' | 'release' | 'enroll',
   target: number | undefined, now: number, enrollment?: Proof,
 ): Promise<Directory> {
   requireInteger(now);
   previous = copyDirectory(previous);
   authority = { ...authority };
   const body = directoryBody(previous);
-  const targeted = action === 'renew' || action === 'revoke' || action === 'quarantine' || action === 'release';
+  const targeted = action === 'renew' || action === 'revoke' || action === 'revoke-agent' || action === 'quarantine' || action === 'release';
   if (targeted ? target === undefined || !Number.isInteger(target) || target < 0 || target >= body.certificates.length
     : (action !== 'refresh' && action !== 'enroll') || target !== undefined) {
     throw new TypeError('Invalid directory revision action or member');
   }
   if ((action === 'enroll') !== (enrollment !== undefined)) throw new TypeError('Directory enrollment requires a proof');
-  if ((action === 'renew' || action === 'enroll') && certificateCount(body.certificates) === MAX_CERTIFICATES) {
-    throw new Error('Directory certificate history is full');
-  }
+  if (action === 'renew' || action === 'enroll') requireCertificateCapacity(body.certificates);
   if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_INSTANCES) throw new Error('Directory instance roster is full');
   const proof = enrollment === undefined ? undefined : requireProof(enrollment);
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
@@ -361,6 +402,7 @@ export async function reviseDirectory(
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
   const room = await verifyDirectory(previous, masterHash, priorTime);
+  if (proof && body.revokedAgents?.includes(proof.grant.agentId)) throw new Error('Cannot enroll an instance of a revoked agent');
   const { deniedInstanceIds, revokedSerials } = room.trust.revocations!;
   // A peer at the earliest accepted list time still applies its own revocation grace period.
   const retainAfter = now - MAX_HISTORICAL_AGE - 2 * CLOCK_SKEW;
@@ -406,6 +448,26 @@ export async function reviseDirectory(
       } else if (action === 'revoke') {
         denied.add(id);
         quarantined.delete(id);
+      } else if (action === 'revoke-agent') {
+        const revokedAgents = new Set(body.revokedAgents);
+        const agent = encode(agentId);
+        if (revokedAgents.has(agent)) {
+          requireSignerSeed(adminSeed, admin, 'Admin');
+          requireSignerSeed(revokerSeed, signer);
+          return previous;
+        }
+        revokedAgents.add(agent);
+        const agents = new Set<string>();
+        for (const peer of room.peers) {
+          const enrolled = encode(peer.agentId);
+          agents.add(enrolled);
+          if (enrolled === agent) {
+            const instance = encode(peer.instanceId);
+            denied.add(instance);
+            quarantined.delete(instance);
+          }
+        }
+        body.revokedAgents = [...agents].filter((id) => revokedAgents.has(id));
       } else {
         if (denied.has(id)) throw new Error('Cannot change quarantine for a denied instance');
         const block = action === 'quarantine';

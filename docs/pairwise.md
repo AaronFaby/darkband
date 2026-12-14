@@ -128,7 +128,7 @@ payload still carries `[]` when no files are attached. Upgrade receivers
 before sending files. Older clients reject the entire payload.
 
 The 262,144-byte limit applies to the **encoded envelope**. A room envelope
-supports one to seven recipient instances. File encoding, the body,
+supports one to 31 recipient instances. File encoding, the body,
 padding, recipient key wraps and the signature all consume space.
 An oversized message fails before claiming prekeys in the CLI. There is
 no automatic upload or external download.

@@ -14,6 +14,7 @@ export class EnrollmentExpiredError extends Error {}
 
 export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string): Invite {
   const approved = requireGrant(grant);
+  if (approved.name !== undefined && adminCert === undefined) throw new Error('Named agent grants require a delegated admin');
   const body = utf8.encode(JSON.stringify(adminCert === undefined ? approved : { grant: approved, adminCert }));
   const signature = sign(context, body, signingSeed);
   const key = adminCert === undefined ? decode(approved.master) : readCertificatePublicKey(decode(adminCert, CERTIFICATE_BYTES));
@@ -25,6 +26,7 @@ export async function verifyInviteSignature(value: Invite, masterHash: string, n
   const delegated = Object.hasOwn(value ?? {}, 'adminCert');
   fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []));
   const grant = requireGrant(value.grant);
+  if (grant.name !== undefined && !delegated) throw new Error('Named agent grants require a delegated admin');
   const master = decode(grant.master);
   const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));

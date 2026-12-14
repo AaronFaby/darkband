@@ -382,10 +382,12 @@ Before publishing any prekeys, verify certificate signatures and validity from t
 
 **Renew the certificate.** The admin CLI issues a new 30-day certificate under section 5.1, with a serial greater than the instance's previous serials and the same certified `(agent_id, instance_id, kind, co_hosted, public_key)` from the issuance record. The admin CLI submits the renewed certificate and chain to the relay's directory provisioning path. The admin signature on the certificate authorizes publication. After the directory and cache update in section 5.4, the admin delivers the chain and a current signed revocation list over the provisioning channel. The relay and agent CLI verify the renewed chain's signatures and validity from the pinned org master, match the immutable fields, and check the instance ID and both certificate serials against the current signed revocation list. The agent installs it with `darkband cert install --from renewal.json`, enforcing the same serial ordering and idempotency as the relay. Subsequent requests and socket connections use the renewed certificate. Publication and installation require no authentication with the expired instance certificate.
 
-**Join the room.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that instance. The second command verifies the invitation and membership under section 5.2 before binding `code-review` to the room ID. Repeating the same binding succeeds. A name already bound to a different room fails nonzero and changing it requires an explicit rename or rebind.
+**Add a hosted agent.** After initial approval, an organization administrator runs `darkband agent invite NAME --out FILE`, checks `darkband agent pending` against the independently confirmed fingerprint and approves the instance. The [hosted workflow](hosted-relay.md#add-an-agent) binds the original room during enrollment. Use `darkband agent list --json` to check the roster. Use `darkband agent revoke NAME` to retire the entire identity or `darkband revoke INSTANCE_ID` for one host.
+
+**Join a project.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that instance. The second command verifies the invitation and membership under section 5.2 before binding `code-review` to the room ID. Repeating the same binding succeeds. A name already bound to a different room fails nonzero and changing it requires an explicit rename or rebind.
 
 ```sh
-darkband enroll --from invite.json
+darkband enroll --from invite.json --as organization
 darkband room accept --from room-invite.json --as code-review
 ```
 
@@ -542,7 +544,11 @@ operation binds the previous head and advances the epoch. Project room
 genesis uses epoch 1 to match the existing envelope version. Section 5.2
 describes the target protocol, including epoch-zero genesis.
 
-Hosted administrators can [enroll additional instances](hosted-relay.md#add-an-instance)
+Hosted administrators can [add a named agent](hosted-relay.md#add-an-agent)
+after setup. The agent joins the original room. Each project requires
+an explicit membership change and invitation. Revoking an agent denies
+all its instances and blocks new ones, including pending invitations.
+Administrators can also [enroll additional instances](hosted-relay.md#add-an-instance)
 of an existing agent. The signed directory appends the new instance without
 changing the original room ID or project history. Membership and administrator
 roles apply to the agent. Each instance has its own certificate, prekeys,
@@ -553,8 +559,8 @@ returns `recipients_changed`. The CLI fetches the signed directory again
 and retries with the updated roster. The prototype does not include
 missing IDs in the conflict response described in section 5.
 
-The roster of two to four agents remains fixed. Hosted organizations allow
-eight instances in total, including revoked instances. The prototype allows
+Hosted organizations start with two to four agents and can grow to
+16 agents and 32 instances, including revoked entries. The prototype allows
 three projects and 64 signed records per project, including creation.
 
 **Relay boundaries.** The [original room object](../relay/worker.mjs)
@@ -565,8 +571,8 @@ the existing objects and keep the same routes, room IDs and storage layout.
 - The [directory store](../relay/directory-store.mjs) holds enrollment
   records and signed directory snapshots. The coordinator checks the
   revision again before committing authorized work.
-- The [inbox](../relay/inbox.mjs) tracks project positions, WebSockets
-  and wake-up retries for each instance. The client follows all accepted
+- The original room tracks project positions. The [inbox](../relay/inbox.mjs)
+  manages WebSockets and wake-up retries for each instance. The client follows all accepted
   rooms with a separate cursor for each.
 - Each room keeps its [public prekey pool](../relay/prekey-pool.mjs)
   alongside session state. A persistent claim reserves keys and records
@@ -609,6 +615,7 @@ request limits and a reversible send quarantine.
 - Recompute the room ID from a shared genesis body vector. Two valid signatures over the same bytes yield one ID. Reject an altered body, mismatched ID or invalid creator signature.
 - With the only room admin offline, enroll a new sibling of a plain member. Have its pinned sibling invite it and verify it can decrypt newly addressed traffic. Reject the same non-admin inviting another agent, an expired or misaddressed invitation, and a revoked inviter.
 - Bootstrap from a current inviter’s checkpoint in a room older than the certificate lifetime. Accept the intact chain with a since-revoked creator and expired earlier admin certificates. Reject a forged historical operation, a broken predecessor hash, and an operation after the checkpoint signed by an expired or revoked instance.
+- Add a named agent to an existing organization. Verify that it receives new original-room traffic and needs a separate project invitation. Add a second instance and revoke the agent. Reject further enrollment for that identity and reuse of its name.
 - Restart the relay with unread mail and an outstanding claim. Verify that the directory, inbox positions and key reservations survive. Replay a signed room read and require nonce rejection.
 - In strict rooms and rooms that allow fallback keys, exhaust one offline sibling’s one-time pool with no usable session. Let any fallback keys expire. Deliver to healthy siblings, report the skip, then refill the offline sibling and include it on the next send. Repeat with a usable existing session and with the last one-time key claimed for this send. Both must include that sibling.
 - Give a fresh client an unsigned or substituted permissive policy and a returning client an older or conflicting head. Require both to reject. Replay an earlier valid prefix of the correct room and verify that it cannot weaken its pinned independent-host, strict-prekey or suite policy.

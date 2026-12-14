@@ -4,8 +4,8 @@ import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate } from './hosted-agent.ts';
-import { approveHosted, approveSibling, deny, denySibling, initializeHosted, inviteSibling, listInstances, pending, pendingSiblings,
-  publishHosted, refreshHosted, renewHosted, revokeHosted, roleIndex, setSenderQuarantine } from './hosted-admin.ts';
+import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, inviteEnrollment, listAgents, listInstances, pending,
+  pendingEnrollments, publishHosted, refreshHosted, renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine } from './hosted-admin.ts';
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
@@ -20,12 +20,13 @@ const usage: Record<string, string> = {
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
   deny: 'deny {author|reviewer|tester|operator}',
+  agent: 'agent {invite|pending|approve|deny|list|revoke} ...',
   instance: 'instance {invite|pending|approve|deny|list} ...',
-  renew: 'renew {ROLE|INSTANCE_ID} --out RENEWAL_FILE',
+  renew: 'renew {NAME|INSTANCE_ID} --out RENEWAL_FILE',
   cert: 'cert install --from RENEWAL_FILE',
-  revoke: 'revoke {ROLE|INSTANCE_ID}',
-  quarantine: 'quarantine {ROLE|INSTANCE_ID}',
-  release: 'release {ROLE|INSTANCE_ID}',
+  revoke: 'revoke {NAME|INSTANCE_ID}',
+  quarantine: 'quarantine {NAME|INSTANCE_ID}',
+  release: 'release {NAME|INSTANCE_ID}',
   refresh: 'refresh [--follow]',
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
@@ -50,6 +51,7 @@ const roomOptions: Record<string, string[]> = {
 const instanceOptions: Record<string, string[]> = {
   invite: ['out'], pending: [], approve: ['fingerprint'], deny: [], list: ['json'],
 };
+const agentOptions: Record<string, string[]> = { ...instanceOptions, revoke: [] };
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
@@ -103,12 +105,21 @@ function help(command?: string) {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
     console.log('Run refresh at least every 12 hours to keep revocations current, and publish to retry a staged revision.');
   }
-  if (!command || ['instance', 'renew', 'revoke', 'quarantine', 'release', 'room'].includes(command)) {
-    console.log('\nFor renew, revoke, quarantine, release and room invite, a role selects its original instance.');
+  if (!command || ['agent', 'instance', 'renew', 'revoke', 'quarantine', 'release', 'room'].includes(command)) {
+    console.log('\nFor renew, revoke, quarantine, release and room invite, an agent name or initial role selects its original instance.');
     console.log('Put options before -- when passing an instance ID that starts with a dash.');
   }
+  if (!command || command === 'agent') {
+    console.log('\nagent invite NAME --out FILE creates a hosted enrollment invitation for a new agent.');
+    console.log('Choose an unused lowercase kebab-case name of 1–21 characters starting with a letter.');
+    console.log('agent pending lists new agent invitations and submitted fingerprints.');
+    console.log('agent approve INSTANCE_ID --fingerprint SHA256 approves a confirmed fingerprint.');
+    console.log('agent deny INSTANCE_ID denies an invitation.');
+    console.log('agent list [--json] lists enrolled and revoked agents.');
+    console.log('agent revoke NAME permanently revokes the agent and all of its instances.');
+  }
   if (!command || command === 'instance') {
-    console.log('\ninstance invite ROLE --out FILE creates a hosted enrollment invitation for another instance of that role.');
+    console.log('\ninstance invite NAME --out FILE creates a hosted enrollment invitation for another instance of an enrolled agent.');
     console.log('instance pending lists instance IDs and submitted fingerprints.');
     console.log('instance approve INSTANCE_ID --fingerprint SHA256 approves a confirmed fingerprint.');
     console.log('instance deny INSTANCE_ID denies an invitation.');
@@ -138,9 +149,9 @@ function help(command?: string) {
   }
   if (!command || command === 'room') {
     console.log('\nroom accept --from FILE --as ALIAS accepts a local room manifest or a signed hosted invitation.');
-    console.log('room create ALIAS --members author,reviewer[,tester,operator] creates a hosted project room.');
-    console.log('room invite ALIAS {ROLE|INSTANCE_ID} --out FILE writes a signed invitation for a current project member.');
-    console.log('room add|remove|promote|demote ALIAS ROLE changes hosted project membership.');
+    console.log('room create ALIAS --members NAME,NAME[,NAME,...] creates a hosted project room.');
+    console.log('room invite ALIAS {NAME|INSTANCE_ID} --out FILE writes a signed invitation for a current project member.');
+    console.log('room add|remove|promote|demote ALIAS NAME changes hosted project membership.');
     console.log('room list [--json] lists available hosted rooms.');
   }
   if (command === 'inbox' || !command) {
@@ -166,7 +177,8 @@ async function main() {
     return;
   }
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
-  const subcommands = command === 'room' ? roomOptions : command === 'instance' ? instanceOptions : undefined;
+  const subcommands = command === 'room' ? roomOptions : command === 'agent' ? agentOptions
+    : command === 'instance' ? instanceOptions : undefined;
   const commandOptions = subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
   if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
@@ -181,7 +193,7 @@ async function main() {
   const subcommand = command === 'cert' ? 'install' : undefined;
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
   const subcommandOperands = operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
-    : command === 'instance' || operand === 'create' ? 1 : 2;
+    : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
     : extra.length > 0 || (hasOperand ? operand === undefined : operand !== subcommand)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
@@ -229,12 +241,14 @@ async function main() {
       await pending(db);
     } else if (command === 'deny') {
       await deny(db, roleIndex(operand));
-    } else if (command === 'instance') {
-      if (operand === 'invite') inviteSibling(db, extra[0], required(values.out, 'out'));
-      else if (operand === 'pending') await pendingSiblings(db);
-      else if (operand === 'approve') await approveSibling(db, extra[0], required(values.fingerprint, 'fingerprint'));
-      else if (operand === 'deny') await denySibling(db, extra[0]);
-      else await listInstances(db, values.json === true);
+    } else if (command === 'instance' || command === 'agent') {
+      const newAgent = command === 'agent';
+      if (operand === 'invite') inviteEnrollment(db, extra[0], required(values.out, 'out'), newAgent);
+      else if (operand === 'pending') await pendingEnrollments(db, newAgent);
+      else if (operand === 'approve') await approveEnrollment(db, extra[0], required(values.fingerprint, 'fingerprint'), newAgent);
+      else if (operand === 'deny') await denyEnrollment(db, extra[0], newAgent);
+      else if (operand === 'revoke') await revokeAgent(db, extra[0]);
+      else await (newAgent ? listAgents : listInstances)(db, values.json === true);
     } else if (command === 'publish') {
       await publishHosted(db);
     } else if (command === 'renew') {
