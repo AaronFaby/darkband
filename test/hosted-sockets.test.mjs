@@ -155,11 +155,17 @@ test("hosted group commits one wire, tracks each ACK and wakes authenticated soc
 
   // Let the room go idle past the hibernation window before sending the valid wire.
   await delay(11000);
+  const observerNotifications = [];
+  observeSocket.addEventListener("message", ({ data }) => observerNotifications.push(data));
   const wakes = Promise.all([reviewSocket, editSocket, observeSocket].map((socket) => awaitEvent(socket, "message")));
   const receipt = [200, { seq: 1, msg_id: msgId }];
   assert.deepEqual(await call(author, "send", { wire }), receipt);
   assert.deepEqual((await wakes).map(({ data }) => data), ["wake", "wake", "wake"]);
   assert.deepEqual(await call(author, "send", { wire }), receipt);
+  const retryPong = awaitEvent(observeSocket, "message");
+  observeSocket.send("ping");
+  assert.equal((await retryPong).data, "pong");
+  assert.deepEqual(observerNotifications, ["wake", "pong"]);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(await call(author, "pull", { after: 0 }), [200, {}]);
   assert.deepEqual(await call(editor, "ack", { seq: 1 }), [404, { error: "unknown_delivery" }]);

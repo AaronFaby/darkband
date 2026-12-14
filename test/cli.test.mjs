@@ -589,11 +589,17 @@ test('local CLI persistent rooms retain ciphertext after the last ACK and report
 
   const start = Math.floor(Date.now() / 1000);
   const expired = send('short', 'Do not deliver after expiry', '--ttl=5');
-  const expiry = stored.get(expired.seq).expires;
+  const { wire: pendingWire, expires: expiry } = stored.get(expired.seq);
+  assert.equal(typeof pendingWire, 'string');
   assert.ok(expiry >= start + 5 && expiry <= Math.floor(Date.now() / 1000) + 5);
+  // Inspect SQLite directly so no request can trigger expiry cleanup.
+  const deadline = expiry * 1000 + 8000;
+  while (Date.now() < deadline && stored.get(expired.seq)?.wire !== null) await sleep(100);
+  assert.ok(stored.get(expired.seq)?.wire === null, 'An idle room must clear expired ciphertext');
+  assert.equal(stored.get(retained.seq).wire, originalWire);
+
   const live = send('live', 'Deliver the next live message');
   assert.equal(live.seq, expired.seq + 1);
-  await sleep(Math.max(0, expiry * 1000 - Date.now() + 50));
   for (const recipient of recipients) {
     const [gap, message, ...other] = inbox(recipient);
     assert.deepEqual(gap, { record_type: 'expired_gap', room_id: roomId, from_seq: expired.seq, to_seq: expired.seq });

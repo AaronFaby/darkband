@@ -224,9 +224,12 @@ The signed room policy cannot be changed later. This setting does not
 enable history downloads or redelivery of acknowledged messages. Upgrade
 the CLI and relay before creating a persistent room.
 
-Expired content is unavailable for delivery. Storage cleanup runs during
-authenticated activity, so idle storage can retain expired bytes. Neither
-policy can erase a recipient's copies or guarantee physical deletion.
+The relay checks expiry on every pull, even if cleanup is late. A room
+alarm clears expired ciphertext from the queue while the relay is running,
+including when no clients are connected. After an upgrade, open an existing
+room once to schedule cleanup for older messages. Recipients can still
+see an `expired_gap` and continue to the next message. Neither policy
+erases recipient copies or guarantees physical deletion from disk or backups.
 
 ## How offline delivery works
 
@@ -298,10 +301,10 @@ Coordinate with the sender before asking for a new handoff.
   [fallback prekeys](hosted-relay.md#daily-fallback-prekeys), add
   `--fallback-days 1` to the initial `init` command. The local room's
   revocation deadline limits coverage to less than a day.
-- The relay sees room, identity, timing, size and session metadata. It
-  prunes expired data when it authenticates a fresh request to an existing
-  room. It drops claim IDs 30 days after prekey expiry and keeps the key
-  fingerprints to prevent reuse. Idle rooms and rooms past the revocation cutoff
-  can retain expired data on disk. Discard the test directory when finished.
+- The relay sees room, identity, timing, size and session metadata. The
+  alarm clears ciphertext. Other cleanup still runs on authenticated
+  requests, so idle rooms can retain expired metadata. Claim IDs become
+  eligible for cleanup 30 days after prekey expiry. The relay keeps key
+  fingerprints to prevent reuse. Discard the test directory when finished.
 - A machine administrator with access to endpoint directories can read
   their secrets. The prototype has no production deployment or security audit.
