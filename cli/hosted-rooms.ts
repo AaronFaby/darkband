@@ -1,20 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
+import { directoryMembers } from '../src/directory.ts';
 import { decode, encode, fields, type Room } from '../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, membershipAgent, verifyLiveAgents, verifyMembership, verifyNewSigners, verifyRoomInvite,
   type RoomLog } from '../src/membership.ts';
-import { roleIndex } from './hosted-admin.ts';
+import { directoryAgents } from './hosted-admin.ts';
 import type { HostedEnrollment } from './hosted-agent.ts';
-import { nowSeconds, requireAlias, roles, type PinnedRoom } from './provision.ts';
+import { nowSeconds, requireAlias, type PinnedRoom } from './provision.ts';
 import { discoverHostedRooms, listedProject, pinHostedProject, post, prepareProject, refill, RelayResponseError, rememberProject,
   requireOperational, resolveHostedRoot, type HostedRoot, type ProjectRoom } from './relay.ts';
 import { metadata, readDocument, setMetadata, transaction, writeDocument } from './state.ts';
 
 type RoomChange = 'add' | 'remove' | 'promote' | 'demote';
 
-function requireRoomRole(room: Room, role: string): number {
-  const index = roleIndex(role);
-  if (!room.peers[index] || membershipAgent(room, index) !== index) throw new Error('Choose a configured organization role');
+function agentIndexes(root: HostedRoot): Map<string, number> {
+  const agents = directoryAgents(directoryMembers(root.directory));
+  return new Map([...agents.values()].map(({ name, index }) => [name, index]));
+}
+
+function requireRoomAgent(agents: ReadonlyMap<string, number>, name: string): number {
+  const index = agents.get(name);
+  if (index === undefined) throw new Error('Choose a configured organization role or named agent');
   return index;
 }
 
@@ -46,7 +52,9 @@ export async function listHostedRooms(db: DatabaseSync, enrollment: HostedEnroll
       console.error(`Unable to verify listed project room${id ? ` ${id}` : ''}. Ask a room administrator for a current invitation`);
     }
   }
-  const roleNames = (indices: readonly number[]) => [...new Set(indices.map((index) => roles[membershipAgent(root.room, index)]))];
+  const agents = directoryAgents(directoryMembers(root.directory));
+  const roleNames = (indices: readonly number[]) => [...new Set(indices.map((index) =>
+    agents.get(encode(root.room.peers[index].agentId))!.name))];
   const records = view.map(({ room, seq }) => ({
     id: room.id, alias: pinned.get(room.id)?.alias ?? null,
     roles: roleNames(room.membership?.members ?? room.peers.map((_, index) => index)),
@@ -60,7 +68,8 @@ export async function listHostedRooms(db: DatabaseSync, enrollment: HostedEnroll
 export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, names: string): Promise<void> {
   requireAlias(alias);
   const root = await resolveHostedRoot(db, enrollment);
-  const members = names.split(',').map((role) => requireRoomRole(root.room, role)).sort((a, b) => a - b);
+  const agents = agentIndexes(root);
+  const members = names.split(',').map((name) => requireRoomAgent(agents, name)).sort((a, b) => a - b);
   if (!members.includes(membershipAgent(root.room, root.own))) throw new Error('The room members must include the creator');
   const key = `hosted:room-create:${alias}`;
   let log = metadata<RoomLog>(db, key);
@@ -129,9 +138,8 @@ export async function inviteHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
   if (!row) throw new Error('No room is pinned under that alias');
   const root = await resolveHostedRoot(db, enrollment);
-  const target = roles.some((role) => role === instance) ? requireRoomRole(root.room, instance)
-    : root.room.peers.findIndex(({ instanceId }) => encode(instanceId) === instance);
-  if (target === -1) throw new Error('Choose a configured organization role or instance ID');
+  const target = agentIndexes(root).get(instance) ?? root.room.peers.findIndex(({ instanceId }) => encode(instanceId) === instance);
+  if (target === -1) throw new Error('Choose a configured organization role, named agent or instance ID');
   if (row.id === root.room.id) throw new Error('Room invitations require a project room');
   const project = listedProject(await discoverHostedRooms(root), String(row.id));
   await rememberProject(db, root, project);
@@ -147,11 +155,11 @@ export async function inviteHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   }
 }
 
-export async function changeHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, role: string, action: RoomChange) {
+export async function changeHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, name: string, action: RoomChange) {
   const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
   if (!row) throw new Error('No room is pinned under that alias');
   const root = await resolveHostedRoot(db, enrollment);
-  const target = requireRoomRole(root.room, role);
+  const target = requireRoomAgent(agentIndexes(root), name);
   if (row.id === root.room.id) throw new Error('Membership changes require a project room');
   const project = listedProject(await discoverHostedRooms(root), String(row.id));
   await rememberProject(db, root, project);

@@ -1,7 +1,7 @@
 import { concatBytes } from '@noble/post-quantum/utils.js';
 
 export const MAX_WIRE_BYTES = 262144;
-export const MAX_RECIPIENTS = 7;
+export const MAX_RECIPIENTS = 31;
 export const MAX_SESSION_MESSAGES = 1000;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
@@ -137,7 +137,7 @@ export function parseEnvelopes(wire: string) {
   ]);
   if (header.suite !== 2) throw new TypeError('Unsupported envelope suite');
   if (!Array.isArray(header.recipients) || header.recipients.length < 1 || header.recipients.length > MAX_RECIPIENTS) {
-    throw new TypeError('Envelope requires one to seven recipients');
+    throw new TypeError(`Envelope requires 1 to ${MAX_RECIPIENTS} recipients`);
   }
   const { epoch, ts, exp } = header;
   requireInteger(epoch);

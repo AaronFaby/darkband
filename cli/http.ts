@@ -3,7 +3,8 @@ import { signHostedRequest, type HostedOperation } from '../src/enrollment.ts';
 import { decode } from '../src/local.ts';
 
 type Fields = Record<string, unknown>;
-export const relayResponseLimit = 1024 * 1024;
+const relayResponseLimit = 1024 * 1024;
+export const directoryResponseLimit = 2 * 1024 * 1024;
 
 export class RelayUnavailableError extends Error {
   constructor(cause: unknown) {
@@ -22,7 +23,7 @@ export class RelayResponseError extends Error {
   }
 }
 
-async function responseJSON(response: Response): Promise<Fields> {
+async function responseJSON(response: Response, limit: number): Promise<Fields> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Relay response is missing its body');
   let length = 0;
@@ -32,7 +33,7 @@ async function responseJSON(response: Response): Promise<Fields> {
       const next = await reader.read().catch((error: unknown) => { throw new RelayUnavailableError(error); });
       if (next.done) break;
       length += next.value.length;
-      if (length > relayResponseLimit) throw new Error('Relay response exceeds the size limit');
+      if (length > limit) throw new Error('Relay response exceeds the size limit');
       chunks.push(next.value);
     }
     const decoded: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
@@ -59,7 +60,8 @@ export async function request(origin: string, path: string, input: object, autho
     await response.body?.cancel().catch(() => {});
     throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
   }
-  const output = await responseJSON(response);
+  const limit = /^\/v1\/hosted\/(directory|enroll|monitor)$/.test(path) ? directoryResponseLimit : relayResponseLimit;
+  const output = await responseJSON(response, limit);
   if (!response.ok) throw new RelayResponseError(operation, response.status, output.error);
   return output;
 }

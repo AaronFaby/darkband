@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { certificateMetadata, RevokedCertificateError, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, MAX_DIRECTORY_INSTANCES, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
-import { decode, encode, issue, prove, readRoomManifest, relayOrigin, type Proof } from '../src/local.ts';
+import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
+  type Directory } from '../src/directory.ts';
+import { invite, verifyInvite } from '../src/enrollment.ts';
+import { decode, encode, issue, prove, readRoomManifest, relayOrigin, requireAgentName, type Grant, type Proof } from '../src/local.ts';
 
 const day = 86400;
 const now = 1_780_000_000;
@@ -29,7 +33,7 @@ const fixture = (async () => {
 })();
 
 function resign(directory: Directory, change: (body: {
-  list: string; certificates: string[][]; quarantined?: unknown; enrollments?: { proof: Proof; enrolledAt: number }[];
+  list: string; certificates: string[][]; quarantined?: unknown; enrollments?: { proof: Proof; enrolledAt: number }[]; revokedAgents?: unknown;
 }) => void) {
   const data = JSON.parse(new TextDecoder().decode(decode(directory.body)));
   change(data);
@@ -37,7 +41,7 @@ function resign(directory: Directory, change: (body: {
   return { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, seed(2))) };
 }
 
-function sibling(value: number, grant = grants[0], key = value) {
+function sibling(value: number, grant: Grant = grants[0], key = value) {
   return prove({ ...grant, instanceId: encode(id(value)), nonce: encode(id(value)), expiresAt: now + 60 }, seed(key), now);
 }
 
@@ -124,19 +128,118 @@ test('sibling roster is append-only and accepts only distinct proofs of an exist
   await assert.rejects(enroll(next, sibling(53, grants[0], 4)), /distinct instance ID, grant nonce and signing key/);
   await assert.rejects(enroll(next, prove({ ...proof.grant, instanceId: encode(id(54)) }, seed(54), now)), /distinct instance ID, grant nonce and signing key/);
   await assert.rejects(enroll(next, { ...sibling(54), signature: proof.signature }), /Invalid enrollment proof signature/);
+  await assert.rejects(enroll(next, sibling(57, { ...grants[0], agentId: encode(id(55)) })), /existing agent/);
   for (const grant of [
-    { ...grants[0], agentId: encode(id(55)) }, { ...grants[0], relay: 'https://other.example.com' },
+    { ...grants[0], relay: 'https://other.example.com' },
     { ...grants[0], master: encode(generateSigningKeyPair(seed(56)).publicKey) },
   ]) {
-    await assert.rejects(enroll(next, sibling(57, grant)), /existing agent/);
+    await assert.rejects(enroll(next, sibling(57, grant)), /organization and relay/);
   }
   await assert.rejects(enroll(next, sibling(58), now + 60), /grant has expired/);
 
   let full = await reviseDirectory(next, authority, 'revoke', 2, now + 2);
   for (let i = 3; i < MAX_DIRECTORY_INSTANCES; i++) full = await enroll(full, sibling(60 + i, grants[i % 2]), now + i);
   assert.equal(directoryMembers(full).length, MAX_DIRECTORY_INSTANCES);
-  assert.equal((await verifyDirectory(full, masterHash, now + 8)).peers.length, MAX_DIRECTORY_INSTANCES);
-  await assert.rejects(enroll(full, sibling(70), now + 8), /instance roster is full/);
+  assert.equal((await verifyDirectory(full, masterHash, now + MAX_DIRECTORY_INSTANCES)).peers.length, MAX_DIRECTORY_INSTANCES);
+  await assert.rejects(enroll(full, sibling(70), now + MAX_DIRECTORY_INSTANCES), /instance roster is full/);
+});
+
+test('only delegated enrollment can name an agent and the first signed name remains bound to its new ID', async () => {
+  for (const name of ['a', 'qa-2', 'a'.repeat(21)]) assert.equal(requireAgentName(name), name);
+  for (const name of [null, '', '2qa', 'QA', 'qa-', 'qa--team', 'qa_team', 'qa\n', 'a'.repeat(22),
+    'author', 'reviewer', 'tester', 'operator']) assert.throws(() => requireAgentName(name), /Agent name/);
+
+  const initial = await fixture;
+  const grant = { ...grants[0], agentId: encode(id(50)), instanceId: encode(id(51)), nonce: encode(id(52)), name: 'qa-2' };
+  assert.throws(() => invite(grant, master.privateSeed), /delegated admin/);
+  const { admin } = readRoomManifest(initial.manifest).data;
+  const delegated = invite(grant, seed(2), admin);
+  assert.deepEqual(await verifyInvite(delegated, masterHash, now), grant);
+  await assert.rejects(verifyInvite({ ...delegated, grant: { ...grant, name: 'new-name' } }, masterHash, now), /signature/);
+  const masterSigned = { grant, signature: encode(sign('asm/v1/enrollment-grant', Buffer.from(JSON.stringify(grant)), master.privateSeed)) };
+  await assert.rejects(verifyInvite(masterSigned, masterHash, now), /delegated admin/);
+  const proof = prove(grant, seed(53), now);
+  await assert.rejects(issue(master.privateSeed, seed(2), seed(3), [grant, grants[1]], [proof, proofs[1]], now), /Genesis/);
+  const enroll = (directory: Directory, joined: Proof) => reviseDirectory(directory, authority, 'enroll', undefined, now + 1, joined);
+  await assert.rejects(enroll(initial, { ...proof, grant: { ...grant, name: 'substituted' } }), /enrollment proof signature/);
+  await assert.rejects(enroll(initial, sibling(54, { ...grants[1], name: grant.name })), /existing agent/);
+  const first = await enroll(initial, proof);
+  await assert.rejects(enroll(first, sibling(54, grant)), /existing agent/);
+  await assert.rejects(enroll(first, sibling(55, { ...grant, agentId: encode(id(56)) })), /name is already registered/);
+  const second = await enroll(first, sibling(54, { ...grants[0], agentId: grant.agentId }));
+  assert.deepEqual(directoryMembers(second).slice(2).map(({ grant }) => grant.name), ['qa-2', undefined]);
+  assert.equal((await verifyDirectory(second, masterHash, now + 1, initial, proof)).peers.length, 4);
+  const renamed = resign(second, (body) => {
+    body.enrollments![0].proof = prove({ ...grant, name: 'later-name' }, seed(53), now);
+  });
+  await assert.rejects(verifyDirectory(renamed, masterHash, now + 1, first), /enrollment history rollback or conflict/);
+
+  let full = second;
+  for (let index = 3; index < MAX_DIRECTORY_AGENTS; index++) {
+    full = await enroll(full, sibling(60 + index, { ...grants[0], agentId: encode(id(60 + index)), name: `agent-${index}` }));
+  }
+  await assert.rejects(enroll(full, sibling(80, { ...grant, agentId: encode(id(80)), name: 'overflow' })), /agent roster is full/);
+});
+
+test('agent revocation denies every sibling and serial while preserving permanent roster anchors', async () => {
+  const initial = await fixture;
+  const agent = { ...grants[0], agentId: encode(id(50)) };
+  const first = sibling(51, { ...agent, name: 'qa' });
+  const second = sibling(52, agent);
+  const pending = sibling(53, agent);
+  const revise = (directory: Directory, action: Parameters<typeof reviseDirectory>[2], target: number | undefined, offset: number, proof?: Proof) =>
+    reviseDirectory(directory, authority, action, target, now + offset, proof);
+  const added = await revise(initial, 'enroll', undefined, 1, first);
+  const instanceRevoked = await revise(added, 'revoke', 2, 2);
+  assert.deepEqual(directoryRevokedAgents(instanceRevoked), []);
+  const recovered = await revise(instanceRevoked, 'enroll', undefined, 3, second);
+  assert.deepEqual(await eligibleRecipients(await verifyDirectory(recovered, masterHash, now + 3), 0, now + 3), [1, 3]);
+  const renewed = await revise(recovered, 'renew', 3, 4);
+  const quarantined = await revise(renewed, 'quarantine', 3, 5);
+
+  const revoked = await revise(quarantined, 'revoke-agent', 3, 6);
+  assert.equal(directoryVersion(revoked), directoryVersion(quarantined) + 1);
+  assert.deepEqual(await revise(revoked, 'revoke-agent', 2, 7), revoked);
+  assert.deepEqual(directoryRevokedAgents(revoked), [agent.agentId]);
+  assert.deepEqual(directoryMembers(revoked), directoryMembers(quarantined));
+  const room = await verifyDirectory(revoked, masterHash, now + 6, initial);
+  const { deniedInstanceIds, revokedSerials } = room.trust.revocations!;
+  assert.deepEqual(new Set(deniedInstanceIds.map(encode)), new Set([first.grant.instanceId, second.grant.instanceId]));
+  assert.equal(revokedSerials.length, 3);
+  assert.equal(room.quarantined, undefined);
+  assert.deepEqual(await eligibleRecipients(room, 0, now + 6), [1]);
+  await assert.rejects(eligibleRecipients(room, 3, now + 6), /Revoked/);
+  await assert.rejects(revise(revoked, 'renew', 3, 7), /denied instance/);
+  await assert.rejects(revise(revoked, 'enroll', undefined, 7, pending), /revoked agent/);
+  await assert.rejects(revise(revoked, 'enroll', undefined, 7, sibling(54, { ...first.grant, agentId: encode(id(54)) })), /already registered/);
+
+  const refreshed = await revise(revoked, 'refresh', undefined, 7);
+  await assert.rejects(verifyDirectory(resign(refreshed, (body) => { delete body.revokedAgents; }),
+    masterHash, now + 7, revoked), /dropped a revoked agent/);
+  const staged = await revise(quarantined, 'enroll', undefined, 7, pending);
+  const stagedBody = JSON.parse(Buffer.from(staged.body, 'base64url').toString('utf8'));
+  await assert.rejects(verifyDirectory(resign(refreshed, (body) => {
+    body.enrollments!.push(stagedBody.enrollments.at(-1));
+    body.certificates.push(stagedBody.certificates.at(-1));
+  }), masterHash, now + 7, revoked), /certificate to a revoked agent/);
+
+  const { signer } = readRoomManifest(initial.manifest).data;
+  for (const [instances, serials, reason] of [
+    [deniedInstanceIds.slice(0, 1), revokedSerials, /omitted an instance/],
+    [deniedInstanceIds, revokedSerials.slice(0, 2), /omitted a live serial/],
+  ] as const) {
+    const list = encode(await signRevocations(decode(signer), seed(3), {
+      sequence: directoryVersion(refreshed), issuedAt: now + 7, nextUpdate: now + 7 + day,
+      deniedInstanceIds: instances, revokedSerials: serials,
+    }));
+    await assert.rejects(verifyDirectory(resign(refreshed, (body) => { body.list = list; }), masterHash, now + 7), reason);
+  }
+  const retiredGenesis = await revise(refreshed, 'revoke-agent', 0, 8);
+  assert.deepEqual(directoryRevokedAgents(retiredGenesis), [grants[0].agentId, agent.agentId]);
+  for (const ids of [[], [agent.agentId, grants[0].agentId], [agent.agentId, agent.agentId], [encode(id(99))]]) {
+    await assert.rejects(verifyDirectory(resign(retiredGenesis, (body) => { body.revokedAgents = ids; }),
+      masterHash, now + 8), /revoked agent list|membership or order/);
+  }
 });
 
 test('an offline peer can adopt both post-expiry renewals and decrypt a queued session using its original certificate hashes', async () => {
@@ -362,12 +465,25 @@ test('directory quarantine requires a signed, canonical list of enrolled instanc
     /directory signature/);
 });
 
+test('repeating instance revocation preserves the signed directory and requires both authority seeds', async () => {
+  const revoked = await reviseDirectory(await fixture, authority, 'revoke', 0, now + 1);
+  const repeated = await reviseDirectory(revoked, authority, 'revoke', 0, now + 2);
+  assert.ok(isDeepStrictEqual(repeated, revoked), 'Repeated revocation must preserve the signed directory');
+  await assert.rejects(reviseDirectory(revoked, { ...authority, adminSeed: encode(seed(99)) }, 'revoke', 0, now + 2), /Admin seed/);
+  await assert.rejects(reviseDirectory(revoked, { ...authority, revokerSeed: encode(seed(99)) }, 'revoke', 0, now + 2), /Revocation seed/);
+});
+
 test('certificate history has a bound that leaves room for revocation and refresh snapshots', async () => {
   const initial = await fixture;
   const full = resign(initial, (body) => {
     body.certificates[0] = Array(79).fill(body.certificates[0][0]);
   });
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial));
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 78));
+  assert.throws(() => requireDirectoryCertificateCapacity(initial, 79), /history is full/);
+  assert.throws(() => requireDirectoryCertificateCapacity(full), /history is full/);
   await assert.rejects(reviseDirectory(full, authority, 'renew', 0, now), /history is full/);
+  await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56)), /history is full/);
   const oversized = resign(initial, (body) => {
     body.certificates[0] = Array(80).fill(body.certificates[0][0]);
   });

@@ -245,6 +245,17 @@ class PairwiseTest(unittest.TestCase):
             self.receiver.open('{"v":1,' + wire[1:], _NOW)
         self.assertEqual(self.receiver.open(wire, _NOW), "payload")
 
+    def test_room_send_and_envelope_parsing_reject_32_recipients(self):
+        expires_at = _NOW + 500
+        with self.assertRaisesRegex(ValueError, "requires 1 to 31 recipients"):
+            seal_room(self.trust, [self.pair] * 32, self.send_key.private_seed, "oversized roster", _NOW, expires_at, b"0" * 16)
+        wire = json.loads(self.sender.seal("one recipient", _NOW, expires_at))
+        header = json.loads(_raw(wire["h"]))
+        header["recipients"] *= 32
+        wire["h"] = _b64(json.dumps(header).encode())
+        with self.assertRaisesRegex(EnvelopeError, "requires 1 to 31 recipients"):
+            self.receiver.open(json.dumps(wire), _NOW)
+
     def test_strict_room_validates_all_wraps_and_opens_for_each_recipient(self):
         first = self.pair._replace(epoch=1)
         key = generate_signing_keypair()
