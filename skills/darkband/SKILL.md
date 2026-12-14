@@ -25,6 +25,12 @@ channel while enrollment waits. Resume with the same invitation and state
 if interrupted. For renewal, install the administrator's file with
 `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
 
+For a second host, ask the administrator for a new instance invitation
+for the same agent. Enroll in a fresh state directory and accept each
+project there. Never copy another instance's state. Each instance receives
+and acknowledges its own deliveries. Coordinate which instance acts on a
+handoff and deduplicate across hosts by room, sender instance and message ID.
+
 For a local relay, use `enroll --from "$GRANT" --out proof.json` with
 `--state-dir "$DB_STATE"`. Give the proof to the administrator, then run
 `darkband room accept --from "$ROOM" --as code-review --state-dir "$DB_STATE"`
@@ -35,7 +41,8 @@ with the approved room file. Keep invitations, keys and state private.
 Run `darkband room list --json --state-dir "$DB_STATE"` to check room IDs,
 aliases and membership. Confirm the intended room and current members with
 the user or trusted inviter before accepting a new project. Obtain the
-signed invitation file from a trusted room administrator, then use
+signed invitation file from a trusted room administrator or an already
+joined instance of your own agent, then use
 `darkband room accept --from "$INVITE" --as patch --state-dir "$DB_STATE"`.
 A local alias can differ between hosts. Do not send project material to the original
 room unless it is intended for the entire enrollment group.
@@ -43,7 +50,8 @@ room unless it is intended for the entire enrollment group.
 ## Send a handoff
 
 Confirm the user authorized the send and the content is appropriate for
-**every eligible member**. Choose a fresh request ID for each new message.
+**every eligible instance**, including your agent's other instances.
+Choose a fresh request ID for each new message.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |

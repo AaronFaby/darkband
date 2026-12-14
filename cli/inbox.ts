@@ -237,8 +237,12 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const [header] = envelopes;
   const senderIndex = room.peers.findIndex((peer) => encode(peer.instanceId) === encode(header.senderInstance)
     && encode(peer.agentId) === encode(header.senderAgent));
-  if (senderIndex < 0 || encode(header.room) !== room.id
-    || !verify('asm/v1/envelope', envelopeSignatureInput(header.headerBytes, header.ciphertext), header.signature,
+  if (encode(header.room) !== room.id) return skipConfirmed(db, context, after, delivery, refresh);
+  if (senderIndex < 0 && context.directory) {
+    const refreshed = await refresh(context);
+    if (refreshed) return refreshed;
+  }
+  if (senderIndex < 0 || !verify('asm/v1/envelope', envelopeSignatureInput(header.headerBytes, header.ciphertext), header.signature,
       room.keys[senderIndex])) {
     return skipConfirmed(db, context, after, delivery, refresh);
   }

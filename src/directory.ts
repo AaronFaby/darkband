@@ -5,8 +5,8 @@ import {
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { EnvelopeError } from './crypto/pairwise.ts';
-import { decodeField, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
-import { decode, encode, fields, MAX_ROOM_MEMBERS, readRoomManifest, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
+import { decodeField, MAX_RECIPIENTS, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
+import { decode, encode, fields, readProof, readRoomManifest, requireProof, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
 import { memberSince, membershipAt, membershipRoot } from './membership.ts';
 
 export type Directory = { manifest: Manifest; body: string; signature: string };
@@ -14,10 +14,16 @@ export type Authority = { adminSeed: string; revokerSeed: string };
 
 const CONTEXT = 'asm/v1/directory';
 const DAY = 86400;
-// shortcut: retain all 80 certificates below the relay's 1 MiB limit until signed history can be compacted.
+export const MAX_DIRECTORY_INSTANCES = MAX_RECIPIENTS + 1;
+// shortcut: fit 80 certificates and sibling proofs in the relay's 1 MiB limit until history can be compacted.
 const MAX_CERTIFICATES = 80;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-type Body = { room: string; version: number; signer: string; list: string; certificates: string[][]; quarantined?: string[] };
+type Enrollment = { proof: Proof; enrolledAt: number };
+type Body = {
+  room: string; version: number; signer: string; list: string; certificates: string[][];
+  quarantined?: string[]; enrollments?: Enrollment[];
+};
+type Genesis = ReturnType<typeof readRoomManifest>['data'];
 type HistoricalCertificate = ReturnType<typeof certificateMetadata> & { record: Uint8Array<ArrayBuffer> };
 const verified = new WeakMap<Room, { body: string; version: number; history: Map<string, HistoricalCertificate>[] }>();
 
@@ -26,18 +32,24 @@ function copyDirectory(directory: Directory): Directory {
   return { ...directory, manifest: { ...directory.manifest } };
 }
 
+function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments }: Body) {
+  return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments }));
+}
+
 function directoryBody(directory: Directory): Body {
   fields(directory, 'manifest', 'body', 'signature');
   const bytes = decode(directory.body);
   const parsed = JSON.parse(decoder.decode(bytes));
   const hasQuarantine = Object.hasOwn(parsed ?? {}, 'quarantined');
-  const { room, version, signer, list, certificates, quarantined } = fields(parsed,
-    'room', 'version', 'signer', 'list', 'certificates', ...(hasQuarantine ? ['quarantined'] : []));
+  const hasEnrollments = Object.hasOwn(parsed ?? {}, 'enrollments');
+  const { room, version, signer, list, certificates, quarantined, enrollments } = fields(parsed,
+    'room', 'version', 'signer', 'list', 'certificates', ...(hasQuarantine ? ['quarantined'] : []),
+    ...(hasEnrollments ? ['enrollments'] : []));
   decodeField(room, 32);
   decodeField(signer, CERTIFICATE_BYTES);
   decodeField(list);
   requireInteger(version);
-  if (version < 1 || !Array.isArray(certificates) || certificates.length < 2 || certificates.length > MAX_ROOM_MEMBERS
+  if (version < 1 || !Array.isArray(certificates) || certificates.length < 2 || certificates.length > MAX_DIRECTORY_INSTANCES
     || certificates.some((member) => !Array.isArray(member) || member.length < 1)) {
     throw new Error('Invalid directory revision or membership history');
   }
@@ -51,9 +63,20 @@ function directoryBody(directory: Directory): Body {
     }
     for (const id of quarantined) decodeField(id, 16);
   }
+  let appended: Enrollment[] | undefined;
+  if (hasEnrollments) {
+    if (version === 1 || !Array.isArray(enrollments) || !enrollments.length || enrollments.length > certificates.length - 2) {
+      throw new Error('Invalid directory enrollments');
+    }
+    appended = enrollments.map((entry) => {
+      const { proof, enrolledAt } = fields(entry, 'proof', 'enrolledAt');
+      requireInteger(enrolledAt);
+      return { proof: readProof(proof), enrolledAt };
+    });
+  }
   for (const history of certificates) for (const record of history) decodeField(record, CERTIFICATE_BYTES);
-  const data = { room, version, signer, list, certificates, ...(hasQuarantine ? { quarantined } : {}) } as Body;
-  if (!equalBytes(bytes, utf8.encode(JSON.stringify(data)))) throw new Error('Noncanonical directory');
+  const data = { room, version, signer, list, certificates, quarantined, enrollments: appended } as Body;
+  if (!equalBytes(bytes, directoryBytes(data))) throw new Error('Noncanonical directory');
   return data;
 }
 
@@ -66,7 +89,13 @@ export function directoryVersion(directory: Directory): number {
 }
 
 export function directoryMembers(directory: Directory) {
-  return readRoomManifest(directory.manifest).data.members.map(({ grant, publicKey }) => ({ grant, publicKey }));
+  return roster(directoryBody(directory), readRoomManifest(directory.manifest).data);
+}
+
+function roster(body: Body, genesis: Genesis) {
+  const members = [...genesis.members, ...(body.enrollments ?? []).map(({ proof }) => proof)];
+  if (members.length !== body.certificates.length) throw new Error('Directory changed the room membership');
+  return members.map(({ grant, publicKey }) => ({ grant, publicKey }));
 }
 
 export function directoryCertificate(directory: Directory, target: number): string {
@@ -104,9 +133,11 @@ function serialOrder(first: Uint8Array, second: Uint8Array) {
 
 function requireAppendOnly(next: Body, previous: Body) {
   if (next.version < previous.version) throw new Error('Directory revision rollback');
-  if (next.certificates.length !== previous.certificates.length) throw new Error('Directory changed the room membership');
+  if (previous.enrollments?.some((entry, i) => JSON.stringify(entry) !== JSON.stringify(next.enrollments?.[i]))) {
+    throw new Error('Directory enrollment history rollback or conflict');
+  }
   for (const [i, history] of previous.certificates.entries()) {
-    if (history.some((record, position) => next.certificates[i][position] !== record)) {
+    if (history.some((record, position) => next.certificates[i]?.[position] !== record)) {
       throw new Error('Directory certificate history rollback or conflict');
     }
   }
@@ -114,7 +145,7 @@ function requireAppendOnly(next: Body, previous: Body) {
   if (added > next.version - previous.version) throw new Error('Too many certificate changes for the directory revision');
 }
 
-function snapshotGenesis(room: Room, genesis: ReturnType<typeof readRoomManifest>['data']): Body {
+function snapshotGenesis(room: Room, genesis: Genesis): Body {
   return {
     room: room.id, version: 1, signer: genesis.signer, list: genesis.list,
     certificates: genesis.members.map(({ instance }) => [instance]),
@@ -127,12 +158,13 @@ export async function verifyDirectory(
   requireInteger(now);
   directory = copyDirectory(directory);
   previous = previous === undefined ? undefined : copyDirectory(previous);
-  ownProof = ownProof === undefined ? undefined : { ...ownProof, grant: { ...ownProof.grant } };
+  const own = ownProof === undefined ? undefined : requireProof(ownProof);
   const data = directoryBody(directory);
   const { data: genesis } = readRoomManifest(directory.manifest);
-  if (await fingerprint(genesis.members[0].grant.master) !== masterHash) throw new Error('Directory organization does not match the pinned master');
-  const original = decode(genesis.list);
-  const room = await verifyRoom(directory.manifest, revocationInterval(original).issuedAt, ownProof);
+  const { master, relay } = genesis.members[0].grant;
+  if (await fingerprint(master) !== masterHash) throw new Error('Directory organization does not match the pinned master');
+  const genesisTime = revocationInterval(decode(genesis.list)).issuedAt;
+  const room = await verifyRoom(directory.manifest, genesisTime);
   if (data.room !== room.id) throw new Error('Directory does not match its room');
   const admin = decode(genesis.admin);
   requireSignature(directory, admin);
@@ -147,6 +179,38 @@ export async function verifyDirectory(
   if (!equalBytes(originalSignerKey, readCertificatePublicKey(signer))) throw new Error('Directory changed the revocation signing key');
   const list = decode(data.list);
   const { issuedAt } = revocationInterval(list);
+  const members = roster(data, genesis);
+  if (own && !members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
+    throw new Error('Enrollment proof does not match this room');
+  }
+  const agentIds = new Set(genesis.members.map(({ grant }) => grant.agentId));
+  const instanceIds = new Set(genesis.members.map(({ grant }) => grant.instanceId));
+  const nonces = new Set(genesis.members.map(({ grant }) => grant.nonce));
+  const keys = new Set([master, encode(readCertificatePublicKey(admin)), encode(originalSignerKey), ...genesis.members.map(({ publicKey }) => publicKey)]);
+  const adminMeta = certificateMetadata(admin);
+  let lastEnrollment = genesisTime;
+  for (const [i, { proof, enrolledAt }] of (data.enrollments ?? []).entries()) {
+    const { grant, publicKey } = requireProof(proof);
+    const { agentId, instanceId, nonce, expiresAt } = grant;
+    if (grant.master !== master || grant.relay !== relay || !agentIds.has(agentId)) {
+      throw new Error('Directory enrollment must match the organization, relay and an existing agent');
+    }
+    if (instanceIds.has(instanceId) || nonces.has(nonce) || keys.has(publicKey)) {
+      throw new Error('Directory enrollment requires a distinct instance ID, grant nonce and signing key');
+    }
+    const instance = decode(data.certificates[genesis.members.length + i][0]);
+    const initial = certificateMetadata(instance);
+    if (enrolledAt < lastEnrollment || enrolledAt > issuedAt || enrolledAt >= expiresAt || enrolledAt >= initial.expiresAt
+      || initial.validFrom !== Math.max(0, enrolledAt - CLOCK_SKEW, adminMeta.validFrom)) {
+      throw new Error('Invalid directory enrollment or initial certificate time');
+    }
+    instanceIds.add(instanceId);
+    nonces.add(nonce);
+    keys.add(publicKey);
+    lastEnrollment = enrolledAt;
+    room.peers.push({ agentId: decode(agentId), instanceId: decode(instanceId), chain: { admin, instance } });
+    room.keys.push(decode(publicKey));
+  }
   if (previous) {
     const prior = directoryBody(previous);
     if (prior.room !== room.id || previous.manifest.body !== directory.manifest.body
@@ -167,8 +231,11 @@ export async function verifyDirectory(
     await room.trust.update(admin, decode(prior.signer), priorList, priorIssuedAt);
     if (room.trust.sequence !== prior.version) throw new Error('Previous directory and revocation sequence disagree');
     const previouslyDenied = new Set(room.trust.revocations!.deniedInstanceIds.map(encode));
-    for (const [i, member] of genesis.members.entries()) {
-      if (previouslyDenied.has(member.grant.instanceId) && data.certificates[i].length > prior.certificates[i].length) {
+    if (data.enrollments?.slice(prior.enrollments?.length ?? 0).some(({ enrolledAt }) => enrolledAt < priorIssuedAt)) {
+      throw new Error('Directory enrollment time precedes the previous revision');
+    }
+    for (const [i, member] of members.entries()) {
+      if (previouslyDenied.has(member.grant.instanceId) && data.certificates[i].length > (prior.certificates[i]?.length ?? 0)) {
         throw new Error('Directory issued a certificate to a denied instance');
       }
     }
@@ -181,13 +248,13 @@ export async function verifyDirectory(
   const { quarantined } = data;
   if (quarantined) {
     if (quarantined.some((id) => denied.has(id))) throw new Error('Directory quarantines a denied instance');
-    const ordered = genesis.members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.includes(id));
+    const ordered = members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.includes(id));
     if (ordered.length !== quarantined.length || ordered.some((id, i) => id !== quarantined[i])) {
       throw new Error('Invalid directory quarantine membership or order');
     }
     room.quarantined = Object.freeze(quarantined);
   }
-  const serials = new Set([encode(certificateMetadata(admin).serial), encode(certificateMetadata(decode(genesis.signer)).serial)]);
+  const serials = new Set([encode(adminMeta.serial), encode(certificateMetadata(decode(genesis.signer)).serial)]);
   if (data.signer !== genesis.signer) {
     const serial = encode(certificateMetadata(signer).serial);
     if (serials.has(serial)) throw new Error('Repeated certificate serial');
@@ -231,7 +298,7 @@ export async function verifyDirectory(
 }
 
 function signedDirectory(manifest: Manifest, body: Body, seed: Uint8Array): Directory {
-  const bytes = utf8.encode(JSON.stringify(body));
+  const bytes = directoryBytes(body);
   return { manifest, body: encode(bytes), signature: encode(sign(CONTEXT, bytes, seed)) };
 }
 
@@ -270,8 +337,8 @@ function nextSerial(previous: Uint8Array, used: Set<string>) {
 }
 
 export async function reviseDirectory(
-  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh' | 'quarantine' | 'release',
-  target: number | undefined, now: number,
+  previous: Directory, authority: Authority, action: 'renew' | 'revoke' | 'refresh' | 'quarantine' | 'release' | 'enroll',
+  target: number | undefined, now: number, enrollment?: Proof,
 ): Promise<Directory> {
   requireInteger(now);
   previous = copyDirectory(previous);
@@ -279,12 +346,16 @@ export async function reviseDirectory(
   const body = directoryBody(previous);
   const targeted = action === 'renew' || action === 'revoke' || action === 'quarantine' || action === 'release';
   if (targeted ? target === undefined || !Number.isInteger(target) || target < 0 || target >= body.certificates.length
-    : action !== 'refresh' || target !== undefined) {
+    : (action !== 'refresh' && action !== 'enroll') || target !== undefined) {
     throw new TypeError('Invalid directory revision action or member');
   }
-  if (action === 'renew' && certificateCount(body.certificates) === MAX_CERTIFICATES) {
+  if ((action === 'enroll') !== (enrollment !== undefined)) throw new TypeError('Directory enrollment requires a proof');
+  if ((action === 'renew' || action === 'enroll') && certificateCount(body.certificates) === MAX_CERTIFICATES) {
     throw new Error('Directory certificate history is full');
   }
+  if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_INSTANCES) throw new Error('Directory instance roster is full');
+  const proof = enrollment === undefined ? undefined : requireProof(enrollment);
+  if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
   const { data: genesis } = readRoomManifest(previous.manifest);
   const priorTime = revocationInterval(decode(body.list)).issuedAt;
   if (now < priorTime) throw new Error('Directory issuance time rollback');
@@ -307,7 +378,18 @@ export async function reviseDirectory(
   const adminSeed = decode(authority.adminSeed, ML_DSA_SEED_BYTES);
   const revokerSeed = decode(authority.revokerSeed, ML_DSA_SEED_BYTES);
   try {
-    if (target !== undefined) {
+    if (proof) {
+      const { agentId, instanceId } = proof.grant;
+      const serial = crypto.getRandomValues(new Uint8Array(16));
+      if (used.has(encode(serial))) throw new Error('Repeated certificate serial');
+      const instance = await signInstance(admin, adminSeed, {
+        publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
+        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: false,
+      });
+      (body.enrollments ??= []).push({ proof, enrolledAt: now });
+      body.certificates.push([encode(instance)]);
+      used.add(encode(serial));
+    } else if (target !== undefined) {
       const { agentId, instanceId, chain } = room.peers[target];
       const id = encode(instanceId);
       if (action === 'renew') {
@@ -336,7 +418,7 @@ export async function reviseDirectory(
         else quarantined.delete(id);
       }
     }
-    if (quarantined.size) body.quarantined = genesis.members.map(({ grant }) => grant.instanceId).filter((id) => quarantined.has(id));
+    if (quarantined.size) body.quarantined = room.peers.map(({ instanceId }) => encode(instanceId)).filter((id) => quarantined.has(id));
     else delete body.quarantined;
     for (const [index, history] of verified.get(room)!.history.entries()) {
       if (!denied.has(encode(room.peers[index].instanceId))) continue;

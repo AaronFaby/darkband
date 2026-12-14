@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CLOCK_SKEW } from './crypto/identity.ts';
+import { CertificateValidityError, CLOCK_SKEW, RevokedCertificateError } from './crypto/identity.ts';
 import { ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { encode, fields, type Room, type RoomMembership } from './local.ts';
@@ -18,7 +18,7 @@ const MAX_BODY_CHARS = 512;
 const SIGNATURE_CHARS = Math.ceil(ML_DSA_SIGNATURE_BYTES * 4 / 3);
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const histories = new WeakMap<RoomMembership, readonly RoomMembership[]>();
-const roots = new WeakMap<Room, Room>();
+const projects = new WeakMap<Room, { root: Room; creator: number }>();
 
 function signedFields(value: unknown): SignedMembership {
   const { body, signature } = fields(value, 'body', 'signature');
@@ -45,6 +45,11 @@ function member(index: unknown, root: Room): asserts index is number {
   if (index >= root.peers.length) throw new TypeError('Invalid room member index');
 }
 
+export function membershipAgent(root: Room, index: number): number {
+  member(index, root);
+  return root.peers.findIndex(({ agentId }) => equalBytes(agentId, root.peers[index].agentId));
+}
+
 function requireAction(action: unknown): asserts action is MembershipAction {
   if (action !== 'add' && action !== 'remove' && action !== 'promote' && action !== 'demote') {
     throw new TypeError('Invalid room membership action');
@@ -55,28 +60,28 @@ function roster(root: Room, values: unknown) {
   if (!Array.isArray(values) || values.length < 2 || values.length > root.peers.length) {
     throw new TypeError('A project room requires at least two enrolled members');
   }
-  const sorted = Array.from(values, (index: unknown) => { member(index, root); return index; }).sort((a, b) => a - b);
+  const sorted = Array.from(values, (index: number) => membershipAgent(root, index)).sort((a, b) => a - b);
   if (new Set(sorted).size !== sorted.length) throw new TypeError('Duplicate room member');
   return sorted;
 }
 
-function change(prior: RoomMembership, signer: number, action: MembershipAction, target: number) {
+function change(prior: Pick<RoomMembership, 'members' | 'admins'>, signer: number, action: MembershipAction, target: number) {
   if (!prior.admins.includes(signer)) throw new Error('Room membership changes require a current room admin');
   const members = new Set(prior.members);
   const admins = new Set(prior.admins);
   if (action === 'add') {
-    if (members.has(target)) throw new Error('Instance already belongs to this room');
+    if (members.has(target)) throw new Error('Agent already belongs to this room');
     members.add(target);
   } else {
-    if (!members.has(target)) throw new Error('Instance does not belong to this room');
+    if (!members.has(target)) throw new Error('Agent does not belong to this room');
     if (action === 'remove') {
       members.delete(target);
       admins.delete(target);
     } else if (action === 'promote') {
-      if (admins.has(target)) throw new Error('Instance is already a room admin');
+      if (admins.has(target)) throw new Error('Agent is already a room admin');
       admins.add(target);
     } else if (!admins.delete(target)) {
-      throw new Error('Instance is not a room admin');
+      throw new Error('Agent is not a room admin');
     }
   }
   if (members.size < 2 || !admins.size) throw new Error('A project room requires at least two members and one admin');
@@ -96,7 +101,7 @@ export function memberSince(room: Room, index: number): number | undefined {
 }
 
 export function membershipRoot(room: Room): Room | undefined {
-  return roots.get(room);
+  return projects.get(room)?.root;
 }
 
 export async function membershipId(log: readonly SignedMembership[]): Promise<string> {
@@ -117,18 +122,42 @@ export function membershipSigner(log: readonly SignedMembership[]): number {
   return recordSigner(log?.at(-1)?.body);
 }
 
+async function liveMember(room: Room, index: number, now: number) {
+  member(index, room);
+  const { chain, agentId, instanceId } = room.peers[index];
+  const current = await room.trust.verify(chain, agentId, instanceId, now);
+  if (current.kind !== 'agent' || current.coHosted || !equalBytes(current.publicKey, room.keys[index])) {
+    throw new Error('Current credential does not match the enrolled room member');
+  }
+  return current;
+}
+
 export async function verifyLiveMembers(room: Room, indexes: readonly number[], now: number): Promise<void> {
   requireInteger(now);
   const sequence = room.trust.sequence;
-  await Promise.all([...new Set(indexes)].map(async (index) => {
-    member(index, room);
-    const { chain, agentId, instanceId } = room.peers[index];
-    const current = await room.trust.verify(chain, agentId, instanceId, now);
-    if (current.kind !== 'agent' || current.coHosted || !equalBytes(current.publicKey, room.keys[index])) {
-      throw new Error('Current credential does not match the enrolled room member');
+  await Promise.all([...new Set(indexes)].map((index) => liveMember(room, index, now)));
+  if (room.trust.sequence !== sequence) throw new Error('Trust changed during room credential verification');
+}
+
+export async function verifyLiveAgents(room: Room, indexes: readonly number[], now: number) {
+  requireInteger(now);
+  const sequence = room.trust.sequence;
+  const agents = new Set(indexes.map((index) => membershipAgent(room, index)));
+  const certificates = await Promise.all([...agents].map(async (agent) => {
+    let failure;
+    for (let index = agent; index < room.peers.length; index++) {
+      if (membershipAgent(room, index) !== agent) continue;
+      try {
+        return await liveMember(room, index, now);
+      } catch (error) {
+        if (!(error instanceof CertificateValidityError || error instanceof RevokedCertificateError)) throw error;
+        failure = error;
+      }
     }
+    throw failure;
   }));
   if (room.trust.sequence !== sequence) throw new Error('Trust changed during room credential verification');
+  return certificates;
 }
 
 // Call verifyMembership with the exact pinned prefix before checking current credentials of the new signers.
@@ -152,22 +181,26 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
     }
   }
   const history: RoomMembership[] = [];
+  const agents = root.peers.map((_, index) => membershipAgent(root, index));
+  const expand = (members: readonly number[]) => Object.freeze(agents.flatMap((agent, index) => members.includes(agent) ? [index] : []));
+  let state: Pick<RoomMembership, 'members' | 'admins'>;
+  let creator: number;
   let id: string | undefined;
   for (const [index, { body, signature }] of records.entries()) {
     const bytes = decodeField(body);
     const data = JSON.parse(decoder.decode(bytes));
     const epoch = index + 1;
     let canonical;
-    let state;
     if (index === 0) {
       const { root: organization, nonce, epoch: statedEpoch, signer, members } = fields(data, 'root', 'nonce', 'epoch', 'signer', 'members');
       if (organization !== root.id || statedEpoch !== epoch) throw new Error('Invalid room membership genesis');
       decodeField(nonce, 16);
       member(signer, root);
       const sorted = roster(root, members);
-      if (!sorted.includes(signer)) throw new Error('Room creator must be an initial member');
+      if (!sorted.includes(agents[signer])) throw new Error('Room creator must be an initial member');
       canonical = { root: organization, nonce, epoch, signer, members: sorted };
-      state = { members: sorted, admins: [signer] };
+      creator = signer;
+      state = { members: sorted, admins: [agents[signer]] };
     } else {
       const prior = history[index - 1];
       const { root: organization, room, epoch: statedEpoch, previous, signer, action, target } = fields(data,
@@ -178,8 +211,9 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
       member(signer, root);
       member(target, root);
       requireAction(action);
+      if (agents[target] !== target) throw new Error('Room membership target must be the original agent index');
       canonical = { root: organization, room, epoch, previous, signer, action, target };
-      state = change(prior, signer, action, target);
+      state = change(state!, agents[signer], action, target);
     }
     if (!equalBytes(bytes, utf8.encode(JSON.stringify(canonical)))) throw new Error('Noncanonical room membership record');
     // Directory keys remain bound to the same identities across renewals. The relay checks live credentials at commit.
@@ -189,13 +223,13 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
     const head = await digest(bytes);
     id ??= head;
     history.push(Object.freeze({
-      root: root.id, epoch, head, members: Object.freeze(state.members), admins: Object.freeze(state.admins),
+      root: root.id, epoch, head, members: expand(state.members), admins: expand(state.admins),
     }));
   }
   if (root.trust.sequence !== sequence) throw new Error('Trust changed during room membership verification');
   const membership = history.at(-1)!;
   const room = { ...root, id: id!, membership };
-  roots.set(room, root);
+  projects.set(room, { root, creator: creator! });
   histories.set(membership, history);
   return room;
 }
@@ -209,16 +243,19 @@ function signedRecord(root: Room, signer: number, body: object, seed: Uint8Array
 
 function invitationBody(room: Room, inviter: number, recipient: number, iat: number) {
   const membership = room.membership;
-  const creator = membershipAt(room, 1)?.admins[0];
-  if (!roots.has(room) || !membership || creator === undefined) throw new Error('Expected a verified project room');
+  const project = projects.get(room);
+  if (!project || !membership) throw new Error('Expected a verified project room');
   member(inviter, room);
   member(recipient, room);
-  if (!membership.admins.includes(inviter)) throw new Error('Room invitation requires a current room admin');
+  if (!membership.members.includes(inviter) || !membership.admins.includes(inviter)
+    && (inviter === recipient || !equalBytes(room.peers[inviter].agentId, room.peers[recipient].agentId))) {
+    throw new Error('Room invitation requires a current room admin or member of the same agent');
+  }
   if (!membership.members.includes(recipient)) throw new Error('Room invitation requires a current room member');
   requireInteger(iat);
   const exp = iat + INVITE_LIFETIME;
   requireInteger(exp);
-  return { root: membership.root, creator, room: room.id, head: membership.head, epoch: membership.epoch, inviter, recipient, iat, exp };
+  return { root: membership.root, creator: project.creator, room: room.id, head: membership.head, epoch: membership.epoch, inviter, recipient, iat, exp };
 }
 
 export async function createRoomInvite(room: Room, inviter: number, recipient: number, now: number, seed: Uint8Array): Promise<RoomInvite> {
@@ -253,9 +290,9 @@ export async function verifyRoomInvite(room: Room, invite: unknown, recipient: n
 }
 
 export async function createRoom(root: Room, caller: number, members: readonly number[], seed: Uint8Array): Promise<RoomLog> {
-  member(caller, root);
+  const agent = membershipAgent(root, caller);
   const sorted = roster(root, members);
-  if (!sorted.includes(caller)) throw new Error('Room creator must be an initial member');
+  if (!sorted.includes(agent)) throw new Error('Room creator must be an initial member');
   const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
   const log = [signedRecord(root, caller, { root: root.id, nonce, epoch: 1, signer: caller, members: sorted }, seed)];
   await verifyMembership(root, log);
@@ -266,15 +303,16 @@ export async function changeRoom(root: Room, log: readonly SignedMembership[], c
   target: number, seed: Uint8Array): Promise<RoomLog> {
   const records = entries(log);
   if (records.length === MAX_MEMBERSHIP_ENTRIES) throw new Error('Room membership log is full');
-  member(caller, root);
-  member(target, root);
+  const agent = membershipAgent(root, caller);
+  target = membershipAgent(root, target);
   requireAction(action);
   requireBytes(seed, ML_DSA_SEED_BYTES, 'ML-DSA private seed');
   const signingSeed = new Uint8Array(seed);
   try {
     const current = await verifyMembership(root, records);
     const prior = current.membership!;
-    change(prior, caller, action, target);
+    const anchors = (members: readonly number[]) => members.filter((index) => membershipAgent(root, index) === index);
+    change({ members: anchors(prior.members), admins: anchors(prior.admins) }, agent, action, target);
     const body = { root: root.id, room: current.id, epoch: prior.epoch + 1, previous: prior.head, signer: caller, action, target };
     return [...records, signedRecord(root, caller, body, signingSeed)];
   } finally {

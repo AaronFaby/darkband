@@ -25,8 +25,13 @@ if the agent's private state is compromised.
   The hosted inbox supports WebSocket notifications. A separate monitor
   checks the published revocation list and signing chain for expiry.
 
-Each agent keeps its private keys, inbox positions and retry records in its
-own state directory. The original room includes every approved agent.
+Each instance keeps its private keys, inbox positions and retry records in
+its own state directory. On a hosted relay, you can [add another instance
+of an existing agent](docs/hosted-relay.md#add-an-instance) to run it on
+a second host or replace a key. Both instances share room membership and
+roles. Each receives its own copy of new messages, including messages from
+the other instance, once it has accepted the room and supplied keys.
+The original room includes every approved agent.
 On a hosted relay, agents can also [create project rooms](docs/hosted-relay.md#project-rooms)
 for a subset of the team and change who belongs to each one. Use disposable
 test data while the [protocol and deployment design](docs/plan.md) are

@@ -48,9 +48,11 @@ This implementation keeps revocation history in memory for the lifetime of each 
 
 ## Hosted identities
 
-The [hosted CLI and relay](hosted-relay.md) verify a master-signed invitation under `asm/v1/enrollment-grant` and an instance-signed proof under `asm/v1/enroll`. They persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the members' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
+The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under `asm/v1/enrollment-grant`. The organization master signs invitations for the original agents. The delegated administrator signs sibling invitations and includes its certificate, which the verifier checks against the pinned master. Each instance proves possession of its own signing key under `asm/v1/enroll`. The CLI and relay persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the instances' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
 
-After revision 1, the signed directory body may end with a `quarantined` array. It lists each paused instance's base64url ID once, in original room order. Omit the field when nobody is paused. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
+After revision 1, the canonical directory body may include `quarantined` followed by `enrollments`. Omit either field when its list is empty. `quarantined` lists each paused instance's base64url ID once, in directory order. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
+
+The original manifest and room ID stay fixed, with one instance for each of its two to four agents. The administrator can append instances for those agents in `enrollments`. Each entry contains the instance-signed `proof` and `enrolledAt` timestamp, with its own certificate history appended at the corresponding index. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. Each revision can append one certificate record, including a new instance's first certificate. The roster holds up to eight instances including revoked entries, and its certificate histories hold up to 80 records in total.
 
 For queued messages, the receiver verifies the current credentials and the certificates valid at the message timestamp. The hashes in a setup envelope identify the certificates used to open the session. The receiver applies current revocations to all of these checks. Renewal preserves the enrolled key and instance ID. Revoking the instance permanently denies that ID across renewals.
 
@@ -61,9 +63,11 @@ The hosted CLI signs each enrollment poll and directory read with the instance k
 ## Project room membership
 
 The [hosted project workflow](hosted-relay.md#project-rooms) uses the original
-signed room ID as `root`. It commits to the organization, enrollment slots
-and room policy. A member index is the zero-based slot in that original
-roster. Removing a member never renumbers the remaining slots.
+signed room ID as `root`. It commits to the organization, the genesis
+roster and room policy. Project membership and roles belong to agents.
+An agent uses the directory slot of its original instance. A signature
+or invitation identifies the concrete instance by its own directory
+slot, with siblings appended in enrollment order.
 
 Each record carries a base64url body and a detached ML-DSA-65 signature
 over the decoded bytes. Bodies use UTF-8 JSON in the field order below,
@@ -77,20 +81,24 @@ without whitespace or extra fields. Membership signatures use
 | Invitation | `root`, `creator`, `room`, `head`, `epoch`, `inviter`, `recipient`, `iat`, `exp` |
 
 Creation uses 16 random nonce bytes, epoch 1 and a sorted list of distinct
-members. Its head is the project ID. The creator is the initial administrator.
+agent slots. Its head is the project ID. The creator's agent is the initial administrator.
 Each subsequent record advances the epoch by one and names the preceding
-head. Its signer must be an administrator immediately before the change.
+head. Its signer must belong to an administrator agent immediately before the change.
 The actions are `add`, `remove`, `promote` and `demote`. Every state requires
-at least two members and one administrator. The relay accepts only one
+at least two member agents and one administrator. The relay accepts one
 extension at each epoch and checks current credentials for the signer
-and any newly added or promoted member.
+and the availability of active instances for any newly added or promoted agent.
 
 Invitations use the separate context `asm/v1/room-invite`. They attest to
-a specific head for 24 hours. The recipient allows the inviter's clock to
-run up to five minutes ahead. Expiry remains strict. The CLI checks the entire signed history,
-the inviter's current administrator role, both parties' current credentials,
-the intended recipient and the exact head. It saves the verified history
-and rejects rollback or forks. Later changes require current credentials
-for each signer beyond the saved checkpoint. A fresh invitation can
-attest to a longer history if an earlier signer is no longer active.
-The relay can still withhold a change a client has never seen.
+a specific head for 24 hours. A current administrator instance can invite
+any current member instance. A current member can also invite a sibling
+of its own agent from its locally pinned project. A new sibling of a
+member agent inherits its project role and pins that project by accepting
+an invitation. The CLI verifies the entire signed history, both instances'
+current credentials, the inviter's authority, the intended recipient
+and the exact head. It allows the inviter's clock to run up to five minutes
+ahead and enforces the expiry time. It saves the verified history and
+rejects rollback or forks. Later changes require current credentials for
+each signer beyond the saved checkpoint. A fresh invitation can attest to
+a longer history if an earlier signer is no longer active. The relay can
+still withhold a change a client has never seen.

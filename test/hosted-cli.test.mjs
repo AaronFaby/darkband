@@ -180,6 +180,138 @@ async function buildLoopbackWorker() {
   return text;
 }
 
+test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox deliveries' + transport,
+  { timeout: 90000 }, async (t) => {
+    const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
+    const { cwd, origin, launch, cli, meta, query } = harness;
+    const clock = binary ? undefined : join(cwd, 'clock');
+    if (clock) writeFileSync(clock, String(seconds()));
+    const run = (args, options) => cli(args, { ...options, clock });
+    const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
+    const fp = async (child) => (await child.match('stderr', fingerprint))[1];
+    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock });
+    const [, pin] = await init.match('stderr', masterPin);
+    assert.equal((await init.done).status, 0);
+    const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
+    await startWorkerd(harness, bundle, pin);
+    const originals = [enroll(author, 'grants/author.json'), enroll(reviewer, 'grants/reviewer.json')];
+    const [authorFp, reviewerFp] = await Promise.all(originals.map(fp));
+    const initialApproval = [...admin, 'approve', '--author', authorFp, '--reviewer', reviewerFp];
+    await eventually(async () => JSON.parse(await run([...admin, 'pending'])).every((entry) => entry.fingerprint),
+      'Original enrollment proofs did not arrive');
+    await run(initialApproval);
+    for (const { status, stderr } of await Promise.all(originals.map(({ done }) => done))) assert.equal(status, 0, stderr);
+    unlinkSync(join(cwd, 'admin/master.json'));
+    const instanceList = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']));
+    const [authorInstance, reviewerInstance] = await instanceList();
+    const inviteSibling = async (file) => (await run([...admin, 'instance', 'invite', 'reviewer', '--out', file])).trim();
+    const approveSibling = (instance, digest) => [...admin, 'instance', 'approve', '--fingerprint', digest, '--', instance];
+    const pendingSibling = async (instance, expected) => eventually(async () =>
+      JSON.parse(await run([...admin, 'instance', 'pending'])).find(({ instance_id, fingerprint }) =>
+        instance_id === instance && fingerprint === expected), 'Sibling proof did not arrive');
+    const failPublication = async (command) => {
+      const gate = join(cwd, 'publish-gate');
+      writeFileSync(gate, '503');
+      await run(command, { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
+      assert.ok(meta('admin', 'hosted:sibling-publication'));
+    };
+
+    const denied = await inviteSibling('grants/denied.json');
+    const deniedEnrollment = enroll(['--state-dir', 'denied'], 'grants/denied.json');
+    const deniedFp = await fp(deniedEnrollment);
+    await pendingSibling(denied, deniedFp);
+    if (clock) await failPublication(approveSibling(denied, deniedFp));
+    await run([...admin, 'instance', 'deny', '--', denied]);
+    assert.match((await deniedEnrollment.done).stderr, /enrollment_denied/);
+    await run([...admin, 'refresh']);
+    assert.equal(meta('admin', 'hosted:sibling-publication'), undefined);
+    assert.equal((await instanceList()).length, 2);
+
+    await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer']);
+    await run([...author, 'room', 'invite', 'project', 'reviewer', '--out', 'reviewer-project.json']);
+    await run([...reviewer, 'room', 'accept', '--from', 'reviewer-project.json', '--as', 'project']);
+    const sibling = ['--state-dir', 'sibling'];
+    const siblingId = await inviteSibling('grants/sibling.json');
+    assert.equal(await inviteSibling('grants/sibling.json'), siblingId);
+    const siblingEnrollment = enroll(sibling, 'grants/sibling.json');
+    const siblingFp = await fp(siblingEnrollment);
+    const pending = await pendingSibling(siblingId, siblingFp);
+    assert.equal(pending.agent_id, reviewerInstance.agent_id);
+    await run(approveSibling(siblingId, '0'.repeat(64)), { failure: /fingerprint does not match/ });
+
+    async function pause(args, operation, input) {
+      const gate = join(cwd, operation + '-gate');
+      const child = launch(args, { input, clock, env: {
+        DARKBAND_TEST_REQUEST_GATE: gate, DARKBAND_TEST_REQUEST_OPERATION: operation,
+      } });
+      await child.match('stderr', new RegExp(`Waiting at /v1/.+/${operation}`));
+      return async () => {
+        writeFileSync(gate, '');
+        const result = await child.done;
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout;
+      };
+    }
+    const sendDuringApproval = clock && await pause(send(author, 'joining'), 'claim', 'From before approval');
+    const pullDuringApproval = clock && await pause(inbox(reviewer), 'pull');
+    if (clock) {
+      await failPublication(approveSibling(siblingId, siblingFp));
+      await run([...admin, 'refresh']);
+    }
+    await run(approveSibling(siblingId, siblingFp));
+    const completed = await siblingEnrollment.done;
+    assert.equal(completed.status, 0, completed.stderr);
+    await run(initialApproval);
+    assert.deepEqual(JSON.parse(await run([...admin, 'instance', 'pending'])), []);
+    const members = await instanceList();
+    assert.deepEqual(members.map(({ role, instance_id, agent_id, status }) => [role, instance_id, agent_id, status]), [
+      ['author', authorInstance.instance_id, authorInstance.agent_id, 'active'],
+      ['reviewer', reviewerInstance.instance_id, reviewerInstance.agent_id, 'active'],
+      ['reviewer', siblingId, reviewerInstance.agent_id, 'active'],
+    ]);
+    await run([...admin, 'quarantine', 'tester'], { failure: /tester role is not configured/ });
+
+    const siblingSent = JSON.parse(await run(send(sibling, 'from-sibling'), { input: 'Hello from sibling' }));
+    assert.deepEqual(siblingSent.recipients.map(({ instance_id }) => instance_id), [authorInstance.instance_id, reviewerInstance.instance_id]);
+    const deliveredFromSibling = JSON.parse(pullDuringApproval ? await pullDuringApproval() : await run(inbox(reviewer)));
+    assert.equal(deliveredFromSibling.sender_instance, siblingId);
+    assert.equal(deliveredFromSibling.body, 'Hello from sibling');
+    const rootReceipt = JSON.parse(sendDuringApproval ? await sendDuringApproval()
+      : await run(send(author, 'after-approval'), { input: 'From before approval' }));
+    assert.deepEqual(rootReceipt.recipients.map(({ instance_id }) => instance_id), [reviewerInstance.instance_id, siblingId]);
+    const wraps = parseEnvelopes(query('author', 'SELECT wire FROM sends WHERE request_id = ?',
+      clock ? 'joining' : 'after-approval').wire);
+    assert.equal(wraps.length, 2);
+    assert.notDeepEqual(wraps[0].sessionId, wraps[1].sessionId);
+    assert.equal(JSON.parse(await run(inbox(sibling))).msg_id, rootReceipt.msg_id);
+    await run([...author, 'room', 'invite', 'project', 'tester', '--out', 'invalid.json'],
+      { failure: /configured organization role/ });
+    await run([...sibling, 'room', 'accept', '--from', 'reviewer-project.json', '--as', 'project'],
+      { failure: /different member/ });
+    await run([...reviewer, 'room', 'invite', 'project', '--out', 'sibling-project.json', '--', siblingId]);
+    await run([...sibling, 'room', 'accept', '--from', 'sibling-project.json', '--as', 'project']);
+    await run([...sibling, 'room', 'create', 'sibling-created', '--members', 'author,reviewer']);
+    const projectSent = JSON.parse(await run([...sibling, 'send', 'project', '--json'], { input: 'Project message' }));
+    assert.deepEqual(projectSent.recipients.map(({ instance_id }) => instance_id), [authorInstance.instance_id, reviewerInstance.instance_id]);
+    assert.deepEqual((await run(inbox(reviewer))).trim().split('\n').map((line) => JSON.parse(line).msg_id).sort(),
+      [rootReceipt.msg_id, projectSent.msg_id].sort());
+
+    await run([...admin, 'renew', '--out', 'sibling-renewal.json', '--', siblingId]);
+    await run(install(sibling, 'sibling-renewal.json'));
+    await run([...admin, 'quarantine', '--', siblingId]);
+    assert.equal((await instanceList())[2].quarantined, true);
+    await run(send(sibling, 'quarantined'), { input: 'blocked', failure: /sending is quarantined/i });
+    await run([...admin, 'release', '--', siblingId]);
+    await run([...admin, 'revoke', '--', siblingId]);
+    await run(inbox(sibling), { failure: /revoked/i });
+    const surviving = JSON.parse(await run(send(author, 'after-revocation'), { input: 'Original survives' }));
+    assert.deepEqual(surviving.recipients, [
+      { instance_id: reviewerInstance.instance_id, status: 'queued' },
+      { instance_id: siblingId, status: 'skipped', reason: 'revoked' },
+    ]);
+    assert.equal(JSON.parse(await run(inbox(reviewer))).msg_id, surviving.msg_id);
+  });
+
 test('hosted CLI resumes enrollment, delivers across renewal, and denies serialized revocations' + transport, { timeout: 70000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;

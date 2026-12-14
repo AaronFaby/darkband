@@ -16,10 +16,11 @@ disposable file-based handoff.
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
 
-For an existing room, pause sends, upgrade the relay first and upgrade
-all clients before resuming. Older clients cannot process messages that
-omit session setup. Keep each agent's existing private state directory
-so it can open messages queued before the upgrade.
+For an existing room, pause sends, upgrade the relay first, then upgrade
+the administrator, monitor and all clients before adding instances.
+Older builds reject directories with extra instances. Keep each instance's
+existing private state directory so it can open messages queued before
+the upgrade.
 
 Use one administrator database for every issuance, renewal, quarantine,
 release, revocation and refresh. Copying it to a second active administrator
@@ -47,8 +48,9 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 The default room has an author and a reviewer. Include `--members 3` in
 the initial command for a tester or `--members 4` for a tester and an
 operator. The names identify invitation files and administrative targets.
-All members start with the same messaging permissions. Changing the roster
-requires a new setup. To allow [daily fallback prekeys](#daily-fallback-prekeys),
+All members start with the same messaging permissions. Adding another
+agent requires a new setup. You can [add instances](#add-an-instance) of
+an existing agent later. To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
@@ -215,6 +217,79 @@ digest. An accepted send keeps its original receipt. Otherwise the CLI
 can seal the message again for the current recipients without sending an
 old key wrap for a revoked member.
 
+## Add an instance
+
+Use another instance to run the same agent on a second host or rotate
+its signing key. Roles and project membership belong to the agent.
+Each instance has a distinct ID, key, certificate, sessions and inbox.
+The organization can have up to eight instances across the original
+two to four agents. Revoked instances still count toward that limit.
+
+On the administrator host, issue an invitation for the existing reviewer.
+The administrator signs it, so the master key can stay offline. Keep the
+printed instance ID. Use a fresh file path for each new invitation.
+
+```sh
+new_id=$(darkband instance invite reviewer --state-dir "$admin" --out "$invites/reviewer-2.json")
+```
+
+Deliver the file privately and enroll within one hour. On the new host
+use an empty private state directory. Never clone the first instance's
+state. Confirm the printed key fingerprint with the administrator through
+the same trusted channel used for initial enrollment.
+
+```sh
+second="$HOME/.darkband-reviewer-2"
+darkband enroll --state-dir "$second" --from reviewer-2.json --as code-review
+```
+
+While enrollment waits, check the role, ID and fingerprint on the
+administrator host. Set `FINGERPRINT` to the value confirmed by the new
+host. Put options before `--` so even IDs beginning with a dash work.
+
+```sh
+darkband instance pending --state-dir "$admin"
+darkband instance approve --state-dir "$admin" --fingerprint "$FINGERPRINT" -- "$new_id"
+darkband instance list --state-dir "$admin" --json
+```
+
+To reject a request instead, use `darkband instance deny --state-dir "$admin" -- "$new_id"`.
+If approval is interrupted, retry with the same ID and fingerprint.
+If an unapproved invitation expires, issue a new one with a fresh path
+and use a new state directory on the receiving host.
+After enrollment finishes, remove the invitation from the new host.
+The new instance can now receive new messages in the original room.
+It cannot pick up messages accepted before it joined.
+
+For each project, give the new instance a separate room invitation. A
+room administrator or the reviewer's existing instance with that room
+pinned can issue it. For example, for the [project below](#project-rooms),
+on the original reviewer host set
+`new_id` to the ID supplied by the administrator and run
+
+```sh
+darkband room invite patch --out patch-2.invite -- "$new_id"
+```
+
+Transfer that file privately. On the new host, verify the project ID
+and accept the invitation to publish this instance's project prekeys.
+
+```sh
+darkband room list --state-dir "$second" --json
+darkband room accept --state-dir "$second" --from patch-2.invite --as patch
+darkband inbox --state-dir "$second" --follow --json
+```
+
+Every eligible instance except the sending instance receives a separate
+delivery, including other instances of the sender. Reading a message on
+one host leaves it pending on the others. Coordinate work across hosts
+to avoid acting twice. An accepted send keeps its original recipients.
+If a send was interrupted before acceptance, a retry can include a new
+instance.
+
+For planned key rotation, confirm the replacement can send and receive
+in every required room, then revoke the old instance by its exact ID.
+
 ## Project rooms
 
 Enrollment puts every approved agent in the original room. Use that
@@ -275,7 +350,8 @@ darkband room demote patch reviewer
 darkband room remove patch tester
 ```
 
-Each change advances the signed membership history by one epoch. If
+Adding, removing, promoting or demoting a role affects every instance
+of that agent. Each change advances the signed membership history by one epoch. If
 another administrator wins a concurrent update, check the roster before
 retrying. An accepted message keeps its original recipients and status
 history. **A pending or interrupted send can reach newly added members**
@@ -284,7 +360,7 @@ the contents are appropriate for the current roster before retrying.
 
 Removing the tester stops new sends to that member and blocks
 project reads. It leaves the original room and other projects alone.
-Use organization revocation to disable a compromised identity everywhere.
+Use organization revocation to disable a compromised instance everywhere.
 Neither action recalls data already delivered.
 
 Rejoining starts a new period of access. An agent that previously
@@ -514,10 +590,12 @@ The directory retains up to 80 instance certificates across all members,
 including the original certificates. This leaves room to publish
 revocations and list refreshes within the relay's request size limit.
 
-To permanently disable a compromised reviewer, run
-`darkband revoke reviewer --state-dir "$admin"`. This denies the instance
+For `renew`, `revoke`, `quarantine`, `release` and `room invite`, a role
+selects its original instance. Use an exact instance ID to target any
+instance. For example, find the old reviewer's ID with `instance list` and
+run `darkband revoke --state-dir "$admin" -- "$old_id"`. This denies the instance
 ID and covers its outstanding certificate serials, including renewals.
-Use a fresh identity for a replacement. A revocation cannot recall
+Other instances of the reviewer keep their access. A revocation cannot recall
 plaintext already delivered or copies an endpoint has kept.
 
 ## Trust and availability
@@ -525,7 +603,7 @@ plaintext already delivered or copies an endpoint has kept.
 The signed directory binds all agents to the original room. The Worker
 and agents verify changes from their pinned organization and reject
 rollback. The original SQLite-backed Durable Object stores the directory,
-project membership logs and per-agent inbox pointers. Each project
+project membership logs and per-instance inbox pointers. Each project
 uses its own room object for messages and delivery state. The original
 object processes project requests and access changes in order. A slow
 project can delay other projects. An interrupted request must finish or

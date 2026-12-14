@@ -3,7 +3,7 @@ import { requireBytes } from './crypto/bytes.ts';
 import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Peer } from './crypto/pairwise.ts';
-import { base64url, decodeField, MAX_RECIPIENTS, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
+import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 
 export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number };
 export type Proof = { grant: Grant; publicKey: string; signature: string };
@@ -18,7 +18,7 @@ export type Room = {
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
-export const MAX_ROOM_MEMBERS = MAX_RECIPIENTS + 1;
+export const MAX_ROOM_MEMBERS = 4;
 export const MAX_FALLBACK_DAYS = 30;
 const ID_BYTES = 16;
 const DAY = 86400;
@@ -77,11 +77,16 @@ function proofBody(grant: Grant, publicKey: string) {
   return utf8.encode(JSON.stringify({ grant, publicKey, kind: 'agent', coHosted: false }));
 }
 
-export function requireProof(value: unknown): Proof {
+export function readProof(value: unknown): Proof {
   const object = fields(value, 'grant', 'publicKey', 'signature');
   const grant = requireGrant(object.grant);
   const publicKey = encodedField(object.publicKey, KEY_BYTES);
   const signature = encodedField(object.signature, ML_DSA_SIGNATURE_BYTES);
+  return { grant, publicKey, signature };
+}
+
+export function requireProof(value: unknown): Proof {
+  const { grant, publicKey, signature } = readProof(value);
   if (!verify(ENROLL_CONTEXT, proofBody(grant, publicKey), decode(signature), decode(publicKey))) {
     throw new Error('Invalid enrollment proof signature');
   }

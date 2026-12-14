@@ -11,7 +11,7 @@ import { createDirectory, deliveryRoom, eligibleRecipients, reviseDirectory, ver
 import { authenticate, decode, encode, issue, prove, verifyRequest } from '../src/local.ts';
 import {
   changeRoom, createRoom, createRoomInvite, MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAt, membershipId, membershipSigner,
-  verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog,
+  verifyLiveAgents, verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog,
 } from '../src/membership.ts';
 
 const now = 1_780_000_000;
@@ -104,7 +104,7 @@ test('project membership rejects invalid actors, transitions, canonical encoding
   await assert.rejects(changeRoom(root, updated, 0, 'demote', 0, seed(4)), /one admin/);
 });
 
-test('room invitations pin the exact project head and require a live room admin and recipient', async () => {
+test('room invitations pin the exact project head and require authorized live endpoints', async () => {
   const { root, directory } = await fixture;
   const initial = await createRoom(root, 0, [0, 1, 2], seed(4));
   const room = await verifyMembership(root, initial);
@@ -184,4 +184,49 @@ test('fan-out authenticates the signed epoch and delivers historical wires only 
   await assert.rejects(deliveryRoom(directory, genesis, later, now, 2), /does not match the room peers/);
   await assert.rejects(deliveryRoom(directory, { ...latest }, later, now, 2), /verified directory snapshot/);
   assert.equal((await deliveryRoom(directory, latest, later, now, 2)).membership!.epoch, 5);
+});
+
+test('siblings inherit the agent roster and roles while signing as their individual instances', async () => {
+  const { root, directory } = await fixture;
+  const initial = await createRoom(root, 0, [0, 1, 2], seed(4));
+  const append = (parent: typeof directory, agent: number, index: number) => reviseDirectory(parent, authority, 'enroll',
+    undefined, now + 1, prove({ ...grants[agent], instanceId: encode(id(20 + index)), nonce: encode(id(30 + index)) },
+      seed(index + 4), now + 1));
+  const appended = await append(await append(directory, 0, 4), 1, 5);
+  const expanded = await verifyDirectory(appended, pin, now + 1, directory);
+  const room = await verifyMembership(expanded, initial);
+  assert.deepEqual(room.membership, { root: root.id, epoch: 1, head: room.id, members: [0, 1, 2, 4, 5], admins: [0, 4] });
+  assert.equal(room.id, await membershipId(initial));
+  assert.deepEqual(await eligibleRecipients(room, 0, now + 1), [1, 2, 4, 5]);
+  await assert.rejects(createRoom(expanded, 0, [0, 4], seed(4)), /Duplicate/);
+
+  const siblingInvite = await createRoomInvite(room, 1, 5, now + 1, seed(5));
+  await verifyRoomInvite(room, siblingInvite, 5, now + 1);
+  await assert.rejects(verifyRoomInvite(room, siblingInvite, 1, now + 1), /different member/);
+  await assert.rejects(createRoomInvite(room, 1, 1, now + 1, seed(5)), /current room admin/);
+  await assert.rejects(createRoomInvite(room, 1, 4, now + 1, seed(5)), /current room admin/);
+  await verifyRoomInvite(room, await createRoomInvite(room, 0, 0, now + 1, seed(4)), 0, now + 1);
+
+  const bySibling = await verifyMembership(expanded, await createRoom(expanded, 4, [0, 1], seed(8)));
+  const bySiblingInvite = await createRoomInvite(bySibling, 4, 5, now + 1, seed(8));
+  const { creator } = JSON.parse(Buffer.from(bySiblingInvite.body, 'base64url').toString('utf8'));
+  assert.equal(creator, 4);
+  await verifyRoomInvite(bySibling, bySiblingInvite, 5, now + 1);
+
+  const revokedOriginal = await reviseDirectory(await reviseDirectory(appended, authority, 'revoke', 0, now + 2),
+    authority, 'revoke', 1, now + 2);
+  const current = await verifyDirectory(revokedOriginal, pin, now + 2, appended);
+  await assert.rejects(verifyRoomInvite(await verifyMembership(current, initial), siblingInvite, 5, now + 2), /Revoked/);
+  await verifyLiveAgents(current, [0, 1], now + 2);
+  const promoted = await changeRoom(current, initial, 4, 'promote', 5, seed(8));
+  assert.equal(membershipSigner(promoted), 4);
+  const latest = await verifyMembership(current, promoted, initial);
+  assert.deepEqual(latest.membership!.admins, [0, 1, 4, 5]);
+  assert.deepEqual(membershipAt(latest, 1)!.admins, [0, 4]);
+  await assert.rejects(verifyMembership(current, [initial[0], resigned(promoted[1], { target: 5 }, 4)]), /original agent index/);
+  const removed = await changeRoom(current, promoted, 5, 'remove', 4, seed(9));
+  const final = await verifyMembership(current, removed, promoted);
+  assert.deepEqual(final.membership!.members, [1, 2, 5]);
+  assert.deepEqual(final.membership!.admins, [1, 5]);
+  assert.equal(memberSince(final, 4), undefined);
 });
