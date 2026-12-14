@@ -53,7 +53,7 @@ function agent(db, admin, proofs, initial) {
 test('a failed pre-approval renewal leaves its path available to the other member', async (t) => {
   const { workspace, db, admin, proofs, initial } = await setup(t);
   const path = join(workspace, 'renewal.json');
-  await assert.rejects(renewHosted(db, 0, path), /Approve hosted enrollment first/);
+  await assert.rejects(renewHosted(db, 'author', path), /Approve hosted enrollment first/);
   const key = `hosted:renewal:${path}`;
   assert.equal(metadata(db, key), undefined);
   assert.equal(metadata(db, key + ':target'), undefined);
@@ -69,9 +69,9 @@ test('a failed pre-approval renewal leaves its path available to the other membe
     }
     return Response.json({ ok: true, version: directoryVersion(directory) });
   });
-  await renewHosted(db, 1, path);
-  await renewHosted(db, 1, path);
-  await assert.rejects(renewHosted(db, 0, path), /belongs to another instance/);
+  await renewHosted(db, 'reviewer', path);
+  await renewHosted(db, proofs[1].grant.instanceId, path);
+  await assert.rejects(renewHosted(db, 'author', path), /belongs to another instance/);
   const document = readDocument(path);
   assert.equal(document.instance_id, proofs[1].grant.instanceId);
   assert.equal(document.certificate, directoryCertificate(document.directory, 1));

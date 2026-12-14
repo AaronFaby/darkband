@@ -23,6 +23,8 @@ export interface HostedEnrollment {
 const enrollmentKey = 'hosted:enrollment';
 const directoryKey = 'hosted:accepted-directory';
 
+export class HostedDirectoryChangedError extends RelayUnavailableError {}
+
 export function hostedEnrollment(db: DatabaseSync): HostedEnrollment | undefined {
   return metadata<HostedEnrollment>(db, enrollmentKey);
 }
@@ -33,7 +35,8 @@ function sameDirectory(a: Directory | undefined, b: Directory | undefined): bool
 }
 
 function sameInvite(a: Invite, b: Invite): boolean {
-  return a.signature === b.signature && JSON.stringify(requireGrant(a.grant)) === JSON.stringify(requireGrant(b.grant));
+  return a.signature === b.signature && a.adminCert === b.adminCert
+    && JSON.stringify(requireGrant(a.grant)) === JSON.stringify(requireGrant(b.grant));
 }
 
 function checkOrigin(room: Room, enrollment: HostedEnrollment): number {
@@ -88,7 +91,7 @@ async function applyDirectory(
 
     const assertCurrent = () => {
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) {
-        throw new RelayUnavailableError(new Error('The verified directory changed during this operation. Retry with current trust'));
+        throw new HostedDirectoryChangedError(new Error('The verified directory changed during this operation. Retry with current trust'));
       }
       assertValidity();
     };

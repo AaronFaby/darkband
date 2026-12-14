@@ -3,13 +3,14 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { basename } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
-import { encodePlaintext, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
+import { encodePlaintext, MAX_RECIPIENTS, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { sealSessions, type SendState } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { decode, encode, fields } from '../src/local.ts';
 import { MAX_SESSION_OFFERS, verifyControl } from '../src/session-control.ts';
+import { HostedDirectoryChangedError } from './hosted-agent.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { pairFor, positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   type PreparedRoom } from './relay.ts';
@@ -46,8 +47,9 @@ function claimChanged(error: unknown): boolean {
 }
 
 function directoryChanged(error: unknown): boolean {
-  return error instanceof RelayUnavailableError && error.cause instanceof RelayResponseError
-    && error.cause.status === 409 && (error.cause.code === 'directory_changed' || error.cause.code === 'membership_changed');
+  return error instanceof HostedDirectoryChangedError
+    || (error instanceof RelayUnavailableError && error.cause instanceof RelayResponseError
+      && error.cause.status === 409 && (error.cause.code === 'directory_changed' || error.cause.code === 'membership_changed'));
 }
 
 function readAttachment(path: string, bytes: Buffer, limit: number): number | undefined {
@@ -293,21 +295,28 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
 function activeClaims(value: unknown, instances: string[]): Map<string, string> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid active sessions');
   return new Map(Object.entries(value).map(([instance, id]) => {
-    if (!instances.includes(instance) || typeof id !== 'string') throw new Error('Invalid active session');
+    if (typeof id !== 'string') throw new Error('Invalid active session');
     decode(id, 32);
+    if (!instances.includes(instance)) {
+      decode(instance, 16);
+      throw new ClaimedRecipientsChangedError('Active sessions reference a different recipient set');
+    }
     return [instance, id];
   }));
 }
 
 function claimedTargets(context: PreparedRoom, recipients: number[], value: unknown,
   sessions: ReadonlyMap<string, SavedSession>, active: ReadonlyMap<string, string>, expiresAt: number) {
-  if (!Array.isArray(value) || value.length === 0 || value.length >= context.room.peers.length) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_RECIPIENTS) {
     throw new Error('Invalid claimed prekey recipients');
   }
   const members = context.room.peers.map(({ instanceId }) => encode(instanceId));
   let previous = -1;
   const indices = value.map((claim) => {
-    const index = members.indexOf(claim?.instance);
+    const instance = claim?.instance;
+    decode(instance, 16);
+    const index = members.indexOf(instance);
+    if (index === -1) throw new ClaimedRecipientsChangedError('Claim references an unknown instance');
     if (index <= previous || index === context.own) {
       throw new Error('Invalid claimed prekey recipient');
     }

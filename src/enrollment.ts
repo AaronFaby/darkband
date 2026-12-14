@@ -1,10 +1,10 @@
 import { requireBytes } from './crypto/bytes.ts';
-import { CLOCK_SKEW } from './crypto/identity.ts';
+import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, Trust } from './crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, requireGrant, type Grant } from './local.ts';
 
-export type Invite = { grant: Grant; signature: string };
+export type Invite = { grant: Grant; signature: string; adminCert?: string };
 export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny';
 
 const context = 'asm/v1/enrollment-grant';
@@ -12,27 +12,31 @@ const requestContext = 'asm/v1/request';
 
 export class EnrollmentExpiredError extends Error {}
 
-export function invite(grant: Grant, masterSeed: Uint8Array): Invite {
+export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string): Invite {
   const approved = requireGrant(grant);
-  const body = utf8.encode(JSON.stringify(approved));
-  const signature = sign(context, body, masterSeed);
-  if (!verify(context, body, signature, decode(approved.master))) throw new Error('Grant does not match the signing master');
-  return { grant: approved, signature: encode(signature) };
+  const body = utf8.encode(JSON.stringify(adminCert === undefined ? approved : { grant: approved, adminCert }));
+  const signature = sign(context, body, signingSeed);
+  const key = adminCert === undefined ? decode(approved.master) : readCertificatePublicKey(decode(adminCert, CERTIFICATE_BYTES));
+  if (!verify(context, body, signature, key)) throw new Error('Grant does not match the signing key');
+  return { grant: approved, signature: encode(signature), ...(adminCert === undefined ? {} : { adminCert }) };
 }
 
-export async function verifyInviteSignature(value: Invite, masterHash: string): Promise<Grant> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 ||
-    !Object.hasOwn(value, 'grant') || !Object.hasOwn(value, 'signature')) {
-    throw new TypeError('Invalid enrollment invitation');
-  }
+export async function verifyInviteSignature(value: Invite, masterHash: string, now?: number): Promise<Grant> {
+  const delegated = Object.hasOwn(value ?? {}, 'adminCert');
+  fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []));
   const grant = requireGrant(value.grant);
   const master = decode(grant.master);
   const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));
   const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-  if (hex !== masterHash || !verify(context, utf8.encode(JSON.stringify(grant)), signature, master)) {
-    throw new Error('Invalid enrollment invitation signature or master fingerprint');
+  if (hex !== masterHash) throw new Error('Invalid enrollment invitation master fingerprint');
+  let key = master;
+  if (delegated) {
+    const admin = decodeField(value.adminCert, CERTIFICATE_BYTES);
+    ({ publicKey: key } = await new Trust(master).verifyAdminCertificate(admin, now ?? certificateMetadata(admin).validFrom));
   }
+  const body = utf8.encode(JSON.stringify(delegated ? { grant, adminCert: value.adminCert } : grant));
+  if (!verify(context, body, signature, key)) throw new Error('Invalid enrollment invitation signature');
   return grant;
 }
 
@@ -42,7 +46,7 @@ export function requireFreshInvite(grant: Grant, now: number) {
 }
 
 export async function verifyInvite(value: Invite, masterHash: string, now: number): Promise<Grant> {
-  const grant = await verifyInviteSignature(value, masterHash);
+  const grant = await verifyInviteSignature(value, masterHash, now);
   requireFreshInvite(grant, now);
   return grant;
 }

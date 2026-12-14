@@ -146,10 +146,15 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
     expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey, typed: true }));
   });
   for (const strict of [true, false]) {
-    test(`${sender.name} → ${recipient.name} one JSON ciphertext with attachments for three ${strict ? "strict" : "fallback"} room recipients`, async () => {
-      const keys = await Promise.all(["one-time", "one-time", strict ? "one-time" : "fallback"].map((kind) =>
-        run(recipient, "generateSigned", { kind })));
+    const kinds = strict ? Array(7).fill("one-time") : ["one-time", "one-time", "fallback"];
+    test(`${sender.name} → ${recipient.name} one JSON ciphertext with attachments for ${kinds.length} ${strict ? "strict" : "fallback"} room recipients`, async () => {
+      const keys = await Promise.all(kinds.map((kind) => run(recipient, "generateSigned", { kind })));
       const { contexts, ...input } = await prepareRoom(keys.map(({ record, signerPublicKey }) => ({ record, signerPublicKey })), strict);
+      if (strict) {
+        // Fill the 174 padded blocks available with seven setup wraps.
+        input.message.body = { ...input.message.body, extra: "" };
+        input.message.body.extra = "x".repeat(174 * 1024 - 4 - Buffer.byteLength(JSON.stringify(input.message)));
+      }
       const { wire } = await run(sender, "roomSeal", { contexts, ...input });
       for (const [index, context] of contexts.entries()) {
         const opened = await run(recipient, "pairwiseOpen", {

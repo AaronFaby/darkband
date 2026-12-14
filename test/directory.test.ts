@@ -6,8 +6,8 @@ import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion, eligibleRecipients, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
-import { decode, encode, issue, prove, readRoomManifest, relayOrigin } from '../src/local.ts';
+import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, MAX_DIRECTORY_INSTANCES, reviseDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
+import { decode, encode, issue, prove, readRoomManifest, relayOrigin, type Proof } from '../src/local.ts';
 
 const day = 86400;
 const now = 1_780_000_000;
@@ -28,11 +28,17 @@ const fixture = (async () => {
   return createDirectory(manifest, authority, now);
 })();
 
-function resign(directory: Directory, change: (body: { list: string; certificates: [string[], string[]]; quarantined?: unknown }) => void) {
+function resign(directory: Directory, change: (body: {
+  list: string; certificates: string[][]; quarantined?: unknown; enrollments?: { proof: Proof; enrolledAt: number }[];
+}) => void) {
   const data = JSON.parse(new TextDecoder().decode(decode(directory.body)));
   change(data);
   const bytes = new TextEncoder().encode(JSON.stringify(data));
   return { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, seed(2))) };
+}
+
+function sibling(value: number, grant = grants[0], key = value) {
+  return prove({ ...grant, instanceId: encode(id(value)), nonce: encode(id(value)), expiresAt: now + 60 }, seed(key), now);
 }
 
 test('hosted enrollment pins the master, authenticates immutable genesis and accepts only canonical relay origins', async () => {
@@ -59,6 +65,78 @@ test('hosted enrollment pins the master, authenticates immutable genesis and acc
   const resigned = { ...initial, manifest };
   assert.equal((await verifyDirectory(resigned, masterHash, now)).id, room.id);
   await assert.rejects(verifyDirectory(resigned, masterHash, now, initial), /changed the room genesis/);
+});
+
+test('a signed sibling joins the existing room with independent delivery, renewal and revocation', async () => {
+  const initial = await fixture;
+  const original = await verifyDirectory(initial, masterHash, now);
+  const proof = sibling(50);
+  const prekeySeed = seed(55);
+  const prekey = await signPrekey(generateKeyPair(XWING_SUITE, prekeySeed).publicKey, 'one-time', now, now + day, seed(5));
+  const originalPair = { room: decode(original.id), epoch: 1, strict: true, sender: original.peers[0], recipient: original.peers[1], prekey };
+  const originalWire = await new Sender(original.trust, originalPair, seed(4)).seal('before sibling enrollment', now, now + day);
+
+  const next = await reviseDirectory(initial, authority, 'enroll', undefined, now + 1, proof);
+  assert.deepEqual(next.manifest, initial.manifest);
+  assert.deepEqual(directoryMembers(next), [...directoryMembers(initial), { grant: proof.grant, publicKey: proof.publicKey }]);
+  const room = await verifyDirectory(next, masterHash, now + 1, initial, proof);
+  assert.equal(room.id, original.id);
+  assert.deepEqual(room.peers[2].agentId, room.peers[0].agentId);
+  assert.deepEqual(await eligibleRecipients(room, 0, now + 1), [1, 2]);
+  assert.deepEqual(await eligibleRecipients(room, 2, now + 1), [0, 1]);
+  const historical = await deliveryRoom(next, room, originalWire, now + 1, 1);
+  assert.equal(await new Receiver(historical.trust, { ...originalPair, sender: historical.peers[0], recipient: historical.peers[1] },
+    prekeySeed).open(originalWire, now + 1), 'before sibling enrollment');
+  await assert.rejects(deliveryRoom(next, room, originalWire, now + 1, 2), /does not match the room peers/);
+
+  const siblingPair = { ...originalPair, sender: room.peers[2], recipient: room.peers[1] };
+  const siblingWire = await new Sender(room.trust, siblingPair, seed(50)).seal('sent by sibling', now + 2, now + day);
+  const renewed = await reviseDirectory(next, authority, 'renew', 2, now + 61);
+  const renewedRoom = await verifyDirectory(renewed, masterHash, now + 61, initial, proof);
+  const queued = await deliveryRoom(renewed, renewedRoom, siblingWire, now + 61, 1);
+  assert.equal(await new Receiver(queued.trust, { ...siblingPair, sender: queued.peers[2], recipient: queued.peers[1] },
+    prekeySeed).open(siblingWire, now + 61), 'sent by sibling');
+  assert.equal(directoryCertificate(renewed, 0), directoryCertificate(initial, 0));
+  assert.notEqual(directoryCertificate(renewed, 2), directoryCertificate(next, 2));
+
+  const quarantined = await reviseDirectory(renewed, authority, 'quarantine', 2, now + 62);
+  assert.deepEqual((await verifyDirectory(quarantined, masterHash, now + 62)).quarantined, [proof.grant.instanceId]);
+  const revoked = await reviseDirectory(quarantined, authority, 'revoke', 2, now + 63);
+  const revokedRoom = await verifyDirectory(revoked, masterHash, now + 63, next);
+  assert.deepEqual(await eligibleRecipients(revokedRoom, 0, now + 63), [1]);
+  assert.deepEqual(revokedRoom.trust.revocations!.deniedInstanceIds.map(encode), [proof.grant.instanceId]);
+  assert.equal(revokedRoom.trust.revocations!.revokedSerials.length, 2);
+  await assert.rejects(deliveryRoom(revoked, revokedRoom, siblingWire, now + 63), /Revoked sender instance/);
+});
+
+test('sibling roster is append-only and accepts only distinct proofs of an existing agent', async () => {
+  const initial = await fixture;
+  const proof = sibling(50);
+  const enroll = (previous: Directory, proof: Proof, at = now + 1) => reviseDirectory(previous, authority, 'enroll', undefined, at, proof);
+  const next = await enroll(initial, proof);
+  const other = await enroll(initial, sibling(51));
+  await assert.rejects(verifyDirectory(other, masterHash, now + 1, next), /enrollment history rollback or conflict/);
+  await assert.rejects(verifyDirectory(resign(next, (body) => {
+    body.enrollments![0].enrolledAt++;
+  }), masterHash, now + 1, initial), /initial certificate time/);
+  await assert.rejects(verifyDirectory(next, masterHash, now + 1, initial, sibling(52)), /does not match this room/);
+  await assert.rejects(enroll(next, proof), /distinct instance ID, grant nonce and signing key/);
+  await assert.rejects(enroll(next, sibling(53, grants[0], 4)), /distinct instance ID, grant nonce and signing key/);
+  await assert.rejects(enroll(next, prove({ ...proof.grant, instanceId: encode(id(54)) }, seed(54), now)), /distinct instance ID, grant nonce and signing key/);
+  await assert.rejects(enroll(next, { ...sibling(54), signature: proof.signature }), /Invalid enrollment proof signature/);
+  for (const grant of [
+    { ...grants[0], agentId: encode(id(55)) }, { ...grants[0], relay: 'https://other.example.com' },
+    { ...grants[0], master: encode(generateSigningKeyPair(seed(56)).publicKey) },
+  ]) {
+    await assert.rejects(enroll(next, sibling(57, grant)), /existing agent/);
+  }
+  await assert.rejects(enroll(next, sibling(58), now + 60), /grant has expired/);
+
+  let full = await reviseDirectory(next, authority, 'revoke', 2, now + 2);
+  for (let i = 3; i < MAX_DIRECTORY_INSTANCES; i++) full = await enroll(full, sibling(60 + i, grants[i % 2]), now + i);
+  assert.equal(directoryMembers(full).length, MAX_DIRECTORY_INSTANCES);
+  assert.equal((await verifyDirectory(full, masterHash, now + 8)).peers.length, MAX_DIRECTORY_INSTANCES);
+  await assert.rejects(enroll(full, sibling(70), now + 8), /instance roster is full/);
 });
 
 test('an offline peer can adopt both post-expiry renewals and decrypt a queued session using its original certificate hashes', async () => {

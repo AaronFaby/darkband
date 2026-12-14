@@ -13,6 +13,7 @@ if (process.env.DARKBAND_TEST_WATCH_TIMERS === '1') {
 }
 
 let publishGate = process.env.DARKBAND_TEST_PUBLISH_GATE;
+let requestGate = process.env.DARKBAND_TEST_REQUEST_GATE;
 const watch = process.env.DARKBAND_TEST_WATCH_RELAY === '1';
 const fetchRelay = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
@@ -28,6 +29,12 @@ globalThis.fetch = async (url, init) => {
     while (!existsSync(gate)) await sleep(25);
     const status = Number(readFileSync(gate, 'utf8'));
     return Response.json({ error: 'stale_directory' }, { status });
+  }
+  if (requestGate && path.endsWith('/' + process.env.DARKBAND_TEST_REQUEST_OPERATION)) {
+    const gate = requestGate;
+    requestGate = undefined;
+    console.error(`Waiting at ${path}`);
+    while (!existsSync(gate)) await sleep(25);
   }
   const response = await fetchRelay(url, init);
   if (send?.wire && response.ok && process.env.DARKBAND_TEST_DROP_SEND === 'after') {

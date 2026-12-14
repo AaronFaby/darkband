@@ -6,8 +6,9 @@ import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { deliveryRoom, directoryDeadlines, directoryMembers, directoryVersion, eligibleRecipients, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
-import { decode, encode, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
-import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAt, membershipId, membershipSigner, verifyMembership } from "../src/membership.ts";
+import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
+import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
+  verifyLiveAgents, verifyMembership } from "../src/membership.ts";
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 
 const MAX_POST_BYTES = 1024 * 1024;
@@ -169,7 +170,8 @@ export class Room extends DurableObject {
       );
       CREATE TABLE IF NOT EXISTS enrollments (
         nonce TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, grant_json TEXT NOT NULL,
-        proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0
+        proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
+        sibling INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS sessions (
         sender INTEGER NOT NULL, recipient INTEGER NOT NULL, session_id TEXT NOT NULL,
@@ -254,6 +256,9 @@ export class Room extends DurableObject {
     }
     if (!this.sql.exec("PRAGMA table_info(messages)").toArray().some(({ name }) => name === "epoch")) {
       this.sql.exec("ALTER TABLE messages ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1");
+    }
+    if (!this.sql.exec("PRAGMA table_info(enrollments)").toArray().some(({ name }) => name === "sibling")) {
+      this.sql.exec("ALTER TABLE enrollments ADD COLUMN sibling INTEGER NOT NULL DEFAULT 0");
     }
     const deadline = this.#nextAlarm();
     if (Number.isFinite(deadline)) {
@@ -397,10 +402,7 @@ export class Room extends DurableObject {
     const targets = room.membership.members.filter((index) => !prior?.members.includes(index) ||
       room.membership.admins.includes(index) && !prior.admins.includes(index));
     const verifiedAt = nowSeconds();
-    const certificates = await verified(() => Promise.all(targets.map((index) => {
-      const { chain, agentId, instanceId } = room.peers[index];
-      return room.trust.verify(chain, agentId, instanceId, verifiedAt);
-    })), 403, "invalid_member");
+    const certificates = await verified(() => verifyLiveAgents(room, targets, verifiedAt), 403, "invalid_member");
     await this.#fenceProject(id);
     this.ctx.storage.transactionSync(() => {
       const committedAt = nowSeconds();
@@ -680,7 +682,7 @@ export class Room extends DurableObject {
   }
 
   #enrollment(grant) {
-    const row = this.first("SELECT grant_json,proof,denied,approved FROM enrollments WHERE nonce = ? OR instance = ?",
+    const row = this.first("SELECT grant_json,proof,denied,approved,sibling FROM enrollments WHERE nonce = ? OR instance = ?",
       grant.nonce, grant.instanceId);
     require(!row || row.grant_json === JSON.stringify(grant), 409, "grant_conflict");
     return row;
@@ -721,12 +723,21 @@ export class Room extends DurableObject {
   }
 
   async #invites(invites, origin) {
-    require(Array.isArray(invites) && invites.length >= 2 && invites.length <= 4, 400, "invalid_invites");
+    require(Array.isArray(invites) && invites.length >= 1 && invites.length <= 4 &&
+      (invites.length === 1 || invites.every((invite) => !Object.hasOwn(invite ?? {}, "adminCert"))), 400, "invalid_invites");
     const grants = await Promise.all(invites.map((invite) => this.#invite(invite, origin)));
     require(grants.every(({ master }) => master === grants[0].master) &&
       ["agentId", "instanceId", "nonce"].every((field) => new Set(grants.map((grant) => grant[field])).size === grants.length),
     400, "invalid_invites");
     return grants;
+  }
+
+  #siblingInvite(invite, grant, directory) {
+    require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
+    require(grant.relay === directory.origin, 403, "invalid_origin");
+    const { data } = readRoomManifest(json(directory.snapshot).manifest);
+    require(invite.adminCert === data.admin, 403, "invalid_invite");
+    require(data.members.some((member) => member.grant.agentId === grant.agentId), 403, "unknown_agent");
   }
 
   async #publishDirectory(input, origin) {
@@ -754,7 +765,9 @@ export class Room extends DurableObject {
     }, 400, "invalid_directory");
     require(room.relay === origin, 403, "invalid_origin");
     require(now < room.cutoff, 403, "stale_directory");
-    const members = saved ? undefined : directoryMembers(directory);
+    const members = directoryMembers(directory);
+    const priorCount = previous ? directoryMembers(previous).length : 0;
+    require(saved || members.length === readRoomManifest(directory.manifest).data.members.length, 400, "invalid_directory");
     const genesis = JSON.stringify(directory.manifest);
     for (const { room } of this.sql.exec("SELECT room FROM project_requests WHERE pending = 1").toArray()) {
       await this.#fenceProject(room);
@@ -765,17 +778,22 @@ export class Room extends DurableObject {
       require(current?.version === saved?.version, 409, "directory_changed");
       const committedAt = nowSeconds();
       require(committedAt >= now && committedAt < room.cutoff, 403, "stale_directory");
+      for (let index = priorCount; index < members.length; index++) {
+        const { grant, publicKey } = members[index];
+        requireFreshInvite(grant, committedAt);
+        const row = this.#enrollment(grant);
+        require(!row?.denied, 403, "enrollment_denied");
+        require(row?.proof && (!saved || row.sibling) && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
+        this.sql.exec("UPDATE enrollments SET approved = 1 WHERE nonce = ?", grant.nonce);
+        if (saved) {
+          this.sql.exec("INSERT INTO project_members (room,recipient,joined) SELECT room,?,joined FROM project_members WHERE recipient = ?",
+            index, membershipAgent(room, index));
+        }
+      }
       if (current) {
         this.sql.exec("UPDATE directory SET version = ?, snapshot = ? WHERE singleton = 1", version, snapshot);
         this.#pruneExpired(committedAt, room);
       } else {
-        for (const { grant, publicKey } of members) {
-          requireFreshInvite(grant, committedAt);
-          const row = this.#enrollment(grant);
-          require(!row?.denied, 403, "enrollment_denied");
-          require(row?.proof && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
-          this.sql.exec("UPDATE enrollments SET approved = 1 WHERE nonce = ?", grant.nonce);
-        }
         this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
         this.sql.exec("INSERT INTO directory VALUES (1, ?, ?, ?)", version, origin, snapshot);
       }
@@ -808,16 +826,24 @@ export class Room extends DurableObject {
       if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
       this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
       if (enrolling) {
-        require(!directory || row?.approved, 403, "enrollment_closed");
+        const sibling = Object.hasOwn(invite, "adminCert");
+        if (sibling || directory && !row?.approved) {
+          this.#siblingInvite(invite, grant, directory);
+          const { validFrom, expiresAt } = certificateMetadata(decode(invite.adminCert));
+          require(row?.approved || now >= validFrom && now < expiresAt, 403, "invalid_invite");
+        }
         if (!row) {
-          this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof) VALUES (?,?,?,?)",
-            grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof));
+          this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof,sibling) VALUES (?,?,?,?,?)",
+            grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof), Number(sibling));
         } else {
           require(json(row.proof).publicKey === publicKey, 409, "grant_claimed");
+          if (sibling && !row.sibling && !row.approved) {
+            this.sql.exec("UPDATE enrollments SET sibling = 1 WHERE nonce = ?", grant.nonce);
+          }
         }
       }
       this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
-      if (directory) {
+      if (directory && row?.approved) {
         const snapshot = json(directory.snapshot);
         return enrolling ? { status: "approved", directory: snapshot } : { directory: snapshot };
       }
@@ -844,13 +870,19 @@ export class Room extends DurableObject {
       require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
       for (const grant of grants) requireFreshInvite(grant, committedAt);
       this.#acceptNonce(`admin:${encode(certificate.serial)}`, signed, committedAt, 401);
+      const directory = this.#directory();
+      if (grants.length === 1) {
+        this.#siblingInvite(invites[0], grants[0], directory);
+        require(invites[0].adminCert === adminCert, 401, "invalid_auth");
+      }
       if (!denying) return { proofs: grants.map((grant) => {
         const row = this.#enrollment(grant);
-        return row?.proof && !row.denied ? json(row.proof) : null;
+        return row?.proof && !row.denied && (grants.length > 1 || row.sibling) ? json(row.proof) : null;
       }) };
-      require(!this.#directory(), 409, "enrollment_closed");
       const grant = grants[target];
-      this.#enrollment(grant);
+      require(!directory || grants.length === 1, 409, "enrollment_closed");
+      const row = this.#enrollment(grant);
+      require(!row?.approved, 409, "enrollment_closed");
       this.sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,denied) VALUES (?,?,?,1) " +
         "ON CONFLICT(nonce) DO UPDATE SET denied = 1", grant.nonce, grant.instanceId, JSON.stringify(grant));
       return { ok: true };
@@ -1174,7 +1206,7 @@ export class Room extends DurableObject {
       check(now);
       require(!hasExpiry || Number.isSafeInteger(exp) && exp > now && exp - now <= MAX_MESSAGE_AGE + CLOCK_SKEW,
         400, "invalid_message_expiry");
-      const openings = {};
+      const openings = { room_size: roomSize(room) };
       const live = {};
       const unavailable = {};
       const claims = [];
@@ -1373,7 +1405,12 @@ export class Room extends DurableObject {
       const plan = this.first("SELECT openings FROM send_plans WHERE sender = ? AND message_id = ? AND expires > ?",
         caller, id, acceptedAt);
       const openings = plan && json(plan.openings);
-      if (!plan) {
+      if (openings) {
+        // Older plans were made with one instance per agent.
+        const members = room.membership?.members ?? [...room.peers.keys()];
+        const plannedSize = openings.room_size ?? members.filter((index) => membershipAgent(room, index) === index).length;
+        require(plannedSize === roomSize(room), 409, "recipients_changed");
+      } else {
         require(addressed.size === recipients.length, group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
       }
       const results = [];
@@ -1388,7 +1425,8 @@ export class Room extends DurableObject {
             opening?.unusable !== active.session_id &&
             !(opening?.needsAck === active.session_id && exp - active.prekey_expiry > MAX_MESSAGE_AGE &&
               !this.#validAck(active, ts, acceptedAt)) && this.#hasNextIndex(caller, recipient);
-          const validClaim = key?.record && key.valid_from <= Math.min(ts, acceptedAt) && key.expires > Math.max(ts, acceptedAt);
+          const validClaim = key?.record && key.valid_from <= Math.min(ts, acceptedAt) &&
+            key.expires > Math.max(ts, acceptedAt);
           require(!usable && !validClaim &&
             !this.#availableKey(recipient, acceptedAt, ts, room.strict), 409, "recipients_changed");
           results.push({ instance, status: "skipped", reason: "no_prekey" });

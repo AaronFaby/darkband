@@ -2,9 +2,10 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CLOCK_SKEW, RevocationListFreshnessError, signAdmin } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, signAdmin } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { createDirectory, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
+import { createDirectory, directoryCertificate, directoryDeadlines, directoryMembers, directoryVersion, MAX_DIRECTORY_INSTANCES,
+  reviseDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, issueWithAdmin, relayOrigin, requireProof, requireRetention, type Proof, type Retention } from '../src/local.ts';
 import { authenticatedHostedRequest, hostedRequest, relayResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -21,12 +22,15 @@ interface Admin extends Authority {
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
+type SiblingInvite = { invite: Invite; output: string; denied?: true };
 
 class StagedListCutoffError extends Error {}
 
 const adminKey = 'hosted:admin';
 const directoryKey = 'hosted:admin-directory';
 const publicationKey = 'hosted:published-version';
+const siblingInvitesKey = 'hosted:sibling-invites';
+const siblingPublicationKey = 'hosted:sibling-publication';
 const day = 86400;
 
 export function roleIndex(role: string | undefined): number {
@@ -115,14 +119,14 @@ export async function initializeHosted(
   console.error(`Keep ${masterPath} offline after initialization`);
 }
 
-async function enrollmentProofs(admin: Admin): Promise<(Proof | null)[]> {
+async function enrollmentProofs(admin: Admin, invites = admin.invites): Promise<(Proof | null)[]> {
   const { proofs } = await authenticatedHostedRequest(admin.relay, 'pending',
-    { invites: admin.invites, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
-  if (!Array.isArray(proofs) || proofs.length !== admin.invites.length) throw new Error('Invalid pending enrollment response');
+    { invites, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
+  if (!Array.isArray(proofs) || proofs.length !== invites.length) throw new Error('Invalid pending enrollment response');
   return proofs.map((value: unknown, index) => {
     if (value === null) return null;
     const proof = requireProof(value);
-    if (JSON.stringify(proof.grant) !== JSON.stringify(admin.invites[index].grant)) {
+    if (JSON.stringify(proof.grant) !== JSON.stringify(invites[index].grant)) {
       throw new Error('Enrollment proof does not match its issued grant');
     }
     return proof;
@@ -146,11 +150,91 @@ export async function pending(db: DatabaseSync): Promise<void> {
 export async function deny(db: DatabaseSync, target: number): Promise<void> {
   const admin = requireAdmin(db);
   requireRole(admin, target);
+  await denyInvite(admin, admin.invites, target);
+}
+
+async function denyInvite(admin: Admin, invites: Invite[], target: number): Promise<void> {
   const result = await authenticatedHostedRequest(admin.relay, 'deny',
-    { invites: admin.invites, target, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
+    { invites, target, adminCert: admin.adminCert }, admin.adminSeed, nowSeconds());
   if (result.ok !== true) {
     throw new Error('Invalid enrollment denial response');
   }
+}
+
+function siblingInvites(db: DatabaseSync): SiblingInvite[] {
+  return metadata<SiblingInvite[]>(db, siblingInvitesKey) ?? [];
+}
+
+export function inviteSibling(db: DatabaseSync, role: string, output: string): void {
+  const admin = requireAdmin(db);
+  const target = roleIndex(role);
+  requireRole(admin, target);
+  const file = resolve(output);
+  directory(dirname(file));
+  const original = admin.invites[target].grant;
+  const record = transaction(db, () => {
+    const saved = siblingInvites(db);
+    const existing = saved.find((entry) => entry.output === file);
+    if (existing) {
+      if (existing.invite.grant.agentId !== original.agentId) throw new Error('That invitation path belongs to another agent');
+      return existing;
+    }
+    if (directoryMembers(publishableDirectory(db)).length >= MAX_DIRECTORY_INSTANCES) {
+      throw new Error(`The directory already contains ${MAX_DIRECTORY_INSTANCES} instances`);
+    }
+    if (existsSync(file)) throw new Error('Choose a new path for the instance invitation');
+    const seed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
+    try {
+      const signed = invite({ ...original, instanceId: randomId(), nonce: randomId(), expiresAt: nowSeconds() + 3600 },
+        seed, admin.adminCert);
+      const created = { invite: signed, output: file };
+      setMetadata(db, siblingInvitesKey, [...saved, created]);
+      return created;
+    } finally {
+      seed.fill(0);
+    }
+  });
+  writeDocument(file, record.invite);
+  console.log(record.invite.grant.instanceId);
+}
+
+export async function pendingSiblings(db: DatabaseSync): Promise<void> {
+  const admin = requireAdmin(db);
+  const active = new Set(directoryMembers(wantedDirectory(db)).map(({ grant }) => grant.instanceId));
+  const entries = [];
+  for (const { invite, denied } of siblingInvites(db)) {
+    const { agentId, instanceId, expiresAt } = invite.grant;
+    if (denied || active.has(instanceId) || expiresAt <= nowSeconds()) continue;
+    let proof;
+    try {
+      [proof] = await enrollmentProofs(admin, [invite]);
+    } catch (error) {
+      if (error instanceof RelayResponseError && error.code === 'enrollment_expired') continue;
+      throw error;
+    }
+    entries.push({
+      role: roles[admin.invites.findIndex(({ grant }) => grant.agentId === agentId)],
+      agent_id: agentId, instance_id: instanceId,
+      ...(proof ? { fingerprint: publicKeyFingerprint(proof.publicKey) } : { status: 'awaiting_enrollment' }),
+    });
+  }
+  console.log(JSON.stringify(entries));
+}
+
+function requireSiblingInvite(db: DatabaseSync, instance: string): Invite {
+  const record = siblingInvites(db).find(({ invite }) => invite.grant.instanceId === instance);
+  if (!record) throw new Error('Unknown instance invitation');
+  return record.invite;
+}
+
+export async function denySibling(db: DatabaseSync, instance: string): Promise<void> {
+  const admin = requireAdmin(db);
+  const invite = requireSiblingInvite(db, instance);
+  await denyInvite(admin, [invite], 0);
+  transaction(db, () => {
+    setMetadata(db, siblingInvitesKey, siblingInvites(db).map((record) =>
+      record.invite.grant.instanceId === instance ? { ...record, denied: true } : record));
+  });
 }
 
 function wantedDirectory(db: DatabaseSync): Directory {
@@ -159,20 +243,107 @@ function wantedDirectory(db: DatabaseSync): Directory {
   return current;
 }
 
+function publishableDirectory(db: DatabaseSync): Directory {
+  const directory = wantedDirectory(db);
+  if (metadata(db, siblingPublicationKey) || (metadata<number>(db, publicationKey) ?? 0) !== directoryVersion(directory)) {
+    throw new Error('Run publish to resolve the staged directory first');
+  }
+  return directory;
+}
+
+export async function listInstances(db: DatabaseSync, json: boolean): Promise<void> {
+  const admin = requireAdmin(db);
+  const directory = publishableDirectory(db);
+  const now = nowSeconds();
+  const room = await verifyDirectory(directory, admin.masterHash, directoryDeadlines(directory).issuedAt);
+  const denied = new Set(room.trust.revocations?.deniedInstanceIds.map(encode));
+  const entries = directoryMembers(directory).map(({ grant, publicKey }, index) => {
+    const { expiresAt } = certificateMetadata(room.peers[index].chain.instance);
+    return {
+      role: roles[admin.invites.findIndex(({ grant: original }) => original.agentId === grant.agentId)],
+      agent_id: grant.agentId, instance_id: grant.instanceId, fingerprint: publicKeyFingerprint(publicKey),
+      status: denied.has(grant.instanceId) ? 'revoked' : expiresAt <= now ? 'expired' : 'active',
+      quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
+    };
+  });
+  if (json) console.log(JSON.stringify(entries));
+  else for (const { role, instance_id, status, quarantined } of entries) {
+    console.log(`${role} ${instance_id} ${status}${quarantined ? ' quarantined' : ''}`);
+  }
+}
+
+async function publishDirectory(admin: Admin, directory: Directory): Promise<void> {
+  const output = await hostedRequest(admin.relay, 'publish', { directory });
+  if (output.ok !== true || output.version !== directoryVersion(directory)) throw new Error('Invalid directory publication response');
+}
+
+async function publishSibling(db: DatabaseSync, admin: Admin): Promise<RelayResponseError | undefined> {
+  const draft = metadata<Directory>(db, siblingPublicationKey);
+  if (!draft) return;
+  let rejected: RelayResponseError | undefined;
+  try {
+    // Replaying the exact draft can recover a committed approval after the invite expires.
+    await publishDirectory(admin, draft);
+  } catch (error) {
+    if (metadata<Directory>(db, siblingPublicationKey)?.signature !== draft.signature) return;
+    if (!(error instanceof RelayResponseError)
+      || !(error.status === 403 && ['enrollment_expired', 'enrollment_denied', 'stale_directory'].includes(String(error.code))
+        || error.status === 409 && error.code === 'missing_enrollment_proof')) throw error;
+    rejected = error;
+  }
+  transaction(db, () => {
+    if (metadata<Directory>(db, siblingPublicationKey)?.signature !== draft.signature) return;
+    if (!rejected) {
+      setMetadata(db, directoryKey, draft);
+      setMetadata(db, publicationKey, directoryVersion(draft));
+    }
+    db.prepare('DELETE FROM metadata WHERE name = ?').run(siblingPublicationKey);
+  });
+  return rejected;
+}
+
+export async function approveSibling(db: DatabaseSync, instance: string, confirmed: string): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(confirmed)) throw new Error('Expected the reported lowercase SHA-256 fingerprint');
+  const admin = requireAdmin(db);
+  const invite = requireSiblingInvite(db, instance);
+  for (;;) {
+    await publishHosted(db);
+    const previous = wantedDirectory(db);
+    const known = directoryMembers(previous).find(({ grant }) => grant.instanceId === instance);
+    if (known) {
+      if (publicKeyFingerprint(known.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
+      return;
+    }
+    const [proof] = await enrollmentProofs(admin, [invite]);
+    if (!proof) throw new Error('This instance has no pending enrollment proof');
+    if (publicKeyFingerprint(proof.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
+    const draft = await reviseDirectory(previous, admin, 'enroll', undefined, nowSeconds(), proof);
+    const staged = transaction(db, () => {
+      const version = directoryVersion(previous);
+      if (metadata(db, siblingPublicationKey) || directoryVersion(wantedDirectory(db)) !== version
+        || metadata<number>(db, publicationKey) !== version) return false;
+      storeMetadata(db, siblingPublicationKey, draft);
+      return true;
+    });
+    if (!staged) continue;
+    const rejected = await publishSibling(db, admin);
+    if (rejected) throw rejected;
+  }
+}
+
 export async function publishHosted(db: DatabaseSync): Promise<void> {
   const admin = requireAdmin(db);
   for (;;) {
     const directory = wantedDirectory(db);
     const version = directoryVersion(directory);
-    if ((metadata<number>(db, publicationKey) ?? 0) >= version) return;
+    if ((metadata<number>(db, publicationKey) ?? 0) >= version) break;
     const now = nowSeconds();
     try {
       await verifyDirectory(directory, admin.masterHash, now);
-      const output = await hostedRequest(admin.relay, 'publish', { directory });
-      if (output.ok !== true || output.version !== version) throw new Error('Invalid directory publication response');
+      await publishDirectory(admin, directory);
     } catch (error) {
       if (directoryVersion(wantedDirectory(db)) > version) continue;
-      if ((metadata<number>(db, publicationKey) ?? 0) >= version) return;
+      if ((metadata<number>(db, publicationKey) ?? 0) >= version) break;
       if (error instanceof RevocationListFreshnessError && now >= directoryDeadlines(directory).list - CLOCK_SKEW) {
         throw new StagedListCutoffError('The staged revocation list reached its cutoff. Run refresh to sign and publish the latest state', { cause: error });
       }
@@ -182,13 +353,15 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
       if ((metadata<number>(db, publicationKey) ?? 0) < version) setMetadata(db, publicationKey, version);
     });
   }
+  const rejected = await publishSibling(db, admin);
+  if (rejected) throw rejected;
 }
 
 export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[]): Promise<void> {
   const admin = requireAdmin(db);
   const expected = requiredMembers(confirmed, admin.invites.length);
   const check = (members: { publicKey: string }[]) => {
-    for (const [index, member] of members.entries()) {
+    for (const [index, member] of members.slice(0, admin.invites.length).entries()) {
       if (publicKeyFingerprint(member.publicKey) !== expected[index]) throw new Error(`Confirmed ${roles[index]} fingerprint does not match`);
     }
   };
@@ -220,9 +393,19 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
   await publishHosted(db);
 }
 
-async function revise(db: DatabaseSync, action: Parameters<typeof reviseDirectory>[2], target?: number, output?: string): Promise<Revision> {
+function directoryTarget(db: DatabaseSync, value: string): number {
+  const role = roles.findIndex((name) => name === value);
+  if (role !== -1) {
+    requireRole(requireAdmin(db), role);
+    return role;
+  }
+  const target = directoryMembers(wantedDirectory(db)).findIndex(({ grant }) => grant.instanceId === value);
+  if (target === -1) throw new Error('Choose a configured organization role or instance ID');
+  return target;
+}
+
+async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof reviseDirectory>[2], 'enroll'>, target?: number, output?: string): Promise<Revision> {
   const admin = requireAdmin(db);
-  if (target !== undefined) requireRole(admin, target);
   const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}` : undefined;
   const readRevision = () => {
     const saved = id ? metadata<Revision>(db, id) : undefined;
@@ -235,6 +418,7 @@ async function revise(db: DatabaseSync, action: Parameters<typeof reviseDirector
     return saved;
   };
   for (;;) {
+    await publishSibling(db, admin);
     const saved = transaction(db, readRevision);
     if (saved) return saved;
     const previous = wantedDirectory(db);
@@ -244,7 +428,7 @@ async function revise(db: DatabaseSync, action: Parameters<typeof reviseDirector
     const committed = transaction(db, () => {
       const concurrent = readRevision();
       if (concurrent) return concurrent;
-      if (directoryVersion(wantedDirectory(db)) !== directoryVersion(previous)) return undefined;
+      if (metadata(db, siblingPublicationKey) || directoryVersion(wantedDirectory(db)) !== directoryVersion(previous)) return undefined;
       setMetadata(db, directoryKey, revision.directory);
       if (id) storeMetadata(db, id, revision);
       return revision;
@@ -253,8 +437,10 @@ async function revise(db: DatabaseSync, action: Parameters<typeof reviseDirector
   }
 }
 
-export async function renewHosted(db: DatabaseSync, target: number, output: string): Promise<void> {
+export async function renewHosted(db: DatabaseSync, instance: string, output: string): Promise<void> {
   const admin = requireAdmin(db);
+  await publishSibling(db, admin);
+  const target = directoryTarget(db, instance);
   const file = resolve(output);
   directory(dirname(file));
   const id = `hosted:renewal:${file}`;
@@ -272,7 +458,7 @@ export async function renewHosted(db: DatabaseSync, target: number, output: stri
       if (directoryVersion(wantedDirectory(db)) !== version || (metadata<number>(db, publicationKey) ?? 0) < version) return false;
       const saved = metadata<Directory>(db, id + ':document') ?? current;
       setMetadata(db, id + ':document', saved);
-      writeDocument(file, { instance_id: admin.invites[target].grant.instanceId, certificate: issued.certificate, directory: saved },
+      writeDocument(file, { instance_id: encode(member.instanceId), certificate: issued.certificate, directory: saved },
         relayResponseLimit * 2);
       return true;
     });
@@ -280,12 +466,16 @@ export async function renewHosted(db: DatabaseSync, target: number, output: stri
   }
 }
 
-export async function revokeHosted(db: DatabaseSync, target: number): Promise<void> {
+export async function revokeHosted(db: DatabaseSync, instance: string): Promise<void> {
+  await publishSibling(db, requireAdmin(db));
+  const target = directoryTarget(db, instance);
   await revise(db, 'revoke', target);
   await publishHosted(db);
 }
 
-export async function setSenderQuarantine(db: DatabaseSync, target: number, action: 'quarantine' | 'release'): Promise<void> {
+export async function setSenderQuarantine(db: DatabaseSync, instance: string, action: 'quarantine' | 'release'): Promise<void> {
+  await publishSibling(db, requireAdmin(db));
+  const target = directoryTarget(db, instance);
   await revise(db, action, target);
   await publishHosted(db);
 }

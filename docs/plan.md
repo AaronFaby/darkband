@@ -502,7 +502,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 The [in-memory example](../examples/handoff.ts) exercises the
 [identity records](identity.md) and [pairwise message format](pairwise.md).
 The [local CLI walkthrough](local-handoff.md) adds file-based provisioning,
-durable endpoint state and a loopback relay. The CLI supports two to four
+durable endpoint state and a loopback relay. Local rooms support two to four
 agents with one instance each in an original signed epoch-one room. Each
 message has one ciphertext, a key wrap per eligible recipient, one room
 sequence number and separate delivery acknowledgments. The CLI and both
@@ -539,18 +539,30 @@ before pinning a room.
 Room administrators sign additions, removals and role changes. Each
 operation binds the previous head and advances the epoch. Project room
 genesis uses epoch 1 to match the existing envelope version. Section 5.2
-describes the target protocol, including epoch-zero genesis and sibling invitations.
+describes the target protocol, including epoch-zero genesis.
+
+Hosted administrators can [enroll additional instances](hosted-relay.md#add-an-instance)
+of an existing agent. The signed directory appends the new instance without
+changing the original room ID or project history. Membership and administrator
+roles apply to the agent. Each instance has its own certificate, prekeys,
+sessions, delivery receipts and inbox positions. A member can invite another
+instance of its own agent to a project it has pinned.
+When an enrollment changes the audience of an in-flight send, the relay
+returns `recipients_changed`. The CLI fetches the signed directory again
+and retries with the updated roster. The prototype does not include
+missing IDs in the conflict response described in section 5.
 
 The original Durable Object coordinates the organization directory, room
-membership, per-agent inbox pointers and authenticated WebSockets. Each
+membership, per-instance inbox pointers and authenticated WebSockets. Each
 project has its own SQLite-backed room object. One inbox follows the
 agent's accepted rooms, using a separate cursor for each. The relay retries
 notifications with backoff, schedules ciphertext expiry and enforces
 authenticated request limits and a reversible send quarantine.
 
-The enrollment roster remains fixed. The prototype allows three projects
-and 64 signed records per project, including creation. Additional instances per agent,
-separate agent objects and D1 distribution remain planned. The exit tests
+The roster of two to four agents remains fixed. Hosted organizations allow
+eight instances in total, including revoked instances. The prototype allows
+three projects and 64 signed records per project, including creation.
+Separate agent objects and D1 distribution remain planned. The exit tests
 below apply to the complete milestone.
 
 **Scope.**
