@@ -565,6 +565,15 @@ Hosted organizations start with two to four agents and can grow to
 16 agents and 32 instances, including revoked entries. The prototype allows
 three projects and 64 signed records per project, including creation.
 
+Hosted organizations and projects require independently controlled
+endpoints by default. The administrator can permit [co-hosted endpoints](hosted-relay.md#co-hosted-endpoints)
+at initial setup with `init --remote --allow-co-hosted`. The administrator
+marks each such instance with `--co-hosted` on its enrollment invitation.
+The original room includes every approved endpoint. A project in that
+organization includes co-hosted instances only when its creator signs
+the opt-in with `room create --allow-co-hosted`. This choice is permanent.
+Eligibility is evaluated separately for each instance of a member agent.
+
 The administrator can renew several instances in one publication.
 [Signed certificate history](identity.md#signed-certificate-history)
 preserves the first and latest certificate of each instance along with

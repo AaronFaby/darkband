@@ -150,6 +150,13 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
     [approved, approved]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
+  const joining = member();
+  const sibling = { ...joining.grant, agentId: reviewer.grant.agentId };
+  const enrollment = (grant) => enroll({
+    key: joining.key, invite: invite(grant, admin.privateSeed, adminCert), proof: prove(grant, joining.key.privateSeed, enrolledAt),
+  });
+  assert.deepEqual(await enrollment({ ...sibling, coHosted: true }), [403, { error: "co_hosting_disabled" }]);
+  assert.deepEqual(await enrollment(sibling), [200, { status: "pending" }]);
   assert.deepEqual(await hosted("enroll", { invite: author.invite, proof: author.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", { proof: reviewer.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", await signed("directory", { proof: reviewer.proof }, author.key)), unauthorized);

@@ -140,6 +140,11 @@ export function certificateMetadata(record: Uint8Array) {
   return { serial, validFrom, expiresAt };
 }
 
+// Read the hosting label only from an already verified instance certificate.
+export function readInstanceCoHosted(record: Uint8Array): boolean {
+  return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).coHosted;
+}
+
 function requireChild(child: CertificateFields, admin: CertificateFields) {
   if (equalBytes(child.serial, admin.serial) || child.validFrom < admin.validFrom || child.expiresAt > admin.expiresAt) {
     throw new Error('Invalid child certificate serial or lifetime');

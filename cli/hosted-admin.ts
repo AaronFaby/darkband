@@ -25,6 +25,7 @@ interface Admin extends Authority {
   invites: Invite[];
   fallbackDays?: number;
   retention?: Retention;
+  allowCoHosted?: true;
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
@@ -63,6 +64,7 @@ function requireUnused(db: DatabaseSync): void {
 
 export async function initializeHosted(
   db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
+  allowCoHosted = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
   const policy = requireRetention(retention);
@@ -104,6 +106,7 @@ export async function initializeHosted(
         revokerSeed: encode(revoker.privateSeed), invites: Array.from({ length: members ?? 2 }, makeInvite),
         ...(fallbackDays === undefined ? {} : { fallbackDays }),
         ...(policy === 'persistent' ? { retention: policy } : {}),
+        ...(allowCoHosted ? { allowCoHosted: true } : {}),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -120,6 +123,7 @@ export async function initializeHosted(
   if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
   if (fallbackDays !== undefined && admin.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
   if (retention !== undefined && (admin.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
+  if ((admin.allowCoHosted === true) !== allowCoHosted) throw new Error('This room already has a different hosting policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(`Keep ${masterPath} offline after initialization`);
@@ -146,7 +150,7 @@ function publicKeyFingerprint(publicKey: string): string {
 export async function pending(db: DatabaseSync): Promise<void> {
   const proofs = await enrollmentProofs(requireAdmin(db));
   console.log(JSON.stringify(proofs.map((proof, index) => ({
-    role: roles[index], ...(proof ? {
+    role: roles[index], co_hosted: false, ...(proof ? {
       agent_id: proof.grant.agentId, instance_id: proof.grant.instanceId,
       fingerprint: publicKeyFingerprint(proof.publicKey),
     } : { status: 'awaiting_enrollment' }),
@@ -185,7 +189,7 @@ function activeInvitations(saved: EnrollmentInvite[], members: ReturnType<typeof
     && !enrolled.has(grant.instanceId) && !revoked.includes(grant.agentId));
 }
 
-export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean): void {
+export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean, coHosted = false): void {
   const name = newAgent ? requireAgentName(value) : value;
   const role = roles.findIndex((role) => role === name);
   const file = resolve(output);
@@ -193,6 +197,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
   connectBoundSigner(db);
   const record = transaction(db, () => {
     const admin = requireAdmin(db);
+    if (coHosted && !admin.allowCoHosted) throw new Error('This organization does not allow co-hosted instances');
     if (!newAgent && role !== -1) requireRole(admin, role);
     const directory = wantedDirectory(db);
     const members = directoryMembers(directory);
@@ -211,6 +216,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
       if (newAgent ? grant.name !== name : grant.name !== undefined || grant.agentId !== agentId) {
         throw new Error('That path belongs to another enrollment invitation');
       }
+      if ((grant.coHosted === true) !== coHosted) throw new Error('That enrollment invitation has a different hosting label');
       const approved = members.some(({ grant: member }) => member.instanceId === grant.instanceId);
       if (!approved && (existing.denied || grant.expiresAt <= now)) {
         throw new Error('That enrollment invitation was denied or expired. Choose a new output path');
@@ -236,7 +242,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     const seed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
     try {
       const signed = invite({ master, relay, agentId: agentId ?? randomId(), instanceId: randomId(), nonce: randomId(),
-        expiresAt: now + 3600, ...(newAgent ? { name } : {}) },
+        expiresAt: now + 3600, ...(newAgent ? { name } : {}), ...(coHosted ? { coHosted: true } : {}) },
         seed, admin.adminCert);
       const created = { invite: signed, output: file };
       setMetadata(db, enrollmentInvitesKey, [...saved, created]);
@@ -257,7 +263,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
   const revoked = directoryRevokedAgents(directory);
   const entries = [];
   for (const { invite } of activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())) {
-    const { agentId, instanceId, expiresAt, name } = invite.grant;
+    const { agentId, instanceId, expiresAt, name, coHosted } = invite.grant;
     if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds()) continue;
     let proof;
     try {
@@ -268,7 +274,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
     }
     entries.push({
       ...(newAgent ? { name } : { role: agents.get(agentId)!.name }),
-      agent_id: agentId, instance_id: instanceId,
+      agent_id: agentId, instance_id: instanceId, co_hosted: coHosted === true,
       ...(proof ? { fingerprint: publicKeyFingerprint(proof.publicKey) } : { status: 'awaiting_enrollment' }),
     });
   }
@@ -464,7 +470,7 @@ async function organizationRoster(db: DatabaseSync) {
   const instances = members.map(({ grant, publicKey }, index) => {
     const { expiresAt } = certificateMetadata(room.peers[index].chain.instance);
     return {
-      role: agents.get(grant.agentId)!.name,
+      role: agents.get(grant.agentId)!.name, co_hosted: grant.coHosted === true,
       agent_id: grant.agentId, instance_id: grant.instanceId, fingerprint: publicKeyFingerprint(publicKey),
       status: denied.has(grant.instanceId) ? 'revoked' : expiresAt <= now ? 'expired' : 'active',
       quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
@@ -476,8 +482,8 @@ async function organizationRoster(db: DatabaseSync) {
 export async function listInstances(db: DatabaseSync, json: boolean): Promise<void> {
   const { instances: entries } = await organizationRoster(db);
   if (json) console.log(JSON.stringify(entries));
-  else for (const { role, instance_id, status, quarantined } of entries) {
-    console.log(`${role} ${instance_id} ${status}${quarantined ? ' quarantined' : ''}`);
+  else for (const { role, instance_id, status, quarantined, co_hosted } of entries) {
+    console.log(`${role} ${instance_id} ${status}${quarantined ? ' quarantined' : ''} ${co_hosted ? 'co-hosted' : 'independent'}`);
   }
 }
 
@@ -538,6 +544,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     const known = directoryMembers(previous).find(({ grant }) => grant.instanceId === instance);
     if (known) {
       if (publicKeyFingerprint(known.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
+      console.error(`Approved ${known.grant.coHosted ? 'co-hosted' : 'independent'} instance ${instance}`);
       return;
     }
     if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
@@ -611,7 +618,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     try {
       const now = nowSeconds();
       const manifest = await issueWithAdmin(decode(admin.adminCert), adminSeed, revokerSeed,
-        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention);
+        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention, admin.allowCoHosted === true);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
         const concurrent = adminDirectoryState<Directory>(db, directoryKey);
@@ -624,6 +631,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     }
   }
   await publishHosted(db);
+  console.error('Approved independently hosted initial instances');
 }
 
 function directoryTarget(db: DatabaseSync, value: string): number {

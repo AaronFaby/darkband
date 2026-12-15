@@ -553,6 +553,8 @@ export class Room extends DurableObject {
   }
 
   #checkEnrollmentAgent(grant, snapshot, operation) {
+    require(grant.coHosted !== true || readRoomManifest(snapshot.manifest).data.allowCoHosted === true,
+      403, "co_hosting_disabled");
     const members = directoryMembers(snapshot);
     const agent = members.find((member) => member.grant.agentId === grant.agentId);
     require(agent || grant.name !== undefined, 403, "unknown_agent");
@@ -601,6 +603,21 @@ export class Room extends DurableObject {
       activeSerial = encode(certificateMetadata(decode(directoryAdmin(directory))).serial);
       genesisSerial = encode(certificateMetadata(decode(readRoomManifest(directory.manifest).data.admin)).serial);
     }
+    const siblings = [];
+    for (let index = priorCount; saved && index < members.length; index++) {
+      if (membershipAgent(room, index) !== index) siblings.push(index);
+    }
+    const projectJoins = [];
+    if (siblings.length) {
+      // Directory and project updates share the coordinator's ordered queue.
+      for (const { id, log } of this.sql.exec("SELECT id,log FROM projects").toArray()) {
+        const project = await verified(() => verifyMembership(room, json(log)), 400, "invalid_directory");
+        for (const index of siblings) {
+          const joined = memberSince(project, index);
+          if (joined !== undefined) projectJoins.push([id, index, joined]);
+        }
+      }
+    }
     const genesis = JSON.stringify(directory.manifest);
     for (const { room } of this.sql.exec("SELECT room FROM project_requests WHERE pending = 1").toArray()) {
       await this.#fenceProject(room);
@@ -620,11 +637,9 @@ export class Room extends DurableObject {
         // Delegated proofs saved before issuer tracking could only have used the genesis administrator.
         require(!saved || (row.admin_serial ?? genesisSerial) === activeSerial, 403, "invalid_invite");
         this.#directory.approve(grant.nonce);
-        const agent = membershipAgent(room, index);
-        if (saved && agent !== index) {
-          this.sql.exec("INSERT INTO project_members (room,recipient,joined) SELECT room,?,joined FROM project_members WHERE recipient = ?",
-            index, agent);
-        }
+      }
+      for (const join of projectJoins) {
+        this.sql.exec("INSERT INTO project_members (room,recipient,joined) VALUES (?,?,?)", ...join);
       }
       if (!current) this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
       this.#directory.publish(version, origin, snapshot);

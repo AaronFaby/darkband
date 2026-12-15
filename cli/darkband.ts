@@ -17,7 +17,7 @@ import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote [--allow-co-hosted]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
@@ -42,7 +42,8 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'members', 'fallback-days', 'retention', 'relay', 'out'], enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
+  init: ['remote', 'allow-co-hosted', 'members', 'fallback-days', 'retention', 'relay', 'out'],
+  enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
@@ -50,10 +51,10 @@ const allowed: Record<string, string[]> = {
 };
 
 const roomOptions: Record<string, string[]> = {
-  accept: ['from', 'as'], create: ['members'], invite: ['out'], add: [], remove: [], promote: [], demote: [], list: ['json'],
+  accept: ['from', 'as'], create: ['members', 'allow-co-hosted'], invite: ['out'], add: [], remove: [], promote: [], demote: [], list: ['json'],
 };
 const instanceOptions: Record<string, string[]> = {
-  invite: ['out'], pending: [], approve: ['fingerprint'], deny: [], list: ['json'],
+  invite: ['out', 'co-hosted'], pending: [], approve: ['fingerprint'], deny: [], list: ['json'],
 };
 const agentOptions: Record<string, string[]> = { ...instanceOptions, revoke: [] };
 const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
@@ -72,6 +73,7 @@ const optionDefinitions = {
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
+  'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
 } as const;
 
 const dashIdOptions = new Set(['--request-id', '--retry', '--sender', '--session']);
@@ -108,6 +110,7 @@ function help(command?: string) {
     console.log('Local fallback coverage ends at the revocation-list cutoff, less than 24 hours after approval.');
     console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
     console.log('Ephemeral rooms delete relay ciphertext after all recipients acknowledge it or it expires. Persistent rooms keep it until expiry.');
+    console.log('Use --remote --allow-co-hosted to permit relay-operator-hosted agents in the default room and in projects that opt in.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
@@ -117,11 +120,11 @@ function help(command?: string) {
     console.log('Use cert auto --disable to require explicit installation for future renewals. Use publish to retry a staged revision.');
   }
   if (!command || ['agent', 'instance', 'renew', 'revoke', 'quarantine', 'release', 'room'].includes(command)) {
-    console.log('\nFor renew, revoke, quarantine, release and room invite, an agent name or initial role selects its original instance.');
+    console.log('\nFor renew, revoke, quarantine and release, an agent name or initial role selects its original instance.');
     console.log('Put options before -- when passing an instance ID that starts with a dash.');
   }
   if (!command || command === 'agent') {
-    console.log('\nagent invite NAME --out FILE creates a hosted enrollment invitation for a new agent.');
+    console.log('\nagent invite NAME [--co-hosted] --out FILE creates a hosted enrollment invitation for a new agent.');
     console.log('Choose an unused lowercase kebab-case name of 1–21 characters starting with a letter.');
     console.log('agent pending lists new agent invitations and submitted fingerprints.');
     console.log('agent approve INSTANCE_ID --fingerprint SHA256 approves a confirmed fingerprint.');
@@ -130,7 +133,7 @@ function help(command?: string) {
     console.log('agent revoke NAME permanently revokes the agent and all of its instances.');
   }
   if (!command || command === 'instance') {
-    console.log('\ninstance invite NAME --out FILE creates a hosted enrollment invitation for another instance of an enrolled agent.');
+    console.log('\ninstance invite NAME [--co-hosted] --out FILE invites another instance of an enrolled agent.');
     console.log('instance pending lists instance IDs and submitted fingerprints.');
     console.log('instance approve INSTANCE_ID --fingerprint SHA256 approves a confirmed fingerprint.');
     console.log('instance deny INSTANCE_ID denies an invitation.');
@@ -169,8 +172,10 @@ function help(command?: string) {
   }
   if (!command || command === 'room') {
     console.log('\nroom accept --from FILE --as ALIAS accepts a local room manifest or a signed hosted invitation.');
-    console.log('room create ALIAS --members NAME,NAME[,NAME,...] creates a hosted project room.');
+    console.log('room create ALIAS --members NAME,NAME[,NAME,...] [--allow-co-hosted] creates a hosted project room.');
+    console.log('Projects allow co-hosted instances only when both the organization and project permit them.');
     console.log('room invite ALIAS {NAME|INSTANCE_ID} --out FILE writes a signed invitation for a current project member.');
+    console.log('An agent name selects its first live eligible instance for the project.');
     console.log('room add|remove|promote|demote ALIAS NAME changes hosted project membership.');
     console.log('room list [--json] lists available hosted rooms.');
   }
@@ -223,6 +228,7 @@ async function main() {
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
+  if (command === 'init' && values['allow-co-hosted'] && !values.remote) throw new Error('--allow-co-hosted requires init --remote');
   const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];
   if (requestId !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
   const type = values.type ?? 'text/plain';
@@ -259,7 +265,7 @@ async function main() {
       if (retention !== undefined && retention !== 'ephemeral' && retention !== 'persistent') {
         throw new Error('--retention requires ephemeral or persistent');
       }
-      if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays, retention);
+      if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays, retention, values['allow-co-hosted'] === true);
       else initialize(db, origin, output, members, fallbackDays, retention);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');
@@ -281,7 +287,7 @@ async function main() {
       await deny(db, roleIndex(operand));
     } else if (command === 'instance' || command === 'agent') {
       const newAgent = command === 'agent';
-      if (operand === 'invite') inviteEnrollment(db, extra[0], required(values.out, 'out'), newAgent);
+      if (operand === 'invite') inviteEnrollment(db, extra[0], required(values.out, 'out'), newAgent, values['co-hosted'] === true);
       else if (operand === 'pending') await pendingEnrollments(db, newAgent);
       else if (operand === 'approve') await approveEnrollment(db, extra[0], required(values.fingerprint, 'fingerprint'), newAgent);
       else if (operand === 'deny') await denyEnrollment(db, extra[0], newAgent);
@@ -320,7 +326,8 @@ async function main() {
         } else {
           if (!enrollment.hosted) throw new Error('This room command requires hosted enrollment');
           if (operand === 'list') await listHostedRooms(db, enrollment, values.json === true);
-          else if (operand === 'create') await createHostedRoom(db, enrollment, extra[0], required(values.members, 'members'));
+          else if (operand === 'create') await createHostedRoom(db, enrollment, extra[0], required(values.members, 'members'),
+            values['allow-co-hosted'] === true);
           else if (operand === 'invite') await inviteHostedRoom(db, enrollment, extra[0], extra[1], required(values.out, 'out'));
           else if (operand === 'add' || operand === 'remove' || operand === 'promote' || operand === 'demote') {
             await changeHostedRoom(db, enrollment, extra[0], extra[1], operand);

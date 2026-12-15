@@ -50,11 +50,11 @@ class PairwiseTest(unittest.TestCase):
             serial=b"r" * 16, valid_from=1, expires_at=10000,
         )
 
-        def enroll(agent_id, instance_id, key, serial, valid_from=1):
+        def enroll(agent_id, instance_id, key, serial, valid_from=1, co_hosted=False):
             cert = sign_instance(
                 self.admin_cert, admin.private_seed, public_key=key.public_key, serial=serial,
                 valid_from=valid_from, expires_at=10000, agent_id=agent_id, instance_id=instance_id,
-                kind="agent", co_hosted=False,
+                kind="agent", co_hosted=co_hosted,
             )
             return Peer(agent_id, instance_id, Chain(self.admin_cert, cert))
 
@@ -97,6 +97,37 @@ class PairwiseTest(unittest.TestCase):
         for wire in (first, second):
             with self.assertRaisesRegex(ValueError, "Replay"):
                 self.receiver.open(wire, _NOW)
+
+    def test_co_hosted_sessions_require_opt_in_at_setup_resume_and_acknowledgment(self):
+        accredited = self._enroll(b"d" * 16, b"D" * 16, self.receive_key, b"3" * 16, co_hosted=True)
+        pair = self.pair._replace(recipient=accredited)
+        allowed = pair._replace(allow_co_hosted=True)
+        seed, secret, exp = self.send_key.private_seed, self.kem.private_seed, _NOW + 500
+        blocked = "independently hosted agents"
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            Sender(self.trust, pair, seed).seal("blocked", _NOW, exp)
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            seal_room(self.trust, [pair], seed, "blocked", _NOW, exp, token_bytes(16))
+        with self.assertRaisesRegex(ValueError, "same sender, policy"):
+            seal_room(self.trust, [allowed, pair], seed, "mixed", _NOW, exp, token_bytes(16))
+        sender = Sender(self.trust, allowed, seed)
+        first = sender.seal("first", _NOW, exp)
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            Receiver(self.trust, pair, secret).open(first, _NOW)
+        receiver = Receiver(self.trust, allowed, secret)
+        self.assertEqual(receiver.open(first, _NOW), "first")
+        sender_state, receiver_state = sender.snapshot(), receiver.snapshot()
+        disabled = Receiver(self.trust, pair, receiver_state)
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            disabled.acknowledgment(self.receive_key.private_seed, _NOW)
+        ack = receiver.acknowledgment(self.receive_key.private_seed, _NOW)
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            Sender(self.trust, pair, seed, state=sender_state).acknowledge(ack, _NOW)
+        self.assertTrue(sender.acknowledge(ack, _NOW))
+        next_wire = sender.seal("second", _NOW, exp)
+        with self.assertRaisesRegex(EnvelopeError, blocked):
+            disabled.open(next_wire, _NOW)
+        self.assertEqual(Receiver(self.trust, allowed, receiver_state).open(next_wire, _NOW), "second")
 
     def test_typed_payloads_and_legacy_open_preserve_ratchet(self):
         exp = _NOW + 500

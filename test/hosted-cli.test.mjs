@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { inviteEnrollment } from '../cli/hosted-admin.ts';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
-import { authenticatedHostedRequest, hostedRequest } from '../cli/http.ts';
+import { authenticatedHostedRequest, hostedRequest, request } from '../cli/http.ts';
 import { randomId, requireEnrollment } from '../cli/provision.ts';
 import { metadata, openState, SESSION_AGE, setMetadata } from '../cli/state.ts';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
@@ -24,7 +24,7 @@ import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
 import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite } from '../src/enrollment.ts';
-import { decode, encode, issueWithAdmin, prove } from '../src/local.ts';
+import { authenticate, decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
@@ -183,7 +183,7 @@ async function buildLoopbackWorker() {
   return text;
 }
 
-async function clockedHosted(t, { offlineMaster } = {}) {
+async function clockedHosted(t, { offlineMaster, allowCoHosted } = {}) {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli } = harness;
   const clock = join(cwd, 'clock');
@@ -197,7 +197,8 @@ async function clockedHosted(t, { offlineMaster } = {}) {
   setTime(now);
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
-  const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants']);
+  const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
+    ...(allowCoHosted ? ['--allow-co-hosted'] : [])]);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
   const master = join(cwd, 'admin/master.json');
@@ -214,17 +215,34 @@ async function clockedHosted(t, { offlineMaster } = {}) {
   return { ...harness, run, start, setTime, startRelay, relay, pin };
 }
 
+async function inviteAndApprove({ cwd, meta, run, start }, state, file, { name = 'reviewer', newAgent = false, coHosted = false } = {}) {
+  const scope = newAgent ? 'agent' : 'instance';
+  const id = (await run([...admin, scope, 'invite', name, '--out', file, ...(coHosted ? ['--co-hosted'] : [])])).trim();
+  const enrollment = start([...state, 'enroll', '--from', file, '--as', 'review']);
+  const [, digest] = await enrollment.match('stderr', fingerprint);
+  await eventually(async () => JSON.parse(await run([...admin, scope, 'pending']))
+    .some(({ instance_id, fingerprint }) => instance_id === id && fingerprint === digest), 'Enrollment proof did not arrive');
+  await run([...admin, scope, 'approve', '--fingerprint', digest, '--', id]);
+  const { status, stderr } = await enrollment.done;
+  assert.equal(status, 0, stderr);
+  const { proof, seed } = meta(state[1], 'hosted:enrollment');
+  const invitation = JSON.parse(readFileSync(join(cwd, file)));
+  return { id, proof, seed, invitation };
+}
+
 test('hosted CLI rotates the administrator early and recovers after a multi-year outage', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const offlineMaster = 'offline-master.json';
-  const { cwd, origin, meta, run, start, setTime, startRelay, relay, pin } = await clockedHosted(t, { offlineMaster });
+  const harness = await clockedHosted(t, { offlineMaster, allowCoHosted: true });
+  const { cwd, origin, meta, run, start, setTime, startRelay, relay, pin } = harness;
   const signer = ['--state-dir', 'signer', 'signer', 'refresh'];
   const current = () => meta('signer', 'hosted:admin-directory');
   const published = () => meta('signer', 'hosted:published-version');
   const authority = () => meta('admin', 'hosted:admin');
   await run([...admin, 'signer', 'init', '--out', 'signer']);
   await run(signer);
+  await run([...author, 'room', 'create', 'private', '--members', 'author,reviewer']);
   async function prepare(label) {
     const request = label + '-request.json';
     const cert = label + '-cert.json';
@@ -241,21 +259,7 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
     await run(signRequest(request));
     return [...admin, 'admin', 'install', '--from', cert];
   }
-  async function inviteAndApprove(state, file) {
-    const id = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', file])).trim();
-    const enrollment = start([...state, 'enroll', '--from', file, '--as', 'review']);
-    const [, digest] = await enrollment.match('stderr', fingerprint);
-    await eventually(async () => JSON.parse(await run([...admin, 'instance', 'pending']))
-      .some(({ instance_id, fingerprint }) => instance_id === id && fingerprint === digest), 'Enrollment proof did not arrive');
-    await run([...admin, 'instance', 'approve', '--fingerprint', digest, '--', id]);
-    const { status, stderr } = await enrollment.done;
-    assert.equal(status, 0, stderr);
-    const { proof, seed } = meta(state[1], 'hosted:enrollment');
-    const invitation = JSON.parse(readFileSync(join(cwd, file)));
-    return { id, proof, seed, invitation };
-  }
-
-  const existing = await inviteAndApprove(['--state-dir', 'existing'], 'existing.json');
+  const existing = await inviteAndApprove(harness, ['--state-dir', 'existing'], 'existing.json');
   const before = current();
   const now = directoryDeadlines(before).issuedAt;
   const old = authority();
@@ -321,20 +325,103 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   const room = await verifyDirectory(recovered, pin, recoveredTime, after);
   assert.deepEqual(room.trust.revocations.deniedInstanceIds.map(encode), [existing.id]);
   await run([...admin, 'renew', '--due']);
-  for (const state of [author, reviewer]) await run([...state, 'cert', 'auto', '--enable']);
-  await run(inbox(reviewer));
-  const next = await inviteAndApprove(['--state-dir', 'next'], 'next.json');
+  for (const state of [author, reviewer]) {
+    await run([...state, 'cert', 'auto', '--enable']);
+    await run(inbox(state));
+  }
+  const nextState = ['--state-dir', 'next'];
+  const next = await inviteAndApprove(harness, nextState, 'next.json', { coHosted: true });
   assert.equal(next.invitation.adminCert, directoryAdmin(recovered));
+  assert.equal(next.invitation.grant.coHosted, true);
+  const roomListPath = `/v1/${room.id}/rooms`;
+  const auth = await authenticate(roomListPath, '{}', next.id, decode(next.seed), recoveredTime);
+  assert.deepEqual(await request(origin, roomListPath, { body: '{}', auth }), { rooms: [] });
+  await run([...admin, 'renew', '--out', 'next-renewal.json', '--', next.id]);
+  await run(install(nextState, 'next-renewal.json'));
   const body = 'Delivered after recovering the expired administrator';
   await run(send(author, 'after-recovery'), { input: body });
   assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
-  assert.equal(JSON.parse(await run(inbox(['--state-dir', 'next']))).body, body);
+  assert.equal(JSON.parse(await run(inbox(nextState))).body, body);
+  const reply = JSON.parse(await run(send(nextState, 'renewed-co-hosted'), { input: 'From the renewed co-hosted instance' }));
+  const authorId = meta('author', 'hosted:enrollment').proof.grant.instanceId;
+  assert.ok(reply.recipients.some(({ instance_id, status }) => instance_id === authorId && status === 'queued'));
+  const received = JSON.parse(await run(inbox(author)));
+  assert.equal(received.msg_id, reply.msg_id);
+  assert.equal(received.co_hosted, true);
+});
+
+test('hosted CLI enforces independent and co-hosted project policies for siblings', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const harness = await clockedHosted(t, { allowCoHosted: true });
+  const { origin, meta, run } = harness;
+  const coHosted = ['--state-dir', 'co-hosted'];
+  const independent = ['--state-dir', 'independent'];
+  const sibling = ['--state-dir', 'sibling'];
+  const auditor = ['--state-dir', 'auditor'];
+  const name = 'runner';
+  const home = await inviteAndApprove(harness, coHosted, 'hosted.json', { name, newAgent: true, coHosted: true });
+  const audit = await inviteAndApprove(harness, auditor, 'auditor.json', { name: 'auditor', newAgent: true });
+  const originalSibling = await inviteAndApprove(harness, independent, 'independent.json', { name });
+  const create = (state, alias, ...args) => [...state, 'room', 'create', alias, '--members', 'author,runner,auditor', ...args];
+  const restricted = (await run(create(author, 'restricted'))).trim();
+  await run(create(coHosted, 'excluded'), { failure: /independent/i });
+  const mixed = (await run(create(coHosted, 'mixed', '--allow-co-hosted'))).trim();
+  const list = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json']));
+  assert.ok(!(await list(coHosted)).some(({ id }) => id === restricted));
+  assert.equal((await list(coHosted)).find(({ id }) => id === mixed).allow_co_hosted, true);
+  assert.equal((await list(independent)).find(({ id }) => id === restricted).allow_co_hosted, false);
+  await run([...author, 'room', 'invite', 'restricted', '--out', 'excluded.json', '--', home.id], { failure: /current room member/i });
+  await run([...author, 'room', 'promote', 'restricted', name]);
+  assert.deepEqual((await list(independent)).find(({ id }) => id === restricted).admins, ['author', name]);
+
+  const joined = await inviteAndApprove(harness, sibling, 'sibling.json', { name });
+  const discovered = await list(sibling);
+  assert.ok(discovered.some(({ id }) => id === restricted));
+  assert.ok(discovered.some(({ id }) => id === mixed));
+  async function accept(from, to, alias, id, file) {
+    await run([...from, 'room', 'invite', alias, '--out', file, '--', id]);
+    await run([...to, 'room', 'accept', '--from', file, '--as', alias]);
+  }
+  await accept(author, independent, 'restricted', name, 'first-room.json');
+  await accept(author, sibling, 'restricted', joined.id, 'sibling-room.json');
+  await accept(author, auditor, 'restricted', audit.id, 'auditor-room.json');
+  const authorId = meta('author', 'hosted:enrollment').proof.grant.instanceId;
+  await accept(coHosted, author, 'mixed', authorId, 'mixed-room.json');
+
+  const projectSend = async (state, alias, value) => JSON.parse(await run([
+    ...state, 'send', alias, '--request-id', alias + '-message', '--json',
+  ], { input: value }));
+  const receipt = await projectSend(author, 'restricted', 'Only the independent siblings may receive this');
+  assert.deepEqual(receipt.recipients, [audit, originalSibling, joined].map(({ id }) => ({ instance_id: id, status: 'queued' })));
+  for (const state of [independent, sibling]) assert.equal(JSON.parse(await run(inbox(state))).msg_id, receipt.msg_id);
+  assert.equal(await run(inbox(coHosted)), '');
+
+  const manifest = meta('admin', 'hosted:admin-directory').manifest;
+  const at = directoryDeadlines(meta('admin', 'hosted:admin-directory')).issuedAt;
+  for (const [operation, input] of [['pull', { after: 0 }], ['claim', { id: randomId(), epoch: 2 }],
+    ['publish', { manifest, records: [] }], ['send', { id: receipt.msg_id, digest: restricted }]]) {
+    const path = `/v1/${restricted}/${operation}`;
+    const body = JSON.stringify(input);
+    const auth = await authenticate(path, body, home.id, decode(home.seed), at);
+    await assert.rejects(request(origin, path, { body, auth }), /HTTP 401, invalid_auth/);
+  }
+  const allowed = await projectSend(coHosted, 'mixed', 'The mixed project accepts the co-hosted sender');
+  const record = JSON.parse(await run(inbox(author)));
+  assert.equal(record.msg_id, allowed.msg_id);
+  assert.equal(record.co_hosted, true);
+  await run([...admin, 'revoke', '--', originalSibling.id]);
+  await accept(author, sibling, 'restricted', name, 'replacement-room.json');
 });
 
 test('hosted CLI renews due certificates and installs them only on opted-in agents', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const { cwd, meta, run, start, setTime, startRelay, relay: originalRelay } = await clockedHosted(t);
+  await run([...admin, 'instance', 'invite', 'reviewer', '--co-hosted', '--out', 'co-hosted.json'],
+    { failure: /does not allow co-hosted/ });
+  await run([...author, 'room', 'create', 'co-hosted', '--members', 'author,reviewer', '--allow-co-hosted'],
+    { failure: /does not allow co-hosted/ });
   let relay = originalRelay;
   const directory = () => meta('admin', 'hosted:admin-directory');
   const published = () => meta('admin', 'hosted:published-version');
@@ -1604,7 +1691,8 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   if (clock) assert.equal(project, stagedProject);
   const initialProject = (await list(reviewer)).find(({ id }) => id === project);
   assert.deepEqual(initialProject, {
-    id: project, alias: null, roles: ['author', 'reviewer'], admins: ['author'], epoch: 1, head: project, seq: 0, cursor: null,
+    id: project, alias: null, roles: ['author', 'reviewer'], admins: ['author'], epoch: 1, allow_co_hosted: false,
+    head: project, seq: 0, cursor: null,
   });
   assert.deepEqual((await list(states[2])).map(({ alias }) => alias), ['review']);
   const inviteProject = (role, file) => cli([...author, 'room', 'invite', 'project', role, '--out', file], { clock });

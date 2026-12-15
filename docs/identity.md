@@ -103,6 +103,13 @@ An agent uses the directory slot of its original instance. A signature
 or invitation identifies the concrete instance by its own directory
 slot, with siblings appended in enrollment order.
 
+The original signed room and each project default to independent endpoints.
+Only a hosted organization created with `allowCoHosted` set to `true` can
+approve a delegated grant with `coHosted` set to `true`. Both flags are
+omitted when false. The proof and every certificate for that instance
+must agree with the grant. The administrator attests to the hosting
+arrangement. Operators must re-enroll if the arrangement changes.
+
 Each record carries a base64url body and a detached ML-DSA-65 signature
 over the decoded bytes. Bodies use UTF-8 JSON in the field order below,
 without whitespace or extra fields. Membership signatures use
@@ -110,12 +117,17 @@ without whitespace or extra fields. Membership signatures use
 
 | Record | Fields in order |
 | --- | --- |
-| Creation | `root`, `nonce`, `epoch`, `signer`, `members` |
+| Creation | `root`, `nonce`, `epoch`, `signer`, `members`, optional `allowCoHosted` |
 | Change | `root`, `room`, `epoch`, `previous`, `signer`, `action`, `target` |
 | Invitation | `root`, `creator`, `room`, `head`, `epoch`, `inviter`, `recipient`, `iat`, `exp` |
 
 Creation uses 16 random nonce bytes, epoch 1 and a sorted list of distinct
 agent slots. Its head is the project ID. The creator's agent is the initial administrator.
+The optional project flag must be `true` and requires the same opt-in
+in the original room. The project filters each agent's instances by
+that policy before granting access, signing rights or delivery. The
+first instance retains its slot as the agent identifier even when the
+policy excludes that instance.
 Each subsequent record advances the epoch by one and names the preceding
 head. Its signer must belong to an administrator agent immediately before the change.
 The actions are `add`, `remove`, `promote` and `demote`. Every state requires
@@ -126,7 +138,7 @@ and the availability of active instances for any newly added or promoted agent.
 Invitations use the separate context `asm/v1/room-invite`. They attest to
 a specific head for 24 hours. A current administrator instance can invite
 any current member instance. A current member can also invite a sibling
-of its own agent from its locally pinned project. A new sibling of a
+of its own agent from its locally pinned project. An eligible new sibling of a
 member agent inherits its project role and pins that project by accepting
 an invitation. The CLI verifies the entire signed history, both instances'
 current credentials, the inviter's authority, the intended recipient

@@ -75,6 +75,7 @@ class Pair(NamedTuple):
     recipient: Peer
     prekey: bytes
     strict: bool
+    allow_co_hosted: bool = False
 
 
 class SessionTarget(NamedTuple):
@@ -111,7 +112,10 @@ def _bytes(value, size: int, field: str) -> None:
 
 
 def _validate_pair(pair: Pair) -> None:
-    if type(pair) is not Pair or type(pair.strict) is not bool or type(pair.prekey) is not bytes:
+    if (
+        type(pair) is not Pair or type(pair.strict) is not bool or type(pair.allow_co_hosted) is not bool
+        or type(pair.prekey) is not bytes
+    ):
         raise ValueError("Invalid pair configuration")
     _bytes(pair.room, 32, "room ID")
     _uint(pair.epoch, "epoch")
@@ -167,12 +171,21 @@ def _signature_input(header: bytes, ciphertext: bytes) -> bytes:
     return len(header).to_bytes(4, "big") + header + len(ciphertext).to_bytes(4, "big") + ciphertext
 
 
+def _require_pair_policy(pair: Pair, *peers: VerifiedInstance) -> None:
+    if any(peer.kind != "agent" for peer in peers):
+        raise EnvelopeError("Room membership requires agents")
+    if not pair.allow_co_hosted and any(peer.co_hosted for peer in peers):
+        raise EnvelopeError("Room membership requires independently hosted agents")
+
+
 def _certificates(trust: Trust, pair: Pair, now: int) -> tuple[VerifiedInstance, VerifiedInstance]:
     sender, recipient = pair.sender, pair.recipient
-    return (
+    credentials = (
         trust.verify(sender.chain, sender.agent_id, sender.instance_id, now),
         trust.verify(recipient.chain, recipient.agent_id, recipient.instance_id, now),
     )
+    _require_pair_policy(pair, *credentials)
+    return credentials
 
 
 def _same_peer(current: VerifiedInstance, other: VerifiedInstance) -> bool:
@@ -529,7 +542,10 @@ def seal_sessions(
         _validate_pair(pair)
         if type(acknowledged) is not bool or (acknowledged and state is None):
             raise ValueError("Invalid acknowledgment")
-        if pair.strict != first.strict or pair.epoch == 0 or pair.epoch != first.epoch or pair.room != first.room or pair.sender[:3] != first.sender[:3]:
+        if (
+            pair.strict != first.strict or pair.allow_co_hosted != first.allow_co_hosted or pair.epoch == 0
+            or pair.epoch != first.epoch or pair.room != first.room or pair.sender[:3] != first.sender[:3]
+        ):
             raise ValueError("Room envelope requires the same sender, policy and positive room epoch")
     if len({target.pair.recipient.instance_id for target in targets}) != len(targets):
         raise ValueError("Room envelope requires distinct recipients")
@@ -545,8 +561,7 @@ def seal_sessions(
     for pair, saved, acknowledged in targets:
         peer = pair.recipient
         recipient = trust.verify(peer.chain, peer.agent_id, peer.instance_id, now)
-        if any(cert.kind != "agent" or cert.co_hosted for cert in (sender, recipient)):
-            raise ValueError("Room membership requires independently hosted agents")
+        _require_pair_policy(pair, sender, recipient)
         if saved is None:
             session, chain = _start_sender(pair, sender, recipient, now)
             index = 0

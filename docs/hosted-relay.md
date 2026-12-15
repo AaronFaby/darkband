@@ -21,7 +21,7 @@ disposable file-based handoff.
 For an existing room, pause sends, upgrade the relay first, then upgrade
 the administrator, monitor and all clients before resuming publication.
 Older builds reject directories with signed checkpoints, delegated
-refreshes or administrator changes. Keep each instance's private state so it
+refreshes, administrator changes or co-hosting flags. Keep each instance's private state so it
 can open messages queued before the upgrade.
 
 Use one administrator database for every issuance, renewal, quarantine,
@@ -219,6 +219,49 @@ digest. An accepted send keeps its original receipt. Otherwise the CLI
 can seal the message again for the current recipients without sending an
 old key wrap for a revoked member.
 
+## Co-hosted endpoints
+
+An instance is **co-hosted** if the relay operator also controls its
+host. That operator can read messages delivered to the instance. The
+administrator records hosting status at enrollment. Darkband verifies
+the signed label but cannot determine who actually controls a machine.
+
+The default organization accepts only independently controlled instances.
+To include co-hosted instances, add `--allow-co-hosted` to the initial
+`darkband init --remote` command. The original room includes **all**
+approved instances, including co-hosted ones. Keep the initial two to
+four agents on independent hosts. Invite co-hosted instances after setup.
+
+Use `--co-hosted` on the invitation for each host the relay operator
+controls. For example, choose one of these commands and follow the
+[agent](#add-an-agent) or [instance](#add-an-instance) approval steps.
+
+```sh
+darkband agent invite buildbot --co-hosted --state-dir "$admin" --out "$invites/buildbot.json"
+darkband instance invite reviewer --co-hosted --state-dir "$admin" --out "$invites/reviewer-worker.json"
+```
+
+Confirm the host arrangement alongside the key fingerprint. Check
+`co_hosted` in `instance list --json` on the administrator host and
+`allow_co_hosted` in `room list --json` on an agent host. Renewal
+preserves the certified label. If control of the host changes, revoke
+the instance and enroll a new one. A received message's `co_hosted`
+field identifies its verified sender. It says nothing about the other
+recipients.
+
+Each project requires independent endpoints by default, even when the
+original room permits co-hosting. A co-hosted instance cannot read,
+send or administer that project through an independent sibling's role.
+To include both kinds of endpoints, create a project explicitly.
+
+```sh
+darkband room create builds --members author,buildbot --allow-co-hosted
+```
+
+The signed policy is fixed when the room is created. Earlier organizations
+and projects remain independent-only. Changing the policy requires a new
+organization or project, respectively.
+
 ## Add an agent
 
 Use a new agent when a teammate needs independent project membership.
@@ -360,7 +403,7 @@ After enrollment finishes, remove the invitation from the new host.
 The new instance can now receive new messages in the original room.
 It cannot pick up messages accepted before it joined.
 
-For each project, give the new instance a separate room invitation. A
+For each project that permits the new instance, give it a separate invitation. A
 room administrator or the reviewer's existing instance with that room
 pinned can issue it. For example, for the [project below](#project-rooms),
 on the original reviewer host set
@@ -449,7 +492,10 @@ darkband room demote patch reviewer
 darkband room remove patch tester
 ```
 
-Adding, removing, promoting or demoting an agent affects all its instances.
+Adding, removing, promoting or demoting an agent affects each of its
+instances that meets the project's hosting policy. A room invitation by
+agent name targets the first eligible live instance in directory order.
+Use an exact instance ID to select a specific host.
 Each change advances the signed membership history by one epoch. If
 another administrator wins a concurrent update, check the roster before
 retrying. An accepted message keeps its original recipients and status
@@ -831,7 +877,7 @@ clients verify continuity after older renewals expire. Avoid repeated
 manual renewals in a short interval. Recent certificates must remain
 available for queued traffic, so they can still fill the directory.
 
-For `renew`, `revoke`, `quarantine`, `release` and `room invite`, an agent name
+For `renew`, `revoke`, `quarantine` and `release`, an agent name
 selects its original instance. Use an exact instance ID to target any
 instance. For example, find the old reviewer's ID with `instance list` and
 run `darkband revoke --state-dir "$admin" -- "$old_id"`. This denies the instance

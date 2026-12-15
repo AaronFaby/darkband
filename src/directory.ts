@@ -1,7 +1,7 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
   CERTIFICATE_BYTES, CLOCK_SKEW, COMPACT_INSTANCE_CERTIFICATE_BYTES, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError,
-  compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
+  compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, readInstanceCoHosted, RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner, Trust, type RevocationFields,
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
@@ -496,10 +496,11 @@ export async function verifyDirectory(
   let lastEnrollment = genesisTime;
   for (const [i, { proof, enrolledAt }] of (data.enrollments ?? []).entries()) {
     const { grant, publicKey } = requireProof(proof);
-    const { agentId, instanceId, nonce, expiresAt, name } = grant;
+    const { agentId, instanceId, nonce, expiresAt, name, coHosted } = grant;
     if (grant.master !== master || grant.relay !== relay) {
       throw new Error('Directory enrollment must match the organization and relay');
     }
+    if (coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
     if (name === undefined) {
       if (!agentIds.has(agentId)) throw new Error('Unnamed directory enrollment requires an existing agent');
     } else {
@@ -626,7 +627,7 @@ export async function verifyDirectory(
         latestAdmin = issuer.admin;
         const { validFrom } = certificateMetadata(latest);
         const cert = await room.trust.verifyInstanceCertificate({ admin: issuer.admin, instance: latest }, peer.agentId, peer.instanceId, validFrom);
-        if (cert.kind !== 'agent' || cert.coHosted || !equalBytes(cert.publicKey, room.keys[i])) {
+        if (cert.kind !== 'agent' || cert.coHosted !== (members[i].grant.coHosted === true) || !equalBytes(cert.publicKey, room.keys[i])) {
           throw new Error('Directory renewal changed the certified instance identity');
         }
         hash = encode(cert.certHash);
@@ -756,6 +757,7 @@ export async function reviseDirectory(
   const proof = enrollment === undefined ? undefined : requireProof(enrollment);
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
   const { data: genesis } = readRoomManifest(previous.manifest);
+  if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
   const priorTime = revocationInterval(decode(body.list)).issuedAt;
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
@@ -841,7 +843,7 @@ export async function reviseDirectory(
       const validFrom = Math.max(earliest, prior.validFrom);
       const instance = await signInstance(admin, adminSeed, {
         publicKey: room.keys[index], serial, validFrom, expiresAt: Math.min(validFrom + 30 * DAY, adminMeta.expiresAt),
-        agentId, instanceId, kind: 'agent', coHosted: false,
+        agentId, instanceId, kind: 'agent', coHosted: readInstanceCoHosted(chain.instance),
       });
       body.certificates[index].push(encode(body.admins ? compactInstanceCertificate(instance) : instance));
       used.add(encode(serial));
@@ -852,7 +854,7 @@ export async function reviseDirectory(
       if (used.has(encode(serial))) throw new Error('Repeated certificate serial');
       const instance = await signInstance(admin, adminSeed, {
         publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
-        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: false,
+        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: proof.grant.coHosted === true,
       });
       (body.enrollments ??= []).push({ proof, enrolledAt: now });
       body.certificates.push([encode(instance)]);

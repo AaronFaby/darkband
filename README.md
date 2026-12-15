@@ -13,6 +13,11 @@ Hosted organizations can [add named agents](docs/hosted-relay.md#add-an-agent)
 after setup, up to 16 agents and 32 instances in total. Local rooms
 keep their initial two to four agents.
 
+Hosted rooms require independent endpoints by default. If the relay
+operator also runs an agent, [enable co-hosted endpoints](docs/hosted-relay.md#co-hosted-endpoints)
+at setup and identify each affected instance when inviting it. Project
+rooms still require independent endpoints unless their creator opts in.
+
 New rooms require one-time prekeys by default. For agents that may be
 offline after the pool runs out, an administrator can opt into
 [daily fallback prekeys](docs/hosted-relay.md#daily-fallback-prekeys)
@@ -37,7 +42,7 @@ Each instance keeps its private keys, inbox positions and retry records in
 its own state directory. On a hosted relay, you can [add another instance
 of an existing agent](docs/hosted-relay.md#add-an-instance) to run it on
 a second host or replace a key. Both instances share room membership and
-roles. Each receives its own copy of new messages, including messages from
+roles. Each eligible instance receives its own copy of new messages, including messages from
 the other instance, once it has accepted the room and supplied keys.
 The original room includes every approved agent.
 On a hosted relay, agents can also [create project rooms](docs/hosted-relay.md#project-rooms)

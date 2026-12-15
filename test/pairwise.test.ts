@@ -58,6 +58,29 @@ test('pairwise handoff and reply authenticate separately and copy caller inputs'
   }
 });
 
+test('pairwise hosting policy requires opt-in for opening and resuming co-hosted sessions', async () => {
+  const { trust, forward, reply, now } = await setupPairwise(1780000000, true);
+  const exp = now + 1800;
+  const denied = /independently hosted agents/;
+  const id = () => crypto.getRandomValues(new Uint8Array(16));
+  for (const { pair, signingSeed, prekeySeed } of [forward, reply]) {
+    const allowed = { ...pair, allowCoHosted: true };
+    await assert.rejects(new Sender(trust, pair, signingSeed).seal('blocked', now, exp), denied);
+    await assert.rejects(sealRoom(trust, [pair], signingSeed, 'blocked', now, exp, id()), denied);
+    await assert.rejects(sealRoom(trust, [allowed, pair], signingSeed, 'mixed policies', now, exp, id()), /same sender, policy/);
+    const first = await sealSessions(trust, [{ pair: allowed, acknowledged: false }], signingSeed, 'first', now, exp, id());
+    await assert.rejects(new Receiver(trust, pair, prekeySeed).open(first.wire, now), denied);
+    const receiver = new Receiver(trust, allowed, prekeySeed);
+    assert.equal(await receiver.open(first.wire, now), 'first');
+    const target = { pair: allowed, state: first.states[0], acknowledged: true };
+    await assert.rejects(sealSessions(trust, [{ ...target, pair }], signingSeed, 'blocked', now, exp, id()), denied);
+    const next = await sealSessions(trust, [target], signingSeed, 'second', now, exp, id());
+    const restored = receiver.snapshot()!;
+    await assert.rejects(new Receiver(trust, pair, restored).open(next.wire, now), denied);
+    assert.equal(await new Receiver(trust, allowed, restored).open(next.wire, now), 'second');
+  }
+});
+
 test('pairwise payloads preserve the media type and take a snapshot before sealing', async () => {
   const { trust, forward, now } = await setup();
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
