@@ -261,7 +261,7 @@ test('hosted CLI recovers a rejected administrator rotation claim after a compet
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const offlineMaster = 'offline-master.json';
-  const { cwd, origin, pin, meta, run, start } = await clockedHosted(t, { offlineMaster });
+  const { cwd, origin, pin, meta, cli, run, start, setTime } = await clockedHosted(t, { offlineMaster });
   const signer = ['--state-dir', 'signer', 'signer', 'refresh'];
   await run([...admin, 'signer', 'init', '--out', 'signer']);
   const prepare = start([...admin, 'admin', 'prepare', '--out', 'request.json']);
@@ -285,7 +285,9 @@ test('hosted CLI recovers a rejected administrator rotation claim after a compet
   const { seed } = meta('admin', 'hosted:admin-rotation');
   const { adminCert } = JSON.parse(readFileSync(join(cwd, 'cert.json')));
   const now = directoryDeadlines(before).issuedAt;
-  const competing = await reviseDirectory(before, old, 'refresh', undefined, now);
+  const rotationBase = (signingSeed, at = now) => authenticatedHostedRequest(origin, 'rotation-base', { adminCert }, signingSeed, at);
+  const competingAt = now + 60;
+  const competing = await reviseDirectory(before, old, 'refresh', undefined, competingAt);
   const gate = join(cwd, 'claim-gate');
   const claimGate = { DARKBAND_TEST_REQUEST_GATE: gate, DARKBAND_TEST_REQUEST_OPERATION: 'claim-rotation' };
   const installing = start(installRotation, { ...claimGate, DARKBAND_TEST_CORRUPT_ROTATION_BASE: '1' });
@@ -295,10 +297,17 @@ test('hosted CLI recovers a rejected administrator rotation claim after a compet
   writeFileSync(gate, '');
   const rejected = await installing.done;
   assert.equal(rejected.status, 1, rejected.stderr);
-  assert.match(rejected.stderr, /claim-rotation failed \(HTTP 409, directory_rollback\)\. Check the relay directory history before retrying admin install/);
+  const historyGuidance = /claim-rotation failed \(HTTP 409, directory_rollback\)\. Check the relay directory history before retrying admin install/;
+  assert.match(rejected.stderr, historyGuidance);
   assert.equal(meta('admin', 'hosted:admin').adminCert, old.adminCert);
   assertPublished(before);
 
+  const tooEarly = competingAt - CLOCK_SKEW - 1;
+  assert.deepEqual(await rotationBase(seed, tooEarly), { directory: competing });
+  setTime(tooEarly);
+  await run(installRotation, { failure: historyGuidance });
+  assertPublished(before);
+  setTime(now);
   await run(installRotation, {
     failure: /claim-rotation failed \(HTTP 409, directory_rollback\)\. Retry admin install with the same certificate/,
   });
@@ -306,14 +315,16 @@ test('hosted CLI recovers a rejected administrator rotation claim after a compet
   assert.ok(meta('admin', 'hosted:admin').adminSeed === old.adminSeed, 'The predecessor key must remain installed');
   await verifyDirectory(competing, pin, now, before);
   assertPublished(competing);
-  const rotationBase = (signingSeed) => authenticatedHostedRequest(origin, 'rotation-base', { adminCert }, signingSeed, now);
   await assert.rejects(hostedRequest(origin, 'rotation-base', { adminCert }), /HTTP 401, invalid_auth/);
   await assert.rejects(rotationBase(old.adminSeed), /HTTP 401, invalid_auth/);
   assert.deepEqual(await rotationBase(seed), { directory: competing });
 
-  await run(signer);
+  const signerClock = join(cwd, 'signer-clock');
+  writeFileSync(signerClock, String(competingAt));
+  await cli(signer, { clock: signerClock });
   const base = current();
   assert.ok(directoryVersion(base) > directoryVersion(competing));
+  assert.equal(directoryDeadlines(base).issuedAt, competingAt);
   assert.ok(sameDirectory(directoryBaseline(base), competing));
   writeFileSync(gate, '503');
   await run(installRotation, { env: claimGate, failure: /claim-rotation failed \(HTTP 503\)/ });
@@ -327,6 +338,7 @@ test('hosted CLI recovers a rejected administrator rotation claim after a compet
   assert.equal(meta('admin', 'hosted:admin').adminCert, adminCert);
   assert.equal(directoryAdmin(installed), adminCert);
   assert.equal(directoryRotation(installed, base)?.direct, true);
+  assert.equal(directoryDeadlines(installed).issuedAt, competingAt);
   await verifyDirectory(installed, pin, now, base);
   assertPublished(installed);
   await assert.rejects(rotationBase(seed), /HTTP 401, invalid_auth/);

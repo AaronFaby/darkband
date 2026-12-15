@@ -415,10 +415,11 @@ async function recoverRotationBase(admin: Admin, previous: Directory, next: Admi
   const response = await authenticatedHostedRequest(admin.relay, 'rotation-base', { adminCert: next.adminCert }, next.adminSeed, nowSeconds());
   const directory = fields(response, 'directory').directory as Directory;
   const { issuedAt } = directoryDeadlines(directory);
-  if (issuedAt > nowSeconds() || directoryVersion(directory) <= directoryVersion(previous) || directoryAdmin(directory) !== admin.adminCert) {
+  if (directoryVersion(directory) <= directoryVersion(previous) || directoryAdmin(directory) !== admin.adminCert) {
     throw new Error('Invalid administrator rotation base');
   }
-  const room = await verifyDirectory(directory, admin.masterHash, issuedAt, previous);
+  // Expired lists can still establish history. Future lists must be usable now.
+  const room = await verifyDirectory(directory, admin.masterHash, Math.min(issuedAt, nowSeconds()), previous);
   if (room.id !== directoryRoom(previous) || room.relay !== admin.relay) throw new Error('Invalid administrator rotation room');
   return directory;
 }
@@ -447,7 +448,10 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
     const now = nowSeconds();
     await verifyRotationCertificate(pending.request, certificate, now);
     const next = { ...admin, adminSeed: pending.seed, adminCert: certificate.adminCert };
-    const revised = await reviseDirectory(previous, next, 'rotate-admin', undefined, now);
+    const issuedAt = Math.max(now, directoryDeadlines(previous).issuedAt);
+    if (issuedAt - now > CLOCK_SKEW) throw new Error('Directory issuance time rollback');
+    const revised = await reviseDirectory(previous, next, 'rotate-admin', undefined, issuedAt);
+    if (issuedAt > now) await verifyDirectory(revised, admin.masterHash, now, previous);
     const unchanged = () => requireAdmin(db).adminCert === admin.adminCert && sameDirectory(wantedDirectory(db), previous)
       && metadata<PendingRotation>(db, pendingRotationKey)?.seed === pending.seed;
     const attempt = randomId();

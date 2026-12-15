@@ -706,18 +706,19 @@ reservation survives relay restarts. How to resume depends on the reply.
   the local pause on the administrator and signer. If another update
   arrived first, the CLI requests the relay's latest directory. It saves
   that revision only after verifying that it extends the local history
-  under the same administrator. When the CLI confirms that you can retry,
-  run `admin install` with the same certificate to rotate from the
-  updated revision. If the relay has reserved a different key, check
-  which rotation is pending before proceeding.
+  under the same administrator. The list may be up to five minutes
+  ahead of the administrator's clock. When the CLI confirms that you
+  can retry, run `admin install` immediately with the same certificate
+  to rotate from the updated revision. If the relay has reserved a
+  different key, check which rotation is pending before proceeding.
 - If the connection fails or the relay returns HTTP 503 during the
   reservation, the relay may already have accepted it. Directory changes
   stay paused. Retry `admin install` with the same certificate to confirm
   the reservation and finish publishing.
 
 If the administrator has changed or verification fails, preserve both
-databases and investigate the conflicting history. Never start a second
-administrator from an older backup or edit the databases to resume.
+databases and check the host clocks and directory history. Never start a
+second administrator from an older backup or edit the databases to resume.
 
 Check the monitor before treating the rotation as complete. Keep the
 administrator database and any bound signer database together. Restoring
