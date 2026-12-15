@@ -10,9 +10,9 @@
     "relay": "node relay/serve.mjs",
     "build:cli": "node scripts/build-cli.mjs",
     "test": "npm run test:node",
-    "test:node": "node --test test/*.test.ts",
+    "test:node": "node --test --test-concurrency=8 test/*.test.ts",
     "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
-    "test:interop": "node --test test/interop.test.mjs test/cli-interop.test.mjs",
+    "test:interop": "node --test --test-concurrency=4 test/interop.test.mjs test/cli-interop.test.mjs",
     "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
   },
   "dependencies": {

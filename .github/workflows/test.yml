@@ -9,27 +9,94 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          cache: npm
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: python/requirements.txt
       - run: npm ci
       - run: python -m pip install -r python/requirements.txt
       - run: npm run typecheck
       - run: npm test
       - run: npm run demo
-      - run: npm run test:local
       - run: PYTHONPATH=python python -m unittest discover -s python/tests -v
       - run: npm run test:interop
+
+  # Long poles get their own runners. hosted-cli is split with disjoint
+  # --test-name-pattern shards (--test-shard is file-level only). Capacity and
+  # sockets stay isolated so a heavy fan-out or hibernation sleeps (~10s workerd
+  # floor, not tunable) cannot stretch the other suites.
+  local:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hosted-cli-a
+            files: test/hosted-cli.test.mjs
+            pattern: an unpublished|recovers a rejected|rotates the administrator|enforces independent|installs them only on opted-in|rejects an older certificate
+          - name: hosted-cli-b
+            files: test/hosted-cli.test.mjs
+            pattern: delegates list refresh|after a staged enrollment|enrolls sibling|registers named agents|reserves roster capacity
+          - name: hosted-cli-c
+            files: test/hosted-cli.test.mjs
+            pattern: resumes enrollment|handles denial|three-member CLI|hosted follower|four-member CLI
+          - name: hosted-relay
+            files: test/hosted-relay.test.mjs
+          - name: hosted-capacity
+            files: test/hosted-capacity.test.mjs
+          - name: hosted-sockets
+            files: test/hosted-sockets.test.mjs
+          - name: cli-send-rest
+            files: >-
+              test/relay.test.mjs
+              test/cli.test.mjs
+              test/send.test.mjs
+              test/hosted-lifecycle.test.mjs
+              test/hosted-monitor.test.mjs
+              test/hosted-projects.test.mjs
+    name: local (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Run local shard
+        env:
+          PATTERN: ${{ matrix.pattern || '' }}
+          FILES: ${{ matrix.files }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/tap.txt"
+          if [ -n "$PATTERN" ]; then
+            node --test --test-reporter=tap --test-name-pattern="$PATTERN" $FILES | tee "$out"
+          else
+            node --test --test-reporter=tap $FILES | tee "$out"
+          fi
+          test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
+
+  packaged-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            .github/cf/package-lock.json
+      - run: npm ci
       - run: npm ci --prefix .github/cf
       - name: Check Worker build and startup
         run: |
@@ -40,10 +107,62 @@ jobs:
           CF_SEND_TELEMETRY: 'false'
           DARKBAND_MASTER_SHA256: '0000000000000000000000000000000000000000000000000000000000000000'
       - run: npm run build:cli
-      - run: node --test test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaged-cli
+          path: |
+            dist/darkband
+            .cloudflare/output/v1/workers/default/bundle/index.js
+          if-no-files-found: error
+
+  packaged:
+    needs: packaged-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
+    name: packaged (${{ matrix.shard }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+      # cli-interop exercises the packaged binary against the Python SDK.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: python/requirements.txt
+      - run: npm ci
+      - run: python -m pip install -r python/requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaged-cli
+      - name: Run packaged shard
         env:
           DARKBAND_BIN: ${{ github.workspace }}/dist/darkband
           DARKBAND_WORKER_BUNDLE: ${{ github.workspace }}/.cloudflare/output/v1/workers/default/bundle/index.js
+        run: |
+          set -euo pipefail
+          chmod +x "$DARKBAND_BIN"
+          out="$RUNNER_TEMP/tap.txt"
+          node --test --test-reporter=tap --test-shard=${{ matrix.shard }} \
+            test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs | tee "$out"
+          test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
+
+  # Same check name as the old monolithic job for branch protection.
+  test:
+    needs: [unit, local, packaged]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require unit, local, and packaged
+        run: |
+          test '${{ needs.unit.result }}' = success
+          test '${{ needs.local.result }}' = success
+          test '${{ needs.packaged.result }}' = success
 
   cli-self-test:
     strategy:
@@ -55,6 +174,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          cache: npm
       - run: npm ci
       - run: npm run build:cli
       - name: Check packaged X-Wing vectors
