@@ -570,7 +570,7 @@ test('hosted CLI enforces independent and co-hosted project policies for sibling
 test('hosted CLI renews due certificates and installs them only on opted-in agents', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
-  const { cwd, meta, pin, run, start, setTime, startRelay, relay: originalRelay } = await clockedHosted(t);
+  const { cwd, meta, origin, pin, run, start, setTime, startRelay, relay: originalRelay } = await clockedHosted(t);
   await run([...admin, 'instance', 'invite', 'reviewer', '--co-hosted', '--out', 'co-hosted.json'],
     { failure: /does not allow co-hosted/ });
   await run([...author, 'room', 'create', 'co-hosted', '--members', 'author,reviewer', '--allow-co-hosted'],
@@ -632,6 +632,7 @@ test('hosted CLI renews due certificates and installs them only on opted-in agen
   await run(inbox(author), { failure: /cert install/ });
   assert.equal(installed(author), directoryCertificate(second, 0));
   await run(auto('--enable'));
+  const unrevoked = directory();
   await run([...admin, 'revoke', 'author']);
   await run(inbox(author), { failure: /Revoked instance/ });
   assert.equal(installed(author), directoryCertificate(second, 0));
@@ -646,11 +647,25 @@ test('hosted CLI renews due certificates and installs them only on opted-in agen
   assert.deepEqual(revocations.revokedSerials, []);
   assert.deepEqual(revocations.deniedInstanceIds.map(encode), [meta('author', 'hosted:enrollment').proof.grant.instanceId]);
   await run([...admin, 'renew', 'author', '--out', 'denied-renewal.json'], { failure: /denied instance/ });
+  const authority = meta('admin', 'hosted:admin');
+  const branched = await reviseDirectory(unrevoked, authority, 'renew', 0, pruneAt);
+  const later = await reviseDirectory(branched, authority, 'refresh', undefined, pruneAt);
+  const unpublished = await reviseDirectory(later, authority, 'refresh', undefined, pruneAt);
+  assert.ok(directoryVersion(unpublished) > directoryVersion(pruned));
+  const { peers, trust } = await verifyDirectory(unpublished, pin, pruneAt);
+  await trust.verify(peers[0].chain, peers[0].agentId, peers[0].instanceId, pruneAt);
+  await assert.rejects(hostedRequest(origin, 'publish', { directory: unpublished }), /HTTP 400, invalid_directory/);
+  writeFileSync(join(cwd, 'unpublished-renewal.json'), JSON.stringify({
+    instance_id: encode(peers[0].instanceId), certificate: directoryCertificate(unpublished, 0), directory: unpublished,
+  }), { mode: 0o600 });
   {
     using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
     assert.equal(db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory').changes, 1);
   }
   const denial = /validity interval|Revoked instance/;
+  await run(install(author, 'unpublished-renewal.json'), { failure: denial });
+  assert.deepEqual(meta('author', 'hosted:accepted-directory'), pruned);
+  assert.equal(installed(author), directoryCertificate(second, 0));
   await run(install(author, 'renewal.json'), { failure: denial });
   assert.deepEqual(meta('author', 'hosted:accepted-directory'), pruned);
   await run(inbox(author), { failure: denial });
@@ -671,6 +686,17 @@ test('hosted CLI rejects an older certificate when the accepted directory is mis
   const accepted = () => meta('author', 'hosted:accepted-directory');
   assert.notEqual(older.certificate, current.certificate);
   assert.equal(installed(), current.certificate);
+  const at = directoryDeadlines(current.directory).issuedAt;
+  const forked = await reviseDirectory(current.directory, meta('admin', 'hosted:admin'), 'quarantine', 1, at);
+  writeFileSync(join(cwd, 'conflicting.json'), JSON.stringify({ ...current, directory: forked }), { mode: 0o600 });
+  await run([...admin, 'refresh']);
+  const refreshed = meta('admin', 'hosted:admin-directory');
+  assert.equal(directoryVersion(refreshed), directoryVersion(forked));
+  assert.equal(directoryCertificate(refreshed, 0), current.certificate);
+  await run(install(author, 'conflicting.json'), { failure: /Conflicting directory at the same revision/ });
+  assert.deepEqual(accepted(), current.directory);
+  await run(install(author, 'current.json'));
+  assert.deepEqual(accepted(), refreshed);
   {
     using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
     assert.equal(db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory').changes, 1);
@@ -698,7 +724,7 @@ test('hosted CLI rejects an older certificate when the accepted directory is mis
   }
   await startRelay();
   await run(inbox(author));
-  assert.deepEqual(accepted(), current.directory);
+  assert.deepEqual(accepted(), refreshed);
 });
 
 test('hosted CLI delegates list refresh to isolated signer state and keeps administering the roster', {
@@ -948,8 +974,23 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     assert.equal((await instanceList())[2].quarantined, true);
     await run(send(sibling, 'quarantined'), { input: 'blocked', failure: /sending is quarantined/i });
     await run([...admin, 'release', '--', siblingId]);
+    const staleDirectory = meta('admin', 'hosted:admin-directory');
     await run([...admin, 'revoke', '--', siblingId]);
     await run(inbox(sibling), { failure: /revoked/i });
+    if (clock) {
+      const snapshot = join(cwd, 'pre-revocation.json');
+      const staleClock = join(cwd, 'stale-sender-clock');
+      writeFileSync(snapshot, JSON.stringify(staleDirectory));
+      writeFileSync(staleClock, String(directoryDeadlines(staleDirectory).list - CLOCK_SKEW));
+      const sessions = query('author', 'SELECT state FROM outgoing_sessions WHERE recipient_id = ?', siblingId);
+      assert.ok(sessions);
+      await cli(send(author, 'withheld-revocation'), {
+        clock: staleClock, input: 'Must not seal for the revoked sibling', failure: /Revocation list is not current/i,
+        env: { DARKBAND_TEST_DIRECTORY_SNAPSHOT: snapshot },
+      });
+      assert.deepEqual(query('author', 'SELECT state FROM outgoing_sessions WHERE recipient_id = ?', siblingId), sessions);
+      assert.equal(query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'withheld-revocation')?.wire ?? null, null);
+    }
     const surviving = JSON.parse(await run(send(author, 'after-revocation'), { input: 'Original survives' }));
     assert.deepEqual(surviving.recipients, [
       { instance_id: reviewerInstance.instance_id, status: 'queued' },
@@ -1397,6 +1438,10 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   assert.equal(first.co_hosted, false);
   assert.equal(await cli(inbox(reviewer)), '');
   assert.deepEqual(await readStatus(), { ...queued, recipients: [{ instance_id: reviewerInvite.grant.instanceId, status: 'acknowledged' }] });
+  const [opening] = parseEnvelopes(firstWire);
+  assert.ok(opening.hasSetup);
+  const received = JSON.parse(query('reviewer', 'SELECT state FROM incoming_sessions').state);
+  for (const field of ['sessionId', 'senderCertHash', 'recipientCertHash']) assert.equal(received[field], encode(opening[field]));
   rememberChain('reviewer', 'SELECT state FROM incoming_sessions');
   const retry = (id) => [...author, 'send', 'review', `--retry=${id}`, '--json'];
   {
@@ -1483,7 +1528,7 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const harness = await workspace(t);
-  const { cwd, origin, launch, cli, meta } = harness;
+  const { cwd, origin, launch, cli, meta, query } = harness;
   const bundle = await buildLoopbackWorker();
   const clock = join(cwd, 'clock');
   let now;
@@ -1559,11 +1604,27 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await awaitPublication(directoryVersion(stale.staged));
   await stale.child.stop();
 
+  const previous = directory();
   const offline = await followRefresh('offline-publish');
+  const cutoff = directoryDeadlines(previous).list - CLOCK_SKEW;
   await relay.stop();
-  setTime(directoryDeadlines(offline.staged).list - CLOCK_SKEW);
-  await run([...admin, 'publish'], { failure: /reached its cutoff/ });
+  setTime(cutoff - 1);
   relay = await restart();
+  const prepareBody = 'Establish a session just before cutoff';
+  await run(send(author, 'open-before-cutoff'), { input: prepareBody });
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, prepareBody);
+  await run(send(author, 'acked-before-cutoff'), { input: 'Use the acknowledged session' });
+  const session = query('author', 'SELECT state, acknowledged FROM outgoing_sessions');
+  assert.equal(session.acknowledged, 1);
+  assert.equal(query('reviewer', 'SELECT state FROM outgoing_sessions'), undefined);
+  setTime(cutoff);
+  for (const state of [author, reviewer]) {
+    await run(send(state, 'at-cutoff'), { input: 'Blocked by the signed deadline', failure: /Revocation list is not current/i });
+    assert.equal(query(state[1], 'SELECT wire FROM sends WHERE request_id = ?', 'at-cutoff')?.wire ?? null, null);
+  }
+  assert.deepEqual(query('author', 'SELECT state, acknowledged FROM outgoing_sessions'), session);
+  await run(inbox(reviewer), { failure: /Revocation list is not current/i });
+  await run([...admin, 'publish'], { failure: /reached its cutoff/ });
   const followingInbox = start([...inbox(reviewer), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
   await followingInbox.match('stderr', /\/v1\/hosted\/directory HTTP 200[\s\S]*\/v1\/hosted\/directory HTTP 200/);
   assert.equal(published(), directoryVersion(offline.staged) - 1);
@@ -1573,9 +1634,16 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await followingInbox.match('stderr', /\/pull HTTP 200/);
   const followBody = 'Delivered after the freshness pause';
   await run(send(author, 'after-cutoff'), { input: followBody });
+  const [continued] = parseEnvelopes(query('author', 'SELECT wire FROM sends WHERE request_id = ?', 'after-cutoff').wire);
+  assert.equal(continued.hasSetup, false);
+  assert.equal(encode(continued.sessionId), JSON.parse(session.state).sessionId);
   const [line] = await followingInbox.match('stdout', /\{[^\n]+"body":"Delivered after the freshness pause"\}/);
   assert.equal(JSON.parse(line).body, followBody);
   await followingInbox.stop();
+  const reply = 'Open a new session after the list refresh';
+  await run(send(reviewer, 'new-after-cutoff'), { input: reply });
+  assert.ok(parseEnvelopes(query('reviewer', 'SELECT wire FROM sends WHERE request_id = ?', 'new-after-cutoff').wire)[0].hasSetup);
+  assert.equal(JSON.parse(await run(inbox(author))).body, reply);
 
   await relay.stop();
   const instanceStatuses = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']))
@@ -1589,7 +1657,11 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   relay = await restart();
   await run(inbox(author), { failure: /Revocation list is not current/ });
   await run(refresh);
-  await run(inbox(author), { failure: /Certificate is outside its validity interval|certificate expired/i });
+  for (const state of [author, reviewer]) {
+    const expired = /Certificate is outside its validity interval|certificate expired/i;
+    await run(inbox(state), { failure: expired });
+    await run(send(state, 'expired'), { input: 'Must renew before sealing', failure: expired });
+  }
   const renew = (role, file) => [...admin, 'renew', role, '--out', file];
   await run(renew('author', 'author-renewal.json'));
   await run(renew('reviewer', 'reviewer-renewal.json'));
@@ -1605,6 +1677,8 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await run(inbox(reviewer));
   await run(send(author, 'post-expiry'), { input: 'Recovered expired certificates' });
   assert.equal(JSON.parse(await run(inbox(reviewer))).body, 'Recovered expired certificates');
+  await run(send(reviewer, 'post-expiry-reply'), { input: 'Reply after installing the renewal' });
+  assert.equal(JSON.parse(await run(inbox(author))).body, 'Reply after installing the renewal');
 
   await relay.stop();
   const signerExpiry = directoryDeadlines(genesis).signer;

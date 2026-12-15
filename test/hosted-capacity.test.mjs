@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { certificateMetadata, CLOCK_SKEW, signAdmin, signInstance, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
+import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
@@ -27,7 +29,9 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   const monitor = "a5".repeat(32);
   const profile = await mkdtemp(join(tmpdir(), "darkband-hosted-capacity-"));
   let server;
+  let socket;
   t.after(async () => {
+    socket?.close();
     await server?.stop();
     await rm(profile, { recursive: true, force: true });
   });
@@ -101,11 +105,40 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   assert.deepEqual(await call(sender, "claim", { id: msgId, sessions: [] }), [200, {
     records: prepared.map(({ recipient, record }) => ({ instance: recipient.grant.instanceId, record: encode(record) })),
   }]);
-  const message = "encrypted delivery to 31 recipients";
-  const wire = await sealRoom(room.trust, prepared.map(({ pair }) => pair), sender.key.privateSeed, message, now(), now() + 600, decode(msgId));
+  const message = "x".repeat(125 * 1024);
+  const sentAt = now();
+  const sealed = await sealRoom(room.trust, prepared.map(({ pair }) => pair), sender.key.privateSeed, message, sentAt, sentAt + 600, decode(msgId));
+  // Envelope JSON whitespace reaches adjacent sizes without changing the signed header or padded ciphertext.
+  const wire = sealed.padEnd(262144);
+  const overflow = wire + " ";
+  assert.equal(Buffer.byteLength(wire), 262144);
+  assert.equal(Buffer.byteLength(overflow), 262145);
+  const entries = parseEnvelopes(wire);
+  assert.equal(entries.length, 31);
+  assert.ok(entries.every(({ hasSetup, n }) => hasSetup && n === 0));
+
+  const listening = recipients.at(-1);
+  const path = `/v1/${room.id}/events`;
+  const auth = await authenticate(path, "", listening.grant.instanceId, listening.key.privateSeed, now());
+  socket = new WebSocket(origin.replace(/^http/, "ws") + path, ["darkband.v1", encode(Buffer.from(JSON.stringify(auth)))]);
+  const notifications = [];
+  socket.addEventListener("message", ({ data }) => notifications.push(data));
+  await once(socket, "open", { signal: AbortSignal.timeout(10000) });
+  const overLimitQuery = { id: msgId, digest: createHash("sha256").update(overflow).digest("base64url") };
+  assert.deepEqual(await call(sender, "send", { wire: overflow }), [413, { error: "wire_too_large" }]);
+  assert.deepEqual(await call(sender, "status", overLimitQuery), [404, { error: "unknown_message" }]);
+  assert.deepEqual(await call(listening, "pull", { after: 0 }), [200, {}]);
+  const pong = once(socket, "message", { signal: AbortSignal.timeout(10000) });
+  socket.send("ping");
+  assert.equal((await pong)[0].data, "pong");
+  assert.deepEqual(notifications, ["pong"]);
+
+  const wake = once(socket, "message", { signal: AbortSignal.timeout(10000) });
   assert.deepEqual(await call(sender, "send", { wire }), [200, {
     seq: 1, msg_id: msgId, recipients: recipients.map(({ grant }) => ({ instance: grant.instanceId, status: "queued" })),
   }]);
+  assert.equal((await wake)[0].data, "wake");
+  socket.close();
   for (const [i, { recipient, pair, prekey }] of prepared.entries()) {
     const pull = await call(recipient, "pull", { after: 0 });
     assert.deepEqual(pull, [200, { seq: 1, wire }]);

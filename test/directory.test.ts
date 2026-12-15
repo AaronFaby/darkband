@@ -483,12 +483,25 @@ test('signed same-version forks and certificates changing the enrolled identity 
 
   const current = await verifyDirectory(renewal, masterHash, now + 1);
   const { agentId, instanceId, chain } = current.peers[0];
-  const certificate = await signInstance(chain.admin, seed(2), {
-    ...certificateMetadata(chain.instance), publicKey: generateSigningKeyPair(seed(99)).publicKey,
-    agentId, instanceId, kind: 'agent', coHosted: false,
-  });
-  const substitution = resign(renewal, (body) => { body.certificates[0][1] = encode(certificate); });
-  await assert.rejects(verifyDirectory(substitution, masterHash, now + 1, initial), /changed the certified instance identity/);
+  const fields = {
+    ...certificateMetadata(chain.instance), publicKey: current.keys[0],
+    agentId, instanceId, kind: 'agent' as const, coHosted: false,
+  };
+  for (const [changes, expected] of [
+    [{ publicKey: generateSigningKeyPair(seed(99)).publicKey }, /changed the certified instance identity/],
+    [{ agentId: id(99) }, /expected identity/],
+    [{ instanceId: id(99) }, /expected identity/],
+    [{ kind: 'human' as const }, /changed the certified instance identity/],
+    [{ coHosted: true }, /changed the certified instance identity/],
+  ] as const) {
+    const certificate = await signInstance(chain.admin, seed(2), { ...fields, ...changes });
+    const substitution = resign(renewal, (body) => { body.certificates[0][1] = encode(certificate); });
+    await assert.rejects(verifyDirectory(substitution, masterHash, now + 1, initial), expected);
+  }
+  const badSignature = chain.instance.slice();
+  badSignature[badSignature.length - 1] ^= 1;
+  const invalid = resign(renewal, (body) => { body.certificates[0][1] = encode(badSignature); });
+  await assert.rejects(verifyDirectory(invalid, masterHash, now + 1, initial), /Invalid identity signature/);
 });
 
 test('signed quarantine preserves receiving, survives renewal and refresh, and yields to permanent revocation', async () => {

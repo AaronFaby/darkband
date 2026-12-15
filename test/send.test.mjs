@@ -75,7 +75,7 @@ async function acknowledge(author, recipient, entry) {
   assert.deepEqual(await post(recipient.context, 'session-ack', ack), { ok: true });
 }
 
-async function ageRelaySession(author) {
+async function ageRelaySession(author, age = 25 * 3600) {
   const storage = join(dirname(author.state), 'relay', 'darkband-room-v1');
   const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
   assert.ok(shard, 'relay room database');
@@ -83,8 +83,10 @@ async function ageRelaySession(author) {
   try {
     relayDb.exec('PRAGMA busy_timeout = 5000');
     // Age the persisted session while keeping real signing credentials current.
+    const opened = nowSeconds() - age;
     assert.equal(relayDb.prepare('UPDATE sessions SET opened = ? WHERE sender = 0 AND recipient = 1')
-      .run(nowSeconds() - 25 * 3600).changes, 1);
+      .run(opened).changes, 1);
+    return opened;
   } finally {
     relayDb.close();
   }
@@ -662,13 +664,17 @@ test('the relay ACK can extend a locally unacknowledged session beyond its setup
   await publishOne(reviewer, expiry);
   successful(await send(author, '--request-id', 'short-key', 'Open before the key expires'));
   const [opening] = savedEntries(author, 'short-key');
-  await acknowledge(author, reviewer, opening);
-  assert.equal(author.db.prepare('SELECT acknowledged FROM outgoing_sessions').get().acknowledged, 0);
   await setTimeout(Math.max(0, (expiry + 2) * 1000 - Date.now() + 50));
   const expiresAt = nowSeconds() + SESSION_AGE - 1;
   assert.ok(expiresAt > expiry + SESSION_AGE);
   const body = 'Continue using the recipient ACK';
   saveRequest(author, 'long-message', body, expiresAt);
+  const refused = await send(author, '--retry', 'long-message', body);
+  assert.equal(refused.code, 1);
+  assert.equal(JSON.parse(refused.stdout).status, 'pending');
+  assert.equal(author.db.prepare("SELECT wire FROM sends WHERE request_id = 'long-message'").get().wire, null);
+  await acknowledge(author, reviewer, opening);
+  assert.equal(author.db.prepare('SELECT acknowledged FROM outgoing_sessions').get().acknowledged, 0);
   successful(await send(author, '--retry', 'long-message', body));
   const [continued] = savedEntries(author, 'long-message');
   assert.deepEqual([continued.n, continued.hasSetup, encode(continued.sessionId)], [1, false, encode(opening.sessionId)]);
@@ -722,7 +728,22 @@ test('an abandoned last-key rekey preserves the active group ratchet and exhaust
   await publishOne(reviewer);
   const rekeyed = JSON.parse(successful(await send(author, '--request-id', 'rekey-after-refill', 'Both peers are available')));
   assert.deepEqual(rekeyed.recipients, resumed.recipients);
-  assert.equal(savedEntries(author, 'rekey-after-refill')[0].n, 0);
+  const [replacement] = savedEntries(author, 'rekey-after-refill');
+  assert.equal(replacement.n, 0);
+  assert.notDeepEqual(replacement.sessionId, opening.sessionId);
+
+  successful(await cli(reviewer.state, ['session-reset', alias, '--sender', author.context.enrollment.proof.grant.instanceId,
+    '--session', encode(replacement.sessionId)]));
+  const reset = JSON.parse(successful(await send(author, '--request-id', 'skip-reset', 'Continue after the other peer reset')));
+  assert.deepEqual(reset.recipients, skipped.recipients);
+  await publishOne(reviewer);
+  successful(await send(author, '--request-id', 'rekey-after-reset', 'Reopen after reset'));
+
+  const cutoff = await ageRelaySession(author, SESSION_AGE);
+  assert.equal(author.db.prepare("UPDATE outgoing_sessions SET opened_at = ?, state = json_set(state, '$.openedAt', ?) " +
+    'WHERE recipient_id = ?').run(cutoff, cutoff, reviewerId).changes, 1);
+  const aged = JSON.parse(successful(await send(author, '--request-id', 'skip-expired', 'Continue past the other session cutoff')));
+  assert.deepEqual(aged.recipients, skipped.recipients);
 });
 
 for (const [scenario, operation] of [

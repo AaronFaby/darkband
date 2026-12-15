@@ -597,7 +597,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   });
 });
 
-async function hostedAlarmRoom(t, { allowCoHosted = false, ...faults } = {}) {
+async function hostedAlarmRoom(t, { allowCoHosted = false, fallbackDays = 0, ...faults } = {}) {
   const { Room } = await loadWorker(t);
   let clock = now() * 1000 + 750;
   t.mock.method(Date, "now", () => clock);
@@ -613,7 +613,8 @@ async function hostedAlarmRoom(t, { allowCoHosted = false, ...faults } = {}) {
   const adminCert = await signAdmin(master.privateSeed, {
     publicKey: admin.publicKey, serial: decode(randomId()), validFrom, expiresAt: validFrom + 365 * 86400,
   });
-  const manifest = await issueWithAdmin(adminCert, admin.privateSeed, revoker.privateSeed, grants, proofs, now(), 0, undefined, allowCoHosted);
+  const manifest = await issueWithAdmin(adminCert, admin.privateSeed, revoker.privateSeed, grants, proofs, now(), fallbackDays,
+    undefined, allowCoHosted);
   const directory = await createDirectory(manifest, authority, now());
   const room = await verifyDirectory(directory, pin, now());
   const db = new DatabaseSync(":memory:");
@@ -732,6 +733,176 @@ test("hosted project membership rejects expired targets while the signer remains
   assert.deepEqual(await publish(renewed), { status: 200, result: { ok: true, version: 2 } });
   for (const log of [add, promote]) assert.deepEqual(await submit(log), [403, { error: "invalid_member" }]);
 });
+
+test("an abandoned one-time claim survives restart and leaves a fingerprint until retirement", async (t) => {
+  const { authority, call, db, directory, peers, room, advance, publish, restart } = await hostedAlarmRoom(t);
+  const start = now();
+  const expires = start + 900;
+  const retryCutoff = expires + 30 * 86400;
+  const { publicKey } = generateKeyPair(XWING_SUITE);
+  const sign = (key, from, until) => signPrekey(key, "one-time", from, until, peers[1].privateSeed).then(encode);
+  const record = await sign(publicKey, start, expires);
+  const refill = (bundle, timestamp) => call(1, "publish", { manifest: directory.manifest, records: [bundle] }, room, timestamp);
+  const claim = (id) => call(0, "claim", { id, sessions: [] });
+  const id = randomId();
+  const owner = encode(room.peers[1].instanceId);
+  assert.deepEqual(await refill(record), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await claim(id), [200, { records: [{ instance: owner, record }] }]);
+  advance(start + 2 * CLOCK_SKEW);
+  await restart();
+  assert.deepEqual(await refill(record), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(await claim(randomId()), [409, { error: "pending" }]);
+  assert.deepEqual(await claim(id), [200, { records: [{ instance: owner, record }] }]);
+
+  advance(expires);
+  assert.deepEqual(await claim(id), [409, { error: "expired_claim" }]);
+  const fingerprint = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)));
+  const keyRow = () => ({ ...db.prepare("SELECT record, claimant, message_id FROM prekeys WHERE owner = 1 AND key_id = ?")
+    .get(fingerprint) });
+  assert.deepEqual(keyRow(), { record: "", claimant: 0, message_id: id });
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages").get().count, 0);
+
+  advance(retryCutoff - 1);
+  const renewed = await reviseDirectory(directory, authority, "renew-due", undefined, now());
+  assert.deepEqual(await publish(renewed), { status: 200, result: { ok: true, version: directoryVersion(renewed) } });
+  assert.deepEqual(await refill(record, retryCutoff), [200, { ok: true, available: 0 }]);
+  assert.deepEqual(keyRow(), { record: "", claimant: 0, message_id: id });
+  advance(retryCutoff);
+  assert.deepEqual(await refill(record, retryCutoff - 1), [400, { error: "expired_prekey" }]);
+  assert.deepEqual(keyRow(), { record: "", claimant: null, message_id: null });
+  const replay = await sign(publicKey, now(), now() + 600);
+  assert.deepEqual(await refill(replay), [409, { error: "prekey_conflict" }]);
+  const fresh = await sign(generateKeyPair(XWING_SUITE).publicKey, now(), now() + 600);
+  assert.deepEqual(await refill(fresh), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await claim(randomId()), [200, { records: [{ instance: owner, record: fresh }] }]);
+
+  const revoked = await reviseDirectory(renewed, authority, "revoke", 1, now());
+  assert.deepEqual(await publish(revoked), { status: 200, result: { ok: true, version: directoryVersion(revoked) } });
+  assert.deepEqual(keyRow(), {});
+  assert.deepEqual(await refill(fresh), [401, { error: "invalid_auth" }]);
+});
+
+test("a hosted room reuses a 25-hour session through exhaustion, rekeys on refill, and enforces the age cutoff", async (t) => {
+  const { authority, call, directory, peers, pin, room, stage, advance, publish } = await hostedAlarmRoom(t);
+  const opening = await stage(now() + 120);
+  assert.deepEqual(await call(0, "send", { wire: opening.wire }), [200, { seq: 1, msg_id: opening.msg_id }]);
+  const [sender, recipient] = room.peers.map(({ instanceId }) => encode(instanceId));
+  const ack = makeControl("ack", { room: room.id, sender, recipient, session_id: opening.session.sessionId,
+    iat: now(), exp: now() + 600 }, peers[1].privateSeed);
+  assert.deepEqual(await call(1, "session-ack", ack), [200, { ok: true }]);
+  const claim = (id, state, acknowledged = false) => call(0, "claim", { id, sessions: [{ instance: recipient,
+    session_id: state.sessionId, next: state.next, ...(acknowledged ? { acknowledged: true } : {}) }] });
+
+  advance(opening.session.openedAt + 25 * 3600);
+  const current = await reviseDirectory(directory, authority, "refresh", undefined, now());
+  assert.equal((await publish(current)).status, 200);
+  const view = await verifyDirectory(current, pin, now(), directory);
+  const pair = { room: decode(view.id), epoch: 1, strict: true, sender: view.peers[0], recipient: view.peers[1] };
+  const one = randomId();
+  assert.deepEqual(await claim(one, opening.session, true), [200, { records: [
+    { instance: recipient, session_id: opening.session.sessionId },
+  ] }]);
+  const seal = (id, prekey, state, acknowledged) => sealSessions(view.trust, [{ pair: { ...pair, prekey }, state, acknowledged }],
+    peers[0].privateSeed, "session through exhaustion", now(), now() + 120, decode(id));
+  const continued = await seal(one, decode(opening.session.record), opening.session, true);
+  const queued = (seq, msg_id) => [200, { seq, msg_id, recipients: [{ instance: recipient, status: "queued" }] }];
+  assert.deepEqual(await call(0, "send", { wire: continued.wire }), queued(2, one));
+
+  const { publicKey } = generateKeyPair(XWING_SUITE);
+  const record = await signPrekey(publicKey, "one-time", now(), now() + 600, peers[1].privateSeed);
+  assert.deepEqual(await call(1, "publish", { manifest: directory.manifest, records: [encode(record)] }),
+    [200, { ok: true, available: 1 }]);
+  const two = randomId();
+  assert.deepEqual(await claim(two, continued.states[0], true), [200, { records: [{ instance: recipient, record: encode(record) }] }]);
+  const replacement = await seal(two, record, undefined, false);
+  assert.deepEqual(await call(0, "send", { wire: replacement.wire }), queued(3, two));
+
+  const [state] = replacement.states;
+  const cutoff = state.openedAt + 30 * 86400;
+  advance(cutoff - 1);
+  const renewed = await reviseDirectory(current, authority, "renew-due", undefined, now());
+  assert.equal((await publish(renewed)).status, 200);
+  assert.deepEqual(await claim(randomId(), state), [200, { records: [{ instance: recipient, session_id: state.sessionId }] }]);
+  advance(cutoff);
+  assert.deepEqual(await claim(randomId(), state), [409, { error: "pending" }]);
+});
+
+for (const fallbackDays of [0, 1]) {
+  test(`hosted fan-out skips an offline sibling in ${fallbackDays ? "an expired fallback window" : "a strict room"}`, async (t) => {
+    const { admin, authority, call, directory, grants, hosted, peers, pin, room, advance, publish } =
+      await hostedAlarmRoom(t, { fallbackDays });
+    const adminCert = readRoomManifest(directory.manifest).data.admin;
+    const sibling = generateSigningKeyPair();
+    const grant = { ...grants[1], instanceId: randomId(), nonce: randomId() };
+    const proof = prove(grant, sibling.privateSeed, now());
+    assert.deepEqual(await hosted("enroll", { invite: invite(grant, admin.privateSeed, adminCert), proof }, sibling),
+      [200, { status: "pending" }]);
+    const expanded = await reviseDirectory(directory, authority, "enroll", undefined, now(), proof);
+    assert.equal((await publish(expanded)).status, 200);
+    peers.push(sibling);
+    grants.push(grant);
+    const view = await verifyDirectory(expanded, pin, now(), directory);
+    const [healthy, offline] = grants.slice(1).map(({ instanceId }) => instanceId);
+    const refill = (owner, records) => call(owner, "publish", { manifest: directory.manifest, records: records.map(encode) });
+    async function prekey(owner, kind = "one-time", expires = now() + 600) {
+      const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+      const record = await signPrekey(publicKey, kind, now(), expires, peers[owner].privateSeed);
+      assert.deepEqual(await refill(owner, [record]), [200, { ok: true, available: Number(kind === "one-time") }]);
+      return { record, secretKey };
+    }
+    const offer = (instance, state) => ({ instance, session_id: state.sessionId, next: state.next });
+    const claim = (id, sessions = []) => call(0, "claim", { id, sessions });
+    const pending = (instance) => ({ instance, pending: true });
+    const reserved = (instance, key) => ({ instance, record: encode(key.record) });
+    const abandoned = await prekey(2);
+    assert.deepEqual(await claim(randomId()), [200, { records: [pending(healthy), reserved(offline, abandoned)] }]);
+    if (fallbackDays) {
+      const expires = now() + 60;
+      await prekey(2, "fallback", expires);
+      advance(expires);
+    }
+
+    const first = await prekey(1);
+    const target = (owner, prekey, state) => ({ pair: { room: decode(room.id), epoch: 1, strict: view.strict,
+      sender: view.peers[0], recipient: view.peers[owner], prekey }, state, acknowledged: false });
+    const seal = (id, targets) => sealSessions(view.trust, targets, peers[0].privateSeed,
+      "sibling handoff", now(), now() + 120, decode(id));
+    const queued = (instance) => ({ instance, status: "queued" });
+    const both = [queued(healthy), queued(offline)];
+    const one = randomId();
+    assert.deepEqual(await claim(one), [200, { records: [reserved(healthy, first), pending(offline)] }]);
+    const partial = await seal(one, [target(1, first.record)]);
+    assert.deepEqual(await call(0, "send", { wire: partial.wire }), [200, { seq: 1, msg_id: one, recipients: [
+      queued(healthy), { instance: offline, status: "skipped", reason: "no_prekey" },
+    ] }]);
+    assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: 1, wire: partial.wire }]);
+    assert.deepEqual(await call(2, "pull", { after: 0 }), [200, {}]);
+
+    const last = await prekey(2);
+    const two = randomId();
+    const [active] = partial.states;
+    assert.deepEqual(await claim(two, [offer(healthy, active)]), [200, { records: [
+      { instance: healthy, session_id: active.sessionId }, reserved(offline, last),
+    ] }]);
+    assert.deepEqual(await refill(2, []), [200, { ok: true, available: 0 }]);
+    const incomplete = await seal(two, [target(1, first.record, active)]);
+    assert.deepEqual(await call(0, "send", { wire: incomplete.wire }), [409, { error: "recipients_changed" }]);
+    const full = await seal(two, [target(1, first.record, active), target(2, last.record)]);
+    assert.deepEqual(await call(0, "send", { wire: full.wire }), [200, { seq: 2, msg_id: two, recipients: both }]);
+    assert.deepEqual(await call(2, "pull", { after: 0 }), [200, { seq: 2, wire: full.wire }]);
+    const receiver = new Receiver(view.trust, target(2, last.record).pair, last.secretKey);
+    assert.equal(await receiver.open(full.wire, now()), "sibling handoff");
+
+    const three = randomId();
+    const [a, b] = full.states;
+    assert.deepEqual(await claim(three, [offer(healthy, a), offer(offline, b)]), [200, { records: [
+      { instance: healthy, session_id: a.sessionId }, { instance: offline, session_id: b.sessionId },
+    ] }]);
+    const continued = await seal(three, [target(1, first.record, a), target(2, last.record, b)]);
+    assert.deepEqual(await call(0, "send", { wire: continued.wire }), [200, { seq: 3, msg_id: three, recipients: both }]);
+    assert.equal(await receiver.open(continued.wire, now()), "sibling handoff");
+  });
+}
 
 test("a hosted send can skip the recipient whose prekey was too new for the claim timestamp", async (t) => {
   const { call, directory, grants, peers, room } = await hostedAlarmRoom(t, { memberCount: 3 });
@@ -1563,4 +1734,51 @@ test("hosted alarm keeps the earliest ciphertext and socket deadlines and erases
     assert.deepEqual(await call(1, "ack", { seq }), [200, { ok: true }]);
   }
   assert.deepEqual(await call(1, "pull", { after: 2 }), [200, {}]);
+});
+
+test("hosted room routes session acknowledgments across disconnect, duplicate delivery, and expiry", async (t) => {
+  const { authority, db, room, grants, peers, directory, call, stage, subscribe, close, restart, advance, publish } =
+    await hostedAlarmRoom(t);
+  const day = 86400;
+  const openedAt = now();
+  const opening = await stage(openedAt + day + 600);
+  const routing = {
+    room: room.id, sender: grants[0].instanceId, recipient: grants[1].instanceId, session_id: opening.session.sessionId,
+  };
+  const statement = (iat, exp) => makeControl("ack", { ...routing, iat, exp }, peers[1].privateSeed);
+  const ack = statement(openedAt, openedAt + day);
+  const session = { instance: routing.recipient, session_id: routing.session_id };
+  const claim = () => call(0, "claim", { id: randomId(), sessions: [{ ...session, next: 1 }] });
+  const pull = () => call(1, "pull", { after: 0 });
+  const delivery = [200, { seq: 1, wire: opening.wire }];
+
+  const disconnected = await subscribe(0);
+  assert.deepEqual(await call(0, "send", { wire: opening.wire }), [200, { seq: 1, msg_id: opening.msg_id }]);
+  assert.deepEqual(await pull(), delivery);
+  assert.deepEqual(await claim(), [200, { records: [session] }]);
+  await close(disconnected);
+  assert.deepEqual(await call(1, "session-ack", ack), [200, { ok: true }]);
+  await restart();
+
+  const reconnected = await subscribe(0);
+  assert.deepEqual(await claim(), [200, { records: [{ ...session, ack }] }]);
+  assert.deepEqual(await pull(), delivery);
+  assert.deepEqual(await call(1, "session-ack", ack), [200, { ok: true }]);
+  assert.deepEqual(reconnected.sends, []);
+  assert.deepEqual(await claim(), [200, { records: [{ ...session, ack }] }]);
+  assert.deepEqual(await call(1, "ack", { seq: 1 }), [200, { ok: true }]);
+  await close(reconnected);
+
+  advance(ack.exp);
+  const refreshed = await reviseDirectory(directory, authority, "refresh", undefined, now());
+  assert.deepEqual(await publish(refreshed), { status: 200, result: { ok: true, version: 2 } });
+  assert.deepEqual(await call(1, "session-ack", ack), [400, { error: "invalid_session_control" }]);
+  assert.deepEqual(await claim(), [200, { records: [session] }]);
+  assert.equal(db.prepare("SELECT ack FROM sessions").get().ack, null);
+
+  const fresh = statement(now(), now() + 600);
+  const listener = await subscribe(0);
+  assert.deepEqual(await call(1, "session-ack", fresh), [200, { ok: true }]);
+  assert.deepEqual(listener.sends, ["wake"]);
+  assert.deepEqual(await claim(), [200, { records: [{ ...session, ack: fresh }] }]);
 });

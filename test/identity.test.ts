@@ -135,6 +135,10 @@ test('revision changes preserve permanent denials and recent serials across sign
   });
   await trust.update(newAdmin, newSignerCert, rotated, now + 310);
   await assert.rejects(trust.verify(chain, agentId, instanceId, now + 310), /Revoked/);
+  const retiredIssuerRenewal = await signInstance(chain.admin, admin.privateSeed, {
+    ...instanceFields, serial: id(22), validFrom: now + 310,
+  });
+  await assert.rejects(trust.verify({ ...chain, instance: retiredIssuerRenewal }, agentId, instanceId, now + 310), /Revoked/);
   const revokedPublisher = await makeList({ sequence: 45, revokedSerials: [adminFields, signerFields] });
   await assert.rejects(trust.update(chain.admin, signerCert, revokedPublisher, now + 310), /Revoked list signer chain/);
   await assert.rejects(trust.update(chain.admin, signerCert, dropSerial, now + 310), /rollback/);

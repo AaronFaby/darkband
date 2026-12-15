@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { CLOCK_SKEW, signRevocations } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, signInstance, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
 import { envelopeSignatureInput, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
@@ -35,7 +35,7 @@ function changeWrap(wire, index, field, value, key) {
   return JSON.stringify(envelope);
 }
 
-test("hosted group tracks each instance ACK and keeps sibling sockets active after revocation", { timeout: 65000 }, async (t) => {
+test("hosted group tracks ACKs and hibernating sockets across expiry, renewal and revocation", { timeout: 110000 }, async (t) => {
   const [master, admin, revoker] = Array.from({ length: 3 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
   const monitor = "a5".repeat(32);
@@ -221,6 +221,9 @@ test("hosted group tracks each instance ACK and keeps sibling sockets active aft
   await publish(renewed, ++version);
   assert.equal((await renewClose).code, 1008);
   assert.equal((await siblingRenewWake).data, "wake");
+  assert.deepEqual(await hosted("publish", { directory }), [409, { error: "directory_rollback" }]);
+  assert.deepEqual(await monitorCall(monitor), [200, { directory: renewed }]);
+  assert.deepEqual(await call(reviewer, "pull", { after: 1 }), [200, {}]);
   const reopened = await openSocket(await protocols(reviewer));
   const revokeClose = awaitEvent(observeSocket, "close");
   const siblingRevokeWake = awaitEvent(siblingSocket, "message");
@@ -256,6 +259,7 @@ test("hosted group tracks each instance ACK and keeps sibling sockets active aft
   const nextMessage = "message after observer revocation";
   const sentAt = now();
   const nextWire = await sealRoom(current.trust, nextPairs, author.key.privateSeed, nextMessage, sentAt, sentAt + 600, decode(nextId));
+  const nextDigest = createHash("sha256").update(nextWire).digest("base64url");
   const siblingWake = awaitEvent(siblingSocket, "message");
   assert.deepEqual(await call(author, "send", { wire: nextWire }), [200, { seq: 2, msg_id: nextId }]);
   assert.equal((await siblingWake).data, "wake");
@@ -280,5 +284,41 @@ test("hosted group tracks each instance ACK and keeps sibling sockets active aft
   await publish(expiring, version);
   assert.deepEqual((await cutoffClose).map(({ code }) => code), [1008, 1008]);
   assert.deepEqual(await call(reviewer, "pull", { after: 1 }), [403, { error: "stale_directory" }]);
+  assert.deepEqual(await call(author, "send", { id: nextId, digest: nextDigest }), [403, { error: "stale_directory" }]);
   assert.deepEqual(await monitorCall(monitor), [200, { directory: expiring }]);
+  const recovered = await reviseDirectory(expiring, authority, "refresh", undefined, now());
+  await publish(recovered, ++version);
+  const recoveredSocket = await openSocket(await protocols(reviewer));
+  const recoveredPong = awaitEvent(recoveredSocket, "message");
+  recoveredSocket.send("ping");
+  assert.equal((await recoveredPong).data, "pong");
+  assert.deepEqual(await call(reviewer, "pull", { after: 1 }), [200, { seq: 2, wire: nextWire }]);
+  assert.deepEqual(await call(author, "send", { id: nextId, digest: nextDigest }), [200, { seq: 2, msg_id: nextId }]);
+
+  const temporary = member(reviewer.grant.agentId, adminCert);
+  assert.deepEqual(await enroll(temporary), [200, { status: "pending" }]);
+  const added = await reviseDirectory(recovered, authority, "enroll", undefined, now(), temporary.proof);
+  const addedBody = JSON.parse(Buffer.from(added.body, "base64url"));
+  const [issued] = addedBody.certificates.at(-1);
+  addedBody.certificates.at(-1)[0] = encode(await signInstance(decode(adminCert), admin.privateSeed, {
+    ...certificateMetadata(decode(issued)), expiresAt: now() + 18, publicKey: temporary.key.publicKey,
+    agentId: decode(temporary.grant.agentId), instanceId: decode(temporary.grant.instanceId), kind: "agent", coHosted: false,
+  }));
+  const addedBytes = utf8.encode(JSON.stringify(addedBody));
+  const shortLived = { ...added, body: encode(addedBytes), signature: encode(sign("asm/v1/directory", addedBytes, admin.privateSeed)) };
+  await publish(shortLived, ++version);
+  const temporarySocket = await openSocket(await protocols(temporary));
+  assert.equal((await awaitEvent(temporarySocket, "close", 30000)).code, 1008);
+  assert.deepEqual(await call(temporary, "pull", { after: 2 }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await call(temporary, "send", { id: nextId, digest: nextDigest }), [401, { error: "invalid_auth" }]);
+  await rejectSocket(await protocols(temporary));
+
+  // Let the surviving socket hibernate before publishing the renewal.
+  await delay(11000);
+  const renewalWake = awaitEvent(recoveredSocket, "message");
+  const reactivated = await reviseDirectory(shortLived, authority, "renew", addedBody.certificates.length - 1, now());
+  await publish(reactivated, ++version);
+  assert.equal((await renewalWake).data, "wake");
+  await openSocket(await protocols(temporary));
+  assert.deepEqual(await call(temporary, "pull", { after: 2 }), [200, {}]);
 });
