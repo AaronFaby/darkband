@@ -652,8 +652,9 @@ block further publication. Never start a second copy from a backup.
 Use this procedure for a hosted organization. Keep the original room,
 agent state, relay configuration and pinned master fingerprint. Upgrade
 the relay, administrator, signer, monitor and agents before the first
-rotation. Finish pending publications and resolve outstanding invitations
-before switching keys.
+rotation. Both preparation and installation require a fully published
+directory. Run `darkband publish --state-dir "$admin"` to finish a staged
+change. Approve, deny or let outstanding invitations expire before rotating.
 
 On the administrator host, prepare a replacement key. Keep its private
 state on this host. Transfer only the request file to the offline operator.
@@ -684,13 +685,30 @@ On the administrator host, install and publish the replacement.
 darkband admin install --state-dir "$admin" --from next-admin.json
 ```
 
+Installation needs a connection to the upgraded relay. The CLI pauses
+directory changes on the administrator and bound signer while it asks
+the relay to reserve the next revision for the replacement key. The
+relay verifies the signed handover and saves the reservation before the
+CLI switches keys. At that point the relay rejects further directory
+changes from the previous administrator. Clients continue to see the
+previous directory until publication completes.
+
 The new administrator certifies the existing list signer. The directory
 retains the earlier issuers so that agents can verify queued messages and
 existing instance certificates. The administrator uses the new key for
 future enrollments and renewals. Keep the renewal and list refresh jobs
 running and confirm that the independent monitor sees the new chain.
 
-If interrupted, repeat the same step with the same files. Keep the
+If interrupted, repeat the same step with the same files. In particular,
+retry `admin install` if the relay was unreachable or its response was
+lost. Complete the handover promptly so the published list stays fresh.
+The reservation stays in place across relay restarts. It cannot reconcile
+a conflicting directory that another writer published before the relay
+accepted the reservation. If the relay reports a conflict, preserve both
+databases and check which writer advanced the directory. Never start a
+second administrator from an older backup.
+
+Check the monitor before treating the rotation as complete. Keep the
 administrator database and any bound signer database together. Restoring
 an old copy can conflict with a revision the relay has already accepted.
 If credentials have already expired, install the new administrator

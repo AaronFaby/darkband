@@ -15,6 +15,9 @@ export class DirectoryStore {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL,
         origin TEXT NOT NULL, snapshot TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS directory_rotation (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), successor TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS enrollments (
         nonce TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, grant_json TEXT NOT NULL,
         proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
@@ -38,6 +41,14 @@ export class DirectoryStore {
     return first(this.#sql, "SELECT version,origin,snapshot FROM directory WHERE singleton = 1");
   }
 
+  rotationClaim() {
+    return first(this.#sql, "SELECT successor FROM directory_rotation WHERE singleton = 1")?.successor;
+  }
+
+  claimRotation(successor) {
+    this.#sql.exec("INSERT INTO directory_rotation VALUES (1,?) ON CONFLICT (singleton) DO NOTHING", successor);
+  }
+
   checkRevision(version) {
     require(this.revision()?.version === version, 409, "directory_changed");
   }
@@ -54,6 +65,7 @@ export class DirectoryStore {
   publish(version, origin, snapshot) {
     this.#sql.exec("INSERT INTO directory VALUES (1,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
       "version = excluded.version,snapshot = excluded.snapshot", version, origin, snapshot);
+    this.#sql.exec("DELETE FROM directory_rotation");
   }
 
   remember(version, directory, room) {

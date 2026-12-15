@@ -12,10 +12,10 @@ import { adminRotationSerial, createDirectory, directoryAdmin, directoryCertific
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof,
   type Retention } from '../src/local.ts';
-import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
+import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
-  postDirectory, publicationKey, setAdminDirectoryState } from './signer.ts';
+  PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
@@ -196,6 +196,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
   directory(dirname(file));
   connectBoundSigner(db);
   const record = transaction(db, () => {
+    requireNoRotationClaim(db);
     const admin = requireAdmin(db);
     if (coHosted && !admin.allowCoHosted) throw new Error('This organization does not allow co-hosted instances');
     if (!newAgent && role !== -1) requireRole(admin, role);
@@ -313,11 +314,8 @@ function publishableDirectory(db: DatabaseSync): Directory {
 }
 
 function rotationBase(db: DatabaseSync, admin: Admin): Directory {
-  const current = wantedDirectory(db);
+  const current = publishableDirectory(db);
   if (directoryAdmin(current) !== admin.adminCert) throw new Error('Directory does not match the administrator certificate');
-  if (adminDirectoryState(db, enrollmentPublicationKey) || !(adminDirectoryState<number>(db, publicationKey) ?? 0)) {
-    throw new Error('Run publish to resolve the staged enrollment before rotating the administrator');
-  }
   if (activeInvitations(enrollmentInvites(db), directoryMembers(current), directoryRevokedAgents(current), nowSeconds()).length) {
     throw new Error('Approve, deny or let outstanding enrollment invitations expire before rotating the administrator');
   }
@@ -438,14 +436,31 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
     await verifyRotationCertificate(pending.request, certificate, now);
     const next = { ...admin, adminSeed: pending.seed, adminCert: certificate.adminCert };
     const revised = await reviseDirectory(previous, next, 'rotate-admin', undefined, now);
+    const unchanged = () => requireAdmin(db).adminCert === admin.adminCert && sameDirectory(wantedDirectory(db), previous)
+      && metadata<PendingRotation>(db, pendingRotationKey)?.seed === pending.seed;
+    const claiming = transaction(db, () => {
+      if (!unchanged()) return false;
+      rotationBase(db, admin);
+      // A lost response can leave the relay fenced, so keep this marker until the credential switch commits.
+      setRotationClaim(db, true);
+      return true;
+    });
+    if (!claiming) continue;
+    try {
+      const result = await hostedRequest(admin.relay, 'claim-rotation', { directory: revised });
+      if (result.ok !== true || result.version !== directoryVersion(revised)) {
+        throw new Error('Invalid administrator rotation claim response');
+      }
+    } catch (error) {
+      if (requireAdmin(db).adminCert === certificate.adminCert) continue;
+      throw error;
+    }
     const staged = transaction(db, () => {
-      const current = requireAdmin(db);
-      if (current.adminCert !== admin.adminCert || !sameDirectory(wantedDirectory(db), previous)
-        || metadata<PendingRotation>(db, pendingRotationKey)?.seed !== pending.seed) return false;
-      rotationBase(db, current);
+      if (!unchanged()) return false;
       setAdminDirectoryState(db, directoryKey, revised);
       setMetadata(db, adminKey, next);
       db.prepare('DELETE FROM metadata WHERE name = ?').run(pendingRotationKey);
+      setRotationClaim(db, false);
       return true;
     });
     if (staged) break;
@@ -539,7 +554,10 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
   const invite = requireEnrollmentInvite(db, instance, newAgent);
   for (;;) {
     await publishHosted(db);
-    const { admin, previous } = transaction(db, () => ({ admin: requireAdmin(db), previous: wantedDirectory(db) }));
+    const { admin, previous } = transaction(db, () => {
+      requireNoRotationClaim(db);
+      return { admin: requireAdmin(db), previous: wantedDirectory(db) };
+    });
     if (directoryRevokedAgents(previous).includes(invite.grant.agentId)) throw new Error('This agent has been revoked');
     const known = directoryMembers(previous).find(({ grant }) => grant.instanceId === instance);
     if (known) {
@@ -554,6 +572,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     if (publicKeyFingerprint(proof.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
     const draft = await reviseDirectory(previous, admin, 'enroll', undefined, nowSeconds(), proof);
     const staged = transaction(db, () => {
+      requireNoRotationClaim(db);
       const version = directoryVersion(previous);
       if (adminDirectoryState(db, enrollmentPublicationKey) || !sameDirectory(wantedDirectory(db), previous)
         || adminDirectoryState<number>(db, publicationKey) !== version) return false;
@@ -567,6 +586,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
 }
 
 async function publishStaged(db: DatabaseSync): Promise<RelayResponseError | undefined> {
+  requireNoRotationClaim(db);
   const admin = requireAdmin(db);
   for (;;) {
     const directory = wantedDirectory(db);
@@ -661,8 +681,10 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
   };
   for (;;) {
     await publishEnrollment(db, requireAdmin(db));
-    const { saved, admin, previous } = transaction(db, () =>
-      ({ saved: readRevision(), admin: requireAdmin(db), previous: wantedDirectory(db) }));
+    const { saved, admin, previous } = transaction(db, () => {
+      requireNoRotationClaim(db);
+      return { saved: readRevision(), admin: requireAdmin(db), previous: wantedDirectory(db) };
+    });
     if (saved) return saved;
     if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
     const now = nowSeconds();
@@ -685,6 +707,7 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
     const revision: Revision = action === 'renew' && target !== undefined
       ? { directory, target, certificate: directoryCertificate(directory, target) } : { directory };
     const committed = transaction(db, () => {
+      requireNoRotationClaim(db);
       const concurrent = readRevision();
       if (concurrent) return concurrent;
       if (adminDirectoryState(db, enrollmentPublicationKey) || !sameDirectory(wantedDirectory(db), previous)
@@ -740,7 +763,8 @@ export async function renewDueHosted(db: DatabaseSync, follow: boolean): Promise
       await revise(db, 'renew-due');
       await publishStaged(db);
     } catch (error) {
-      if (!follow || !(error instanceof RelayUnavailableError || error instanceof StagedListCutoffError)) throw error;
+      if (!follow || !(error instanceof RelayUnavailableError || error instanceof StagedListCutoffError
+        || error instanceof PendingRotationError)) throw error;
       await sleep(5000);
       continue;
     }
@@ -774,19 +798,25 @@ export async function setSenderQuarantine(db: DatabaseSync, instance: string, ac
 
 export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<void> {
   for (;;) {
-    await revise(db, 'refresh');
-    for (;;) {
-      try {
-        await publishHosted(db);
-        break;
-      } catch (error) {
-        const stale = error instanceof StagedListCutoffError
-          || (error instanceof RelayResponseError && error.status === 403 && error.code === 'stale_directory');
-        if (!follow || !(stale || error instanceof RelayUnavailableError)) throw error;
-        await sleep(5000);
-        const cutoff = directoryDeadlines(wantedDirectory(db)).list - CLOCK_SKEW;
-        if (stale || cutoff - nowSeconds() < 3600) await revise(db, 'refresh');
+    try {
+      await revise(db, 'refresh');
+      for (;;) {
+        try {
+          await publishHosted(db);
+          break;
+        } catch (error) {
+          const stale = error instanceof StagedListCutoffError
+            || (error instanceof RelayResponseError && error.status === 403 && error.code === 'stale_directory');
+          if (!follow || !(stale || error instanceof RelayUnavailableError)) throw error;
+          await sleep(5000);
+          const cutoff = directoryDeadlines(wantedDirectory(db)).list - CLOCK_SKEW;
+          if (stale || cutoff - nowSeconds() < 3600) await revise(db, 'refresh');
+        }
       }
+    } catch (error) {
+      if (!follow || !(error instanceof PendingRotationError)) throw error;
+      await sleep(5000);
+      continue;
     }
     if (!follow) return;
     await sleep(12 * 3600 * 1000);

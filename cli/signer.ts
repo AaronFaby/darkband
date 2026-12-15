@@ -11,6 +11,7 @@ import { attachSignerDatabase, directory, metadata, openState, setMetadata, stor
 export const directoryKey = 'hosted:admin-directory';
 export const publicationKey = 'hosted:published-version';
 export const enrollmentPublicationKey = 'hosted:sibling-publication';
+const rotationClaimKey = 'hosted:rotation-claim';
 const bindingKey = 'hosted:signer-workspace';
 const identityKey = 'signer:identity';
 const interval = 12 * 3600;
@@ -85,6 +86,24 @@ export function clearAdminEnrollmentDraft(db: DatabaseSync) {
   db.prepare('DELETE FROM metadata WHERE name = ?').run(enrollmentPublicationKey);
 }
 
+export class PendingRotationError extends Error {
+  constructor() {
+    super('Run admin install to finish the pending administrator rotation');
+  }
+}
+
+export function requireNoRotationClaim(db: DatabaseSync) {
+  if (metadata(db, rotationClaimKey)) throw new PendingRotationError();
+}
+
+export function setRotationClaim(db: DatabaseSync, active: boolean) {
+  const schemas = connectBoundSigner(db) ? ['main', 'signer'] as const : ['main'] as const;
+  for (const schema of schemas) {
+    if (active) setMetadata(db, rotationClaimKey, true, schema);
+    else db.prepare(`DELETE FROM ${schema}.metadata WHERE name = ?`).run(rotationClaimKey);
+  }
+}
+
 export async function initializeSigner(db: DatabaseSync, workspace: string, output: string): Promise<void> {
   const admin = metadata<Identity>(db, 'hosted:admin');
   if (!admin) throw new Error('Initialize hosted administrator state with init --remote first');
@@ -117,6 +136,7 @@ export async function initializeSigner(db: DatabaseSync, workspace: string, outp
   openState(destination, 'signer').close();
   attach(db, destination);
   transaction(db, () => {
+    requireNoRotationClaim(db);
     if (metadata(db, bindingKey)) throw new Error('The administrator already has a bound signer state directory');
     if (!sameDirectory(snapshot, metadata(db, directoryKey)) || metadata(db, enrollmentPublicationKey)
       || metadata(db, publicationKey) !== directoryVersion(snapshot)) {
@@ -144,9 +164,11 @@ class PendingEnrollmentError extends Error {}
 async function publishRefresh(db: DatabaseSync, identity: Identity) {
   for (;;) {
     const row = db.prepare(`SELECT
+      EXISTS(SELECT 1 FROM metadata WHERE name = ?) AS rotation,
       EXISTS(SELECT 1 FROM metadata WHERE name = ?) AS enrollment,
       (SELECT value FROM metadata WHERE name = ?) AS snapshot,
-      (SELECT value FROM metadata WHERE name = ?) AS published`).get(enrollmentPublicationKey, directoryKey, publicationKey)!;
+      (SELECT value FROM metadata WHERE name = ?) AS published`).get(rotationClaimKey, enrollmentPublicationKey, directoryKey, publicationKey)!;
+    if (row.rotation) throw new PendingRotationError();
     if (row.enrollment) throw new PendingEnrollmentError('Run administrator publish to finish the pending enrollment');
     if (row.snapshot === null) throw new Error('Signer state does not contain an approved hosted directory');
     const saved = JSON.parse(String(row.snapshot)) as Directory;
@@ -162,6 +184,7 @@ async function publishRefresh(db: DatabaseSync, identity: Identity) {
     if (published === version || now >= cutoff || (list < signer && now + 3600 >= cutoff)) {
       pending = await refreshDirectory(saved, identity.revokerSeed, identity.masterHash, now);
       const committed = transaction(db, () => {
+        requireNoRotationClaim(db);
         if (metadata(db, enrollmentPublicationKey) || !sameDirectory(saved, metadata(db, directoryKey))) return false;
         setMetadata(db, directoryKey, pending);
         return true;
@@ -171,6 +194,7 @@ async function publishRefresh(db: DatabaseSync, identity: Identity) {
       await verifyDirectory(pending, identity.masterHash, now);
     }
     try {
+      requireNoRotationClaim(db);
       if (!sameDirectory(pending, metadata(db, directoryKey)) || metadata(db, enrollmentPublicationKey)) continue;
       await postDirectory(identity.relay, pending);
     } catch (error) {
@@ -195,7 +219,8 @@ export async function refreshSigner(db: DatabaseSync, follow: boolean): Promise<
       await sleep(Math.max(0, issuedAt + interval - nowSeconds()) * 1000);
     } catch (error) {
       const stale = error instanceof RelayResponseError && error.status === 403 && error.code === 'stale_directory';
-      if (!follow || !(stale || error instanceof RelayUnavailableError || error instanceof PendingEnrollmentError)) throw error;
+      if (!follow || !(stale || error instanceof RelayUnavailableError || error instanceof PendingEnrollmentError
+        || error instanceof PendingRotationError)) throw error;
       await sleep(5000);
     }
   }

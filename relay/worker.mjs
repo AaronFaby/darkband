@@ -4,7 +4,7 @@ import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnve
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+import { deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRotation, directoryVersion,
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
@@ -27,7 +27,7 @@ const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
-const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
+const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -570,18 +570,27 @@ export class Room extends DurableObject {
     require(members.length < MAX_DIRECTORY_INSTANCES, 409, "directory_instance_limit");
   }
 
-  async #publishDirectory(input, origin) {
+  async #publishDirectory(input, origin, claim) {
     const { manifest, body, signature } = fields(fields(input, ["directory"]).directory, ["manifest", "body", "signature"]);
     fields(manifest, ["body", "signature"]);
     const directory = { manifest: { body: manifest.body, signature: manifest.signature }, body, signature };
     const snapshot = JSON.stringify(directory);
     const saved = this.#directory.current();
     require(!saved || origin === saved.origin, 403, "invalid_origin");
-    if (saved?.snapshot === snapshot) return { ok: true, version: saved.version };
+    if (saved?.snapshot === snapshot) {
+      require(!claim, 400, "invalid_rotation");
+      return { ok: true, version: saved.version };
+    }
     const version = await verified(() => directoryVersion(directory), 400, "invalid_directory");
+    const previous = saved && json(saved.snapshot);
+    const successor = this.#directory.rotationClaim();
+    const rotation = previous && (claim || successor)
+      ? await verified(() => directoryRotation(directory, previous), 400, "invalid_directory")
+      : undefined;
+    if (claim) require(rotation?.direct, 400, "invalid_rotation");
+    require(!successor || rotation?.publicKey === successor, 409, "rotation_pending");
     require(!saved || version > saved.version, 409, "directory_rollback");
 
-    const previous = saved && json(saved.snapshot);
     const now = nowSeconds();
     const room = await verified(async () => {
       try {
@@ -595,6 +604,16 @@ export class Room extends DurableObject {
     }, 400, "invalid_directory");
     require(room.relay === origin, 403, "invalid_origin");
     require(now < room.cutoff, 403, "stale_directory");
+    if (claim) {
+      this.ctx.storage.transactionSync(() => {
+        this.#directory.checkRevision(saved.version);
+        const committedAt = nowSeconds();
+        require(committedAt >= now && committedAt < room.cutoff, 403, "stale_directory");
+        this.#directory.claimRotation(rotation.publicKey);
+      });
+      await this.ctx.storage.sync();
+      return { ok: true, version };
+    }
     const members = directoryMembers(directory);
     const priorCount = previous ? directoryMembers(previous).length : 0;
     require(saved || members.length === readRoomManifest(directory.manifest).data.members.length, 400, "invalid_directory");
@@ -748,7 +767,8 @@ export class Room extends DurableObject {
           result = await this.#adminRequest(operation, origin, input);
           break;
         case "publish":
-          result = await this.#orderedProject(() => this.#publishDirectory(input, origin));
+        case "claim-rotation":
+          result = await this.#orderedProject(() => this.#publishDirectory(input, origin, operation === "claim-rotation"));
           break;
         case "monitor": {
           fields(input, []);
@@ -1317,7 +1337,8 @@ export default {
         const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.get("Authorization") ?? "")?.[1];
         require(secret && token && crypto.subtle.timingSafeEqual(utf8.encode(secret), utf8.encode(token)), 401, "invalid_auth");
       }
-      const envelope = await readRequest(request, hosted?.[1] === "publish" ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
+      const directoryUpload = hosted?.[1] === "publish" || hosted?.[1] === "claim-rotation";
+      const envelope = await readRequest(request, directoryUpload ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
         ? await stub.directoryRequest(hosted[1], url.origin, envelope)

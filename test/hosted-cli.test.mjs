@@ -22,7 +22,7 @@ import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
-import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, sameDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite } from '../src/enrollment.ts';
 import { authenticate, decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
@@ -230,12 +230,40 @@ async function inviteAndApprove({ cwd, meta, run, start }, state, file, { name =
   return { id, proof, seed, invitation };
 }
 
+test('an unpublished renewal blocks administrator rotation preparation and installation', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const offlineMaster = 'offline-master.json';
+  const { cwd, meta, run, start } = await clockedHosted(t, { offlineMaster });
+  const prepare = (path) => [...admin, 'admin', 'prepare', '--out', path];
+  const child = start(prepare('request.json'));
+  const [, digest] = await child.match('stderr', /Administrator rotation request SHA-256 ([a-f0-9]{64})/i);
+  assert.equal((await child.done).status, 0);
+  await run(['admin', 'sign', '--from', 'request.json', '--master', offlineMaster, '--fingerprint', digest, '--out', 'cert.json']);
+  const gate = join(cwd, 'renewal-gate');
+  writeFileSync(gate, '503');
+  await run([...admin, 'renew', 'reviewer', '--out', 'renewal.json'], {
+    env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/,
+  });
+  const staged = meta('admin', 'hosted:admin-directory');
+  const published = meta('admin', 'hosted:published-version');
+  assert.ok(directoryVersion(staged) > published);
+  const failure = /Run publish to resolve the staged directory/;
+  await t.test('prepare is blocked', () => run(prepare('blocked-request.json'), { failure }));
+  await t.test('install is blocked', () => run([...admin, 'admin', 'install', '--from', 'cert.json'], {
+    env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure,
+  }));
+  assert.ok(sameDirectory(meta('admin', 'hosted:admin-directory'), staged), 'The unpublished renewal must remain staged');
+  assert.equal(meta('admin', 'hosted:published-version'), published);
+});
+
 test('hosted CLI rotates the administrator early and recovers after a multi-year outage', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const offlineMaster = 'offline-master.json';
   const harness = await clockedHosted(t, { offlineMaster, allowCoHosted: true });
-  const { cwd, origin, meta, run, start, setTime, startRelay, relay, pin } = harness;
+  const { cwd, origin, meta, run, start, setTime, startRelay, pin } = harness;
+  let { relay } = harness;
   const signer = ['--state-dir', 'signer', 'signer', 'refresh'];
   const current = () => meta('signer', 'hosted:admin-directory');
   const published = () => meta('signer', 'hosted:published-version');
@@ -271,8 +299,11 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
     encode(unapproved.privateSeed), now);
   const pendingStale = () => authenticatedHostedRequest(origin, 'pending', { invites: [stale], adminCert: old.adminCert },
     old.adminSeed, now);
+  const pendingOriginal = () => authenticatedHostedRequest(origin, 'pending', { invites: old.invites, adminCert: old.adminCert },
+    old.adminSeed, now);
   assert.deepEqual(await enrollStale(), { status: 'pending' });
   assert.deepEqual(await pendingStale(), { proofs: [staleProof] });
+  assert.deepEqual((await pendingOriginal()).proofs.map(({ grant }) => grant), old.invites.map(({ grant }) => grant));
 
   const queuedBody = 'Queued before the administrator changed';
   const queued = JSON.parse(await run(send(author, 'before-rotation'), { input: queuedBody }));
@@ -280,13 +311,38 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   await run([...admin, 'admin', 'prepare', '--out', 'blocked-request.json'], { failure: /outstanding enrollment invitations/ });
   await run([...admin, 'instance', 'deny', '--', outstanding]);
   const early = await prepare('early');
+  const staleRefresh = await reviseDirectory(before, old, 'refresh', undefined, now);
+  await assert.rejects(hostedRequest(origin, 'claim-rotation', { directory: staleRefresh }), /HTTP 400, invalid_rotation/);
   const gate = join(cwd, 'rotation-gate');
+  const claimGate = join(cwd, 'rotation-claim-gate');
   writeFileSync(gate, '503');
-  await run(early, { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
+  const installing = start(early, {
+    DARKBAND_TEST_PUBLISH_GATE: gate, DARKBAND_TEST_REQUEST_GATE: claimGate, DARKBAND_TEST_REQUEST_OPERATION: 'claim-rotation',
+  });
+  await installing.match('stderr', /Waiting at \/v1\/hosted\/claim-rotation/);
+  const pendingClaim = { failure: /Run admin install to finish the pending administrator rotation/ };
+  await run(signer, pendingClaim);
+  await run([...admin, 'publish'], pendingClaim);
+  writeFileSync(claimGate, '');
+  const { status: installStatus, stderr: installError } = await installing.done;
+  assert.equal(installStatus, 1, installError);
+  assert.match(installError, /HTTP 503/);
   assert.equal(published(), directoryVersion(before));
   assert.deepEqual(await pendingStale(), { proofs: [staleProof] });
+  await t.test('prepare is blocked until rotation publishes', () => run([...admin, 'admin', 'prepare', '--out', 'premature-request.json'], {
+    failure: /Run publish to resolve the staged directory/,
+  }));
+  const stagedEarly = current();
+  await relay.stop();
+  relay = await startRelay();
+  await t.test('the relay refuses a competing predecessor refresh after restart', () =>
+    assert.rejects(hostedRequest(origin, 'publish', { directory: staleRefresh }), /HTTP 409, rotation_pending/));
+  assert.deepEqual(await hostedRequest(origin, 'claim-rotation', { directory: stagedEarly }), {
+    ok: true, version: directoryVersion(stagedEarly),
+  });
   await run([...admin, 'publish']);
   const after = current();
+  assert.ok(sameDirectory(after, stagedEarly), 'The relay must publish the staged rotation');
   assert.notEqual(directoryAdmin(after), directoryAdmin(before));
   assert.deepEqual(after.manifest, before.manifest);
   assert.equal(published(), directoryVersion(after));
@@ -298,9 +354,9 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
     existing.seed, now)).status, 'approved');
   await assert.rejects(enrollStale(), /HTTP 403, invalid_invite/);
   await assert.rejects(pendingStale(), /HTTP 403, invalid_invite/);
+  await assert.rejects(pendingOriginal(), /HTTP 401, invalid_auth/);
   const staleApproval = await reviseDirectory(after, authority(), 'enroll', undefined, now, staleProof);
   await assert.rejects(hostedRequest(origin, 'publish', { directory: staleApproval }), /HTTP 403, invalid_invite/);
-  const staleRefresh = await reviseDirectory(before, old, 'refresh', undefined, now);
   const staleRevocation = await reviseDirectory(staleRefresh, old, 'revoke', 1, now);
   assert.ok(directoryVersion(staleRevocation) > directoryVersion(after));
   await assert.rejects(hostedRequest(origin, 'publish', { directory: staleRevocation }), /HTTP 400, invalid_directory/);
@@ -312,8 +368,13 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   await relay.stop();
   setTime(now + 3 * 365 * 86400);
   const late = await prepare('late');
+  const previous = current();
   await run(late, { failure: /fetch failed/ });
+  assert.ok(sameDirectory(current(), previous), 'The local directory must wait for the relay rotation claim');
+  relay = await startRelay();
+  await run(late, { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
   const staged = current();
+  await relay.stop();
   setTime(directoryDeadlines(staged).list + 1);
   await startRelay();
   await run(late);
@@ -365,7 +426,7 @@ test('hosted CLI enforces independent and co-hosted project policies for sibling
   const originalSibling = await inviteAndApprove(harness, independent, 'independent.json', { name });
   const create = (state, alias, ...args) => [...state, 'room', 'create', alias, '--members', 'author,runner,auditor', ...args];
   const restricted = (await run(create(author, 'restricted'))).trim();
-  await run(create(coHosted, 'excluded'), { failure: /independent/i });
+  await run(create(coHosted, 'excluded'), { failure: /independently hosted/i });
   const mixed = (await run(create(coHosted, 'mixed', '--allow-co-hosted'))).trim();
   const list = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json']));
   assert.ok(!(await list(coHosted)).some(({ id }) => id === restricted));
@@ -660,7 +721,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     const run = (args, options) => cli(args, { ...options, clock });
     const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
     const fp = async (child) => (await child.match('stderr', fingerprint))[1];
-    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock });
+    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted'], { clock });
     const [, pin] = await init.match('stderr', masterPin);
     assert.equal((await init.done).status, 0);
     const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
@@ -675,7 +736,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     unlinkSync(join(cwd, 'admin/master.json'));
     const instanceList = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']));
     const [authorInstance, reviewerInstance] = await instanceList();
-    const inviteSibling = async (file) => (await run([...admin, 'instance', 'invite', 'reviewer', '--out', file])).trim();
+    const inviteSibling = async (file, ...flags) => (await run([...admin, 'instance', 'invite', 'reviewer', '--out', file, ...flags])).trim();
     const approveSibling = (instance, digest) => [...admin, 'instance', 'approve', '--fingerprint', digest, '--', instance];
     const pendingSibling = async (instance, expected) => eventually(async () =>
       JSON.parse(await run([...admin, 'instance', 'pending'])).find(({ instance_id, fingerprint }) =>
@@ -701,7 +762,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
       assert.deepEqual(await instanceList(), [authorInstance, reviewerInstance]);
     }
 
-    await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer']);
+    const project = (await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer'])).trim();
     await run([...author, 'room', 'invite', 'project', 'reviewer', '--out', 'reviewer-project.json']);
     await run([...reviewer, 'room', 'accept', '--from', 'reviewer-project.json', '--as', 'project']);
     const sibling = ['--state-dir', 'sibling'];
@@ -784,6 +845,18 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
       { instance_id: siblingId, status: 'skipped', reason: 'revoked' },
     ]);
     assert.equal(JSON.parse(await run(inbox(reviewer))).msg_id, surviving.msg_id);
+
+    const coHosted = ['--state-dir', 'co-hosted'];
+    const coHostedId = await inviteSibling('grants/co-hosted.json', '--co-hosted');
+    const coHostedEnrollment = enroll(coHosted, 'grants/co-hosted.json');
+    const coHostedFp = await fp(coHostedEnrollment);
+    await pendingSibling(coHostedId, coHostedFp);
+    await run(approveSibling(coHostedId, coHostedFp));
+    const { status, stderr } = await coHostedEnrollment.done;
+    assert.equal(status, 0, stderr);
+    const projects = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json'])).filter(({ head }) => head !== null);
+    assert.ok((await projects(reviewer)).some(({ id }) => id === project));
+    assert.deepEqual(await projects(coHosted), []);
   });
 
 test('hosted CLI registers named agents, grants project access explicitly and revokes every instance' + transport,

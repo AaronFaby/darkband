@@ -223,6 +223,17 @@ export function directoryAdmin(directory: Directory): string {
   return activeAdmin(directoryBody(directory), readRoomManifest(directory.manifest).data);
 }
 
+export function directoryRotation(directory: Directory, previous: Directory) {
+  const prior = directoryBody(previous);
+  const next = directoryBody(directory);
+  const rotation = next.admins?.[prior.admins?.length ?? 0];
+  if (!rotation || rotation.version !== prior.version + 1) return undefined;
+  return {
+    publicKey: encode(readCertificatePublicKey(decode(rotation.certificate))),
+    direct: rotation.version === next.version && next.refresh === undefined,
+  };
+}
+
 export async function adminRotationSerial(room: string, previousAdmin: string, publicKey: string): Promise<Uint8Array<ArrayBuffer>> {
   decodeField(room, 32);
   decodeField(previousAdmin, CERTIFICATE_BYTES);
