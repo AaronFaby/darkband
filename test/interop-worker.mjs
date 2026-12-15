@@ -2,10 +2,11 @@ import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { XWING_SUITE, decapsulate, encapsulate, generateKeyPair } from "../src/crypto/xwing.ts";
 import { body, signature, signerPublicKey, publicKey, keyId, kind, validFrom, expiresAt }
   from "../test-vectors/signed-prekey-v1.json";
-import { context, wires, prekeySeed, messages } from "../test-vectors/pairwise-v1.json";
+import pairwiseFixture from "../test-vectors/pairwise-v1.json";
 import { vectors } from "../test-vectors/xwing-kem-11.json";
-import { expectPairwiseMessages, openPairwise, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
+import { expectPairwiseMessages, expectPairwiseVector, openPairwise, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
 import { encapsulateSignedPrekey, generateSignedPrekey } from "./interop-prekey.mjs";
+import { checkSessionControlVector } from "./interop-session-control.mjs";
 
 export const vectorsTest = {
   test() {
@@ -86,7 +87,14 @@ export const signedInteropTest = {
 
 export const pairwiseVectorTest = {
   async test() {
-    expectPairwiseMessages(await openPairwise({ context, wires }, prekeySeed), messages, false);
+    const { context, wires, prekeySeed } = pairwiseFixture;
+    expectPairwiseVector(await openPairwise({ context, wires, persist: true }, prekeySeed), pairwiseFixture);
+  },
+};
+
+export const sessionControlVectorTest = {
+  test() {
+    checkSessionControlVector();
   },
 };
 

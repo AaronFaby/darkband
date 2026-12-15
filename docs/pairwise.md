@@ -255,7 +255,7 @@ client checks the sender's and its own current authorization and resolves
 both certificate hashes at the signed opening time. A later revocation
 of a different recipient leaves this delivery readable.
 
-## Test vector
+## Test vectors
 
 The [two-message vector](../test-vectors/pairwise-v1.json) uses epoch 1
 and Unix time 1. The context contains the public credentials and expected
@@ -264,6 +264,20 @@ seed from hex. The two `wires` strings are the exact JSON envelopes.
 Open index 1 first, then index 0 with the same receiver. Compare the
 resulting strings against the matching entries in `messages`. A second
 open of either envelope must fail.
+
+Compare the restored session with `setup`. Its `openedAt` is in Unix
+seconds. The session ID and certificate hashes use unpadded base64url.
+Each entry in `commitments` is the base64url content-key commitment for
+the wire at the same index, in send order. Both payload ciphertexts
+occupy 1,040 bytes including the authentication tag.
+
+The [session control vector](../test-vectors/session-control-v1.json)
+uses a separate test recipient. Decode `signerPublicKey` and `signedBytes`
+from hex. Reconstruct the 112 signed bytes from `body` in the order
+above. For each operation, add its base64url signature to the body as
+`sig`. Check the signature under that operation's context with the
+recipient's public key. A statement is valid from `iat - 300` through
+`exp - 1`, inclusive. The two operations cannot exchange signatures.
 
 This is a draft for interoperability tests. The protocol still requires
 independent cryptographic review before a wire-format freeze.
