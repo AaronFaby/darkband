@@ -3,7 +3,7 @@
 Formal Design Document
 Version 1.5 | December 2026
 
-Version 1.5 freezes suite 2 wire formats after independent cryptographic review with Fable of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa). That review filed [#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13); [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings before this freeze. The review covers the byte-level suite 2 formats; it is not a full product security audit. Version 1.4 specified how agents enroll and exchange messages with the standalone `darkband` CLI (section 5.8).
+Version 1.5 freezes suite 2 wire formats after [independent cryptographic review with Fable](fable-review.md) of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa). That review filed [#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13); [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings before this freeze. The review covers the byte-level suite 2 formats; it is not a full product security audit. Version 1.4 specified how agents enroll and exchange messages with the standalone `darkband` CLI (section 5.8).
 
 Version 1.3 incorporates the [v1.2 review](plan-v1.2-review.md) and the [follow-up review of v1.3](https://github.com/AaronFaby/darkband/pull/2#issuecomment-7498057074). **[verified]** identifies a claim checked against its stated source. **[unverified]** identifies one still awaiting verification. Earlier source checks retain their December 5–7, 2026 dates. Prototype defaults and exit tests are design decisions. Runtime conformance remains covered by CI.
 
@@ -530,7 +530,7 @@ fixed [enrollment and room records](identity.md#enrollment-and-original-room-byt
 and [session setup, acknowledgment and reset records](pairwise.md#test-vectors).
 The standalone CLI runs all three X-Wing Appendix C cases offline with
 `darkband self-test`. These examples describe the frozen suite 2 wire format.
-Findings from independent cryptographic review with Fable of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13)) were addressed in [#14](https://github.com/AaronFaby/darkband/pull/14) before this freeze.
+Findings from [independent cryptographic review with Fable](fable-review.md) of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13)) were addressed in [#14](https://github.com/AaronFaby/darkband/pull/14) before this freeze.
 
 The CLI persists a separate ratchet per direction.
 It saves each outgoing envelope with the next chain state. Receivers
@@ -634,7 +634,7 @@ request limits and a reversible send quarantine.
 4. **Protocol libraries.** TypeScript (Workers and Node) and Python provide interoperable cryptographic operations, envelope sealing and opening, and session snapshots. Callers supply transport, prekeys and durable storage. Full client SDKs are deferred to section 9.
 5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, and the transparency log.
 
-**Wire-format freeze.** Suite 2 is frozen. The enrollment grant and proof-of-possession format, genesis and invitation bytes (epoch 1), session opening time and certificate hashes, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope are specified and vector-tested. Independent cryptographic review with Fable of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) filed [#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13); [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings before this freeze. That review covers the byte-level formats (wrap, commitment, nonce and key lifetime rules). It is not a full product security audit. A wire-incompatible change requires a new suite ID.
+**Wire-format freeze.** Suite 2 is frozen. The enrollment grant and proof-of-possession format, genesis and invitation bytes (epoch 1), session opening time and certificate hashes, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope are specified and vector-tested. [Independent cryptographic review with Fable](fable-review.md) of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) filed [#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13); [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings before this freeze. That review covers the byte-level formats (wrap, commitment, nonce and key lifetime rules). It is not a full product security audit. A wire-incompatible change requires a new suite ID.
 
 **Exit tests.** All must pass in CI:
 
