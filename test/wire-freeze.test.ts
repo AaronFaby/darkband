@@ -39,7 +39,36 @@ test('frozen genesis is epoch 1, not a competing epoch-zero target', () => {
 });
 
 test('audit disclaimers distinguish wire-format review from a full audit', () => {
-  for (const path of ['docs/hosted-relay.md', 'docs/local-handoff.md', 'docs/plan.md', 'README.md']) {
+  for (const path of ['docs/hosted-relay.md', 'docs/local-handoff.md', 'docs/plan.md',
+    'docs/cryptographic-review.md', 'docs/fable-review.md', 'README.md']) {
     assert.match(read(path), /full product\s+security audit/i);
   }
+});
+
+test('the review report links to the recorded suite 2 freeze', () => {
+  const report = read('docs/cryptographic-review.md');
+  assert.match(report, new RegExp(reviewCommit));
+  assert.match(report, /\]\(plan\.md#8-first-milestone-3-to-4-agents\)/);
+  assert.doesNotMatch(report, /before\s+a\s+wire-format\s+freeze/i);
+});
+
+test('the review cites the historical suite and differential check totals on their bullets', () => {
+  const bullets = read('docs/cryptographic-review.md').split(/^(?:- |#+ )/m);
+  const ci = bullets.find(bullet => bullet.includes('/actions/runs/49119193614/job/151096348997'));
+  assert.ok(ci, 'missing the CI results link');
+  assert.match(ci, /\b57\b\s+TypeScript/i);
+  assert.match(ci, /\b42\b\s+Python/i);
+  assert.match(ci, /\b16\b\s+interoperability/i);
+
+  const parity = bullets.find(bullet => bullet.includes('105'));
+  assert.ok(parity, 'missing the differential checks');
+  assert.match(parity, /\b105\s+payload/i);
+  assert.match(parity, /\b173\s+envelope/i);
+  assert.match(parity, /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/issues\/12\)/);
+});
+
+test('the review links the retention regression tests in both clients', () => {
+  const report = read('docs/cryptographic-review.md');
+  assert.match(report, /\]\(\.\.\/test\/identity\.test\.ts\)/);
+  assert.match(report, /\]\(\.\.\/python\/tests\/test_identity\.py\)/);
 });

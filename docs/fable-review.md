@@ -10,7 +10,8 @@ filed findings as [#11](https://github.com/AaronFaby/darkband/issues/11),
 The [full review report](cryptographic-review.md) describes the findings,
 their resolutions and the limits of the review.
 
-That review covers the byte-level suite 2 formats (wrap, commitment, nonce,
-and key lifetime rules). It is not a full product security audit.
-Suite 2 was frozen after those findings were addressed; see
-[plan §8](plan.md#8-first-milestone-3-to-4-agents).
+The suite 2 freeze rests on the review of byte-level formats, including wrap,
+commitment, nonce, and key lifetime rules. The review also covered the CLI,
+relay and enrollment code. A full product security audit falls outside the
+review's scope. [Plan §8](plan.md#8-first-milestone-3-to-4-agents) records the
+freeze after the findings were addressed.

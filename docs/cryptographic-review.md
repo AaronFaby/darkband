@@ -1,6 +1,6 @@
 # Cryptographic review
 
-Reviewed [commit e54a9f3](https://github.com/AaronFaby/darkband/tree/e54a9f31fce02c2a52c480cf30c3f31490f557fa) on 13 December 2026. The findings below describe that revision. Claude (Anthropic's AI model) carried out the review at the maintainer's request. It is a source review with targeted tests. It does not replace the independent audit the [plan](plan.md) calls for before a wire-format freeze.
+Claude (Anthropic's AI model) reviewed [commit e54a9f3](https://github.com/AaronFaby/darkband/tree/e54a9f31fce02c2a52c480cf30c3f31490f557fa) on 13 December 2026 at the maintainer's request. The findings below describe that revision. This targeted source review included tests. A full product security audit falls outside its scope. [Plan §8](plan.md#8-first-milestone-3-to-4-agents) records the suite 2 wire-format freeze.
 
 ## Result
 
@@ -17,7 +17,7 @@ The review found no way for the relay, an outsider or another room member to rea
 The review read the following in full at the reviewed commit.
 
 - **Primitives and records.** [`src/crypto/`](../src/crypto) and [`python/darkband/`](../python/darkband): X-Wing, ML-DSA-65, signed prekeys, certificates, revocation lists and the pairwise session.
-- **Membership and enrollment.** `src/local.ts`, `src/directory.ts`, `src/enrollment.ts` and `src/session-control.ts`.
+- **Membership and enrollment.** [`src/local.ts`](../src/local.ts), [`src/directory.ts`](../src/directory.ts), [`src/enrollment.ts`](../src/enrollment.ts) and [`src/session-control.ts`](../src/session-control.ts).
 - **CLI.** Everything under [`cli/`](../cli), for how it stores keys, persists sessions and decides what to trust from the relay.
 - **Relay.** [`relay/worker.mjs`](../relay/worker.mjs), only for what a client relies on it to do. The relay is treated as hostile for confidentiality and authenticity.
 
@@ -36,7 +36,7 @@ A [reproduction script](https://github.com/AaronFaby/darkband/issues/11) confirm
 
 The gap would have opened if anything revoked a serial without denying its instance, or if an SDK caller used the historical check on its own.
 
-**Resolution.** Revoked serials now stay on the list through the 60-day delivery window plus clock skew. Both clients reject historical verification older than 60 days. The reproduction script was run again on 15 December 2026 against a tree containing the fix. The list that drops the serial is now rejected.
+**Resolution.** Revoked serials now stay on the list through the 60-day delivery window plus clock skew. Both clients reject historical verification older than 60 days. The [TypeScript](../test/identity.test.ts) and [Python](../python/tests/test_identity.py) regression tests verify that both clients reject lists that drop a revoked serial too early.
 
 ### 2. Python and TypeScript differed in three places
 
@@ -64,9 +64,9 @@ Session confidentiality depends on that authentication, because a sender encapsu
 - **Identity.** Role bytes, issuer serials, organization IDs and validity containment are enforced on every chain. No signature is checked with a key read from an unverified certificate. The rollback rules for revocation lists and directory revisions match [identity.md](identity.md).
 - **Signature contexts.** Each purpose has its own ML-DSA context string, and each key signs under contexts that cannot be confused with one another.
 - **Parsing.** Binary records are fixed-length with every byte defined. JSON inputs require exact fields, canonical base64url, integer syntax and unique keys. Signatures cover raw bytes, so re-serialization cannot change what was signed.
-- **Enrollment.** The relay pins the organization master public key fingerprint. The agent pins the master key from its invitation and verifies the relay origin against the enrollment grant. The administrator confirms each enrollment key's fingerprint out of band before approval. A relay cannot substitute a member's key.
-- **Client parity.** Differential tests found no accept or reject differences between the two clients across 105 payload plaintexts and 173 mutated envelopes. Both reject the same malformed ML-KEM public keys and low-order X25519 points and derive the same secrets, including on ML-KEM implicit rejection.
-- **Existing tests.** The 57 TypeScript unit tests, 42 Python unit tests and 14 interoperability tests passed at the reviewed commit.
+- **Enrollment.** The hosted agent pins the SHA-256 fingerprint of the master public key in its invitation. It checks the directory's master key against that fingerprint and verifies the relay origin against the enrollment grant. The relay also pins the organization master public key fingerprint. The administrator confirms each enrollment key's fingerprint out of band before approval. A relay cannot substitute a member's key.
+- **Client parity.** The differential checks described in [issue #12](https://github.com/AaronFaby/darkband/issues/12) were run outside the repository during the review. They found no accept or reject differences between the two clients across 105 payload decoding cases and 173 envelope parsing cases. Both reject the same malformed ML-KEM public keys and low-order X25519 points and derive the same secrets, including on ML-KEM implicit rejection.
+- **Existing tests.** [CI recorded](https://github.com/AaronFaby/darkband/actions/runs/49119193614/job/151096348997) 57 TypeScript unit tests, 42 Python unit tests and 16 interoperability tests passing at the reviewed commit.
 
 ## Limits
 
