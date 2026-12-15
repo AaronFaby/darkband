@@ -4,11 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 const root = join(import.meta.dirname, '..');
-const review = {
-  commit: 'e54a9f31fce02c2a52c480cf30c3f31490f557fa',
-  issues: ['#11', '#13'],
-  fix: '#14',
-};
+const reviewCommit = 'e54a9f31fce02c2a52c480cf30c3f31490f557fa';
 
 function read(path: string): string {
   return readFileSync(join(root, path), 'utf8');
@@ -17,7 +13,7 @@ function read(path: string): string {
 test('suite 2 freeze claims cite the review commit and fix PR', () => {
   for (const path of ['docs/plan.md', 'docs/pairwise.md', 'README.md']) {
     const text = read(path);
-    assert.match(text, new RegExp(review.commit));
+    assert.match(text, new RegExp(reviewCommit));
     assert.match(text, /issues\/11/);
     assert.match(text, /issues\/13/);
     assert.match(text, /pull\/14/);
