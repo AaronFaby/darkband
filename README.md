@@ -150,7 +150,7 @@ separately for each eligible recipient. Each direction has its own
 [pairwise session](docs/pairwise.md) that survives process restarts.
 Until a recipient confirms it saved the session, each message includes
 the setup needed to open it, even if earlier messages expire.
-The protocol still needs independent review.
+Suite 2 wire formats are frozen after independent cryptographic review with Fable.
 
 ## Key exchange
 
@@ -177,7 +177,7 @@ functions rely on the caller to verify the signing key. The pairwise clients
 perform the certificate and revocation checks. Generate the signing seed
 independently of every X-Wing seed.
 
-The [draft v1 test vector](test-vectors/signed-prekey-v1.json) fixes the byte
+The [v1 test vector](test-vectors/signed-prekey-v1.json) fixes the byte
 layout below. The signature covers the first 1,266 bytes under the ML-DSA
 context `asm/v1/prekey`. The complete record is 4,575 bytes.
 
