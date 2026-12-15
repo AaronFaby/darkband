@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,12 +24,48 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run demo
-      - run: npm run test:local
       - run: PYTHONPATH=python python -m unittest discover -s python/tests -v
       - run: npm run test:interop
+
+  # File groups keep long poles off the critical path; --test-shard alone clusters by count.
+  local:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hosted-cli
+            files: test/hosted-cli.test.mjs
+          - name: hosted-relay-capacity-sockets
+            files: >-
+              test/hosted-relay.test.mjs
+              test/hosted-capacity.test.mjs
+              test/hosted-sockets.test.mjs
+          - name: cli-send-rest
+            files: >-
+              test/relay.test.mjs
+              test/cli.test.mjs
+              test/send.test.mjs
+              test/hosted-lifecycle.test.mjs
+              test/hosted-monitor.test.mjs
+              test/hosted-projects.test.mjs
+    name: local (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: node --test ${{ matrix.files }}
+
+  packaged:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+      - run: npm ci
       - run: npm ci --prefix .github/cf
       - name: Check Worker build and startup
         run: |
@@ -44,6 +80,18 @@ jobs:
         env:
           DARKBAND_BIN: ${{ github.workspace }}/dist/darkband
           DARKBAND_WORKER_BUNDLE: ${{ github.workspace }}/.cloudflare/output/v1/workers/default/bundle/index.js
+
+  # Same check name as the old monolithic job for branch protection.
+  test:
+    needs: [unit, local, packaged]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require unit, local, and packaged
+        run: |
+          test '${{ needs.unit.result }}' = success
+          test '${{ needs.local.result }}' = success
+          test '${{ needs.packaged.result }}' = success
 
   cli-self-test:
     strategy:
