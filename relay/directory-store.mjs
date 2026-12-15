@@ -18,11 +18,15 @@ export class DirectoryStore {
       CREATE TABLE IF NOT EXISTS enrollments (
         nonce TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE, grant_json TEXT NOT NULL,
         proof TEXT, denied INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
-        sibling INTEGER NOT NULL DEFAULT 0
+        sibling INTEGER NOT NULL DEFAULT 0, admin_serial TEXT
       );
     `);
-    if (!this.#sql.exec("PRAGMA table_info(enrollments)").toArray().some(({ name }) => name === "sibling")) {
+    const columns = this.#sql.exec("PRAGMA table_info(enrollments)").toArray().map(({ name }) => name);
+    if (!columns.includes("sibling")) {
       this.#sql.exec("ALTER TABLE enrollments ADD COLUMN sibling INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.includes("admin_serial")) {
+      this.#sql.exec("ALTER TABLE enrollments ADD COLUMN admin_serial TEXT");
     }
   }
 
@@ -57,20 +61,20 @@ export class DirectoryStore {
   }
 
   enrollment(grant) {
-    const row = first(this.#sql, "SELECT grant_json,proof,denied,approved,sibling FROM enrollments WHERE nonce = ? OR instance = ?",
+    const row = first(this.#sql, "SELECT grant_json,proof,denied,approved,sibling,admin_serial FROM enrollments WHERE nonce = ? OR instance = ?",
       grant.nonce, grant.instanceId);
     require(!row || row.grant_json === JSON.stringify(grant), 409, "grant_conflict");
     return row;
   }
 
-  recordEnrollment(grant, proof, sibling, row) {
+  recordEnrollment(grant, proof, adminSerial, row) {
     if (!row) {
-      this.#sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof,sibling) VALUES (?,?,?,?,?)",
-        grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof), Number(sibling));
+      this.#sql.exec("INSERT INTO enrollments (nonce,instance,grant_json,proof,sibling,admin_serial) VALUES (?,?,?,?,?,?)",
+        grant.nonce, grant.instanceId, JSON.stringify(grant), JSON.stringify(proof), Number(adminSerial !== null), adminSerial);
     } else {
       require(json(row.proof).publicKey === proof.publicKey, 409, "grant_claimed");
-      if (sibling && !row.sibling && !row.approved) {
-        this.#sql.exec("UPDATE enrollments SET sibling = 1 WHERE nonce = ?", grant.nonce);
+      if (adminSerial !== null && !row.sibling && !row.approved) {
+        this.#sql.exec("UPDATE enrollments SET sibling = 1, admin_serial = ? WHERE nonce = ?", adminSerial, grant.nonce);
       }
     }
   }

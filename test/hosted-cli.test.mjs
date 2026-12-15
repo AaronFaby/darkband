@@ -15,13 +15,15 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { inviteEnrollment } from '../cli/hosted-admin.ts';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
+import { authenticatedHostedRequest, hostedRequest } from '../cli/http.ts';
 import { randomId, requireEnrollment } from '../cli/provision.ts';
 import { metadata, openState, SESSION_AGE, setMetadata } from '../cli/state.ts';
 import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/identity.ts';
-import { sign } from '../src/crypto/mldsa.ts';
+import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
-import { createDirectory, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { invite } from '../src/enrollment.ts';
 import { decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 
@@ -181,7 +183,7 @@ async function buildLoopbackWorker() {
   return text;
 }
 
-async function clockedHosted(t) {
+async function clockedHosted(t, { offlineMaster } = {}) {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli } = harness;
   const clock = join(cwd, 'clock');
@@ -198,7 +200,9 @@ async function clockedHosted(t) {
   const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants']);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
-  unlinkSync(join(cwd, 'admin/master.json'));
+  const master = join(cwd, 'admin/master.json');
+  if (offlineMaster) renameSync(master, join(cwd, offlineMaster));
+  else unlinkSync(master);
   const startRelay = () => startWorkerd(harness, bundle, pin, { now });
   const relay = await startRelay();
   const agents = [author, reviewer].map((state) => start([...state, 'enroll', '--from', `grants/${state[1]}.json`, '--as', 'review']));
@@ -209,6 +213,123 @@ async function clockedHosted(t) {
   for (const { status, stderr } of await Promise.all(agents.map(({ done }) => done))) assert.equal(status, 0, stderr);
   return { ...harness, run, start, setTime, startRelay, relay, pin };
 }
+
+test('hosted CLI rotates the administrator early and recovers after a multi-year outage', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const offlineMaster = 'offline-master.json';
+  const { cwd, origin, meta, run, start, setTime, startRelay, relay, pin } = await clockedHosted(t, { offlineMaster });
+  const signer = ['--state-dir', 'signer', 'signer', 'refresh'];
+  const current = () => meta('signer', 'hosted:admin-directory');
+  const published = () => meta('signer', 'hosted:published-version');
+  const authority = () => meta('admin', 'hosted:admin');
+  await run([...admin, 'signer', 'init', '--out', 'signer']);
+  await run(signer);
+  async function prepare(label) {
+    const request = label + '-request.json';
+    const cert = label + '-cert.json';
+    const child = start([...admin, 'admin', 'prepare', '--out', request]);
+    const [, digest] = await child.match('stderr', /Administrator rotation request SHA-256 ([a-f0-9]{64})/i);
+    assert.equal((await child.done).status, 0);
+    const signRequest = (source) => ['admin', 'sign', '--from', source, '--master', offlineMaster, '--fingerprint', digest, '--out', cert];
+    if (label === 'early') {
+      const changed = JSON.parse(readFileSync(join(cwd, request)));
+      changed.room = encode(new Uint8Array(32));
+      writeFileSync(join(cwd, 'modified-request.json'), JSON.stringify(changed), { mode: 0o600 });
+      await run(signRequest('modified-request.json'), { failure: /request fingerprint does not match/ });
+    }
+    await run(signRequest(request));
+    return [...admin, 'admin', 'install', '--from', cert];
+  }
+  async function inviteAndApprove(state, file) {
+    const id = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', file])).trim();
+    const enrollment = start([...state, 'enroll', '--from', file, '--as', 'review']);
+    const [, digest] = await enrollment.match('stderr', fingerprint);
+    await eventually(async () => JSON.parse(await run([...admin, 'instance', 'pending']))
+      .some(({ instance_id, fingerprint }) => instance_id === id && fingerprint === digest), 'Enrollment proof did not arrive');
+    await run([...admin, 'instance', 'approve', '--fingerprint', digest, '--', id]);
+    const { status, stderr } = await enrollment.done;
+    assert.equal(status, 0, stderr);
+    const { proof, seed } = meta(state[1], 'hosted:enrollment');
+    const invitation = JSON.parse(readFileSync(join(cwd, file)));
+    return { id, proof, seed, invitation };
+  }
+
+  const existing = await inviteAndApprove(['--state-dir', 'existing'], 'existing.json');
+  const before = current();
+  const now = directoryDeadlines(before).issuedAt;
+  const old = authority();
+  const unapproved = generateSigningKeyPair();
+  const staleGrant = { ...existing.proof.grant, instanceId: randomId(), nonce: randomId() };
+  const stale = invite(staleGrant, decode(old.adminSeed), old.adminCert);
+  const staleProof = prove(staleGrant, unapproved.privateSeed, now);
+  const enrollStale = () => authenticatedHostedRequest(origin, 'enroll', { invite: stale, proof: staleProof },
+    encode(unapproved.privateSeed), now);
+  const pendingStale = () => authenticatedHostedRequest(origin, 'pending', { invites: [stale], adminCert: old.adminCert },
+    old.adminSeed, now);
+  assert.deepEqual(await enrollStale(), { status: 'pending' });
+  assert.deepEqual(await pendingStale(), { proofs: [staleProof] });
+
+  const queuedBody = 'Queued before the administrator changed';
+  const queued = JSON.parse(await run(send(author, 'before-rotation'), { input: queuedBody }));
+  const outstanding = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', 'outstanding.json'])).trim();
+  await run([...admin, 'admin', 'prepare', '--out', 'blocked-request.json'], { failure: /outstanding enrollment invitations/ });
+  await run([...admin, 'instance', 'deny', '--', outstanding]);
+  const early = await prepare('early');
+  const gate = join(cwd, 'rotation-gate');
+  writeFileSync(gate, '503');
+  await run(early, { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
+  assert.equal(published(), directoryVersion(before));
+  assert.deepEqual(await pendingStale(), { proofs: [staleProof] });
+  await run([...admin, 'publish']);
+  const after = current();
+  assert.notEqual(directoryAdmin(after), directoryAdmin(before));
+  assert.deepEqual(after.manifest, before.manifest);
+  assert.equal(published(), directoryVersion(after));
+  for (const index of [0, 1, 2]) assert.equal(directoryCertificate(after, index), directoryCertificate(before, index));
+  const delivery = JSON.parse(await run(inbox(reviewer)));
+  assert.equal(delivery.msg_id, queued.msg_id);
+  assert.equal(delivery.body, queuedBody);
+  assert.equal((await authenticatedHostedRequest(origin, 'enroll', { invite: existing.invitation, proof: existing.proof },
+    existing.seed, now)).status, 'approved');
+  await assert.rejects(enrollStale(), /HTTP 403, invalid_invite/);
+  await assert.rejects(pendingStale(), /HTTP 403, invalid_invite/);
+  const staleApproval = await reviseDirectory(after, authority(), 'enroll', undefined, now, staleProof);
+  await assert.rejects(hostedRequest(origin, 'publish', { directory: staleApproval }), /HTTP 403, invalid_invite/);
+  const staleRefresh = await reviseDirectory(before, old, 'refresh', undefined, now);
+  const staleRevocation = await reviseDirectory(staleRefresh, old, 'revoke', 1, now);
+  assert.ok(directoryVersion(staleRevocation) > directoryVersion(after));
+  await assert.rejects(hostedRequest(origin, 'publish', { directory: staleRevocation }), /HTTP 400, invalid_directory/);
+  await run(signer);
+  assert.deepEqual(directoryBaseline(current()), after);
+  await run([...admin, 'revoke', '--', existing.id]);
+  await run(inbox(['--state-dir', 'existing']), { failure: /Revoked instance/ });
+
+  await relay.stop();
+  setTime(now + 3 * 365 * 86400);
+  const late = await prepare('late');
+  await run(late, { failure: /fetch failed/ });
+  const staged = current();
+  setTime(directoryDeadlines(staged).list + 1);
+  await startRelay();
+  await run(late);
+  const recovered = current();
+  const recoveredTime = directoryDeadlines(recovered).issuedAt;
+  assert.equal(directoryAdmin(recovered), directoryAdmin(staged));
+  assert.notEqual(directoryAdmin(recovered), directoryAdmin(after));
+  assert.deepEqual(recovered.manifest, before.manifest);
+  const room = await verifyDirectory(recovered, pin, recoveredTime, after);
+  assert.deepEqual(room.trust.revocations.deniedInstanceIds.map(encode), [existing.id]);
+  await run([...admin, 'renew', '--due']);
+  for (const state of [author, reviewer]) await run([...state, 'cert', 'auto', '--enable']);
+  await run(inbox(reviewer));
+  const next = await inviteAndApprove(['--state-dir', 'next'], 'next.json');
+  assert.equal(next.invitation.adminCert, directoryAdmin(recovered));
+  const body = 'Delivered after recovering the expired administrator';
+  await run(send(author, 'after-recovery'), { input: body });
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
+  assert.equal(JSON.parse(await run(inbox(['--state-dir', 'next']))).body, body);
+});
 
 test('hosted CLI renews due certificates and installs them only on opted-in agents', {
   skip: Boolean(binary), timeout: 90000,

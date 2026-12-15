@@ -577,9 +577,12 @@ exhaust the space for recent certificates.
 The [hosted signer](hosted-relay.md#separate-the-refresh-signer) uses
 a separate state directory on the administrator host. It can refresh the
 last approved list without access to the administrator key. Both writers
-coordinate through local SQLite transactions. The prototype still needs
-the administrator to extend the signer certificate and a new setup before
-the 365-day administrator certificate expires.
+coordinate through local SQLite transactions. [Administrator rotation](hosted-relay.md#rotate-the-administrator-key)
+uses the offline master to authorize a fresh key for another 365 days.
+The administrator renews the signer's delegation under that key. Existing
+hosts retain their directory history, room memberships and queued deliveries.
+Administrator certificates and history checkpoints still count toward the
+directory size limit.
 
 **Relay boundaries.** The [original room object](../relay/worker.mjs)
 orders project requests against directory and membership changes. Each
@@ -616,6 +619,7 @@ request limits and a reversible send quarantine.
 
 **Exit tests.** All must pass in CI:
 
+- Rotate the administrator with the offline master. Verify issuer continuity, delayed delivery, rejection of stale administrator actions, recovery after interrupted publication and renewal beyond the original expiry.
 - Advance a hosted organization through several renewal cycles. Check that an offline instance can verify its earlier directory against a newer checkpoint. Reject premature compaction, conflicting history and rollback. Open an unexpired message across renewal and verify the original setup hashes.
 - Restart after an interrupted batch publication. Install verified same-key renewals only on opted-in endpoints and keep revoked instances denied. Verify that a delegated refresh cannot change the administrator's roster, credentials or revocation decisions.
 - Script the section 5.8 handoff in two minimal headless environments with the packaged binary and their own provisioning files, without a language runtime, SDK or skill installed. Check that built-in help documents the workflow and certificate installation and warns about untrusted inbox content. Check owner-only state and successful operation after bootstrap file removal. Send while the reviewer is offline, read by one-shot pull and receive the reply in follow mode after reconnect. Check the records' verified identities, room, sequences and bodies, receipt message IDs and an empty second pull.

@@ -4,8 +4,9 @@ import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
-import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, inviteEnrollment, listAgents, listInstances, pending,
-  pendingEnrollments, publishHosted, refreshHosted, renewDueHosted, renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine } from './hosted-admin.ts';
+import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
+  listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
+  renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine, signAdminRotation } from './hosted-admin.ts';
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
@@ -21,6 +22,7 @@ const usage: Record<string, string> = {
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
   deny: 'deny {author|reviewer|tester|operator}',
+  admin: 'admin {prepare --state-dir PATH --out REQUEST | sign --from REQUEST --master MASTER_JSON --fingerprint SHA256 --out CERT | install --state-dir PATH --from CERT}',
   agent: 'agent {invite|pending|approve|deny|list|revoke} ...',
   instance: 'instance {invite|pending|approve|deny|list} ...',
   renew: 'renew {NAME|INSTANCE_ID} --out RENEWAL_FILE | renew --due [--follow]',
@@ -55,12 +57,13 @@ const instanceOptions: Record<string, string[]> = {
 };
 const agentOptions: Record<string, string[]> = { ...instanceOptions, revoke: [] };
 const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
+const adminOptions: Record<string, string[]> = { prepare: ['out'], sign: ['from', 'master', 'fingerprint', 'out'], install: ['from'] };
 const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['follow'] };
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
-  'master-sha256': { type: 'string' },
+  'master-sha256': { type: 'string' }, master: { type: 'string' },
   author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
   as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
   retention: { type: 'string' }, ttl: { type: 'string' },
@@ -93,7 +96,7 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${command === 'monitor' || command === 'signer' ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
@@ -146,6 +149,11 @@ function help(command?: string) {
     console.log('\nRun signer init with administrator state and a separate --out directory.');
     console.log('Run signer refresh using the signer state directory. --follow publishes every 12 hours.');
   }
+  if (command === 'admin' || !command) {
+    console.log('\nRun admin prepare on the administrator host. Confirm the reported rotation request fingerprint on the offline signing host.');
+    console.log('Run admin sign with the offline master file and that request fingerprint, then return the signed certificate to admin install.');
+    console.log('Rerun admin install to retry a staged rotation. Agents with automatic certificate renewal can update on their next hosted operation.');
+  }
   if (command === 'send' || !command) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
     console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
@@ -190,7 +198,8 @@ async function main() {
   }
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
   const subcommands = command === 'room' ? roomOptions : command === 'agent' ? agentOptions
-    : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions : command === 'signer' ? signerOptions : undefined;
+    : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions
+    : command === 'admin' ? adminOptions : command === 'signer' ? signerOptions : undefined;
   const commandOptions = subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
   if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
@@ -204,7 +213,7 @@ async function main() {
   const hasTarget = command === 'deny' || (command === 'renew' && !values.due) || command === 'revoke'
     || command === 'quarantine' || command === 'release';
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
-  const subcommandOperands = command === 'cert' || command === 'signer' || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
+  const subcommandOperands = ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
     : extra.length > 0 || (hasOperand ? operand === undefined : operand !== undefined)) {
@@ -218,15 +227,24 @@ async function main() {
   if (requestId !== undefined && values.retry !== undefined) throw new Error('Use either --request-id or --retry');
   const type = values.type ?? 'text/plain';
   if (type !== 'text/plain' && type !== 'application/json') throw new Error('Unsupported input type. Use text/plain or application/json');
-  if (command === 'monitor' || command === 'signer') required(values['state-dir'], 'state-dir');
+  if (command === 'admin' && operand === 'sign') {
+    if (values['state-dir'] !== undefined) throw new Error('Unexpected option --state-dir for offline admin sign');
+    await signAdminRotation(required(values.from, 'from'), required(values.master, 'master'),
+      required(values.fingerprint, 'fingerprint'), required(values.out, 'out'));
+    return;
+  }
+  if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
 
   const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'),
-    command !== 'signer', true);
+    command !== 'signer' && command !== 'admin', true);
   const db = openState(workspace, command === 'monitor' ? 'monitor' : command === 'signer' && operand === 'refresh' ? 'signer' : 'agent-or-admin');
   try {
     if (command === 'signer') {
       if (operand === 'init') await initializeSigner(db, workspace, required(values.out, 'out'));
       else await refreshSigner(db, values.follow === true);
+    } else if (command === 'admin') {
+      if (operand === 'prepare') await prepareAdminRotation(db, required(values.out, 'out'));
+      else await installAdminRotation(db, required(values.from, 'from'));
     } else if (command === 'init') {
       const origin = required(values.relay, 'relay');
       const output = required(values.out, 'out');

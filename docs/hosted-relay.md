@@ -20,8 +20,8 @@ disposable file-based handoff.
 
 For an existing room, pause sends, upgrade the relay first, then upgrade
 the administrator, monitor and all clients before resuming publication.
-Older builds reject directories with signed checkpoints or delegated
-refreshes. Keep each instance's existing private state directory so it
+Older builds reject directories with signed checkpoints, delegated
+refreshes or administrator changes. Keep each instance's private state so it
 can open messages queued before the upgrade.
 
 Use one administrator database for every issuance, renewal, quarantine,
@@ -50,9 +50,9 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 The default room has an author and a reviewer. Include `--members 3` in
 the initial command for a tester or `--members 4` for a tester and an
 operator. The names identify invitation files and administrative targets.
-All members start with the same messaging permissions. Adding another
-agent requires a new setup. You can [add instances](#add-an-instance) of
-an existing agent later. To allow [daily fallback prekeys](#daily-fallback-prekeys),
+All members start with the same messaging permissions. You can
+[add agents](#add-an-agent) or [add instances](#add-an-instance) later.
+To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
@@ -557,9 +557,9 @@ darkband refresh --follow --state-dir "$admin"
 It signs and publishes immediately, then every 12 hours. The list lasts
 up to 24 hours. A one-shot `darkband refresh --state-dir "$admin"` also
 works after a lapse. The administrator extends the revocation signer's
-delegation as needed. The 365-day administrator certificate limits the
-lifetime of all delegated credentials. Plan a new setup before there
-are fewer than 30 days left for a full instance renewal.
+delegation as needed. Each delegated certificate expires no later than
+its issuing administrator certificate. [Rotate the administrator key](#rotate-the-administrator-key)
+before the last 30 days of its 365-day lifetime to allow full instance renewals.
 
 ## Separate the refresh signer
 
@@ -601,6 +601,57 @@ Keep both directories in place. Stop both writers before backing them up
 together. Losing the signer database or restoring an older snapshot can
 block further publication. Never start a second copy from a backup.
 
+## Rotate the administrator key
+
+Use this procedure for a hosted organization. Keep the original room,
+agent state, relay configuration and pinned master fingerprint. Upgrade
+the relay, administrator, signer, monitor and agents before the first
+rotation. Finish pending publications and resolve outstanding invitations
+before switching keys.
+
+On the administrator host, prepare a replacement key. Keep its private
+state on this host. Transfer only the request file to the offline operator.
+
+```sh
+umask 077
+darkband admin prepare --state-dir "$admin" --out rotation-request.json
+```
+
+Give the offline operator the printed **administrator rotation request**
+SHA-256 fingerprint through a separate trusted channel. Use this value
+for `REQUEST_SHA256`. The request identifies the room, current administrator
+and proposed public key. Confirm the intended organization and operation
+before using the offline master.
+
+On the offline host, set `MASTER_FILE` to the original private
+`master.json`. Run the following command and return only the resulting
+certificate file to the administrator host.
+
+```sh
+darkband admin sign --from rotation-request.json --master "$MASTER_FILE" \
+  --fingerprint "$REQUEST_SHA256" --out next-admin.json
+```
+
+On the administrator host, install and publish the replacement.
+
+```sh
+darkband admin install --state-dir "$admin" --from next-admin.json
+```
+
+The new administrator certifies the existing list signer. The directory
+retains the earlier issuers so that agents can verify queued messages and
+existing instance certificates. The administrator uses the new key for
+future enrollments and renewals. Keep the renewal and list refresh jobs
+running and confirm that the independent monitor sees the new chain.
+
+If interrupted, repeat the same step with the same files. Keep the
+administrator database and any bound signer database together. Restoring
+an old copy can conflict with a revision the relay has already accepted.
+If credentials have already expired, install the new administrator
+certificate, then run `darkband renew --due --state-dir "$admin"` and
+follow the [installation procedure](#automatic-renewal) on each host.
+Rotation cannot recover a lost master key or extend message retention.
+
 ## Monitor expiry independently
 
 Run the monitor separately from the signer and the relay account. Give
@@ -624,7 +675,7 @@ unhealthy. The monitor reports three signals.
 | --- | --- |
 | `monitor_transport` | `unavailable` or `invalid` means the monitor could not obtain and verify the publication. Check connectivity, the monitor token, pin and relay. |
 | `revocation_list` | A warning starts six hours before the signed deadline. At the five-minute safety cutoff clients stop protected operations and the alert becomes critical. Check the refresh process and publication. |
-| `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, plan a new setup before expiry. |
+| `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, rotate the administrator key before expiry. |
 
 The monitor checks the signed directory the relay actually serves.
 It rejects rollback and conflicting revisions and continues tracking

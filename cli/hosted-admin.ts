@@ -2,13 +2,16 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, signAdmin } from '../src/crypto/identity.ts';
+import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, RevocationListFreshnessError,
+  signAdmin, Trust } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { createDirectory, directoryCertificate, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
-  MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, requireDirectoryCertificateCapacity, reviseDirectory, sameDirectory, verifyDirectory,
-  type Authority, type Directory } from '../src/directory.ts';
+import { decodeField } from '../src/crypto/pairwise-wire.ts';
+import { adminRotationSerial, createDirectory, directoryAdmin, directoryCertificate, directoryDeadlines, directoryMembers,
+  directoryRevokedAgents, directoryRoom, directoryVersion, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES,
+  requireDirectoryCertificateCapacity, reviseDirectory, sameDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
-import { decode, encode, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof, type Retention } from '../src/local.ts';
+import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof,
+  type Retention } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
@@ -26,11 +29,14 @@ interface Admin extends Authority {
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
 type EnrollmentInvite = { invite: Invite; output: string; denied?: true };
+type RotationRequest = { master: string; room: string; previousAdmin: string; publicKey: string };
+type PendingRotation = { request: RotationRequest; seed: string };
 
 class StagedListCutoffError extends Error {}
 
 const adminKey = 'hosted:admin';
 const enrollmentInvitesKey = 'hosted:sibling-invites';
+const pendingRotationKey = 'hosted:admin-rotation';
 const day = 86400;
 
 export function roleIndex(role: string | undefined): number {
@@ -180,14 +186,14 @@ function activeInvitations(saved: EnrollmentInvite[], members: ReturnType<typeof
 }
 
 export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean): void {
-  const admin = requireAdmin(db);
   const name = newAgent ? requireAgentName(value) : value;
   const role = roles.findIndex((role) => role === name);
-  if (!newAgent && role !== -1) requireRole(admin, role);
   const file = resolve(output);
   directory(dirname(file));
   connectBoundSigner(db);
   const record = transaction(db, () => {
+    const admin = requireAdmin(db);
+    if (!newAgent && role !== -1) requireRole(admin, role);
     const directory = wantedDirectory(db);
     const members = directoryMembers(directory);
     const agents = directoryAgents(members);
@@ -300,6 +306,153 @@ function publishableDirectory(db: DatabaseSync): Directory {
   return directory;
 }
 
+function rotationBase(db: DatabaseSync, admin: Admin): Directory {
+  const current = wantedDirectory(db);
+  if (directoryAdmin(current) !== admin.adminCert) throw new Error('Directory does not match the administrator certificate');
+  if (adminDirectoryState(db, enrollmentPublicationKey) || !(adminDirectoryState<number>(db, publicationKey) ?? 0)) {
+    throw new Error('Run publish to resolve the staged enrollment before rotating the administrator');
+  }
+  if (activeInvitations(enrollmentInvites(db), directoryMembers(current), directoryRevokedAgents(current), nowSeconds()).length) {
+    throw new Error('Approve, deny or let outstanding enrollment invitations expire before rotating the administrator');
+  }
+  return current;
+}
+
+function rotationFingerprint(request: RotationRequest): string {
+  return fingerprint(Buffer.from(JSON.stringify(request)));
+}
+
+export async function prepareAdminRotation(db: DatabaseSync, output: string): Promise<void> {
+  directory(dirname(output));
+  connectBoundSigner(db);
+  const { masterHash } = requireAdmin(db);
+  const initial = wantedDirectory(db);
+  const room = await verifyDirectory(initial, masterHash, directoryDeadlines(initial).issuedAt);
+  const { request } = transaction(db, () => {
+    const admin = requireAdmin(db);
+    const current = rotationBase(db, admin);
+    if (directoryRoom(current) !== room.id) throw new Error('Directory changed organizations during administrator rotation preparation');
+    const pending = metadata<PendingRotation>(db, pendingRotationKey);
+    if (pending) return pending;
+    if (existsSync(output)) throw new Error('Choose a new path for the administrator rotation request');
+    const keys = generateSigningKeyPair();
+    try {
+      const created = {
+        request: {
+          master: admin.invites[0].grant.master, room: room.id, previousAdmin: admin.adminCert,
+          publicKey: encode(keys.publicKey),
+        },
+        seed: encode(keys.privateSeed),
+      };
+      storeMetadata(db, pendingRotationKey, created);
+      return created;
+    } finally {
+      keys.privateSeed.fill(0);
+    }
+  });
+  writeDocument(output, request);
+  console.error(`Next administrator key SHA-256 ${publicKeyFingerprint(request.publicKey)}`);
+  console.error(`Administrator rotation request SHA-256 ${rotationFingerprint(request)}`);
+}
+
+function readRotationCertificate(path: string) {
+  const { previousAdmin, adminCert } = fields(readDocument<unknown>(path), 'previousAdmin', 'adminCert');
+  return { previousAdmin: encode(decodeField(previousAdmin, CERTIFICATE_BYTES)), adminCert: encode(decodeField(adminCert, CERTIFICATE_BYTES)) };
+}
+
+async function verifyRotationCertificate(request: RotationRequest, certificate: ReturnType<typeof readRotationCertificate>, now: number) {
+  const trust = new Trust(decode(request.master, ML_DSA_PUBLIC_KEY_BYTES));
+  const { serial, publicKey, validFrom, expiresAt } = await trust.verifyAdminCertificate(decode(certificate.adminCert), now);
+  const expectedSerial = await adminRotationSerial(request.room, request.previousAdmin, request.publicKey);
+  if (certificate.previousAdmin !== request.previousAdmin || encode(publicKey) !== request.publicKey
+    || encode(serial) !== encode(expectedSerial) || expiresAt - validFrom !== 365 * day) {
+    throw new Error('Certificate does not match the administrator rotation request');
+  }
+}
+
+export async function signAdminRotation(source: string, masterPath: string, confirmed: string, output: string): Promise<void> {
+  const { master, room, previousAdmin, publicKey } = fields(readDocument<unknown>(source), 'master', 'room', 'previousAdmin', 'publicKey');
+  const masterKey = decodeField(master, ML_DSA_PUBLIC_KEY_BYTES);
+  const priorRecord = decodeField(previousAdmin, CERTIFICATE_BYTES);
+  const nextKey = decodeField(publicKey, ML_DSA_PUBLIC_KEY_BYTES);
+  const request = {
+    master: encode(masterKey), room: encode(decodeField(room, 32)), previousAdmin: encode(priorRecord), publicKey: encode(nextKey),
+  };
+  if (rotationFingerprint(request) !== confirmed) throw new Error('Confirmed administrator rotation request fingerprint does not match');
+  const { masterSeed } = fields(readDocument<unknown>(masterPath), 'masterSeed');
+  const seed = decodeField(masterSeed, ML_DSA_SEED_BYTES);
+  try {
+    const keys = generateSigningKeyPair(seed);
+    keys.privateSeed.fill(0);
+    if (encode(keys.publicKey) !== request.master) throw new Error('Offline master does not match the administrator rotation request');
+    const trust = new Trust(masterKey);
+    const prior = await trust.verifyAdminCertificate(priorRecord, certificateMetadata(priorRecord).validFrom);
+    if (encode(prior.publicKey) === request.publicKey) throw new Error('Administrator rotation requires a new signing key');
+    const now = nowSeconds();
+    if (existsSync(output)) {
+      await verifyRotationCertificate(request, readRotationCertificate(output), now);
+      return;
+    }
+    const validFrom = Math.max(0, now - CLOCK_SKEW);
+    const serial = await adminRotationSerial(request.room, request.previousAdmin, request.publicKey);
+    const adminCert = encode(await signAdmin(seed, { publicKey: nextKey, serial, validFrom, expiresAt: validFrom + 365 * day }));
+    try {
+      writeDocument(output, { previousAdmin: request.previousAdmin, adminCert });
+    } catch (error) {
+      if (!existsSync(output)) throw error;
+      await verifyRotationCertificate(request, readRotationCertificate(output), now);
+    }
+  } finally {
+    seed.fill(0);
+  }
+}
+
+export async function installAdminRotation(db: DatabaseSync, source: string): Promise<void> {
+  const certificate = readRotationCertificate(source);
+  connectBoundSigner(db);
+  for (;;) {
+    const { admin, previous, pending } = transaction(db, () => {
+      const admin = requireAdmin(db);
+      if (admin.adminCert === certificate.adminCert) return { admin, previous: wantedDirectory(db) };
+      return { admin, previous: rotationBase(db, admin), pending: metadata<PendingRotation>(db, pendingRotationKey) };
+    });
+    if (admin.adminCert === certificate.adminCert) {
+      const record = decode(certificate.adminCert);
+      const { serial } = certificateMetadata(record);
+      const expectedSerial = await adminRotationSerial(directoryRoom(previous), certificate.previousAdmin, encode(readCertificatePublicKey(record)));
+      if (directoryAdmin(previous) !== admin.adminCert || encode(serial) !== encode(expectedSerial)) {
+        throw new Error('Certificate does not match the installed administrator rotation');
+      }
+      break;
+    }
+    if (!pending || pending.request.previousAdmin !== admin.adminCert || pending.request.room !== directoryRoom(previous)) {
+      throw new Error('No matching pending administrator rotation. Run admin prepare first');
+    }
+    const now = nowSeconds();
+    await verifyRotationCertificate(pending.request, certificate, now);
+    const next = { ...admin, adminSeed: pending.seed, adminCert: certificate.adminCert };
+    const revised = await reviseDirectory(previous, next, 'rotate-admin', undefined, now);
+    const staged = transaction(db, () => {
+      const current = requireAdmin(db);
+      if (current.adminCert !== admin.adminCert || !sameDirectory(wantedDirectory(db), previous)
+        || metadata<PendingRotation>(db, pendingRotationKey)?.seed !== pending.seed) return false;
+      rotationBase(db, current);
+      setAdminDirectoryState(db, directoryKey, revised);
+      setMetadata(db, adminKey, next);
+      db.prepare('DELETE FROM metadata WHERE name = ?').run(pendingRotationKey);
+      return true;
+    });
+    if (staged) break;
+  }
+  try {
+    await publishHosted(db);
+  } catch (error) {
+    if (!(error instanceof StagedListCutoffError)) throw error;
+    await revise(db, 'refresh');
+    await publishHosted(db);
+  }
+}
+
 async function organizationRoster(db: DatabaseSync) {
   const admin = requireAdmin(db);
   const directory = publishableDirectory(db);
@@ -377,24 +530,25 @@ async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayR
 
 export async function approveEnrollment(db: DatabaseSync, instance: string, confirmed: string, newAgent: boolean): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(confirmed)) throw new Error('Expected the reported lowercase SHA-256 fingerprint');
-  const admin = requireAdmin(db);
   const invite = requireEnrollmentInvite(db, instance, newAgent);
   for (;;) {
     await publishHosted(db);
-    const previous = wantedDirectory(db);
+    const { admin, previous } = transaction(db, () => ({ admin: requireAdmin(db), previous: wantedDirectory(db) }));
     if (directoryRevokedAgents(previous).includes(invite.grant.agentId)) throw new Error('This agent has been revoked');
     const known = directoryMembers(previous).find(({ grant }) => grant.instanceId === instance);
     if (known) {
       if (publicKeyFingerprint(known.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
       return;
     }
+    if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
+    if (invite.adminCert !== admin.adminCert) throw new Error('This enrollment invitation belongs to a retired administrator');
     const [proof] = await enrollmentProofs(admin, [invite]);
     if (!proof) throw new Error('This instance has no pending enrollment proof');
     if (publicKeyFingerprint(proof.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
     const draft = await reviseDirectory(previous, admin, 'enroll', undefined, nowSeconds(), proof);
     const staged = transaction(db, () => {
       const version = directoryVersion(previous);
-      if (adminDirectoryState(db, enrollmentPublicationKey) || directoryVersion(wantedDirectory(db)) !== version
+      if (adminDirectoryState(db, enrollmentPublicationKey) || !sameDirectory(wantedDirectory(db), previous)
         || adminDirectoryState<number>(db, publicationKey) !== version) return false;
       setAdminDirectoryState(db, enrollmentPublicationKey, draft);
       return true;
@@ -483,8 +637,8 @@ function directoryTarget(db: DatabaseSync, value: string): number {
   return target;
 }
 
-async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof reviseDirectory>[2], 'enroll'>, target?: number, output?: string): Promise<Revision> {
-  const admin = requireAdmin(db);
+async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof reviseDirectory>[2], 'enroll' | 'rotate-admin'>,
+  target?: number, output?: string): Promise<Revision> {
   const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}`
     : action === 'revoke-agent' ? `hosted:revoked-agent:${target}` : undefined;
   const readRevision = () => {
@@ -498,17 +652,24 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
     return saved;
   };
   for (;;) {
-    await publishEnrollment(db, admin);
-    const saved = transaction(db, readRevision);
+    await publishEnrollment(db, requireAdmin(db));
+    const { saved, admin, previous } = transaction(db, () =>
+      ({ saved: readRevision(), admin: requireAdmin(db), previous: wantedDirectory(db) }));
     if (saved) return saved;
-    const previous = wantedDirectory(db);
+    if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
     const now = nowSeconds();
     const renewing = action === 'renew' || action === 'renew-due';
     const members = renewing ? directoryMembers(previous) : [];
     const revoked = renewing ? directoryRevokedAgents(previous) : [];
     const reserved = () => activeInvitations(enrollmentInvites(db), members, revoked, now).length;
     const reservations = renewing ? reserved() : undefined;
-    const directory = await reviseDirectory(previous, admin, action, target, now, undefined, reservations);
+    let directory: Directory;
+    try {
+      directory = await reviseDirectory(previous, admin, action, target, now, undefined, reservations);
+    } catch (error) {
+      if (!sameDirectory(wantedDirectory(db), previous)) continue;
+      throw error;
+    }
     const changed = !sameDirectory(directory, previous);
     if (changed && directoryVersion(directory) <= directoryVersion(previous)) {
       throw new Error('Changed directory requires a newer revision');

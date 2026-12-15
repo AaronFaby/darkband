@@ -4,7 +4,7 @@ import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnve
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+import { deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
@@ -548,8 +548,7 @@ export class Room extends DurableObject {
     require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
     require(grant.relay === directory.origin, 403, "invalid_origin");
     const snapshot = json(directory.snapshot);
-    const { data } = readRoomManifest(snapshot.manifest);
-    require(invite.adminCert === data.admin, 403, "invalid_invite");
+    require(invite.adminCert === directoryAdmin(snapshot), 403, "invalid_invite");
     return snapshot;
   }
 
@@ -597,6 +596,11 @@ export class Room extends DurableObject {
     const members = directoryMembers(directory);
     const priorCount = previous ? directoryMembers(previous).length : 0;
     require(saved || members.length === readRoomManifest(directory.manifest).data.members.length, 400, "invalid_directory");
+    let activeSerial, genesisSerial;
+    if (saved && members.length > priorCount) {
+      activeSerial = encode(certificateMetadata(decode(directoryAdmin(directory))).serial);
+      genesisSerial = encode(certificateMetadata(decode(readRoomManifest(directory.manifest).data.admin)).serial);
+    }
     const genesis = JSON.stringify(directory.manifest);
     for (const { room } of this.sql.exec("SELECT room FROM project_requests WHERE pending = 1").toArray()) {
       await this.#fenceProject(room);
@@ -613,6 +617,8 @@ export class Room extends DurableObject {
         const row = this.#directory.enrollment(grant);
         require(!row?.denied, 403, "enrollment_denied");
         require(row?.proof && (!saved || row.sibling) && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
+        // Delegated proofs saved before issuer tracking could only have used the genesis administrator.
+        require(!saved || (row.admin_serial ?? genesisSerial) === activeSerial, 403, "invalid_invite");
         this.#directory.approve(grant.nonce);
         const agent = membershipAgent(room, index);
         if (saved && agent !== index) {
@@ -652,14 +658,15 @@ export class Room extends DurableObject {
       if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
       this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
       if (enrolling) {
-        const delegated = Object.hasOwn(invite, "adminCert");
-        if (delegated || directory && !row?.approved) {
+        let adminSerial = null;
+        if (!row?.approved && (directory || Object.hasOwn(invite, "adminCert"))) {
           const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
-          const { validFrom, expiresAt } = certificateMetadata(decode(invite.adminCert));
-          require(row?.approved || now >= validFrom && now < expiresAt, 403, "invalid_invite");
-          if (!row?.approved) this.#checkEnrollmentAgent(grant, snapshot, operation);
+          const { validFrom, expiresAt, serial } = certificateMetadata(decode(invite.adminCert));
+          require(now >= validFrom && now < expiresAt, 403, "invalid_invite");
+          this.#checkEnrollmentAgent(grant, snapshot, operation);
+          adminSerial = encode(serial);
         }
-        this.#directory.recordEnrollment(grant, proof, delegated, row);
+        this.#directory.recordEnrollment(grant, proof, adminSerial, row);
       }
       this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
       if (directory && row?.approved) {
@@ -696,6 +703,8 @@ export class Room extends DurableObject {
         if (denying || !this.#directory.enrollment(grants[0])?.approved) {
           this.#checkEnrollmentAgent(grants[0], snapshot, operation);
         }
+      } else {
+        require(!directory || directoryAdmin(json(directory.snapshot)) === adminCert, 401, "invalid_auth");
       }
       if (!denying) return { proofs: grants.map((grant) => {
         const row = this.#directory.enrollment(grant);

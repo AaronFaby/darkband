@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, RevokedCertificateError, signInstance, signRevocations } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, compactInstanceCertificate, MAX_HISTORICAL_AGE, RevokedCertificateError,
+  signAdmin, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, directoryBaseline, directoryCertificate, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
+import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryBaseline, directoryCertificate,
+  directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom, directoryVersion,
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
@@ -36,11 +38,20 @@ function resign(directory: Directory, change: (body: {
   list: string; certificates: string[][]; quarantined?: unknown; enrollments?: { proof: Proof; enrolledAt: number }[]; revokedAgents?: unknown;
   signer: string; version: number; checkpoint?: [string, string, number, number][][];
   refresh?: { version: number; list: string; signature: string };
-}) => void) {
+  admins?: { certificate: string; version: number; activatedAt: number; issued: number[] }[];
+}) => void, adminSeed = seed(2)) {
   const data = JSON.parse(new TextDecoder().decode(decode(directory.body)));
   change(data);
   const bytes = new TextEncoder().encode(JSON.stringify(data));
-  return { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, seed(2))) };
+  return { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, adminSeed)) };
+}
+
+async function replacement(previous: Directory, at: number, adminSeed = seed(71), masterSeed = master.privateSeed,
+  room = directoryRoom(previous)) {
+  const { publicKey } = generateSigningKeyPair(adminSeed);
+  const serial = await adminRotationSerial(room, directoryAdmin(previous), encode(publicKey));
+  const adminCert = encode(await signAdmin(masterSeed, { publicKey, serial, validFrom: at - CLOCK_SKEW, expiresAt: at + 365 * day }));
+  return { ...authority, adminSeed: encode(adminSeed), adminCert };
 }
 
 function sibling(value: number, grant: Grant = grants[0], key = value) {
@@ -639,4 +650,91 @@ test('automatic renewal reports exhausted admin credentials at the final usable 
   assert.deepEqual(await due(capped, cutoff - 1), capped);
   await assert.rejects(due(capped, cutoff), /requires a fresh admin certificate/);
   await assert.rejects(due(capped, cutoff + CLOCK_SKEW), /requires a fresh admin certificate/);
+});
+
+test('admin rotation at genesis retains active instances and delayed setup across issuer renewal', async () => {
+  const initial = await fixture;
+  const original = await verifyDirectory(initial, masterHash, now);
+  const prekeySeed = seed(74);
+  const prekey = await signPrekey(generateKeyPair(XWING_SUITE, prekeySeed).publicKey, 'one-time', now, now + day, seed(5));
+  const pair = { room: decode(original.id), epoch: 1, strict: true, sender: original.peers[0], recipient: original.peers[1], prekey };
+  const wire = await new Sender(original.trust, pair, seed(4)).seal('before admin rotation', now, now + day);
+
+  const nextAuthority = await replacement(initial, now);
+  const rotated = await reviseDirectory(initial, nextAuthority, 'rotate-admin', undefined, now);
+  assert.deepEqual(rotated.manifest, initial.manifest);
+  assert.equal(directoryRoom(rotated), original.id);
+  assert.equal(directoryAdmin(rotated), nextAuthority.adminCert);
+  assert.equal(directoryVersion(rotated), directoryVersion(initial) + 1);
+  assert.equal(directoryDeadlines(rotated).signer, directoryDeadlines(initial).signer);
+  const sameInstances = await verifyDirectory(rotated, masterHash, now, initial);
+  assert.deepEqual(sameInstances.peers.map(({ chain }) => chain), original.peers.map(({ chain }) => chain));
+  assert.deepEqual(await eligibleRecipients(sameInstances, 0, now), [1]);
+  await assert.rejects(reviseDirectory(rotated, authority, 'renew', 0, now + 1), /Signing seed|Admin seed/);
+
+  const later = now + 27 * day;
+  const renewed = await reviseDirectory(rotated, nextAuthority, 'renew-due', undefined, later);
+  const current = await verifyDirectory(renewed, masterHash, later, initial);
+  for (const { chain } of current.peers) assert.equal(encode(chain.admin), nextAuthority.adminCert);
+
+  const afterClockSkew = now + 2 * CLOCK_SKEW;
+  const senderRenewed = await reviseDirectory(rotated, nextAuthority, 'renew', 0, afterClockSkew);
+  const bothRenewed = await reviseDirectory(senderRenewed, nextAuthority, 'renew', 1, afterClockSkew);
+  const renewedRoom = await verifyDirectory(bothRenewed, masterHash, afterClockSkew);
+  const delivered = await deliveryRoom(bothRenewed, renewedRoom, wire, afterClockSkew, 1);
+  assert.equal(await new Receiver(delivered.trust, {
+    ...pair, sender: delivered.peers[0], recipient: delivered.peers[1],
+  }, prekeySeed).open(wire, afterClockSkew), 'before admin rotation');
+});
+
+test('expired admin recovery preserves enrollment, quarantine, and every revoked serial', async () => {
+  const initial = await fixture;
+  const joined = sibling(73);
+  const enrolled = await reviseDirectory(initial, authority, 'enroll', undefined, now + 1, joined);
+  const denied = await reviseDirectory(enrolled, authority, 'revoke', 1, now + 2);
+  const before = await reviseDirectory(denied, authority, 'quarantine', 2, now + 3);
+  const old = await verifyDirectory(before, masterHash, now + 3);
+  const at = directoryDeadlines(before).admin + 1;
+  const nextAuthority = await replacement(before, at);
+  const rotated = await reviseDirectory(before, nextAuthority, 'rotate-admin', undefined, at);
+  const current = await verifyDirectory(rotated, masterHash, at, before, joined);
+  assert.deepEqual(current.trust.revocations!.deniedInstanceIds, old.trust.revocations!.deniedInstanceIds);
+  assert.deepEqual(current.trust.revocations!.revokedSerials, old.trust.revocations!.revokedSerials);
+  assert.deepEqual(current.quarantined, [joined.grant.instanceId]);
+  assert.deepEqual(directoryMembers(rotated), directoryMembers(before));
+  assert.ok(directoryDeadlines(rotated).admin > at);
+  const renewed = await reviseDirectory(rotated, nextAuthority, 'renew-due', undefined, at + 1);
+  const refreshed = await refreshDirectory(renewed, authority.revokerSeed, masterHash, at + 2);
+  assert.deepEqual(directoryBaseline(refreshed), renewed);
+  assert.ok(directoryDeadlines(refreshed).signer > at);
+  const after = await verifyDirectory(refreshed, masterHash, at + 2, before);
+  assert.deepEqual(await eligibleRecipients(after, 0, at + 2), [2]);
+});
+
+test('rotation rejects foreign, out-of-sequence, reused and retired admin credentials', async () => {
+  const initial = await fixture;
+  const foreign = await replacement(initial, now + 1, seed(71), seed(8));
+  await assert.rejects(reviseDirectory(initial, foreign, 'rotate-admin', undefined, now + 1), /organization/);
+  const unrelated = await replacement(initial, now + 1, seed(71), master.privateSeed, encode(new Uint8Array(32)));
+  await assert.rejects(reviseDirectory(initial, unrelated, 'rotate-admin', undefined, now + 1), /room or previous admin/);
+  const reused = await replacement(initial, now + 1, seed(2));
+  await assert.rejects(reviseDirectory(initial, reused, 'rotate-admin', undefined, now + 1), /distinct signing keys/);
+
+  const nextAuthority = await replacement(initial, now + 1);
+  const rotated = await reviseDirectory(initial, nextAuthority, 'rotate-admin', undefined, now + 1);
+  const wrongPredecessor = await replacement(initial, now + 2, seed(75));
+  await assert.rejects(reviseDirectory(rotated, wrongPredecessor, 'rotate-admin', undefined, now + 2), /room or previous admin/);
+  const finalAuthority = await replacement(rotated, now + 2, seed(75));
+  const final = await reviseDirectory(rotated, finalAuthority, 'rotate-admin', undefined, now + 2);
+  await verifyDirectory(final, masterHash, now + 2, initial);
+  await assert.rejects(verifyDirectory(rotated, masterHash, now + 2, final), /revision rollback/);
+  const altered = resign(final, (body) => { body.admins![0].activatedAt = now; }, seed(75));
+  await assert.rejects(verifyDirectory(altered, masterHash, now + 2, rotated), /admin history rollback or conflict/);
+
+  const retired = await reviseDirectory(initial, authority, 'renew', 0, now + 2);
+  const current = await reviseDirectory(rotated, nextAuthority, 'renew', 0, now + 2);
+  const forged = resign(current, (body) => {
+    body.certificates[0][1] = encode(compactInstanceCertificate(decode(directoryCertificate(retired, 0))));
+  }, seed(71));
+  await assert.rejects(verifyDirectory(forged, masterHash, now + 2, rotated), /issuer/);
 });
