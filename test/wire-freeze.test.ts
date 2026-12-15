@@ -13,11 +13,11 @@ function read(path: string): string {
 test('suite 2 freeze claims cite the review commit and fix PR', () => {
   for (const path of ['docs/plan.md', 'docs/pairwise.md', 'README.md']) {
     const text = read(path);
+    assert.match(text, /independent cryptographic review with\s+Fable/);
     assert.match(text, new RegExp(reviewCommit));
     assert.match(text, /issues\/11/);
     assert.match(text, /issues\/13/);
     assert.match(text, /pull\/14/);
-    assert.doesNotMatch(text, /Fable/);
     assert.doesNotMatch(text, /no open findings/);
   }
 });

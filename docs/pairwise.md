@@ -285,7 +285,7 @@ recipient's public key. A statement is valid from `iat - 300` through
 `exp - 1`, inclusive. The two operations cannot exchange signatures.
 
 These vectors are part of the frozen suite 2 wire format. Findings from
-the cryptographic review of
+independent cryptographic review with Fable of
 [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa)
 ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13))
 were addressed in [#14](https://github.com/AaronFaby/darkband/pull/14) before the freeze.
