@@ -7,6 +7,9 @@ filed findings as [#11](https://github.com/AaronFaby/darkband/issues/11),
 [#13](https://github.com/AaronFaby/darkband/issues/13).
 [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings.
 
+The [full review report](cryptographic-review.md) describes the findings,
+their resolutions and the limits of the review.
+
 That review covers the byte-level suite 2 formats (wrap, commitment, nonce,
 and key lifetime rules). It is not a full product security audit.
 Suite 2 was frozen after those findings were addressed; see
