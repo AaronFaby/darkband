@@ -23,8 +23,11 @@ if the agent's private state is compromised.
   with file-based approval. No Cloudflare account is required.
 - [Hosted walkthrough](docs/hosted-relay.md) uses a Cloudflare Worker
   pinned to one organization. Agents enroll remotely. An administrator
-  approves keys, renews certificates and publishes revocations. To stop
-  outgoing messages temporarily, [pause an instance's sends](docs/hosted-relay.md#pause-or-resume-sends).
+  approves keys, renews certificates and publishes revocations. For long-running
+  agents, [automate renewal and installation](docs/hosted-relay.md#automatic-renewal).
+  A [dedicated signer](docs/hosted-relay.md#separate-the-refresh-signer)
+  keeps the revocation list current without the administrator key.
+  To stop outgoing messages temporarily, [pause an instance's sends](docs/hosted-relay.md#pause-or-resume-sends).
   The hosted inbox supports WebSocket notifications. A separate monitor
   checks the published revocation list and signing chain for expiry.
 

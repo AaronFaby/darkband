@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
+import { directoryCertificate, directoryDeadlines, directoryVersion, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -18,6 +18,7 @@ export interface HostedEnrollment {
   alias: string;
   invite?: Invite;
   installed?: string;
+  autoRenew?: true;
 }
 
 const enrollmentKey = 'hosted:enrollment';
@@ -27,11 +28,6 @@ export class HostedDirectoryChangedError extends RelayUnavailableError {}
 
 export function hostedEnrollment(db: DatabaseSync): HostedEnrollment | undefined {
   return metadata<HostedEnrollment>(db, enrollmentKey);
-}
-
-function sameDirectory(a: Directory | undefined, b: Directory | undefined): boolean {
-  return a === undefined ? b === undefined : a.body === b?.body && a.signature === b?.signature
-    && a.manifest.body === b.manifest.body && a.manifest.signature === b.manifest.signature;
 }
 
 function sameInvite(a: Invite, b: Invite): boolean {
@@ -61,8 +57,18 @@ async function applyDirectory(
     const own = checkOrigin(room, enrollment);
     const member = room.peers[own];
     const certificate = encode(member.chain.instance);
+    const requireCurrentEnrollment = () => {
+      const saved = hostedEnrollment(db);
+      if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
+      if (saved.installed && saved.installed !== certificate && serialOrder(certificateMetadata(member.chain.instance).serial,
+        certificateMetadata(decode(saved.installed)).serial) <= 0) {
+        throw new Error('Certificate installation would roll back the active certificate');
+      }
+      return saved;
+    };
     const accepted = transaction(db, () => {
       if (!sameDirectory(previous, metadata<Directory>(db, directoryKey))) return false;
+      requireCurrentEnrollment();
       if (!sameDirectory(previous, candidate)) setMetadata(db, directoryKey, candidate);
       return true;
     });
@@ -78,18 +84,24 @@ async function applyDirectory(
     const authorized = transaction(db, () => {
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) return false;
       assertValidity();
-      const saved = hostedEnrollment(db);
-      if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
-      if (install === 'renewal' || (install === 'bootstrap' && saved.invite)) {
-        setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
-      } else if (install !== 'observe' && saved.installed !== certificate) {
-        throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+      const saved = requireCurrentEnrollment();
+      if (install !== 'observe' && saved.installed !== certificate) {
+        if (install === 'renewal' || (install === 'bootstrap' && saved.invite)
+          || (!saved.invite && saved.installed && saved.autoRenew === true)) {
+          setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
+        } else {
+          throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+        }
       }
       return true;
     });
     if (!authorized) continue;
 
     const assertCurrent = () => {
+      const saved = hostedEnrollment(db);
+      if (saved?.proof.signature !== enrollment.proof.signature || saved.installed !== certificate) {
+        throw new HostedDirectoryChangedError(new Error('The installed certificate changed during this operation. Retry with current trust'));
+      }
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) {
         throw new HostedDirectoryChangedError(new Error('The verified directory changed during this operation. Retry with current trust'));
       }
@@ -97,6 +109,17 @@ async function applyDirectory(
     };
     return { room, directory: candidate, assertCurrent };
   }
+}
+
+export function setCertificateAutoRenew(db: DatabaseSync, enrollment: HostedEnrollment, enable: boolean): void {
+  transaction(db, () => {
+    const saved = hostedEnrollment(db);
+    if (!saved || saved.proof.signature !== enrollment.proof.signature || saved.invite || !saved.installed) {
+      throw new Error('Complete hosted enrollment before changing certificate installation settings');
+    }
+    const { autoRenew, ...retained } = saved;
+    if ((autoRenew === true) !== enable) setMetadata(db, enrollmentKey, enable ? { ...retained, autoRenew: true } : retained);
+  });
 }
 
 export async function currentHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment) {

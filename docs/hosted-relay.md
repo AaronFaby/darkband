@@ -12,19 +12,20 @@ disposable file-based handoff.
 | Location | State |
 | --- | --- |
 | Offline backup | Organization master key |
-| Administrator host | Admin and revocation signing keys, grants, approval and issuance history, latest signed directory |
+| Administrator host | Admin and revocation signing keys, grants, approval and issuance history, signed directory |
+| Optional signer workspace | Revocation signing key, master fingerprint, relay origin, signed directory and publication state |
 | Agent host | Instance signing key, directory, pinned rooms and membership histories, private prekeys, session and skipped keys, send retries and per-room inbox positions |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
 
 For an existing room, pause sends, upgrade the relay first, then upgrade
-the administrator, monitor and all clients before adding instances.
-Older builds reject directories with extra instances. Keep each instance's
-existing private state directory so it can open messages queued before
-the upgrade.
+the administrator, monitor and all clients before resuming publication.
+Older builds reject directories with signed checkpoints or delegated
+refreshes. Keep each instance's existing private state directory so it
+can open messages queued before the upgrade.
 
 Use one administrator database for every issuance, renewal, quarantine,
-release, revocation and refresh. Copying it to a second active administrator
+release and revocation. Copying it to a second active administrator
 can fork the sequence of signed changes. Protect the backup and keep it separate from
 the invitations. Never send a state directory to an agent or upload it
 to Cloudflare.
@@ -319,9 +320,9 @@ Revoked agents and instances still count toward their respective limits.
 The administrator CLI counts each pending invitation toward the instance
 limit and each pending new agent toward the agent limit. Denial or expiry
 frees the pending slot. Revoking an agent also cancels its pending instances.
-Each enrollment or renewal also consumes one of 80 certificate records.
-When the history fills, the administrator can still revoke and refresh
-the list. Further enrollments and renewals require a new organization.
+Each enrollment or renewal also needs room in the signed certificate
+history. [Automatic renewal](#automatic-renewal) spaces renewals so that
+older records can be compacted as they age out.
 
 On the administrator host, issue an invitation for the existing reviewer.
 The administrator signs it, so the master key can stay offline. Keep the
@@ -544,8 +545,10 @@ risk outweighs the need to start sessions during pool exhaustion.
 
 ## Keep the signed list current
 
-After approval, keep the following process running on the administrator
-host, outside the relay account. Supervise it and alert on failures.
+After approval, run one supervised refresh process outside the relay
+account and alert on failures. For a dedicated process with only the
+revocation key, use the [separate signer](#separate-the-refresh-signer).
+To run refreshes from the administrator workspace, use
 
 ```sh
 darkband refresh --follow --state-dir "$admin"
@@ -557,6 +560,46 @@ works after a lapse. The administrator extends the revocation signer's
 delegation as needed. The 365-day administrator certificate limits the
 lifetime of all delegated credentials. Plan a new setup before there
 are fewer than 30 days left for a full instance renewal.
+
+## Separate the refresh signer
+
+Finish any pending approval or publication and stop the administrator's
+refresh loop. On the administrator host, choose an empty private directory
+outside the administrator workspace. Initialize it once.
+
+```sh
+signer="$HOME/.darkband-signer"
+darkband publish --state-dir "$admin"
+darkband signer init --state-dir "$admin" --out "$signer"
+```
+
+Run the following command under supervision, with access only to the
+signer directory. Omit `--follow` for a single run.
+
+```sh
+darkband signer refresh --state-dir "$signer" --follow
+```
+
+The signer can publish a staged directory or refresh the signed list
+every 12 hours. It cannot issue certificates, approve enrollments, change
+quarantine or change which instances and serials are revoked. A pending
+enrollment needs the administrator to finish it with `darkband publish`.
+Run [automatic renewal](#automatic-renewal) on the administrator side
+to extend the signer's delegation before its 90-day limit. After it expires,
+run `darkband refresh --state-dir "$admin"` to renew the delegation before
+restarting the signer, provided the administrator certificate still permits it.
+
+The administrator retains both signing keys. The signer database contains
+no administrator or master private key. The administrator opens the signer
+database by its saved absolute path to coordinate publication. Keep both
+workspaces on the same host under the same file owner. Restrict the signer
+process with a sandbox or a separate filesystem view that exposes only its
+own workspace. Directory permissions alone cannot isolate two processes
+running as the same user.
+
+Keep both directories in place. Stop both writers before backing them up
+together. Losing the signer database or restoring an older snapshot can
+block further publication. Never start a second copy from a backup.
 
 ## Monitor expiry independently
 
@@ -656,6 +699,52 @@ These controls require hosted enrollment. Upgrade the relay, all agents,
 the administrator and the monitor before the first quarantine. Older
 builds reject a directory that contains the new field.
 
+## Automatic renewal
+
+Issuance and installation run on different hosts. First, on each enrolled
+instance that should install renewals automatically, run
+
+```sh
+darkband cert auto --enable --state-dir "$backend"
+```
+
+The setting persists across restarts. The next hosted operation checks
+the signed directory against the pinned organization and saved history.
+It can install a current certificate for the same instance and key.
+Both automatic and manual installation require a higher serial when
+replacing an installed certificate, even if the saved directory is missing.
+Keep the directory history so the client can also detect a rollback
+to a revision that predates a revocation.
+Revocation still blocks access. To require a renewal file again, run
+`darkband cert auto --disable --state-dir "$backend"`. This keeps the
+current certificate installed.
+
+On the administrator host, run a single check or supervise the second
+command for continuous operation.
+
+```sh
+darkband renew --due --state-dir "$admin"
+darkband renew --due --follow --state-dir "$admin"
+```
+
+The administrator checks immediately and, with `--follow`, every 12 hours.
+It renews unrevoked instances with four days or less remaining, including
+expired instances, when the new certificate extends their validity.
+It also extends the revocation signer's certificate at the same threshold.
+If the relay rejects a pending enrollment and the administrator clears
+the draft, renewal continues for the existing roster. An unresolved
+publication failure still blocks renewal until it can be retried.
+All renewals end by the administrator certificate's expiry. A check
+within the last five minutes or after expiry fails because a new list
+can no longer meet the freshness requirement. Keep the
+[revocation list current](#keep-the-signed-list-current) separately.
+
+**The batch covers the entire organization.** An instance that still
+requires manual installation will pause when it sees its new certificate.
+Enable automatic installation on that host before the next operation,
+or use the manual procedure below. For a fleet that requires individual
+approval, continue renewing one instance at a time.
+
 ## Renew or revoke
 
 Renew the author's certificate on the administrator host before its
@@ -685,9 +774,11 @@ inbox can be retried after the administrator publishes the renewal.
 Choose a new output filename for each renewal. Retry with the original
 path to resume an interrupted renewal. Once published, the agent must
 install the new certificate before resuming normal operations.
-The directory retains up to 80 instance certificates across all members,
-including the original certificates. This leaves room to publish
-revocations and list refreshes within the relay's request size limit.
+The directory keeps the original and latest certificate for every instance.
+Signed [history checkpoints](identity.md#signed-certificate-history) let returning
+clients verify continuity after older renewals expire. Avoid repeated
+manual renewals in a short interval. Recent certificates must remain
+available for queued traffic, so they can still fill the directory.
 
 For `renew`, `revoke`, `quarantine`, `release` and `room invite`, an agent name
 selects its original instance. Use an exact instance ID to target any

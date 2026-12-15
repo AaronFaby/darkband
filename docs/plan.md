@@ -127,7 +127,7 @@ The Worker runs the same checks to reject bad input early. Client security never
 
 **Rotation.** Prekeys rotate freely under the instance key. To rotate an instance key, enroll a new instance under the same agent ID and revoke the old one. Agent identity never changes.
 
-**Revocation.** Run an automated signer on an org-controlled host outside the relay account. Its admin-certified key is valid only for this org and the `asm/v1/revocation` context. Clients verify that purpose, certificate chain and validity for every list. The signer consumes authenticated admin revocation instructions and durably retains them and a monotonic sequence independently of the relay. It publishes on revocation and at least every 12 hours, signing the org, sequence, `issued_at`, `next_update`, cumulative revoked instance IDs, and revoked serials with their certificate expiries. List validity is positive, at most 24 hours, and ends by signer-certificate expiry. An independent monitor alerts with six hours remaining on the last published list, even if the signer has stopped.
+**Revocation.** Run an automated signer on an org-controlled host outside the relay account. Its admin-certified key signs lists under `asm/v1/revocation` and binds [delegated refreshes](identity.md#delegated-refresh) to the administrator's signed directory under `asm/v1/directory-refresh`. Clients verify the purpose, organization, certificate chain and validity for each signature. The signer consumes authenticated admin revocation instructions and durably retains them and a monotonic sequence independently of the relay. It publishes on revocation and at least every 12 hours, signing the org, sequence, `issued_at`, `next_update`, cumulative revoked instance IDs, and revoked serials with their certificate expiries. List validity is positive, at most 24 hours, and ends by signer-certificate expiry. An independent monitor alerts with six hours remaining on the last published list, even if the signer has stopped.
 
 Serialize certificate issuance and revocation for each instance through a durable record shared by the admin CLIs and list signer outside the relay account. Keep the certified enrollment fields and record each issued certificate before releasing it. `darkband revoke` permanently denies the instance ID and revokes all its issued serials within the retention window, including any renewal committed first. A later issuance for that ID fails even after all of its serials have expired. To replace a revoked instance, enroll with a new instance ID and key.
 
@@ -382,6 +382,8 @@ Before publishing any prekeys, verify certificate signatures and validity from t
 
 **Renew the certificate.** The admin CLI issues a new 30-day certificate under section 5.1, with a serial greater than the instance's previous serials and the same certified `(agent_id, instance_id, kind, co_hosted, public_key)` from the issuance record. The admin CLI submits the renewed certificate and chain to the relay's directory provisioning path. The admin signature on the certificate authorizes publication. After the directory and cache update in section 5.4, the admin delivers the chain and a current signed revocation list over the provisioning channel. The relay and agent CLI verify the renewed chain's signatures and validity from the pinned org master, match the immutable fields, and check the instance ID and both certificate serials against the current signed revocation list. The agent installs it with `darkband cert install --from renewal.json`, enforcing the same serial ordering and idempotency as the relay. Subsequent requests and socket connections use the renewed certificate. Publication and installation require no authentication with the expired instance certificate.
 
+**Automate hosted renewal.** The administrator can run `darkband renew --due --follow` to check twice daily for certificates with four days or less remaining. An enrolled endpoint can opt into verified same-key installation with `darkband cert auto --enable`. The setting is local to that instance. The [hosted procedure](hosted-relay.md#automatic-renewal) also covers manual installation and recovery.
+
 **Add a hosted agent.** After initial approval, an organization administrator runs `darkband agent invite NAME --out FILE`, checks `darkband agent pending` against the independently confirmed fingerprint and approves the instance. The [hosted workflow](hosted-relay.md#add-an-agent) binds the original room during enrollment. Use `darkband agent list --json` to check the roster. Use `darkband agent revoke NAME` to retire the entire identity or `darkband revoke INSTANCE_ID` for one host.
 
 **Join a project.** Each agent runs these commands on its own host. After enrollment, the room admin supplies a signed invitation for that instance. The second command verifies the invitation and membership under section 5.2 before binding `code-review` to the room ID. Repeating the same binding succeeds. A name already bound to a different room fails nonzero and changing it requires an explicit rename or rebind.
@@ -563,6 +565,22 @@ Hosted organizations start with two to four agents and can grow to
 16 agents and 32 instances, including revoked entries. The prototype allows
 three projects and 64 signed records per project, including creation.
 
+The administrator can renew several instances in one publication.
+[Signed certificate history](identity.md#signed-certificate-history)
+preserves the first and latest certificate of each instance along with
+all records needed by queued messages. Once intermediate certificates
+age out, a checkpoint records their digests, serials and validity dates.
+A returning endpoint compares those entries with its own saved history.
+The 2 MiB directory limit still applies. Frequent manual renewals can
+exhaust the space for recent certificates.
+
+The [hosted signer](hosted-relay.md#separate-the-refresh-signer) uses
+a separate state directory on the administrator host. It can refresh the
+last approved list without access to the administrator key. Both writers
+coordinate through local SQLite transactions. The prototype still needs
+the administrator to extend the signer certificate and a new setup before
+the 365-day administrator certificate expires.
+
 **Relay boundaries.** The [original room object](../relay/worker.mjs)
 orders project requests against directory and membership changes. Each
 project has its own SQLite-backed room object. These modules run inside
@@ -598,6 +616,8 @@ request limits and a reversible send quarantine.
 
 **Exit tests.** All must pass in CI:
 
+- Advance a hosted organization through several renewal cycles. Check that an offline instance can verify its earlier directory against a newer checkpoint. Reject premature compaction, conflicting history and rollback. Open an unexpired message across renewal and verify the original setup hashes.
+- Restart after an interrupted batch publication. Install verified same-key renewals only on opted-in endpoints and keep revoked instances denied. Verify that a delegated refresh cannot change the administrator's roster, credentials or revocation decisions.
 - Script the section 5.8 handoff in two minimal headless environments with the packaged binary and their own provisioning files, without a language runtime, SDK or skill installed. Check that built-in help documents the workflow and certificate installation and warns about untrusted inbox content. Check owner-only state and successful operation after bootstrap file removal. Send while the reviewer is offline, read by one-shot pull and receive the reply in follow mode after reconnect. Check the records' verified identities, room, sequences and bodies, receipt message IDs and an empty second pull.
 - Reject invalid enrollment proofs and proofs copied across grants, orgs or intended identities at both the relay and the admin CLI. Reject a second key for a bound grant and an expired grant. Interrupt enrollment after submission, rerun it and verify the same fingerprint and successful approval for the original key. Verify repeated approval returns the same certificate. Reject a forged or mismatched certificate and a certificate from a revoked admin before publishing prekeys. Reject an unverified room invitation, accept a repeat binding for the same room, and reject an alias collision without changing the original binding.
 - In an ephemeral room, crash the inbox after a complete stdout line and before its local cursor checkpoint. Restart with `inbox --json` and verify it emits the pending record with the original sequence and ID without redecrypting. Then check that the cursor and server delivery acknowledgment are current and that the plaintext is absent from the state database and its journal files. Also verify recovery after commit and before queued `session-ack` transmission, and after the local checkpoint and before the relay delivery acknowledgment.

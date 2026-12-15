@@ -103,16 +103,28 @@ export function writeDocument(path: string, document: unknown, limit = readLimit
   }
 }
 
-function openDatabase(file: string) {
-  closeSync(ownerFilePath(file, constants.O_CREAT | constants.O_RDWR, true));
+function requireDatabase(file: string, create: boolean) {
+  closeSync(ownerFilePath(file, (create ? constants.O_CREAT : 0) | constants.O_RDWR, true));
   for (const suffix of ['-journal', '-wal', '-shm']) {
     try { requireOwnerFile(lstatSync(file + suffix), true); }
     catch (error) { if (!hasCode(error, 'ENOENT')) throw error; }
   }
+}
+
+function openDatabase(file: string) {
+  requireDatabase(file, true);
   return new DatabaseSync(file);
 }
 
-export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' = 'agent-or-admin'): DatabaseSync {
+export function attachSignerDatabase(db: DatabaseSync, workspace: string) {
+  const file = join(directory(workspace, false, true), 'state.sqlite');
+  requireDatabase(file, false);
+  db.prepare('ATTACH DATABASE ? AS signer').run(file);
+  if (metadata<string>(db, 'state:role', 'signer') !== 'signer') throw new Error('Signer requires a dedicated state directory');
+  db.exec('PRAGMA signer.journal_mode = DELETE; PRAGMA signer.synchronous = FULL; PRAGMA signer.secure_delete = ON');
+}
+
+export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' | 'signer' = 'agent-or-admin'): DatabaseSync {
   const db = openDatabase(join(workspace, 'state.sqlite'));
   const createSends = `CREATE TABLE IF NOT EXISTS sends (
     request_id TEXT NOT NULL, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -126,6 +138,21 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       PRAGMA secure_delete = ON;
       PRAGMA temp_store = MEMORY;
       CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+    `);
+    transaction(db, () => {
+      const current = metadata<string>(db, 'state:role');
+      if ((current !== undefined && current !== role) || (role === 'monitor'
+        && db.prepare("SELECT 1 FROM metadata WHERE name NOT IN ('state:role', 'monitor:identity', 'monitor:directory') LIMIT 1").get())) {
+        throw new Error(current === 'signer' || role === 'signer'
+          ? 'Signer requires a dedicated state directory' : 'Monitor requires a dedicated state directory');
+      }
+      if (role === 'signer' && current === undefined && db.prepare('SELECT 1 FROM metadata LIMIT 1').get()) {
+        throw new Error('Signer requires a dedicated state directory');
+      }
+      if (current === undefined) storeMetadata(db, 'state:role', role);
+    });
+    if (role === 'signer') return db;
+    db.exec(`
       CREATE TABLE IF NOT EXISTS rooms (
         id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, manifest TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
       ) STRICT;
@@ -165,12 +192,6 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
       ) STRICT;
     `);
     transaction(db, () => {
-      const current = metadata<string>(db, 'state:role');
-      if ((current !== undefined && current !== role) || (role === 'monitor'
-        && db.prepare("SELECT 1 FROM metadata WHERE name NOT IN ('state:role', 'monitor:identity', 'monitor:directory') LIMIT 1").get())) {
-        throw new Error('Monitor requires a dedicated state directory');
-      }
-      if (current === undefined) storeMetadata(db, 'state:role', role);
       const has = (table: string, column: string) => db.prepare(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
       if (!has('sends', 'recipients')) db.exec('ALTER TABLE sends ADD COLUMN recipients TEXT');
       if (db.prepare('PRAGMA table_info(sends)').all().find(({ name }) => name === 'room_id')?.pk === 0) {
@@ -236,16 +257,16 @@ export function pruneSecrets(db: DatabaseSync, now: number): void {
   });
 }
 
-export function metadata<T>(db: DatabaseSync, name: string): T | undefined {
-  const row = db.prepare('SELECT value FROM metadata WHERE name = ?').get(name);
+export function metadata<T>(db: DatabaseSync, name: string, schema: 'main' | 'signer' = 'main'): T | undefined {
+  const row = db.prepare(`SELECT value FROM ${schema}.metadata WHERE name = ?`).get(name);
   return row === undefined ? undefined : JSON.parse(String(row.value)) as T;
 }
 
-export function storeMetadata(db: DatabaseSync, name: string, value: unknown) {
-  db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)').run(name, JSON.stringify(value));
+export function storeMetadata(db: DatabaseSync, name: string, value: unknown, schema: 'main' | 'signer' = 'main') {
+  db.prepare(`INSERT INTO ${schema}.metadata (name, value) VALUES (?, ?)`).run(name, JSON.stringify(value));
 }
 
-export function setMetadata(db: DatabaseSync, name: string, value: unknown) {
-  db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value')
+export function setMetadata(db: DatabaseSync, name: string, value: unknown, schema: 'main' | 'signer' = 'main') {
+  db.prepare(`INSERT INTO ${schema}.metadata (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value`)
     .run(name, JSON.stringify(value));
 }

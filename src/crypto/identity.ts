@@ -11,7 +11,7 @@ type InstanceFields = CertificateFields & {
   kind: 'agent' | 'human';
   coHosted: boolean;
 };
-type RevocationFields = {
+export type RevocationFields = {
   sequence: number;
   issuedAt: number;
   nextUpdate: number;
