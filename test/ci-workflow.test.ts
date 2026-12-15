@@ -64,3 +64,10 @@ test('local and packaged empty-shard guards read TAP', () => {
   assert.match(packaged, /--test-reporter=tap/);
   assert.match(packaged, /\^# tests /);
 });
+
+test('packaged shards install Python for cli-interop', () => {
+  const packaged = workflow.slice(workflow.search(/^\s+packaged:\s*$/m), workflow.search(/^\s+test:\s*$/m));
+  assert.match(packaged, /setup-python@/);
+  assert.match(packaged, /python\/requirements\.txt/);
+  assert.match(packaged, /cli-interop\.test\.mjs/);
+});
