@@ -328,4 +328,6 @@ Coordinate with the sender before asking for a new handoff.
   eligible for cleanup 30 days after prekey expiry. The relay keeps key
   fingerprints to prevent reuse. Discard the test directory when finished.
 - A machine administrator with access to endpoint directories can read
-  their secrets. The prototype has no production deployment or security audit.
+  their secrets. The prototype has no production deployment or full product
+  security audit. The suite 2 wire-format cryptographic review cited in
+  [plan §8](plan.md#8-first-milestone-3-to-4-agents) is not that audit.

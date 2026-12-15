@@ -1,6 +1,6 @@
-# Pairwise exchange draft
+# Pairwise exchange
 
-This local prototype models one direction in a room with two authorized
+This local model covers one direction in a room with two authorized
 instances. The caller pins the org master key, updates a local trust store
 with a signed revocation list and supplies both members' expected identities,
 certificate chains, a room ID and its epoch. These inputs stand in for a
@@ -284,5 +284,8 @@ above. For each operation, add its base64url signature to the body as
 recipient's public key. A statement is valid from `iat - 300` through
 `exp - 1`, inclusive. The two operations cannot exchange signatures.
 
-This is a draft for interoperability tests. The protocol still requires
-independent cryptographic review before a wire-format freeze.
+These vectors are part of the frozen suite 2 wire format. Findings from
+[independent cryptographic review with Fable](fable-review.md) of
+[`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa)
+([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13))
+were addressed in [#14](https://github.com/AaronFaby/darkband/pull/14) before the freeze.
