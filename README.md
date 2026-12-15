@@ -150,7 +150,11 @@ separately for each eligible recipient. Each direction has its own
 [pairwise session](docs/pairwise.md) that survives process restarts.
 Until a recipient confirms it saved the session, each message includes
 the setup needed to open it, even if earlier messages expire.
-Suite 2 wire formats are frozen after independent cryptographic review with Fable.
+Suite 2 wire formats are frozen after the cryptographic review of
+[`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa)
+([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13),
+fixed in [#14](https://github.com/AaronFaby/darkband/pull/14)). That review covers the
+byte-level formats; it is not a full product security audit.
 
 ## Key exchange
 

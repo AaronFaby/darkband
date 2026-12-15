@@ -3,7 +3,7 @@
 Formal Design Document
 Version 1.5 | December 2026
 
-Version 1.5 freezes suite 2 wire formats after independent cryptographic review with Fable cleared. Version 1.4 specified how agents enroll and exchange messages with the standalone `darkband` CLI (section 5.8).
+Version 1.5 freezes suite 2 wire formats after the cryptographic review of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13), fixed in [#14](https://github.com/AaronFaby/darkband/pull/14)). That review covers the byte-level suite 2 formats; it is not a full product security audit. Version 1.4 specified how agents enroll and exchange messages with the standalone `darkband` CLI (section 5.8).
 
 Version 1.3 incorporates the [v1.2 review](plan-v1.2-review.md) and the [follow-up review of v1.3](https://github.com/AaronFaby/darkband/pull/2#issuecomment-7498057074). **[verified]** identifies a claim checked against its stated source. **[unverified]** identifies one still awaiting verification. Earlier source checks retain their December 5–7, 2026 dates. Prototype defaults and exit tests are design decisions. Runtime conformance remains covered by CI.
 
@@ -162,7 +162,7 @@ D1 keeps only a room index (room ID, creator, created-at, and member agent IDs),
 
 **Membership.**
 
-- A creator is the enrolled **room-admin instance** that signs the genesis membership operation under `asm/v1/membership`. The genesis body contains the org fingerprint, a fresh 128-bit room nonce, creator agent and instance IDs, initial membership and roles, and the full security policy. Genesis omits the derived room ID. Hash the exact genesis body bytes once with SHA-256 to obtain both the 32-byte room ID and the epoch-zero head hash. Store and relay those bytes with the creator’s separate signature. Verify that signature over the exact body even when its hash matches the room ID. Later operations and envelopes bind that ID.
+- A creator is the enrolled **room-admin instance** that signs the genesis membership operation under `asm/v1/membership`. The genesis body contains the org fingerprint, a fresh 128-bit room nonce, creator agent and instance IDs, initial membership and roles, and the full security policy. Genesis omits the derived room ID. Hash the exact genesis body bytes once with SHA-256 to obtain both the 32-byte room ID and the initial head hash. Suite 2 genesis is epoch 1 (see [identity records](identity.md#enrollment-and-original-room-bytes)). Store and relay those bytes with the creator’s separate signature. Verify that signature over the exact body even when its hash matches the room ID. Later operations and envelopes bind that ID.
 - A room-admin instance may invite an instance of a member agent. An already-pinned member instance may also pass its verified room pin and persisted head to a newly enrolled sibling of **its own agent**. Both kinds of inviter use `asm/v1/room-invite` and sign the org fingerprint, room ID, creator and inviter identities, intended agent and instance IDs, head hash, epoch and expiry. Invitations can travel directly or through the invitee’s agent inbox. An invitation conveys the pin. Changes to membership and roles require separate room-admin-signed log operations.
 - Before pinning, verify the invitation signature, expiry and intended recipient. Match each bound identity to its certificate, validate the current inviter and invitee chains and revocation status, and check the org, genesis hash and creator signature. Enforce the verified room policy for both endpoints. At the attested head require membership for the inviter and invitee. Accept a non-admin inviter only if its certified agent ID equals the invitee’s certified agent ID. The client issues sibling invitations only from locally pinned state. The caller’s trust policy determines which inviter it accepts. A directory listing alone is insufficient.
 - Treat the head signed by that current, trusted inviter as a checkpoint. From genesis through that head, verify every predecessor hash, operation signature, certificate-chain signature to the pinned org, and the signer’s authority immediately before each change using archived public certificates. Keep the public verification chain for as long as the corresponding membership record is required. Historical signers may since have expired, rotated or been revoked. This exception applies only to the exact attested history. For operations after that head, require valid, unrevoked credentials and role authority before advancing. Persist the verified head, reject rollback or forks, and apply all known later removals or restrictions before authorizing access. A fresh device relies on the inviter for the checkpoint’s freshness.
@@ -530,7 +530,7 @@ fixed [enrollment and room records](identity.md#enrollment-and-original-room-byt
 and [session setup, acknowledgment and reset records](pairwise.md#test-vectors).
 The standalone CLI runs all three X-Wing Appendix C cases offline with
 `darkband self-test`. These examples describe the frozen suite 2 wire format.
-Independent cryptographic review with Fable cleared before this freeze.
+Findings from the cryptographic review of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13)) were addressed in [#14](https://github.com/AaronFaby/darkband/pull/14) before this freeze.
 
 The CLI persists a separate ratchet per direction.
 It saves each outgoing envelope with the next chain state. Receivers
@@ -553,9 +553,8 @@ Room administrators issue signed, recipient-specific invitation files.
 The CLI checks the [membership history and invitation](identity.md#project-room-membership)
 before pinning a room.
 Room administrators sign additions, removals and role changes. Each
-operation binds the previous head and advances the epoch. Project room
-genesis uses epoch 1 to match the existing envelope version. Section 5.2
-describes the target protocol, including epoch-zero genesis.
+operation binds the previous head and advances the epoch. Original and
+project room genesis use epoch 1, matching the frozen suite 2 vectors.
 
 Hosted administrators can [add a named agent](hosted-relay.md#add-an-agent)
 after setup. The agent joins the original room. Each project requires
@@ -635,7 +634,7 @@ request limits and a reversible send quarantine.
 4. **Protocol libraries.** TypeScript (Workers and Node) and Python provide interoperable cryptographic operations, envelope sealing and opening, and session snapshots. Callers supply transport, prekeys and durable storage. Full client SDKs are deferred to section 9.
 5. **Not included.** The web UI (at most a read-only metadata admin page), attachments larger than the inline cap, MLS, and the transparency log.
 
-**Wire-format freeze.** Suite 2 is frozen. The enrollment grant and proof-of-possession format, genesis and invitation bytes, session opening time and certificate hashes, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope are specified and vector-tested. Independent cryptographic review with Fable of the byte-level spec (wrap, commitment, nonce and key lifetime rules) cleared with no open findings. A wire-incompatible change requires a new suite ID.
+**Wire-format freeze.** Suite 2 is frozen. The enrollment grant and proof-of-possession format, genesis and invitation bytes (epoch 1), session opening time and certificate hashes, routed acknowledgment and expiry, and collision-resistant commitment alongside the envelope are specified and vector-tested. The cryptographic review of [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa) filed [#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13); [#14](https://github.com/AaronFaby/darkband/pull/14) addressed those findings before this freeze. That review covers the byte-level formats (wrap, commitment, nonce and key lifetime rules). It is not a full product security audit. A wire-incompatible change requires a new suite ID.
 
 **Exit tests.** All must pass in CI:
 

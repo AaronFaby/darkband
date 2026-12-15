@@ -962,4 +962,6 @@ Clients stop protected operations five minutes before the current list
 expires. Keep clocks synchronized within five minutes of each other.
 Certificate validity begins up to five minutes before issuance to allow
 for a slower peer. Renew before the certificate's recorded expiry.
-This prototype has not been independently audited.
+This prototype has not had a full product security audit. The suite 2
+wire-format cryptographic review cited in [plan §8](plan.md#8-first-milestone-3-to-4-agents)
+is not that audit.
