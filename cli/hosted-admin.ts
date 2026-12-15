@@ -560,7 +560,6 @@ export async function renewHosted(db: DatabaseSync, instance: string, output: st
 export async function renewDueHosted(db: DatabaseSync, follow: boolean): Promise<void> {
   for (;;) {
     try {
-      // A cleared enrollment rejection leaves the current directory eligible for renewal.
       try {
         await publishStaged(db);
       } catch (error) {

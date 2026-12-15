@@ -57,8 +57,18 @@ async function applyDirectory(
     const own = checkOrigin(room, enrollment);
     const member = room.peers[own];
     const certificate = encode(member.chain.instance);
+    const requireCurrentEnrollment = () => {
+      const saved = hostedEnrollment(db);
+      if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
+      if (saved.installed && saved.installed !== certificate && serialOrder(certificateMetadata(member.chain.instance).serial,
+        certificateMetadata(decode(saved.installed)).serial) <= 0) {
+        throw new Error('Certificate installation would roll back the active certificate');
+      }
+      return saved;
+    };
     const accepted = transaction(db, () => {
       if (!sameDirectory(previous, metadata<Directory>(db, directoryKey))) return false;
+      requireCurrentEnrollment();
       if (!sameDirectory(previous, candidate)) setMetadata(db, directoryKey, candidate);
       return true;
     });
@@ -74,13 +84,8 @@ async function applyDirectory(
     const authorized = transaction(db, () => {
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) return false;
       assertValidity();
-      const saved = hostedEnrollment(db);
-      if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
+      const saved = requireCurrentEnrollment();
       if (install !== 'observe' && saved.installed !== certificate) {
-        if (saved.installed && serialOrder(certificateMetadata(member.chain.instance).serial,
-          certificateMetadata(decode(saved.installed)).serial) <= 0) {
-          throw new Error('Certificate installation would roll back the active certificate');
-        }
         if (install === 'renewal' || (install === 'bootstrap' && saved.invite)
           || (!saved.invite && saved.installed && saved.autoRenew === true)) {
           setMetadata(db, enrollmentKey, { ...saved, installed: certificate });

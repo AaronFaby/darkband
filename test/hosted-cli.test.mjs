@@ -289,13 +289,12 @@ test('hosted CLI rejects an older certificate when the accepted directory is mis
   await run(inbox(author));
   const installed = () => meta('author', 'hosted:enrollment').installed;
   const accepted = () => meta('author', 'hosted:accepted-directory');
-  function loseAcceptedDirectory() {
-    using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
-    db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory');
-  }
   assert.notEqual(older.certificate, current.certificate);
   assert.equal(installed(), current.certificate);
-  loseAcceptedDirectory();
+  {
+    using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
+    assert.equal(db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory').changes, 1);
+  }
 
   await relay.stop();
   const staleRelay = createServer((request, response) => {
@@ -310,9 +309,10 @@ test('hosted CLI rejects an older certificate when the accepted directory is mis
     await once(staleRelay, 'listening');
     await run(inbox(author), { failure: /roll back the active certificate/ });
     assert.equal(installed(), current.certificate);
-    loseAcceptedDirectory();
+    assert.equal(accepted(), undefined);
     await run(install(author, 'older.json'), { failure: /roll back the active certificate/ });
     assert.equal(installed(), current.certificate);
+    assert.equal(accepted(), undefined);
   } finally {
     await new Promise((resolve) => staleRelay.close(resolve));
   }
