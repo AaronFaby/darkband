@@ -168,11 +168,13 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
       assert.ok(Buffer.byteLength(JSON.stringify({ directory: next })) <= wireLimit);
       current = next;
     }
-    assert.ok(directoryDeadlines(current).signer > directoryDeadlines(fullRoster).signer);
-    assert.deepEqual(await reviseDirectory(current, authority, "renew-due", undefined, firstIssue + 340 * day), current);
-    assert.deepEqual(await reviseDirectory(current, authority, "renew-due", undefined, firstIssue + 362 * day), current);
-    const finalIssue = directoryDeadlines(current).issuedAt;
+    const { issuedAt: finalIssue, signer, admin: adminExpiry } = directoryDeadlines(current);
+    assert.equal(signer, adminExpiry);
     const verified = await verifyDirectory(current, pin, finalIssue, pinned);
+    assert.equal(verified.peers.length, 32);
+    for (const { chain } of verified.peers) {
+      assert.equal(certificateMetadata(chain.instance).expiresAt, adminExpiry);
+    }
     const allRevoked = directoryBody(current);
     allRevoked.version++;
     allRevoked.revokedAgents = agents.map(({ grant }) => grant.agentId);

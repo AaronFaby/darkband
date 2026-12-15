@@ -3,7 +3,7 @@ import { relative, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
-import { directoryBaseline, directoryDeadlines, directoryVersion, refreshDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
+import { directoryBaseline, directoryDeadlines, directoryVersion, refreshDirectory, sameDirectory, verifyDirectory, type Directory } from '../src/directory.ts';
 import { hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { nowSeconds } from './provision.ts';
 import { attachSignerDatabase, directory, metadata, openState, setMetadata, storeMetadata, transaction } from './state.ts';
@@ -17,11 +17,6 @@ const interval = 12 * 3600;
 const attached = new WeakMap<DatabaseSync, string>();
 type Identity = { masterHash: string; relay: string; revokerSeed: string };
 type SharedKey = typeof directoryKey | typeof publicationKey | typeof enrollmentPublicationKey;
-
-function sameDirectory(a: Directory | undefined, b: Directory | undefined) {
-  return a?.body === b?.body && a?.signature === b?.signature
-    && a?.manifest.body === b?.manifest.body && a?.manifest.signature === b?.manifest.signature;
-}
 
 function attach(db: DatabaseSync, workspace: string) {
   if (attached.get(db) === workspace) return;

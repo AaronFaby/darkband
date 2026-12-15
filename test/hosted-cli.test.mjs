@@ -13,6 +13,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { inviteEnrollment } from '../cli/hosted-admin.ts';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
 import { randomId, requireEnrollment } from '../cli/provision.ts';
 import { metadata, openState, SESSION_AGE, setMetadata } from '../cli/state.ts';
@@ -276,6 +277,50 @@ test('hosted CLI renews due certificates and installs them only on opted-in agen
   await relay.stop();
 });
 
+test('hosted CLI rejects an older certificate when the accepted directory is missing', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { cwd, meta, port, run, relay, startRelay } = await clockedHosted(t);
+  await run([...author, 'cert', 'auto', '--enable']);
+  await run([...admin, 'renew', 'author', '--out', 'older.json']);
+  const older = JSON.parse(readFileSync(join(cwd, 'older.json')));
+  await run([...admin, 'renew', 'author', '--out', 'current.json']);
+  const current = JSON.parse(readFileSync(join(cwd, 'current.json')));
+  await run(inbox(author));
+  const installed = () => meta('author', 'hosted:enrollment').installed;
+  const accepted = () => meta('author', 'hosted:accepted-directory');
+  function loseAcceptedDirectory() {
+    using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
+    db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory');
+  }
+  assert.notEqual(older.certificate, current.certificate);
+  assert.equal(installed(), current.certificate);
+  loseAcceptedDirectory();
+
+  await relay.stop();
+  const staleRelay = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/v1/hosted/directory') {
+      response.end(JSON.stringify({ directory: older.directory }));
+    } else {
+      response.writeHead(400).end('{}');
+    }
+  }).listen(Number(port), '127.0.0.1');
+  try {
+    await once(staleRelay, 'listening');
+    await run(inbox(author), { failure: /roll back the active certificate/ });
+    assert.equal(installed(), current.certificate);
+    loseAcceptedDirectory();
+    await run(install(author, 'older.json'), { failure: /roll back the active certificate/ });
+    assert.equal(installed(), current.certificate);
+  } finally {
+    await new Promise((resolve) => staleRelay.close(resolve));
+  }
+  await startRelay();
+  await run(inbox(author));
+  assert.deepEqual(accepted(), current.directory);
+});
+
 test('hosted CLI delegates list refresh to isolated signer state and keeps administering the roster', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
@@ -307,8 +352,12 @@ test('hosted CLI delegates list refresh to isolated signer state and keeps admin
   assert.deepEqual(meta('author', 'hosted:accepted-directory'), delegated);
 
   const sibling = ['--state-dir', 'sibling'];
-  const invite = 'grants/sibling.json';
-  const instance = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', invite])).trim();
+  const invite = join(cwd, 'grants/sibling.json');
+  const adminState = openState(join(cwd, 'admin'));
+  try { inviteEnrollment(adminState, 'reviewer', invite, false); }
+  finally { adminState.close(); }
+  const instance = JSON.parse(readFileSync(invite, 'utf8')).grant.instanceId;
+  assert.equal((await run([...admin, 'instance', 'invite', 'reviewer', '--out', invite])).trim(), instance);
   const enrollment = start([...sibling, 'enroll', '--from', invite, '--as', 'review']);
   const [, siblingKey] = await enrollment.match('stderr', fingerprint);
   await eventually(async () => JSON.parse(await run([...admin, 'instance', 'pending']))
@@ -357,6 +406,41 @@ test('hosted CLI delegates list refresh to isolated signer state and keeps admin
   const room = await verifyDirectory(latest, pin, signerExpiry + 1, staged);
   assert.deepEqual(room.trust.revocations.deniedInstanceIds.map(encode), [instance]);
   await relay.stop();
+});
+
+test('hosted CLI renews due certificates after a staged enrollment is denied', {
+  skip: Boolean(binary), timeout: 60000,
+}, async (t) => {
+  const { cwd, meta, run, start, setTime, startRelay, relay } = await clockedHosted(t);
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  const expires = (snapshot, index) => certificateMetadata(decode(directoryCertificate(snapshot, index))).expiresAt;
+  await relay.stop();
+  setTime(expires(directory(), 0) - 4 * 86400);
+  await startRelay();
+  await run([...admin, 'refresh']);
+  const before = directory();
+
+  const invite = 'grants/denied.json';
+  const instance = (await run([...admin, 'instance', 'invite', 'reviewer', '--out', invite])).trim();
+  const enrollment = start(['--state-dir', 'denied', 'enroll', '--from', invite, '--as', 'review']);
+  const [, digest] = await enrollment.match('stderr', fingerprint);
+  await eventually(async () => JSON.parse(await run([...admin, 'instance', 'pending']))
+    .some(({ instance_id, fingerprint }) => instance_id === instance && fingerprint === digest), 'Sibling proof did not arrive');
+  const gate = join(cwd, 'denied-publish-gate');
+  writeFileSync(gate, '503');
+  await run([...admin, 'instance', 'approve', '--fingerprint', digest, '--', instance], {
+    env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/,
+  });
+  await run([...admin, 'instance', 'deny', '--', instance]);
+  assert.match((await enrollment.done).stderr, /enrollment_denied/);
+  assert.ok(meta('admin', 'hosted:sibling-publication'));
+
+  await run([...admin, 'renew', '--due']);
+  assert.equal(meta('admin', 'hosted:sibling-publication'), undefined);
+  const renewed = directory();
+  for (const index of [0, 1]) assert.ok(expires(renewed, index) > expires(before, index));
+  assert.equal(directoryVersion(renewed), directoryVersion(before) + 2);
+  assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(renewed));
 });
 
 test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox deliveries' + transport,

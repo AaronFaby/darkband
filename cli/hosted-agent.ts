@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { directoryCertificate, directoryDeadlines, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
+import { directoryCertificate, directoryDeadlines, directoryVersion, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -28,11 +28,6 @@ export class HostedDirectoryChangedError extends RelayUnavailableError {}
 
 export function hostedEnrollment(db: DatabaseSync): HostedEnrollment | undefined {
   return metadata<HostedEnrollment>(db, enrollmentKey);
-}
-
-function sameDirectory(a: Directory | undefined, b: Directory | undefined): boolean {
-  return a === undefined ? b === undefined : a.body === b?.body && a.signature === b?.signature
-    && a.manifest.body === b.manifest.body && a.manifest.signature === b.manifest.signature;
 }
 
 function sameInvite(a: Invite, b: Invite): boolean {
@@ -82,6 +77,10 @@ async function applyDirectory(
       const saved = hostedEnrollment(db);
       if (!saved || saved.proof.signature !== enrollment.proof.signature) throw new Error('Hosted enrollment changed');
       if (install !== 'observe' && saved.installed !== certificate) {
+        if (saved.installed && serialOrder(certificateMetadata(member.chain.instance).serial,
+          certificateMetadata(decode(saved.installed)).serial) <= 0) {
+          throw new Error('Certificate installation would roll back the active certificate');
+        }
         if (install === 'renewal' || (install === 'bootstrap' && saved.invite)
           || (!saved.invite && saved.installed && saved.autoRenew === true)) {
           setMetadata(db, enrollmentKey, { ...saved, installed: certificate });

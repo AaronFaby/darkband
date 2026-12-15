@@ -711,6 +711,10 @@ darkband cert auto --enable --state-dir "$backend"
 The setting persists across restarts. The next hosted operation checks
 the signed directory against the pinned organization and saved history.
 It can install a current certificate for the same instance and key.
+Both automatic and manual installation require a higher serial when
+replacing an installed certificate, even if the saved directory is missing.
+Keep the directory history so the client can also detect a rollback
+to a revision that predates a revocation.
 Revocation still blocks access. To require a renewal file again, run
 `darkband cert auto --disable --state-dir "$backend"`. This keeps the
 current certificate installed.
@@ -727,6 +731,9 @@ The administrator checks immediately and, with `--follow`, every 12 hours.
 It renews unrevoked instances with four days or less remaining, including
 expired instances, when the new certificate extends their validity.
 It also extends the revocation signer's certificate at the same threshold.
+If the relay rejects a pending enrollment and the administrator clears
+the draft, renewal continues for the existing roster. An unresolved
+publication failure still blocks renewal until it can be retried.
 All renewals end by the administrator certificate's expiry. A check
 within the last five minutes or after expiry fails because a new list
 can no longer meet the freshness requirement. Keep the

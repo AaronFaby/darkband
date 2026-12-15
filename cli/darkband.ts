@@ -12,7 +12,7 @@ import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
-import { connectBoundSigner, initializeSigner, refreshSigner } from './signer.ts';
+import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
@@ -224,7 +224,6 @@ async function main() {
     command !== 'signer', true);
   const db = openState(workspace, command === 'monitor' ? 'monitor' : command === 'signer' && operand === 'refresh' ? 'signer' : 'agent-or-admin');
   try {
-    if (command !== 'monitor' && command !== 'signer') connectBoundSigner(db);
     if (command === 'signer') {
       if (operand === 'init') await initializeSigner(db, workspace, required(values.out, 'out'));
       else await refreshSigner(db, values.follow === true);

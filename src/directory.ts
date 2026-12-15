@@ -40,6 +40,11 @@ function copyDirectory(directory: Directory): Directory {
   return { ...directory, manifest: { ...directory.manifest } };
 }
 
+export function sameDirectory(a: Directory | undefined, b: Directory | undefined): boolean {
+  return a === undefined ? b === undefined : a.body === b?.body && a.signature === b?.signature
+    && a.manifest.body === b.manifest.body && a.manifest.signature === b.manifest.signature;
+}
+
 function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh }: Body) {
   return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh }));
 }
@@ -250,7 +255,7 @@ async function requireUnchangedRevocations(
   }
 }
 
-function serialOrder(first: Uint8Array, second: Uint8Array) {
+export function serialOrder(first: Uint8Array, second: Uint8Array) {
   for (let i = 0; i < first.length; i++) {
     if (first[i] !== second[i]) return first[i] - second[i];
   }
