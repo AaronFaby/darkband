@@ -1023,13 +1023,15 @@ export class Room extends DurableObject {
         const proposal = active && offered.get(`${instance}:${active.session_id}`);
         const ack = this.#validAck(active, ts, now);
         const usable = this.#usableSession(active, ts, exp);
-        if (reconcile && usable && !proposal && this.#hasNextIndex(caller, recipient)) {
-          unavailable[instance] = active.session_id;
-          return { instance, pending: true };
-        }
         const cannotContinue = proposal?.next === MAX_SESSION_MESSAGES || proposal?.next === null;
         const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
         const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
+        // A concurrent send may have advanced the caller's saved index since it made the offer.
+        const canReconcile = usable && !cannotContinue && !needsAck && !reusable && this.#hasNextIndex(caller, recipient);
+        if (reconcile && canReconcile) {
+          unavailable[instance] = active.session_id;
+          return { instance, pending: true };
+        }
         const rotate = reusable && active.ack_iat !== null && ts - active.opened >= SESSION_REKEY_AGE;
         const key = (!reusable || rotate) && this.#prekeys.available(recipient, now, ts, room.strict);
         if (key) {
@@ -1046,10 +1048,7 @@ export class Room extends DurableObject {
         require(persistent, 409, "pending");
         if (usable && cannotContinue) openings[recipient] = { unusable: active.session_id };
         else if (needsAck) openings[recipient] = { needsAck: active.session_id };
-        else if (usable && this.#hasNextIndex(caller, recipient)) {
-          require(reconcile, 409, "session_changed");
-          unavailable[instance] = active.session_id;
-        }
+        else require(!canReconcile, 409, "session_changed");
         return { instance, pending: true };
       });
       if (Object.keys(unavailable).length) return { active: live, unavailable };

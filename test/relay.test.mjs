@@ -378,6 +378,52 @@ test("relay persists repeated openings, signed controls, replay indexes and rece
   assert.deepEqual(await call(0, "send", { wire: agedWire.wire }), [409, { error: "session_changed" }]);
 });
 
+test("relay reconciles a spent ratchet index before reserving an available prekey", { timeout: 30000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "darkband-claim-reconcile-"));
+  let server;
+  t.after(async () => {
+    await server?.stop();
+    await rm(directory, { recursive: true, force: true });
+  });
+  server = await start(directory);
+  const { manifest, room, peers, call, prekey, pairFor } = await enrolled(server.relay);
+  const recipient = encode(room.peers[1].instanceId);
+  const firstKey = await prekey(1);
+  const publish = (records) => call(1, "publish", { manifest, records });
+  const seal = (message, state) => sealSessions(room.trust, [{
+    pair: pairFor(0, firstKey.record), state, acknowledged: false,
+  }], peers[0].privateSeed, "session message", now(), now() + 500, decode(message));
+  const first = id();
+  assert.deepEqual(await publish([firstKey.record]), [200, { ok: true, available: 1 }]);
+  assert.deepEqual(await call(0, "claim", { id: first, sessions: [] }),
+    [200, { records: [{ instance: recipient, record: firstKey.record }] }]);
+  const opened = await seal(first);
+  assert.equal((await call(0, "send", { wire: opened.wire }))[0], 200);
+  const [state] = opened.states;
+  const active = { [recipient]: state.sessionId };
+  const claim = (message, next) => call(0, "claim", {
+    id: message, reconcile: true, sessions: [{ instance: recipient, session_id: state.sessionId, next }],
+  });
+
+  const spare = await prekey(1);
+  const available = [200, { ok: true, available: 1 }];
+  assert.deepEqual(await publish([spare.record]), available);
+  const retry = id();
+  assert.deepEqual(await claim(retry, state.next - 1), [200, { active, unavailable: active }]);
+  assert.deepEqual(await publish([]), available);
+  assert.deepEqual(await claim(retry, state.next), [200, {
+    active, records: [{ instance: recipient, session_id: state.sessionId }],
+  }]);
+  assert.equal((await call(0, "send", { wire: (await seal(retry, state)).wire }))[0], 200);
+  assert.deepEqual(await publish([]), available);
+
+  const replace = id();
+  assert.deepEqual(await claim(replace, state.next), [200, { active, unavailable: active }]);
+  assert.deepEqual(await claim(replace, null), [200, {
+    active, records: [{ instance: recipient, record: spare.record }],
+  }]);
+});
+
 test("relay delivers to available group peers and checks omissions at append", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "darkband-session-group-"));
   let server;
