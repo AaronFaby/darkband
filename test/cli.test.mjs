@@ -82,6 +82,20 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
+test('CLI self-test checks the bundled X-Wing vectors without local state', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-self-test-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { cli, options } = localCli(cwd);
+  options.env = { ...(options.env ?? process.env), HOME: cwd, XDG_STATE_HOME: cwd };
+  assert.match(cli(['--help']), /^self-test$/m);
+  assert.match(cli(['self-test', '--help']), /^Usage: darkband self-test$/m);
+  assert.equal(cli(['self-test']), 'X-Wing draft-11 self-test passed (3 vectors)\n');
+  cli(['self-test', 'extra'], { failure: /Usage: darkband self-test/ });
+  cli(['self-test', '--json'], { failure: /Unexpected or repeated option --json/ });
+  cli(['self-test', '--state-dir', 'state'], { failure: /Unexpected or repeated option --state-dir/ });
+  assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
+});
+
 test('opt-in CLI rotates a fallback and opens other queued sessions across restart', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-fallback-'));
   const { cli } = localCli(cwd);

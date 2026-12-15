@@ -521,6 +521,13 @@ offering a history API.
 The [optional skill](../skills/darkband/SKILL.md) describes the standalone
 agent workflow.
 
+The [conformance checks](../README.md#run-the-conformance-checks) include
+fixed [enrollment and room records](identity.md#enrollment-and-original-room-bytes)
+and [session setup, acknowledgment and reset records](pairwise.md#test-vectors).
+The standalone CLI runs all three X-Wing Appendix C cases offline with
+`darkband self-test`. These examples describe the current draft.
+An independent cryptographic review is still required before freezing it.
+
 The CLI persists a separate ratchet per direction.
 It saves each outgoing envelope with the next chain state. Receivers
 commit the new state, used one-time prekey deletion, replay record and pending

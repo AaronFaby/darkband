@@ -2,7 +2,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
+import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
+import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
 import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
@@ -39,6 +41,7 @@ const usage: Record<string, string> = {
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
+  'self-test': 'self-test',
 };
 
 const allowed: Record<string, string[]> = {
@@ -48,6 +51,7 @@ const allowed: Record<string, string[]> = {
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+  'self-test': [],
 };
 
 const roomOptions: Record<string, string[]> = {
@@ -98,7 +102,7 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer'].includes(command) ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'self-test'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
@@ -184,6 +188,7 @@ function help(command?: string) {
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
     console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
   }
+  if (command === 'self-test') console.log('\nCheck the X-Wing draft-11 Appendix C vectors offline.');
 }
 
 function required(value: string | undefined, option: string): string {
@@ -210,7 +215,8 @@ async function main() {
   const options = new Set<string>();
   for (const token of tokens) {
     if (token.kind !== 'option') continue;
-    if ((options.has(token.name) && token.name !== 'attach') || (token.name !== 'state-dir' && !commandOptions.includes(token.name))) {
+    const permitted = commandOptions.includes(token.name) || (token.name === 'state-dir' && command !== 'self-test');
+    if ((options.has(token.name) && token.name !== 'attach') || !permitted) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
     options.add(token.name);
@@ -224,6 +230,7 @@ async function main() {
     : extra.length > 0 || (hasOperand ? operand === undefined : operand !== undefined)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
+  if (command === 'self-test') return selfTest();
   if ((command === 'renew' && (values.due ? values.out !== undefined : values.follow))
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
@@ -352,6 +359,22 @@ async function main() {
   } finally {
     db.close();
   }
+}
+
+function selfTest() {
+  const { vectors } = xwingFixture;
+  if (vectors.length !== 3) throw new Error('Expected three X-Wing draft-11 Appendix C vectors');
+  for (const [index, { seed, sk, pk, ct, ss }] of vectors.entries()) {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE, Buffer.from(seed, 'hex'));
+    if (Buffer.from(publicKey).toString('hex') !== pk || Buffer.from(secretKey).toString('hex') !== sk) {
+      throw new Error(`X-Wing draft-11 vector ${index + 1}: key generation mismatch`);
+    }
+    const sharedSecret = decapsulate(XWING_SUITE, Buffer.from(ct, 'hex'), Buffer.from(sk, 'hex'));
+    if (Buffer.from(sharedSecret).toString('hex') !== ss) {
+      throw new Error(`X-Wing draft-11 vector ${index + 1}: shared secret mismatch`);
+    }
+  }
+  console.log(`X-Wing draft-11 self-test passed (${vectors.length} vectors)`);
 }
 
 // The write callback handles stdout failures before any inbox checkpoint.

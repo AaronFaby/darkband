@@ -46,6 +46,41 @@ Both lists use ascending byte order of the identifier or serial and contain each
 
 This implementation keeps revocation history in memory for the lifetime of each `Trust` object. A new object starts with only the pinned master key and relies on the publisher to include all denied IDs and retained serials in its first fresh signed snapshot. Issuance and revocation distribution, clock synchronization, and durable sequence and revocation storage belong to the surrounding client and provisioning workflows.
 
+## Enrollment and original room bytes
+
+Use compact UTF-8 JSON with the field order below for signature inputs.
+Encode binary fields as unpadded base64url. Use integer Unix seconds
+for timestamps. Reconstruct the grant in this order before verification,
+regardless of the order in which its fields arrived.
+
+| Input | Fields in order | Signing key and context |
+| --- | --- | --- |
+| Original grant | `master`, `relay`, `agentId`, `instanceId`, `nonce`, `expiresAt` | Master, `asm/v1/enrollment-grant` |
+| Delegated invitation | `grant`, `adminCert` | Administrator, `asm/v1/enrollment-grant` |
+| Proof of possession | `grant`, `publicKey`, `kind`, `coHosted` | Instance, `asm/v1/enroll` |
+| Original room | `epoch`, `strict`, optional `fallbackDays`, optional `retention`, optional `allowCoHosted`, `admin`, `signer`, `list`, `members` | Administrator, `asm/v1/membership` |
+
+The grant carries the master public key, relay origin, two 16-byte IDs
+and a 16-byte nonce. A delegated grant can append `name` and then
+`coHosted`. Omit absent names and false hosting flags. The transmitted
+proof contains `grant`, `publicKey` and `signature`. For the signed input
+use `"agent"` for `kind` and always include the boolean `coHosted`, which
+defaults to false.
+
+The original room starts at epoch 1. Include `fallbackDays` only when
+`strict` is false, `retention` only for `"persistent"` and `allowCoHosted`
+only when true. Each member contains `grant`, `publicKey` and `instance`
+in order. The room ID is the SHA-256 digest of the decoded body bytes.
+
+To check an implementation against the [fixed records](../test-vectors/membership-v1.json),
+use the fixture's `now` and read the first member of `originalRoom.body`.
+Compare the SHA-256 digests of the grant and proof inputs with
+`enrollment.grantBodySha256` and `enrollment.proofBodySha256`. Verify the
+signatures over the inputs themselves. The master fingerprint uses hex.
+The two project genesis signatures cover the same body and yield the
+same project ID. The [promotion and invitation](#project-room-membership)
+both refer to this project at epoch 2.
+
 ## Hosted identities
 
 The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under `asm/v1/enrollment-grant`. The organization master signs invitations for the original agents. The delegated administrator signs invitations for additional agents and instances and includes its certificate, which the verifier checks against the pinned master. Each instance proves possession of its own signing key under `asm/v1/enroll`. The CLI and relay persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the instances' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.

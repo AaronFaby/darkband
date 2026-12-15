@@ -17,8 +17,9 @@ import { makeControl, verifyControl } from "../src/session-control.ts";
 import pairwiseFixture from "../test-vectors/pairwise-v1.json" with { type: "json" };
 import fixture from "../test-vectors/xwing-kem-11.json" with { type: "json" };
 import { python } from "./fixtures/python.mjs";
-import { expectPairwiseMessages, openPairwise, pairwiseMessages, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
+import { expectPairwiseMessages, expectPairwiseVector, openPairwise, pairwiseMessages, prepareRoom, sealPairwise, sealRoomTransfer } from "./interop-pairwise.mjs";
 import { encapsulateSignedPrekey, generateSignedPrekey } from "./interop-prekey.mjs";
+import { checkSessionControlVector } from "./interop-session-control.mjs";
 
 const signedPrekeyLengths = { record: 9150, signerPublicKey: 3904 };
 const encapsulationLengths = { ciphertext: 2240, sharedSecret: 64 };
@@ -255,11 +256,21 @@ test("Node and Python verify each other's signed session resets without ratchet 
 
 for (const adapter of [node, python]) {
   test(`${adapter.name} opens the fixed pairwise wire vector`, async () => {
-    const transfer = checkedTransfer(pairwiseFixture);
-    const result = await run(adapter, "pairwiseOpen", { ...transfer, secretKey: pairwiseFixture.prekeySeed });
-    expectPairwiseMessages(result, pairwiseFixture.messages, false);
+    const { context, wires } = checkedTransfer(pairwiseFixture);
+    const secretKey = pairwiseFixture.prekeySeed;
+    const result = await run(adapter, "pairwiseOpen", { context, wires, secretKey, persist: true });
+    expectPairwiseVector(result, pairwiseFixture);
   });
 }
+
+test("Node and Python verify the fixed session acknowledgment and reset vectors", async () => {
+  const checks = checkSessionControlVector();
+  const results = await python("verifySessionControls", checks.map(({ input }) => input));
+  assert.equal(results.length, checks.length);
+  for (const [index, { label, accepted }] of checks.entries()) {
+    assert.equal(results[index], accepted, label);
+  }
+});
 
 test("Node and Python agree on ML-KEM implicit rejection", async () => {
   const { ct, sk, ss } = fixture.vectors[0];
@@ -357,7 +368,7 @@ const config :Workerd.Config = (services = [
 `);
     const workerd = fileURLToPath(new URL("../node_modules/.bin/workerd", import.meta.url));
     for (const entrypoint of [
-      "vectorsTest", "signedVectorTest", "pairwiseVectorTest",
+      "vectorsTest", "signedVectorTest", "pairwiseVectorTest", "sessionControlVectorTest",
       "interopTest", "signedInteropTest", "pairwiseInteropTest", "roomInteropTest",
     ]) {
       await promisify(execFile)(workerd, ["test", config, `xwing:${entrypoint}`], { timeout: 60_000 });

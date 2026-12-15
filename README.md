@@ -196,6 +196,14 @@ The local relay claims these keys atomically within each room.
 
 ## Run the conformance checks
 
+Run `darkband self-test` on a [standalone build](docs/local-handoff.md#optional-standalone-build)
+before enrolling an agent. It checks key generation and decapsulation
+against all three bundled [X-Wing reference cases](test-vectors/xwing-kem-11.json).
+It runs offline without opening an agent database. A mismatch exits with
+a nonzero status. This check covers the local implementation only.
+
+### Full suite
+
 Use Node.js 24.7+ and Python 3.13 on Linux or macOS. Run these commands from
 the repository root.
 
@@ -210,6 +218,10 @@ PYTHONPATH=python python -m unittest discover -s python/tests -v
 npm run test:interop
 npm run test:local
 ```
+
+The [enrollment and room records](docs/identity.md#enrollment-and-original-room-bytes)
+include fixed signatures and expected room IDs. The [session records](docs/pairwise.md#test-vectors)
+cover acknowledgments, resets and the expiry boundary.
 
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks raw X-Wing exchanges, signed prekeys and encrypted

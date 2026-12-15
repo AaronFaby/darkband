@@ -1,5 +1,6 @@
 import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
+import { base64url, parseEnvelope } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealRoom, sealSessions, Sender } from "../src/crypto/pairwise.ts";
 
 export const inlineAttachments = [
@@ -16,9 +17,9 @@ const now = 1;
 const random = (length) => crypto.getRandomValues(new Uint8Array(length));
 const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-function raw(value) {
+export function raw(value) {
   if (typeof value !== "string" || value.length % 2 || /[^0-9a-f]/.test(value)) {
-    throw new Error("Invalid pairwise interop hex");
+    throw new Error("Invalid interoperability test hex");
   }
   return Uint8Array.from(value.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16));
 }
@@ -117,5 +118,20 @@ export function expectPairwiseMessages({ messages }, expected = pairwiseMessages
   );
   if (JSON.stringify(messages) !== JSON.stringify(reversed)) {
     throw new Error("Pairwise plaintext mismatch");
+  }
+}
+
+export function expectPairwiseVector(result, { messages, setup, commitments, wires }) {
+  expectPairwiseMessages(result, messages, false);
+  for (const field of ["openedAt", "sessionId", "senderCertHash", "recipientCertHash"]) {
+    if (setup[field] === undefined || result.state[field] !== setup[field]) {
+      throw new Error(`Fixed pairwise setup mismatch for ${field}`);
+    }
+  }
+  for (const [index, wire] of wires.entries()) {
+    const { n, ciphertext, commitment } = parseEnvelope(wire);
+    if (n !== index || ciphertext.length !== 1040 || base64url(commitment) !== commitments[index]) {
+      throw new Error(`Fixed pairwise envelope ${index} mismatch`);
+    }
   }
 }

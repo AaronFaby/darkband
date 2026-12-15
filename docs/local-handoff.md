@@ -27,6 +27,15 @@ environment on the same operating system and architecture. This local
 walkthrough requires both processes to reach the same loopback interface.
 The relay runs separately.
 
+Check the executable on the destination host before provisioning it.
+
+```sh
+./darkband self-test
+```
+
+Expect `X-Wing draft-11 self-test passed (3 vectors)`. The command uses
+bundled test data and needs no relay, credentials or state directory.
+
 ## Provision the two agents
 
 In a second terminal at the project root, create a new test directory.

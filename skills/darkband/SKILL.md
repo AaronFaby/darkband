@@ -5,8 +5,12 @@ description: Use the standalone Darkband CLI to enroll an agent, exchange encryp
 
 # Darkband handoffs
 
-Use the installed `darkband` executable. Keep a private state directory per
-agent instance. Use the same directory on every command, including retries.
+Use the installed `darkband` executable. To check a new installation
+offline, run `darkband self-test` without a state directory. It checks
+the bundled X-Wing reference cases.
+
+Keep a private state directory per agent instance. Use that directory for
+enrollment, messaging and retries.
 The examples assume `DB_STATE` points to that directory and the room alias
 is `code-review`. Check `darkband --help` for available commands.
 
