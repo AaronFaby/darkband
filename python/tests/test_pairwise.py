@@ -13,8 +13,8 @@ from darkband.identity import (
 )
 from darkband.mldsa import generate_signing_keypair, sign, verify
 from darkband.pairwise import (
-    EnvelopeError, FutureEnvelopeError, Pair, Payload, PayloadError, Peer, Receiver, Sender,
-    _Opening, _decode_body, _encode_body, _session_id, seal_room,
+    EnvelopeError, FutureEnvelopeError, Pair, Payload, PayloadError, Peer, Receiver, Sender, SessionTarget,
+    _Opening, _decode_body, _encode_body, _session_id, seal_room, seal_sessions,
 )
 from darkband.prekey import sign_prekey
 from darkband.xwing import XWING_SUITE, generate_keypair
@@ -43,17 +43,17 @@ class PairwiseTest(unittest.TestCase):
         self.kem = generate_keypair(XWING_SUITE)
         self.admin_cert = sign_admin(
             master.private_seed, public_key=admin.public_key, serial=b"a" * 16,
-            valid_from=1, expires_at=10000,
+            valid_from=1, expires_at=2 * _MAX_AGE,
         )
         self.revoker_cert = sign_revocation_signer(
             self.admin_cert, admin.private_seed, public_key=self.revoker.public_key,
-            serial=b"r" * 16, valid_from=1, expires_at=10000,
+            serial=b"r" * 16, valid_from=1, expires_at=2 * _MAX_AGE,
         )
 
-        def enroll(agent_id, instance_id, key, serial, valid_from=1, co_hosted=False):
+        def enroll(agent_id, instance_id, key, serial, valid_from=1, co_hosted=False, expires_at=10000):
             cert = sign_instance(
                 self.admin_cert, admin.private_seed, public_key=key.public_key, serial=serial,
-                valid_from=valid_from, expires_at=10000, agent_id=agent_id, instance_id=instance_id,
+                valid_from=valid_from, expires_at=expires_at, agent_id=agent_id, instance_id=instance_id,
                 kind="agent", co_hosted=co_hosted,
             )
             return Peer(agent_id, instance_id, Chain(self.admin_cert, cert))
@@ -68,10 +68,10 @@ class PairwiseTest(unittest.TestCase):
         self.sender = Sender(self.trust, self.pair, self.send_key.private_seed)
         self.receiver = Receiver(self.trust, self.pair, self.kem.private_seed)
 
-    def _publish(self, sequence, now, denied):
+    def _publish(self, sequence, now, denied, next_update=_LIST_EXPIRY):
         revocations = sign_revocations(
             self.revoker_cert, self.revoker.private_seed, sequence=sequence, issued_at=now,
-            next_update=_LIST_EXPIRY, denied_instance_ids=denied, revoked_serials=[],
+            next_update=next_update, denied_instance_ids=denied, revoked_serials=[],
         )
         self.trust.update(self.admin_cert, self.revoker_cert, revocations, now)
 
@@ -458,6 +458,48 @@ class PairwiseTest(unittest.TestCase):
         continued = self.sender.seal("continued", later, bound)
         self.assertEqual(self.receiver.open(continued, later), "continued")
         self.assertEqual(self.receiver.open(wire, later), "delayed")
+
+    def test_exhausted_pool_reuses_acknowledged_session_until_a_hard_limit_or_refill(self):
+        def seal(target, now, expiry=None):
+            return seal_sessions(self.trust, [target], self.send_key.private_seed, "exhausted pool",
+                                 now, now + 500 if expiry is None else expiry, token_bytes(16))
+
+        opening, [state] = seal(SessionTarget(self.pair), _NOW)
+        self.assertEqual(self.receiver.open(opening, _NOW), "exhausted pool")
+        later = _NOW + 25 * 3600
+        self._publish(2, later, [], later + 3600)
+        peers = [
+            self._enroll(peer.agent_id, peer.instance_id, key, serial, valid_from=later - 1,
+                         expires_at=later - 1 + _MAX_AGE)
+            for peer, key, serial in [(self.pair.sender, self.send_key, b"S" * 16),
+                                      (self.pair.recipient, self.receive_key, b"D" * 16)]
+        ]
+        pair = self.pair._replace(sender=peers[0], recipient=peers[1])
+        target = SessionTarget(pair, state, True)
+        with self.assertRaisesRegex(ValueError, "expiry"):
+            seal(target._replace(acknowledged=False), later, _PREKEY_EXPIRY + _MAX_AGE + 1)
+        with self.assertRaisesRegex(ValueError, "validity interval"):
+            seal(SessionTarget(pair), later)  # The caller drops the saved state after a reset.
+        with self.assertRaisesRegex(ValueError, "message index"):
+            seal(target._replace(state={**state, "next": 1000, "chainKey": None}), later)
+        continued, [next_state] = seal(target, later)
+        self.assertEqual((next_state["sessionId"], next_state["next"]), (state["sessionId"], 2))
+        receiver = Receiver(self.trust, pair, self.receiver.snapshot())
+        self.assertEqual(receiver.open(continued, later), "exhausted pool")
+
+        kem = generate_keypair(XWING_SUITE)
+        record = sign_prekey(kem.public_key, "one-time", later, later + 600, self.receive_key.private_seed)
+        refill = pair._replace(prekey=record)
+        fresh, [replacement] = seal(SessionTarget(refill), later)
+        self.assertNotEqual(replacement["sessionId"], state["sessionId"])
+        self.assertEqual(replacement["next"], 1)
+        self.assertEqual(Receiver(self.trust, refill, kem.private_seed).open(fresh, later), "exhausted pool")
+
+        cutoff = _NOW + _MAX_AGE
+        self._publish(3, cutoff - 1, [], cutoff + 3600)
+        seal(target._replace(state=next_state), cutoff - 1)
+        with self.assertRaisesRegex(ValueError, "expiry"):
+            seal(target._replace(state=next_state), cutoff)
 
     def test_future_skew_expiry_and_duplicate_message_id(self):
         self.sender.seal("start", _NOW, _NOW + 500)

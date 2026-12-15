@@ -118,6 +118,7 @@ function help(command?: string) {
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
+    console.log('cert install verifies the renewal against the current signed directory from the relay.');
     console.log('Use renew --due to renew eligible certificates within four days of expiry, including expired certificates.');
     console.log('renew --due --follow checks immediately and every 12 hours. Use refresh --follow separately to keep the revocation list current.');
     console.log('Agents can opt in with cert auto --enable to install same-key renewals on their next hosted operation.');

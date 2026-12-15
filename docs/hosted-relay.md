@@ -213,6 +213,12 @@ current chain and tries again on the next send. At 1,000 messages
 or 30 days, a fresh key is required. An unacknowledged session
 repeats setup and can reach its prekey deadline sooner.
 
+Retrying a refill never makes a claimed one-time key available again.
+The relay accepts a repeat of a published record until 30 days after
+its signed expiry. At that cutoff it returns `expired_prekey`. Giving
+the same public key a later expiry returns `prekey_conflict`. Use a
+fresh key for the next refill.
+
 If eligibility changed while a saved send was waiting for confirmation,
 the CLI checks for an existing receipt using the message ID and envelope
 digest. An accepted send keeps its original receipt. Otherwise the CLI
@@ -889,9 +895,14 @@ darkband cert install --from "$HOME/author-renewal.json"
 darkband inbox --json
 ```
 
+Manual installation requires a connection to the relay, even when the
+renewal file's revocation list is still fresh. The CLI uses the enrolled
+key to fetch the signed directory, so an expired certificate can be
+replaced. The directory must still authorize the instance and list the
+same certificate. If the relay is unavailable, retry with the same file
+when it returns.
+
 The inbox command replenishes one-time prekeys after a long absence.
-If the list in the file has expired, installation needs a fresh signed
-directory from the relay that still certifies the same renewal.
 The instance ID and public key stay the same. The session keeps its
 original certificate hashes across renewal. Clients check current
 authorization even when opening delayed traffic. If a sender's certificate expires while

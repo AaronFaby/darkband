@@ -983,7 +983,7 @@ export class Room extends DurableObject {
       const saved = first(this.sql, "SELECT manifest FROM room WHERE singleton = 1");
       require(!saved || saved.manifest === manifest, 409, "manifest_conflict");
       if (!saved) this.sql.exec("INSERT INTO room VALUES (1, ?)", manifest);
-      return this.#prekeys.publish(caller, verified, withdraw, room.fallbackDays, now);
+      return this.#prekeys.publish(caller, verified, withdraw, room.fallbackDays, now, now - MAX_MESSAGE_AGE);
     });
   }
 

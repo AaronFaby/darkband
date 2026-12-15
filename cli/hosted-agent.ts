@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError } from '../src/crypto/identity.ts';
+import { certificateMetadata, RevocationListFreshnessError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
-import { directoryCertificate, directoryDeadlines, directoryVersion, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
+import { directoryCertificate, directoryDeadlines, directoryRoom, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -224,14 +224,14 @@ export async function installCertificate(db: DatabaseSync, enrollment: HostedEnr
   const original = await verifyDirectory(input.directory, enrollment.masterHash, deadlines.issuedAt, undefined, enrollment.proof);
   const own = checkOrigin(original, enrollment);
   if (input.certificate !== encode(original.peers[own].chain.instance)) throw new Error('Renewal document does not match its signed certificate');
-  const current = metadata<Directory>(db, directoryKey);
-  let candidate = current && directoryVersion(current) > directoryVersion(input.directory) ? current : input.directory;
-  if (nowSeconds() >= directoryDeadlines(candidate).list - CLOCK_SKEW) {
-    candidate = await fetchDirectory(enrollment) as Directory;
-  }
+  const candidate = await fetchDirectory(enrollment) as Directory;
+  if (directoryRoom(candidate) !== original.id) throw new Error('Relay directory does not match the renewal room');
   if (input.certificate !== directoryCertificate(candidate, own)) {
     await applyDirectory(db, enrollment, candidate, 'observe');
     throw new Error('Certificate installation would roll back the active certificate');
+  }
+  if (!sameDirectory(candidate, input.directory)) {
+    await verifyDirectory(candidate, enrollment.masterHash, nowSeconds(), input.directory, enrollment.proof).catch(retryStaleList);
   }
   await applyDirectory(db, enrollment, candidate, 'renewal');
 }

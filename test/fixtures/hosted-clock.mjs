@@ -18,6 +18,10 @@ const watch = process.env.DARKBAND_TEST_WATCH_RELAY === '1';
 const fetchRelay = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const path = new URL(url).pathname;
+  if (path === '/v1/hosted/directory' && process.env.DARKBAND_TEST_DIRECTORY_SNAPSHOT) {
+    const directory = JSON.parse(readFileSync(process.env.DARKBAND_TEST_DIRECTORY_SNAPSHOT, 'utf8'));
+    return Response.json({ directory });
+  }
   const send = path.endsWith('/send') && JSON.parse(JSON.parse(init.body).body);
   if (send?.wire && createHash('sha256').update(send.wire).digest('base64url') === process.env.DARKBAND_TEST_FORBID_WIRE) {
     throw new Error('Test refused a wire addressed to a revoked member');

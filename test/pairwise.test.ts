@@ -316,6 +316,41 @@ test('exhausted snapshots carry no chain key and restore skipped receive keys', 
   await assert.rejects(restored.open(last.wire, now), /Replayed envelope/);
 });
 
+test('an acknowledged session can outlive its prekey until the caller refills', async () => {
+  const { trust, forward, reply, now, updateRevocations } = await setup();
+  const { pair, signingSeed, prekeySeed } = forward;
+  const maxAge = 30 * 86400;
+  const seal = (target: Parameters<typeof sealSessions>[1][number], at: number, exp = at + 1800) =>
+    sealSessions(trust, [target], signingSeed, 'exhausted pool', at, exp, crypto.getRandomValues(new Uint8Array(16)));
+  const initial = { pair, acknowledged: false };
+  const opened = await seal(initial, now);
+  const receiver = new Receiver(trust, pair, prekeySeed);
+  assert.equal(await receiver.open(opened.wire, now), 'exhausted pool');
+  const sender = new Sender(trust, pair, signingSeed);
+  await sender.seal('open before age cutoff', now, now + 1800);
+
+  const later = now + 25 * 3600;
+  await updateRevocations([], later);
+  const [state] = opened.states;
+  assert.ok(state.prekeyExpiry < later);
+  await assert.rejects(seal({ ...initial, state }, later, state.prekeyExpiry + maxAge + 1), /prekey expiry bound/);
+  // The caller drops the saved state after a reset and still needs a valid bundle to open again.
+  await assert.rejects(seal(initial, later), /validity interval/);
+  const continued = await seal({ pair, state, acknowledged: true }, later);
+  const entry = parseEnvelope(continued.wire);
+  assert.deepEqual([entry.n, entry.hasSetup, base64url(entry.sessionId)], [1, false, state.sessionId]);
+  assert.equal(await receiver.open(continued.wire, later), 'exhausted pool');
+
+  const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
+  const refill = { ...pair, prekey: await signPrekey(publicKey, 'one-time', later, later + 600, reply.signingSeed) };
+  const fresh = await seal({ ...initial, pair: refill }, later);
+  const freshEntry = parseEnvelope(fresh.wire);
+  assert.deepEqual([freshEntry.n, freshEntry.hasSetup], [0, true]);
+  assert.notEqual(fresh.states[0].sessionId, state.sessionId);
+  assert.equal(await new Receiver(trust, refill, secretKey).open(fresh.wire, later), 'exhausted pool');
+  await assert.rejects(sender.seal('at cutoff', now + maxAge, now + maxAge + 1), /validity window/);
+});
+
 test('pairwise envelopes reject malformed field names, encoding, times and size', async () => {
   const { trust, forward, now } = await setup();
   const sender = new Sender(trust, forward.pair, forward.signingSeed);

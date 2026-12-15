@@ -48,7 +48,7 @@ export class PrekeyPool {
     `);
   }
 
-  publish(caller, batch, withdraw, fallbackDays, now) {
+  publish(caller, batch, withdraw, fallbackDays, now, claimCutoff) {
     for (const id of withdraw) {
       const retired = first(this.#sql, "UPDATE prekeys SET withdrawn = 1 WHERE owner = ? AND key_id = ? " +
         "AND fallback = 1 RETURNING key_id", caller, id);
@@ -61,6 +61,7 @@ export class PrekeyPool {
         const same = existing.fallback === fallback && (existing.record === record ||
           (existing.record === "" && existing.valid_from === validFrom && existing.expires === expires));
         require(same, 409, "prekey_conflict");
+        require(expires > claimCutoff, 400, "expired_prekey");
       } else {
         require(expires > now, 400, "expired_prekey");
         this.#sql.exec("INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) VALUES (?,?,?,?,?,?)",

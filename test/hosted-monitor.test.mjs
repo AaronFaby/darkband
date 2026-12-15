@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { monitor } from '../cli/monitor.ts';
 import { openState } from '../cli/state.ts';
-import { signAdmin, signRevocations, signRevocationSigner } from '../src/crypto/identity.ts';
+import { CLOCK_SKEW, signAdmin, signRevocations, signRevocationSigner } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { utf8 } from '../src/crypto/pairwise-wire.ts';
-import { createDirectory, directoryDeadlines, reviseDirectory } from '../src/directory.ts';
+import { createDirectory, directoryDeadlines, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { decode, encode, issueWithAdmin, prove, readRoomManifest } from '../src/local.ts';
 
 const now = 1_780_000_000;
@@ -119,6 +119,43 @@ test('monitor alerts at admin-limited chain thresholds even when the signed list
   assert.equal((await check(criticalAt, fresh)).signer_chain.status, 'critical');
 });
 
+test('renewing only the signer preserves the warning at the effective administrator deadline', async (t) => {
+  const { initial, authority, check, restart } = await setup(t, 95 * day);
+  const { admin, signer } = directoryDeadlines(initial);
+  assert.equal(admin - signer, 5 * day);
+  const warnAt = signer - 30 * day;
+  const criticalAt = signer - 7 * day;
+  const warning = await reviseDirectory(initial, authority, 'refresh', undefined, warnAt - 1);
+  const critical = await reviseDirectory(warning, authority, 'refresh', undefined, criticalAt - 1);
+  assert.equal((await check(warnAt - 1, warning)).signer_chain.status, 'ok');
+  assert.deepEqual((await check(warnAt, warning)).signer_chain,
+    { record_type: 'signer_chain', status: 'warning', certificate: 'signer', expires_at: signer });
+  assert.equal((await check(criticalAt - 1, critical)).signer_chain.status, 'warning');
+  assert.equal((await check(criticalAt, critical)).signer_chain.status, 'critical');
+
+  const replacementAt = signer - day / 2;
+  const body = JSON.parse(Buffer.from(critical.body, 'base64url'));
+  const fields = {
+    publicKey: generateSigningKeyPair(seed(3)).publicKey, serial: id(255), validFrom: replacementAt - CLOCK_SKEW,
+    expiresAt: admin + 1,
+  };
+  await assert.rejects(signRevocationSigner(decode(readRoomManifest(initial.manifest).data.admin), seed(2), fields), /lifetime/);
+  const replacement = await reviseDirectory(critical, authority, 'refresh', undefined, replacementAt);
+  assert.equal(directoryDeadlines(replacement).signer, admin);
+  assert.notEqual(JSON.parse(Buffer.from(replacement.body, 'base64url')).signer, body.signer);
+  restart();
+  const checked = await check(replacementAt, replacement);
+  assert.equal(checked.monitor_transport.status, 'ok');
+  assert.equal(checked.revocation_list.status, 'ok');
+  assert.deepEqual(checked.signer_chain,
+    { record_type: 'signer_chain', status: 'critical', certificate: 'admin', expires_at: admin });
+
+  const final = await reviseDirectory(replacement, authority, 'refresh', undefined, admin - day / 2);
+  assert.equal(directoryDeadlines(final).list, admin);
+  assert.equal((await check(admin - CLOCK_SKEW - 1, final)).revocation_list.status, 'warning');
+  assert.equal((await check(admin - CLOCK_SKEW, final)).revocation_list.status, 'critical');
+});
+
 test('a successor signer that is not yet valid fails verification against the local clock', async (t) => {
   const { initial, check } = await setup(t);
   const { admin } = readRoomManifest(initial.manifest).data;
@@ -139,13 +176,30 @@ test('a successor signer that is not yet valid fails verification against the lo
 });
 
 test('a stale signer rotation cannot clear the previously verified chain alert', async (t) => {
-  const { initial, authority, check, restart } = await setup(t);
+  const { initial, authority, masterHash, check, restart } = await setup(t);
   const expiry = directoryDeadlines(initial).signer;
-  const last = await reviseDirectory(initial, authority, 'refresh', undefined, expiry - day);
+  const last = await reviseDirectory(initial, authority, 'revoke', 1, expiry - day);
   const rotated = await reviseDirectory(last, authority, 'refresh', undefined, expiry - day / 2);
-  const cutoff = directoryDeadlines(rotated).list - 300;
+  const { issuedAt, list } = directoryDeadlines(rotated);
+  const cutoff = list - CLOCK_SKEW;
   const recovery = await reviseDirectory(rotated, authority, 'refresh', undefined, cutoff + 1);
   assert.equal((await check(expiry - day, last)).signer_chain.status, 'critical');
+  restart();
+  const body = JSON.parse(Buffer.from(rotated.body, 'base64url'));
+  const { deniedInstanceIds, revokedSerials } = (await verifyDirectory(rotated, masterHash, issuedAt, last)).trust.revocations;
+  assert.equal(deniedInstanceIds.length, 1);
+  assert.equal(revokedSerials.length, 1);
+  for (const fields of [{ deniedInstanceIds: [], revokedSerials }, { deniedInstanceIds, revokedSerials: [] }]) {
+    const invalidList = await signRevocations(decode(body.signer), seed(3), {
+      sequence: body.version, issuedAt, nextUpdate: list, ...fields,
+    });
+    const bytes = utf8.encode(JSON.stringify({ ...body, list: encode(invalidList) }));
+    const invalid = { ...rotated, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, seed(2))) };
+    const checked = await check(issuedAt, invalid);
+    assert.equal(checked.monitor_transport.status, 'invalid');
+    assert.equal(checked.revocation_list.next_update, directoryDeadlines(last).list);
+    assert.equal(checked.signer_chain.expires_at, expiry);
+  }
   const stale = await check(cutoff, rotated);
   assert.equal(stale.monitor_transport.status, 'ok');
   assert.equal(stale.signer_chain.certificate, 'signer');
