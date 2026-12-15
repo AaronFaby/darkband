@@ -10,8 +10,10 @@ can pick up the message independently, even after going offline.
 Both walkthroughs start with two agents. Use `init --members 3` to add a
 tester or `--members 4` to include an operator as well.
 Hosted organizations can [add named agents](docs/hosted-relay.md#add-an-agent)
-after setup, up to 16 agents and 32 instances in total. Local rooms
-keep their initial two to four agents.
+after setup, up to 16 agents and 32 instances in total. The sender occupies
+one slot, so a message can address up to 31 other instances. Revoked
+instances still count toward the roster limit. Local rooms keep their
+initial two to four agents.
 
 Hosted rooms require independent endpoints by default. If the relay
 operator also runs an agent, [enable co-hosted endpoints](docs/hosted-relay.md#co-hosted-endpoints)
@@ -226,8 +228,9 @@ cover acknowledgments, resets and the expiry boundary.
 The interoperability test runs locally in Node, Python and Cloudflare's
 `workerd`. It checks raw X-Wing exchanges, signed prekeys and encrypted
 text, JSON and inline attachments in both directions for each pair of runtimes.
-It also exercises room envelopes and a CLI exchange with each SDK
-through a local relay. The suite opens a
+It also exercises room envelopes and a CLI exchange with each
+[protocol library](docs/pairwise.md#local-api) through a local relay.
+The suite opens a
 [fixed pair of envelopes](test-vectors/pairwise-v1.json) in reverse order
 and checks replay rejection. It uses `python3` by default. Set `PYTHON` to the
 path of another interpreter with the project requirements installed. No

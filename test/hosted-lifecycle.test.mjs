@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stdin } from 'node:process';
 import { test } from 'node:test';
 import { currentHostedRoom } from '../cli/hosted-agent.ts';
 import { initializeHosted, renewHosted } from '../cli/hosted-admin.ts';
 import { RelayUnavailableError } from '../cli/http.ts';
 import { inbox } from '../cli/inbox.ts';
 import { pinRoom } from '../cli/provision.ts';
+import { sendMessage } from '../cli/send.ts';
 import { metadata, openState, readDocument, setMetadata } from '../cli/state.ts';
 import { certificateMetadata, Trust } from '../src/crypto/identity.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
+import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, verifyDirectory } from '../src/directory.ts';
@@ -49,6 +52,85 @@ function agent(db, admin, proofs, initial) {
   setMetadata(db, 'hosted:enrollment', enrollment);
   return enrollment;
 }
+
+test('hosted sends reject substituted recipient prekeys and certificates before advancing a ratchet', async (t) => {
+  const { db, admin, proofs, initial } = await setup(t, 3);
+  const enrollment = agent(db, admin, proofs, initial);
+  const room = await verifyDirectory(initial, admin.masterHash, now);
+  pinRoom(db, room, initial.manifest, enrollment.alias);
+  t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Protected message'); });
+  t.mock.method(console, 'log', () => {});
+  const send = (id, retry) => sendMessage(db, enrollment, enrollment.alias, id, retry, true);
+
+  const [healthy, other] = await Promise.all([0, 2].map(async (index) => {
+    const { publicKey, secretKey } = generateKeyPair(XWING_SUITE, seed(index + 4));
+    secretKey.fill(0);
+    const record = await signPrekey(publicKey, 'one-time', now, now + 600, seed(index + 1));
+    return { instance: proofs[index].grant.instanceId, record: encode(record) };
+  }));
+  const renewal = await reviseDirectory(initial, admin, 'renew', 2, now + 1);
+  const alteredBody = JSON.parse(Buffer.from(decode(renewal.body)).toString('utf8'));
+  alteredBody.certificates[2][1] = directoryCertificate(initial, 0);
+  const replacedCertificate = { ...renewal, body: encode(Buffer.from(JSON.stringify(alteredBody))) };
+
+  let servedDirectory = initial;
+  let servedPrekey = other.record;
+  let established;
+  const operations = [];
+  const appended = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const operation = new URL(url).pathname.split('/').at(-1);
+    operations.push(operation);
+    if (operation === 'directory') return Response.json({ directory: servedDirectory });
+    if (operation === 'claim') {
+      if (!established) {
+        return Response.json({ active: {}, records: [healthy, { instance: other.instance, pending: true }] });
+      }
+      return Response.json({ active: { [healthy.instance]: established }, records: [
+        { instance: healthy.instance, session_id: established }, { instance: other.instance, record: servedPrekey },
+      ] });
+    }
+    assert.equal(operation, 'send');
+    const { wire } = JSON.parse(JSON.parse(body).body);
+    const entries = parseEnvelopes(wire);
+    appended.push(entries);
+    return Response.json({ seq: appended.length, msg_id: encode(entries[0].msgId) });
+  });
+
+  assert.equal(await send('establish'), true);
+  assert.deepEqual(operations.splice(0), ['directory', 'claim', 'send']);
+  established = encode(appended[0][0].sessionId);
+  const ratchets = () => [db.prepare('SELECT * FROM outgoing_sessions').all(), db.prepare('SELECT * FROM outgoing_openings').all()];
+  const before = ratchets();
+  assert.equal(before[0].length, 1);
+  const unstaged = (id) => {
+    const { wire, receipt, recipients } = db.prepare('SELECT wire, receipt, recipients FROM sends WHERE request_id = ?').get(id);
+    assert.deepEqual([wire, receipt, recipients], [null, null, null]);
+    assert.deepEqual(ratchets(), before);
+    assert.equal(appended.length, 1);
+  };
+
+  servedPrekey = healthy.record;
+  await assert.rejects(send('substituted-prekey'), /Invalid prekey signature/);
+  assert.deepEqual(operations.splice(0), ['directory', 'claim']);
+  unstaged('substituted-prekey');
+
+  servedPrekey = other.record;
+  servedDirectory = replacedCertificate;
+  Date.now.mock.mockImplementation(() => (now + 1) * 1000);
+  await assert.rejects(send('substituted-certificate'), /Invalid directory signature/);
+  assert.deepEqual(operations.splice(0), ['directory']);
+  assert.deepEqual(metadata(db, agentDirectory), initial);
+  unstaged('substituted-certificate');
+
+  servedDirectory = renewal;
+  assert.equal(await send(undefined, 'substituted-prekey'), true);
+  assert.deepEqual(operations, ['directory', 'claim', 'send']);
+  assert.equal(appended.length, 2);
+  const [continued, opened] = appended[1];
+  assert.deepEqual([encode(continued.sessionId), continued.n], [established, 1]);
+  assert.deepEqual([encode(opened.recipientInstance), opened.n], [other.instance, 0]);
+});
 
 test('a failed pre-approval renewal leaves its path available to the other member', async (t) => {
   const { workspace, db, admin, proofs, initial } = await setup(t);

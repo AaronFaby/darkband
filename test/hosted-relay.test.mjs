@@ -7,12 +7,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { certificateMetadata, CLOCK_SKEW, signAdmin } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, directoryMembers, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, deliveryRoom, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, issueWithAdmin, prove, readRoomManifest } from "../src/local.ts";
 import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
@@ -459,6 +459,59 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
     assert.deepEqual(await send(), { status: 403, result: { error: "sender_quarantined" } });
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages").get().count, 0);
   });
+
+  for (const renewalFirst of [false, true]) {
+    await t.test(`competing publication commits ${renewalFirst ? "renewal" : "revocation"} first`, async (t) => {
+      clock = activeAt;
+      const db = new DatabaseSync(":memory:");
+      t.after(() => db.close());
+      const context = sqliteRoomContext(db);
+      const relay = new Room(context, roomEnv);
+      db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(initialDirectory.manifest));
+      db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(initialDirectory));
+      const publish = (directory) => relay.directoryRequest("publish", origin, { directory });
+      const accepted = (directory) => ({ status: 200, result: { ok: true, version: directoryVersion(directory) } });
+      const renewal = await reviseDirectory(initialDirectory, authority, "renew", 1, clock);
+      const denial = await reviseDirectory(initialDirectory, authority, "revoke", 1, clock);
+      const [first, second] = renewalFirst ? [renewal, denial] : [denial, renewal];
+      assert.deepEqual(await Promise.all([publish(first), publish(second)]),
+        [accepted(first), { status: 409, result: { error: "directory_rollback" } }]);
+
+      const pull = async (instance, member) => instance.request(pullPath, origin, {
+        body: pullBody, auth: await authenticate(pullPath, pullBody, member.grant.instanceId, member.key.privateSeed, clock),
+      });
+      const denied = { status: 401, result: { error: "invalid_auth" } };
+      const current = renewalFirst ? await reviseDirectory(renewal, authority, "revoke", 1, clock) : denial;
+      if (renewalFirst) {
+        assert.deepEqual(await pull(relay, reviewer), { status: 200, result: {} });
+        assert.deepEqual(await publish(current), accepted(current));
+      }
+      assert.deepEqual(await pull(relay, reviewer), denied);
+      await assert.rejects(reviseDirectory(current, authority, "renew", 1, clock), /denied instance/);
+      const revoked = await verifyDirectory(current, pin, clock);
+      const { revokedSerials } = revoked.trust.revocations;
+      assert.equal(revokedSerials.length, renewalFirst ? 2 : 1);
+      if (!renewalFirst) return;
+
+      clock = Math.max(...revokedSerials.map(({ expiresAt }) => expiresAt)) + MAX_HISTORICAL_AGE + 2 * CLOCK_SKEW;
+      const pruned = await reviseDirectory(current, authority, "renew", 0, clock);
+      const { revocations } = (await verifyDirectory(pruned, pin, clock, current)).trust;
+      assert.deepEqual(revocations.revokedSerials, []);
+      assert.deepEqual(revocations.deniedInstanceIds.map(encode), [reviewer.grant.instanceId]);
+      assert.deepEqual(await publish(pruned), accepted(pruned));
+      await assert.rejects(reviseDirectory(pruned, authority, "renew", 1, clock), /denied instance/);
+
+      const unseenRevocation = await reviseDirectory(renewal, authority, "renew", 1, clock);
+      const staleClient = await reviseDirectory(unseenRevocation, authority, "renew", 0, clock);
+      const attemptedPublication = await reviseDirectory(staleClient, authority, "refresh", undefined, clock);
+      assert.ok(directoryVersion(attemptedPublication) > directoryVersion(pruned));
+      await verifyDirectory(attemptedPublication, pin, clock);
+      assert.deepEqual(await publish(attemptedPublication), { status: 400, result: { error: "invalid_directory" } });
+      const restarted = new Room(context, roomEnv);
+      assert.deepEqual(await pull(restarted, reviewer), denied);
+      assert.deepEqual(await pull(restarted, author), { status: 200, result: {} });
+    });
+  }
 
   await t.test("expiry prunes denied deliveries and preserves gaps for renewable recipients", async (t) => {
     beforeTransaction = undefined;
