@@ -1760,6 +1760,93 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   assert.deepEqual(jsonSignals(offline.stdout), [{ ...signals.transport, status: 'unavailable' }, listWarning, signals.chain]);
 });
 
+test('a hosted follower shares send and room state and releases its inbox lock after a crash', {
+  skip: Boolean(binary), timeout: 60000,
+}, async (t) => {
+  const { cwd, run, launch, start, query, meta } = await clockedHosted(t);
+  const root = query('reviewer', 'SELECT id FROM rooms WHERE alias = ?', 'review').id;
+  const cursor = (id) => query('reviewer', 'SELECT cursor FROM rooms WHERE id = ?', id).cursor;
+  const sendMessage = async (state, alias, input) =>
+    JSON.parse(await run([...state, 'send', alias, '--request-id', input, '--json'], { input }));
+  const read = async (state) => JSON.parse(await run(inbox(state)));
+  const checkRecord = (record, receipt, id, body) =>
+    assert.deepEqual([record.room_id, record.seq, record.msg_id, record.body], [id, receipt.seq, receipt.msg_id, body]);
+  const wire = (state, id) => parseEnvelopes(query(state[1], 'SELECT wire FROM sends WHERE request_id = ?', id).wire)[0];
+
+  const initial = await sendMessage(author, 'review', 'first-author');
+  checkRecord(await read(reviewer), initial, root, 'first-author');
+  const reply = await sendMessage(reviewer, 'review', 'first-reviewer');
+  checkRecord(await read(author), reply, root, 'first-reviewer');
+  const rootManifest = query('reviewer', 'SELECT manifest FROM rooms WHERE id = ?', root).manifest;
+  const project = (await run([...author, 'room', 'create', 'project', '--members', 'author,reviewer'])).trim();
+  await run([...author, 'room', 'invite', 'project', 'reviewer', '--out', 'project.json']);
+
+  const pullGate = join(cwd, 'follower-pull');
+  const follower = start([...inbox(reviewer), '--follow'], {
+    DARKBAND_TEST_REQUEST_GATE: pullGate, DARKBAND_TEST_REQUEST_OPERATION: 'pull',
+  });
+  await follower.match('stderr', new RegExp(`Waiting at /v1/${root}/pull`));
+  const waiting = await sendMessage(author, 'review', 'second-author');
+  const competing = start(inbox(reviewer), { DARKBAND_TEST_WATCH_RELAY: '1' });
+  const denied = await Promise.race([competing.done, sleep(5000, null, { ref: false })]);
+  assert.ok(denied, 'The second inbox did not exit promptly');
+  assert.equal(denied.status, 1);
+  assert.equal(denied.stdout, '');
+  assert.match(denied.stderr, /An inbox is already running/);
+  assert.doesNotMatch(denied.stderr, /\/pull HTTP/);
+  assert.equal(cursor(root), initial.seq);
+
+  const sendGate = join(cwd, 'reviewer-send');
+  const sending = launch(send(reviewer, 'second-reviewer'), {
+    clock: join(cwd, 'clock'), input: 'second-reviewer',
+    env: { DARKBAND_TEST_REQUEST_GATE: sendGate, DARKBAND_TEST_REQUEST_OPERATION: 'send' },
+  });
+  await sending.match('stderr', new RegExp(`Waiting at /v1/${root}/send`));
+  await run([...reviewer, 'room', 'accept', '--from', 'project.json', '--as', 'project']);
+  writeFileSync(pullGate, '');
+  async function followed(receipt, id, body) {
+    const [line] = await follower.match('stdout', new RegExp(`[^\\n]+"msg_id":"${receipt.msg_id}"[^\\n]+\\n`));
+    checkRecord(JSON.parse(line), receipt, id, body);
+    await eventually(() => cursor(id) === receipt.seq, 'Follower did not checkpoint the delivery');
+  }
+  await followed(waiting, root, 'second-author');
+  writeFileSync(sendGate, '');
+  const sent = await sending.done;
+  assert.equal(sent.status, 0, sent.stderr);
+  checkRecord(await read(author), JSON.parse(sent.stdout), root, 'second-reviewer');
+  const firstProject = await sendMessage(author, 'project', 'first-project');
+  await followed(firstProject, project, 'first-project');
+
+  await follower.stop('SIGKILL');
+  const crashed = await follower.done;
+  assert.equal(crashed.signal, 'SIGKILL');
+  assert.equal(crashed.stdout.trim().split('\n').length, 2);
+  const next = await sendMessage(author, 'review', 'third-author');
+  checkRecord(await read(reviewer), next, root, 'third-author');
+  assert.equal(cursor(root), next.seq);
+  const finalReply = await sendMessage(reviewer, 'review', 'third-reviewer');
+  checkRecord(await read(author), finalReply, root, 'third-reviewer');
+  const nextProject = await sendMessage(author, 'project', 'second-project');
+  checkRecord(await read(reviewer), nextProject, project, 'second-project');
+  assert.equal(cursor(project), nextProject.seq);
+  assert.equal(await run(inbox(reviewer)), '');
+
+  for (const state of [author, reviewer]) {
+    const [first, second, third] = ['first', 'second', 'third'].map((prefix) => wire(state, `${prefix}-${state[1]}`));
+    assert.deepEqual([first.n, second.n, third.n], [0, 1, 2]);
+    assert.deepEqual(second.sessionId, first.sessionId);
+    assert.deepEqual(third.sessionId, first.sessionId);
+  }
+  const firstProjectWire = wire(author, 'first-project');
+  const nextProjectWire = wire(author, 'second-project');
+  assert.deepEqual([firstProjectWire.n, nextProjectWire.n], [0, 1]);
+  assert.deepEqual(nextProjectWire.sessionId, firstProjectWire.sessionId);
+  assert.equal(query('reviewer', 'SELECT manifest FROM rooms WHERE id = ?', root).manifest, rootManifest);
+  const log = meta('author', `hosted:room-log:${project}`);
+  assert.equal(await membershipId(log), project);
+  assert.deepEqual(meta('reviewer', `hosted:room-log:${project}`), log);
+});
+
 test('hosted four-member CLI fans out, follows room wakes and recovers project acceptance' + transport, { timeout: 150000 }, async (t) => {
   const harness = await workspace(t, { binary, tls: Boolean(workerBundle) });
   const { cwd, origin, launch, cli, query } = harness;
@@ -1801,7 +1888,7 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const notice = { type: 'review_requested', pr: 42, commit: 'abc123' };
   const receipt = JSON.parse(await cli(sendJson('hello-room'), { input: JSON.stringify(notice), clock }));
   assert.deepEqual(receipt.recipients, instances.slice(1).map((instance_id) => ({ instance_id, status: 'queued' })));
-  const sent = (id) => query('author', 'SELECT wire,receipt FROM sends WHERE request_id = ?', id);
+  const sent = (id) => query('author', 'SELECT message_id, wire, receipt, expires_at FROM sends WHERE request_id = ?', id);
   const wraps = parseEnvelopes(sent('hello-room').wire);
   assert.deepEqual(wraps.map((wrap) => Buffer.from(wrap.recipientInstance).toString('base64url')), instances.slice(1));
   if (clock) await follow.match('stderr', /WebSocket wake 1\n/);
@@ -1814,6 +1901,59 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
     assert.equal(record.seq, receipt.seq);
   }
   await eventually(() => query('reviewer', 'SELECT cursor FROM rooms').cursor === receipt.seq, 'Follower cursor did not advance');
+  const recoveredIds = [];
+  if (clock) {
+    const retryText = (id) => [...author, 'send', 'review', '--retry', id, '--json'];
+    const supplied = 'caller-receipt-lost';
+    const text = 'Recover the original accepted send';
+    for (const suppliedId of [supplied, undefined]) {
+      const args = suppliedId ? send(author, suppliedId) : [...author, 'send', 'review', '--json'];
+      const gate = join(cwd, suppliedId ?? 'generated-send-gate');
+      const interrupted = launch([...args, '--ttl', '600'], { input: text, clock, env: {
+        DARKBAND_TEST_REQUEST_GATE: gate, DARKBAND_TEST_REQUEST_OPERATION: 'directory', DARKBAND_TEST_DROP_SEND: 'after',
+      } });
+      await interrupted.match('stderr', /Waiting at \/v1\/hosted\/directory\n/);
+      const id = suppliedId ?? (await interrupted.match('stderr', /Request ID ([\w-]+)\n[\s\S]*Waiting at \/v1\/hosted\/directory\n/))[1];
+      const pending = sent(id);
+      assert.ok(pending?.message_id);
+      assert.equal(pending.wire, null);
+      assert.equal(pending.receipt, null);
+      writeFileSync(gate, '0');
+      const failure = await interrupted.done;
+      assert.equal(failure.status, 1, failure.stderr);
+      assert.equal(failure.stdout, '');
+      assert.match(failure.stderr, /Test interrupted send/);
+      const staged = sent(id);
+      assert.ok(staged.wire);
+      assert.equal(staged.receipt, null);
+
+      const [line] = await follow.match('stdout', new RegExp(`[^\n]+"msg_id":"${pending.message_id}"[^\n]+\n`));
+      const committed = JSON.parse(line);
+      assert.equal(committed.seq, receipt.seq + recoveredIds.length + 1);
+      const expected = {
+        request_id: id, msg_id: pending.message_id, seq: committed.seq, status: 'accepted',
+        recipients: instances.slice(1).map((instance_id) => ({ instance_id, status: 'queued' })),
+      };
+      const retried = await cli(retryText(id), { input: text, clock });
+      assert.deepEqual(JSON.parse(retried), expected);
+      assert.equal(await cli(retryText(id), { input: text, clock }), retried);
+      assert.equal(sent(id).wire, staged.wire);
+      assert.deepEqual(JSON.parse(sent(id).receipt), expected);
+      for (const state of states.slice(2)) {
+        const record = JSON.parse(await cli(inbox(state), { clock }));
+        assert.deepEqual([record.msg_id, record.seq, record.type, record.body], [expected.msg_id, expected.seq, 'text/plain', text]);
+        assert.equal(await cli(inbox(state), { clock }), '');
+      }
+      recoveredIds.push(expected.msg_id);
+      await cli(send(author, id), { input: text, clock, failure: /Request ID already exists/ });
+      await cli(retryText(id), { input: `${text}!`, clock, failure: /stdin content changed/ });
+    }
+    await cli(retryText('unknown-retry'), { input: 'Unknown request', clock, failure: /missing or expired/ });
+    const expiryClock = join(cwd, 'send-expiry-clock');
+    writeFileSync(expiryClock, String(sent(supplied).expires_at));
+    await cli(retryText(supplied), { input: text, clock: expiryClock, failure: /missing or expired/ });
+    assert.equal(sent(supplied), undefined);
+  }
   const retry = (id) => [...author, 'send', 'review', '--retry', id, '--json', ...jsonType];
   const body = ['A recoverable four-member send', null, 1.5];
   const input = JSON.stringify(body) + '\n';
@@ -1865,6 +2005,8 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   assert.equal(await cli(inbox(states[2]), { clock }), '');
 
   await follow.stop();
+  const followedIds = (await follow.done).stdout.trim().split('\n').map((line) => JSON.parse(line).msg_id);
+  for (const id of recoveredIds) assert.equal(followedIds.filter((received) => received === id).length, 1);
   const list = async (state) => JSON.parse(await cli([...state, 'room', 'list', '--json'], { clock }));
   await cli([...author, 'room', 'invite', 'review', 'reviewer', '--out', 'root-invite.json'], { clock, failure: /requires? a project room/i });
   await cli([...author, 'room', 'create', 'project', '--members', 'author,operator'], { clock, failure: /revoked/i });
@@ -1944,12 +2086,19 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const projectArgs = (id, state = author) => [...state, 'send', 'project', '--request-id', id, '--json'];
   const projectSend = async (id, input, state) => JSON.parse(await cli(projectArgs(id, state), { input, clock }));
   const projectStatus = async (id) => JSON.parse(await cli([...author, 'status', 'project', '--request-id', id, '--json'], { clock }));
-  const firstProject = await projectSend('hello-room', 'Project-only handoff');
+  await cli([...author, 'send', 'project', '--retry', 'hello-room', '--json', ...jsonType], {
+    input: JSON.stringify(notice), clock, failure: /missing or expired/,
+  });
+  const firstProjectBody = 'Project-only handoff';
+  const firstProject = await projectSend('hello-room', firstProjectBody);
+  const retryProject = await cli([...author, 'send', 'project', '--retry', 'hello-room', '--json'], { input: firstProjectBody, clock });
+  assert.deepEqual(JSON.parse(retryProject), firstProject);
+  assert.deepEqual(JSON.parse(await cli(retry('hello-room'), { input: JSON.stringify(notice), clock })), receipt);
   const firstRoot = await cli([...author, 'status', 'review', '--request-id', 'hello-room', '--json'], { clock });
   assert.equal(JSON.parse(firstRoot).msg_id, receipt.msg_id);
   assert.equal(firstProject.seq, 1);
   assert.deepEqual(firstProject.recipients, [{ instance_id: instances[1], status: 'queued' }]);
-  await followed(firstProject, project, 'Project-only handoff');
+  await followed(firstProject, project, firstProjectBody);
   assert.equal((await projectStatus('hello-room')).msg_id, firstProject.msg_id);
 
   const secondBody = 'Handoff after adding the tester';

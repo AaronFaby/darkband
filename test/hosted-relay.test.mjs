@@ -626,12 +626,15 @@ async function hostedAlarmRoom(t, { allowCoHosted = false, ...faults } = {}) {
   let worker = reopen();
   db.prepare("INSERT INTO room VALUES (1, ?)").run(JSON.stringify(manifest));
   db.prepare("INSERT INTO directory VALUES (1, 1, ?, ?)").run(origin, JSON.stringify(directory));
+  async function request(path, envelope) {
+    const { status, result } = await worker.request(path, origin, envelope);
+    return [status, result];
+  }
   async function call(caller, operation, input, target = room, ts = now()) {
     const path = `/v1/${target.id}/${operation}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, grants[caller].instanceId, peers[caller].privateSeed, ts);
-    const { status, result } = await worker.request(path, origin, { auth, body });
-    return [status, result];
+    return request(path, { auth, body });
   }
   async function stage(expiry, target = room) {
     const { publicKey, secretKey } = generateKeyPair(XWING_SUITE);
@@ -686,7 +689,7 @@ async function hostedAlarmRoom(t, { allowCoHosted = false, ...faults } = {}) {
     return response.webSocket.server;
   }
   return {
-    admin, authority, db, directory, grants, peers, pin, room, call, stage, subscribe,
+    admin, authority, db, directory, grants, peers, pin, room, call, request, stage, subscribe,
     async hosted(operation, input, signer) {
       const body = JSON.stringify(input);
       const auth = await signHostedRequest(operation, body, signer.privateSeed, now());
@@ -1156,6 +1159,70 @@ test("project pointers recover an interrupted send and reject an abandoned reque
   const atCutoff = forwards;
   assert.deepEqual(await call(1, "pull", { after: 0 }, room), stale);
   assert.equal(forwards, atCutoff);
+});
+
+test("a quiet project recovers a committed append after timestamp and membership changes", async (t) => {
+  const { Room } = await loadWorker(t);
+  let project;
+  let interruptResponse = false;
+  const rooms = {
+    getByName: () => ({
+      projectFence: (...args) => project.projectFence(...args),
+      async projectRequest(...args) {
+        const result = await project.projectRequest(...args);
+        if (interruptResponse) throw new Error("Test interruption before notifying the coordinator");
+        return result;
+      },
+    }),
+  };
+  const fixture = await hostedAlarmRoom(t, { rooms });
+  const { call, request, stage, advance, restart, pin, room: root, peers, grants } = fixture;
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const open = (context) => new Room(context, { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const context = sqliteRoomContext(db);
+  project = open(context);
+  const seed = peers[0].privateSeed;
+  const log = await createRoom(root, 0, [0, 1], seed);
+  const room = await verifyMembership(root, log);
+  assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: room.id, epoch: 1 }]);
+  const started = now();
+  const { wire, msg_id } = await stage(started + 2 * CLOCK_SKEW, room);
+  const receipt = [200, { seq: 1, msg_id }];
+  const path = `/v1/${room.id}/send`;
+  const body = JSON.stringify({ wire });
+  const original = await authenticate(path, body, grants[0].instanceId, seed, started);
+  t.mock.method(console, "error", () => {});
+  interruptResponse = true;
+  assert.deepEqual(await request(path, { body, auth: original }), [500, { error: "relay_failure" }]);
+  interruptResponse = false;
+  assert.equal(db.prepare("SELECT seq FROM project_notices").get().seq, 1);
+  assert.deepEqual(await call(1, "rooms", {}), [200, { rooms: [{ log, seq: 0 }] }]);
+
+  const reopened = sqliteRoomContext(db);
+  project = open(reopened);
+  await reopened.ready();
+  await restart();
+  assert.deepEqual(await call(1, "rooms", {}), [200, { rooms: [{ log, seq: 0 }] }]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, room), [200, { seq: 1, wire }]);
+  advance(started + CLOCK_SKEW + 1);
+  assert.deepEqual(await request(path, { body, auth: original }), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await call(0, "send", { wire }, room), receipt);
+
+  const promoted = await changeRoom(root, log, 0, "promote", 1, seed);
+  assert.deepEqual(await call(0, "membership", { log: promoted }), [200, { ok: true, id: room.id, epoch: 2 }]);
+  const current = await verifyMembership(root, promoted);
+  const auth = await authenticate(path, body, grants[0].instanceId, seed, now());
+  assert.deepEqual(await request(path, { body, auth }), receipt);
+  assert.deepEqual(await request(path, { body, auth }), [409, { error: "replay" }]);
+  const differentBytes = JSON.stringify(JSON.parse(wire), null, 2);
+  assert.deepEqual(await call(0, "send", { wire: differentBytes }, current), [409, { error: "message_conflict" }]);
+
+  assert.deepEqual(await call(1, "pull", { after: 1 }, current), [200, {}]);
+  assert.deepEqual(await call(1, "ack", { seq: 1 }, current), [200, { ok: true }]);
+  assert.deepEqual(await call(1, "pull", { after: 0 }, current), [200, {}]);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM messages").get().count, 1);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM deliveries").get().count, 1);
 });
 
 test("hosted multi-agent room upgrades an unread delivery on restart", async (t) => {

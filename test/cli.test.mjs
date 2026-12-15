@@ -21,6 +21,7 @@ import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
 import { makeControl, verifyControl } from '../src/session-control.ts';
+import { alias as fixtureAlias, cli as fixtureCli, fixture as localRoom, successful } from './fixtures/send.mjs';
 
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
@@ -674,6 +675,103 @@ test('local CLI queues large attachments for three offline recipients', { timeou
   for (const marker of [...names, body, fileMarker, data.slice(0, 40)]) {
     assert.ok(relayStorage.every((file) => !file.includes(marker)), `Relay stored plaintext ${marker}`);
     assert.ok(relay.logs.every((log) => !log.includes(marker)), `Relay logged plaintext ${marker}`);
+  }
+});
+
+test('inbox recovers from crashes at each durable delivery boundary', {
+  skip: Boolean(process.env.DARKBAND_BIN), timeout: 60000,
+}, async (t) => {
+  for (const boundary of ['session-ack', 'stdout', 'ack']) {
+    await t.test(boundary, async (t) => {
+      const [sender, recipient] = await localRoom(t);
+      const { room } = recipient.context;
+      assert.equal(room.retention, 'ephemeral');
+      const requestId = `inbox-crash-${boundary}`;
+      const body = `Private inbox crash recovery message for ${boundary}`;
+      const sent = JSON.parse(successful(await fixtureCli(sender.state,
+        ['send', fixtureAlias, '--request-id', requestId, '--json'], body)));
+      const wire = sender.db.prepare('SELECT wire FROM sends WHERE request_id = ?').get(requestId).wire;
+      const envelope = parseEnvelope(wire);
+      assert.equal(envelope.hasSetup, true);
+      const sessionId = encode(envelope.sessionId);
+      const prekey = recipient.db.prepare('SELECT seed FROM prekeys WHERE key_id = ?');
+      const keyId = encode(envelope.prekeyId);
+      assert.ok(prekey.get(keyId));
+      const cursor = recipient.db.prepare('SELECT cursor FROM rooms WHERE id = ?');
+      const pending = recipient.db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?');
+      const ratchet = recipient.db.prepare('SELECT state FROM incoming_sessions WHERE room_id = ? AND session_id = ?');
+      const seen = recipient.db.prepare('SELECT sender_id, message_id FROM seen WHERE room_id = ?');
+      const sessionAck = recipient.db.prepare('SELECT posted, statement FROM session_acks WHERE room_id = ? AND session_id = ?');
+      const status = async () => JSON.parse(successful(await fixtureCli(sender.state,
+        ['status', fixtureAlias, '--request-id', requestId, '--json']))).recipients;
+      const relayStorage = join(recipient.state, '..', 'relay', 'darkband-room-v1');
+      const shard = readdirSync(relayStorage).find((file) => /^[a-f0-9]{64}\.sqlite$/.test(file));
+      assert.ok(shard);
+      using relay = new DatabaseSync(join(relayStorage, shard), { readOnly: true, timeout: 5000 });
+      const relayMessage = relay.prepare('SELECT wire FROM messages WHERE seq = ?');
+      const relaySession = relay.prepare('SELECT ack FROM sessions WHERE session_id = ?');
+      const runInbox = (at) => {
+        const preload = new URL('./fixtures/inbox-crash.mjs', import.meta.url);
+        preload.searchParams.set('at', at);
+        const result = spawnSync(process.execPath, ['--import', preload.href, source, 'inbox', '--json', '--state-dir', recipient.state], {
+          cwd: recipient.state, encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL',
+        });
+        assert.ifError(result.error);
+        return result;
+      };
+      const readStateFile = (name) => readFileSync(join(recipient.state, name));
+      const assertErased = () => {
+        for (const name of readdirSync(recipient.state).filter((file) => /\.sqlite(?:-|$)/.test(file))) {
+          assert.ok(!readStateFile(name).includes(body), `Plaintext remains in ${name}`);
+        }
+      };
+      const recipientId = recipient.context.enrollment.proof.grant.instanceId;
+      const senderId = sender.context.enrollment.proof.grant.instanceId;
+      assert.equal(cursor.get(room.id).cursor, 0);
+      assert.deepEqual(await status(), [{ instance_id: recipientId, status: 'queued' }]);
+
+      const interrupted = runInbox(boundary);
+      assert.equal(interrupted.signal, 'SIGKILL', interrupted.stderr);
+      const checkpointed = boundary === 'ack';
+      const written = boundary !== 'session-ack';
+      if (checkpointed) assertErased();
+      else assert.ok(readStateFile('state.sqlite').includes(body));
+      assert.equal(cursor.get(room.id).cursor, checkpointed ? sent.seq : 0);
+      const saved = pending.get(room.id);
+      if (checkpointed) assert.equal(saved, undefined);
+      else assert.equal(saved.seq, sent.seq);
+      const line = checkpointed ? interrupted.stdout : saved.line + '\n';
+      assert.equal(interrupted.stdout, written ? line : '');
+      assert.ok(line.endsWith('\n'));
+      const record = JSON.parse(line);
+      assert.deepEqual(record, {
+        record_type: 'message', room_id: room.id, seq: sent.seq, msg_id: sent.msg_id,
+        sender_agent: sender.context.enrollment.proof.grant.agentId, sender_instance: senderId,
+        sender_kind: 'agent', co_hosted: false, type: 'text/plain', body,
+      });
+      const savedRatchet = ratchet.get(room.id, sessionId).state;
+      assert.equal(JSON.parse(savedRatchet).next, 1);
+      assert.equal(prekey.get(keyId), undefined);
+      assert.deepEqual({ ...seen.get(room.id) }, { sender_id: senderId, message_id: sent.msg_id });
+      const savedAck = sessionAck.get(room.id, sessionId);
+      assert.equal(savedAck.posted, Number(written));
+      assert.equal(relaySession.get(sessionId).ack, written ? savedAck.statement : null);
+      assert.equal(relayMessage.get(sent.seq).wire, wire);
+      assert.deepEqual(await status(), [{ instance_id: recipientId, status: 'pulled' }]);
+
+      const resumed = runInbox('recovery');
+      assert.equal(resumed.status, 0, resumed.stderr);
+      assert.equal(resumed.stdout, checkpointed ? '' : line);
+      assertErased();
+      assert.equal(cursor.get(room.id).cursor, sent.seq);
+      assert.equal(pending.get(room.id), undefined);
+      assert.equal(ratchet.get(room.id, sessionId).state, savedRatchet);
+      assert.deepEqual({ ...sessionAck.get(room.id, sessionId) }, { posted: 1, statement: savedAck.statement });
+      assert.equal(relaySession.get(sessionId).ack, savedAck.statement);
+      assert.deepEqual(await status(), [{ instance_id: recipientId, status: 'acknowledged' }]);
+      assert.equal(relayMessage.get(sent.seq).wire, null);
+      assert.equal(successful(await fixtureCli(recipient.state, ['inbox', '--json'])), '');
+    });
   }
 });
 
