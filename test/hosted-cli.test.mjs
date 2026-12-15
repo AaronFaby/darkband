@@ -22,7 +22,7 @@ import { certificateMetadata, CLOCK_SKEW, signRevocations } from '../src/crypto/
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { verifyPrekey } from '../src/crypto/prekey.ts';
-import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryVersion, reviseDirectory, sameDirectory, verifyDirectory } from '../src/directory.ts';
+import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificate, directoryDeadlines, directoryRotation, directoryVersion, reviseDirectory, sameDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite } from '../src/enrollment.ts';
 import { authenticate, decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
@@ -257,6 +257,81 @@ test('an unpublished renewal blocks administrator rotation preparation and insta
   assert.equal(meta('admin', 'hosted:published-version'), published);
 });
 
+test('hosted CLI recovers a rejected administrator rotation claim after a competing directory publication', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const offlineMaster = 'offline-master.json';
+  const { cwd, origin, pin, meta, run, start } = await clockedHosted(t, { offlineMaster });
+  const signer = ['--state-dir', 'signer', 'signer', 'refresh'];
+  await run([...admin, 'signer', 'init', '--out', 'signer']);
+  const prepare = start([...admin, 'admin', 'prepare', '--out', 'request.json']);
+  const [, digest] = await prepare.match('stderr', /Administrator rotation request SHA-256 ([a-f0-9]{64})/i);
+  assert.equal((await prepare.done).status, 0);
+  await run(['admin', 'sign', '--from', 'request.json', '--master', offlineMaster, '--fingerprint', digest, '--out', 'cert.json']);
+  const installRotation = [...admin, 'admin', 'install', '--from', 'cert.json'];
+  const directoryKey = 'hosted:admin-directory';
+  const publishedKey = 'hosted:published-version';
+  const claimKey = 'hosted:rotation-claim';
+  const current = () => meta('signer', directoryKey);
+  function assertPublished(directory) {
+    for (const state of ['admin', 'signer']) {
+      assert.equal(meta(state, claimKey), undefined, state);
+      assert.ok(sameDirectory(meta(state, directoryKey), directory), state);
+      assert.equal(meta(state, publishedKey), directoryVersion(directory), state);
+    }
+  }
+  const before = current();
+  const old = meta('admin', 'hosted:admin');
+  const { seed } = meta('admin', 'hosted:admin-rotation');
+  const { adminCert } = JSON.parse(readFileSync(join(cwd, 'cert.json')));
+  const now = directoryDeadlines(before).issuedAt;
+  const competing = await reviseDirectory(before, old, 'refresh', undefined, now);
+  const gate = join(cwd, 'claim-gate');
+  const claimGate = { DARKBAND_TEST_REQUEST_GATE: gate, DARKBAND_TEST_REQUEST_OPERATION: 'claim-rotation' };
+  const installing = start(installRotation, { ...claimGate, DARKBAND_TEST_CORRUPT_ROTATION_BASE: '1' });
+  await installing.match('stderr', /Waiting at \/v1\/hosted\/claim-rotation/);
+  for (const state of ['admin', 'signer']) assert.ok(meta(state, claimKey), state);
+  await hostedRequest(origin, 'publish', { directory: competing });
+  writeFileSync(gate, '');
+  const rejected = await installing.done;
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /claim-rotation failed \(HTTP 409, directory_rollback\)\. Check the relay directory history before retrying admin install/);
+  assert.equal(meta('admin', 'hosted:admin').adminCert, old.adminCert);
+  assertPublished(before);
+
+  await run(installRotation, {
+    failure: /claim-rotation failed \(HTTP 409, directory_rollback\)\. Retry admin install with the same certificate/,
+  });
+  assert.equal(meta('admin', 'hosted:admin').adminCert, old.adminCert);
+  assert.ok(meta('admin', 'hosted:admin').adminSeed === old.adminSeed, 'The predecessor key must remain installed');
+  await verifyDirectory(competing, pin, now, before);
+  assertPublished(competing);
+  const rotationBase = (signingSeed) => authenticatedHostedRequest(origin, 'rotation-base', { adminCert }, signingSeed, now);
+  await assert.rejects(hostedRequest(origin, 'rotation-base', { adminCert }), /HTTP 401, invalid_auth/);
+  await assert.rejects(rotationBase(old.adminSeed), /HTTP 401, invalid_auth/);
+  assert.deepEqual(await rotationBase(seed), { directory: competing });
+
+  await run(signer);
+  const base = current();
+  assert.ok(directoryVersion(base) > directoryVersion(competing));
+  assert.ok(sameDirectory(directoryBaseline(base), competing));
+  writeFileSync(gate, '503');
+  await run(installRotation, { env: claimGate, failure: /claim-rotation failed \(HTTP 503\)/ });
+  for (const state of ['admin', 'signer']) assert.ok(meta(state, claimKey), state);
+  assert.equal(meta('admin', 'hosted:admin').adminCert, old.adminCert);
+  assert.ok(sameDirectory(current(), base));
+  await run(signer, { failure: /Run admin install to finish the pending administrator rotation/ });
+
+  await run(installRotation);
+  const installed = current();
+  assert.equal(meta('admin', 'hosted:admin').adminCert, adminCert);
+  assert.equal(directoryAdmin(installed), adminCert);
+  assert.equal(directoryRotation(installed, base)?.direct, true);
+  await verifyDirectory(installed, pin, now, base);
+  assertPublished(installed);
+  await assert.rejects(rotationBase(seed), /HTTP 401, invalid_auth/);
+});
+
 test('hosted CLI rotates the administrator early and recovers after a multi-year outage', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
@@ -371,6 +446,7 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   const previous = current();
   await run(late, { failure: /fetch failed/ });
   assert.ok(sameDirectory(current(), previous), 'The local directory must wait for the relay rotation claim');
+  for (const state of ['admin', 'signer']) assert.ok(meta(state, 'hosted:rotation-claim'), state);
   relay = await startRelay();
   await run(late, { env: { DARKBAND_TEST_PUBLISH_GATE: gate }, failure: /HTTP 503/ });
   const staged = current();

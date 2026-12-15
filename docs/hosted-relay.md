@@ -699,14 +699,25 @@ existing instance certificates. The administrator uses the new key for
 future enrollments and renewals. Keep the renewal and list refresh jobs
 running and confirm that the independent monitor sees the new chain.
 
-If interrupted, repeat the same step with the same files. In particular,
-retry `admin install` if the relay was unreachable or its response was
-lost. Complete the handover promptly so the published list stays fresh.
-The reservation stays in place across relay restarts. It cannot reconcile
-a conflicting directory that another writer published before the relay
-accepted the reservation. If the relay reports a conflict, preserve both
-databases and check which writer advanced the directory. Never start a
-second administrator from an older backup.
+If installation stops, keep the request and certificate files. The
+reservation survives relay restarts. How to resume depends on the reply.
+
+- If the relay rejects the reservation with HTTP 409, the CLI releases
+  the local pause on the administrator and signer. If another update
+  arrived first, the CLI requests the relay's latest directory. It saves
+  that revision only after verifying that it extends the local history
+  under the same administrator. When the CLI confirms that you can retry,
+  run `admin install` with the same certificate to rotate from the
+  updated revision. If the relay has reserved a different key, check
+  which rotation is pending before proceeding.
+- If the connection fails or the relay returns HTTP 503 during the
+  reservation, the relay may already have accepted it. Directory changes
+  stay paused. Retry `admin install` with the same certificate to confirm
+  the reservation and finish publishing.
+
+If the administrator has changed or verification fails, preserve both
+databases and investigate the conflicting history. Never start a second
+administrator from an older backup or edit the databases to resume.
 
 Check the monitor before treating the rotation as complete. Keep the
 administrator database and any bound signer database together. Restoring

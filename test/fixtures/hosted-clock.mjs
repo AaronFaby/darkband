@@ -30,13 +30,24 @@ globalThis.fetch = async (url, init) => {
     const status = Number(readFileSync(gate, 'utf8'));
     return Response.json({ error: 'stale_directory' }, { status });
   }
+  let requestStatus;
   if (requestGate && path.endsWith('/' + process.env.DARKBAND_TEST_REQUEST_OPERATION)) {
     const gate = requestGate;
     requestGate = undefined;
     console.error(`Waiting at ${path}`);
     while (!existsSync(gate)) await sleep(25);
+    requestStatus = Number(readFileSync(gate, 'utf8'));
   }
   const response = await fetchRelay(url, init);
+  if (requestStatus && response.ok) {
+    await response.body.cancel();
+    return Response.json({}, { status: requestStatus });
+  }
+  if (path === '/v1/hosted/rotation-base' && response.ok && process.env.DARKBAND_TEST_CORRUPT_ROTATION_BASE === '1') {
+    const { directory } = await response.json();
+    const signature = (directory.signature[0] === 'A' ? 'B' : 'A') + directory.signature.slice(1);
+    return Response.json({ directory: { ...directory, signature } });
+  }
   if (send?.wire && response.ok && process.env.DARKBAND_TEST_DROP_SEND === 'after') {
     await response.body.cancel();
     throw new Error('Test interrupted send');

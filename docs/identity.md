@@ -90,6 +90,8 @@ For a replacement certificate, the serial is the first 16 bytes of SHA-256 over 
 
 Before switching keys, the administrator sends the proposed signed directory to `/v1/hosted/claim-rotation`. The relay checks that it directly rotates the current revision and durably reserves the next revision for that successor key. A retry may present a fresh proposal for the same key. Until publication, the relay can still serve the current snapshot and acknowledge an exact replay. It rejects any advance that omits the reserved rotation. Publication commits the new directory and clears the reservation in one transaction.
 
+If another revision wins the race before reservation, the proposed successor can request the current directory at `/v1/hosted/rotation-base`. The successor signs the request with its pending private key. The relay checks the master signature, certificate lifetime and serial binding to the room and current administrator. The CLI verifies the returned directory against its pinned history before recording the newer published revision. A retry then signs a fresh handover above that revision.
+
 Clients verify the new directory under the latest administrator key and check the handover history against their pinned prefix. The new administrator certifies the existing revocation signer. Earlier instance certificates still verify against their original issuers. The relay checks the active administrator for new enrollment requests. Rotation leaves the organization master, original room ID, membership history and instance keys unchanged.
 
 ### Hosted requests

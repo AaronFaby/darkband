@@ -93,13 +93,17 @@ export class PendingRotationError extends Error {
 }
 
 export function requireNoRotationClaim(db: DatabaseSync) {
-  if (metadata(db, rotationClaimKey)) throw new PendingRotationError();
+  if (rotationClaim(db)) throw new PendingRotationError();
 }
 
-export function setRotationClaim(db: DatabaseSync, active: boolean) {
+export function rotationClaim(db: DatabaseSync) {
+  return metadata<string | true>(db, rotationClaimKey);
+}
+
+export function setRotationClaim(db: DatabaseSync, claim?: string) {
   const schemas = connectBoundSigner(db) ? ['main', 'signer'] as const : ['main'] as const;
   for (const schema of schemas) {
-    if (active) setMetadata(db, rotationClaimKey, true, schema);
+    if (claim !== undefined) setMetadata(db, rotationClaimKey, claim, schema);
     else db.prepare(`DELETE FROM ${schema}.metadata WHERE name = ?`).run(rotationClaimKey);
   }
 }

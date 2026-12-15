@@ -15,7 +15,7 @@ import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, 
 import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
-  PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
+  PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, rotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
 import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
@@ -411,6 +411,18 @@ export async function signAdminRotation(source: string, masterPath: string, conf
   }
 }
 
+async function recoverRotationBase(admin: Admin, previous: Directory, next: Admin): Promise<Directory> {
+  const response = await authenticatedHostedRequest(admin.relay, 'rotation-base', { adminCert: next.adminCert }, next.adminSeed, nowSeconds());
+  const directory = fields(response, 'directory').directory as Directory;
+  const { issuedAt } = directoryDeadlines(directory);
+  if (issuedAt > nowSeconds() || directoryVersion(directory) <= directoryVersion(previous) || directoryAdmin(directory) !== admin.adminCert) {
+    throw new Error('Invalid administrator rotation base');
+  }
+  const room = await verifyDirectory(directory, admin.masterHash, issuedAt, previous);
+  if (room.id !== directoryRoom(previous) || room.relay !== admin.relay) throw new Error('Invalid administrator rotation room');
+  return directory;
+}
+
 export async function installAdminRotation(db: DatabaseSync, source: string): Promise<void> {
   const certificate = readRotationCertificate(source);
   connectBoundSigner(db);
@@ -438,11 +450,12 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
     const revised = await reviseDirectory(previous, next, 'rotate-admin', undefined, now);
     const unchanged = () => requireAdmin(db).adminCert === admin.adminCert && sameDirectory(wantedDirectory(db), previous)
       && metadata<PendingRotation>(db, pendingRotationKey)?.seed === pending.seed;
+    const attempt = randomId();
     const claiming = transaction(db, () => {
       if (!unchanged()) return false;
       rotationBase(db, admin);
       // A lost response can leave the relay fenced, so keep this marker until the credential switch commits.
-      setRotationClaim(db, true);
+      setRotationClaim(db, attempt);
       return true;
     });
     if (!claiming) continue;
@@ -453,6 +466,26 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
       }
     } catch (error) {
       if (requireAdmin(db).adminCert === certificate.adminCert) continue;
+      if (error instanceof RelayResponseError && error.status === 409) {
+        const base = error.code === 'directory_rollback'
+          ? await recoverRotationBase(admin, previous, next).catch(() => undefined)
+          : undefined;
+        const adopted = transaction(db, () => {
+          if (rotationClaim(db) !== attempt || !unchanged()) return false;
+          if (base) {
+            setAdminDirectoryState(db, directoryKey, base);
+            setAdminDirectoryState(db, publicationKey, directoryVersion(base));
+          }
+          setRotationClaim(db);
+          return base !== undefined;
+        });
+        let guidance = 'Check the relay directory history before retrying admin install';
+        if (adopted) guidance = 'Retry admin install with the same certificate';
+        else if (error.code === 'rotation_pending') {
+          guidance = 'The relay reserved a different administrator key. Check the pending rotation';
+        }
+        throw new Error(`${error.message}. ${guidance}`, { cause: error });
+      }
       throw error;
     }
     const staged = transaction(db, () => {
@@ -460,7 +493,7 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
       setAdminDirectoryState(db, directoryKey, revised);
       setMetadata(db, adminKey, next);
       db.prepare('DELETE FROM metadata WHERE name = ?').run(pendingRotationKey);
-      setRotationClaim(db, false);
+      setRotationClaim(db);
       return true;
     });
     if (staged) break;
