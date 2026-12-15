@@ -417,15 +417,22 @@ test('directory refresh restores legacy revocations and retains them until a slo
 test('revocation is cumulative across overlapping renewals, stale lists and signer rotation', async () => {
   const manifest = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now, 0, 'persistent');
   const initial = await createDirectory(manifest, authority, now);
+  const revocationFirst = await reviseDirectory(initial, authority, 'revoke', 0, now + 1);
+  await assert.rejects(reviseDirectory(revocationFirst, authority, 'renew', 0, now + 1), /denied instance/);
+
   const renewal = await reviseDirectory(initial, authority, 'renew', 0, now + 1);
   assert.equal((await verifyDirectory(renewal, masterHash, now + 1, initial)).retention, 'persistent');
   const revocation = await reviseDirectory(renewal, authority, 'revoke', 0, now + 2);
   const room = await verifyDirectory(revocation, masterHash, now + 2, initial);
   assert.equal(room.retention, 'persistent');
-  assert.equal(room.trust.revocations!.revokedSerials.length, 2);
   assert.deepEqual(room.trust.revocations!.deniedInstanceIds.map(encode), [grants[0].instanceId]);
-  const { chain, agentId, instanceId } = room.peers[0];
-  await assert.rejects(room.trust.verify(chain, agentId, instanceId, now + 2), /Revoked/);
+  const original = await verifyDirectory(initial, masterHash, now + 2);
+  const overlapping = [original.peers[0], room.peers[0]];
+  assert.deepEqual(room.trust.revocations!.revokedSerials.map(({ serial }) => encode(serial)).sort(),
+    overlapping.map(({ chain }) => encode(certificateMetadata(chain.instance).serial)).sort());
+  for (const { chain, agentId, instanceId } of overlapping) {
+    await assert.rejects(room.trust.verify(chain, agentId, instanceId, now + 2), RevokedCertificateError);
+  }
   await assert.rejects(reviseDirectory(revocation, authority, 'renew', 0, now + 2), /denied instance/);
 
   const cutoff = now + 91 * day;
@@ -434,6 +441,12 @@ test('revocation is cumulative across overlapping renewals, stale lists and sign
   assert.equal(rotatedRoom.retention, 'persistent');
   assert.equal(rotatedRoom.trust.revocations!.revokedSerials.length, 0);
   assert.deepEqual(rotatedRoom.trust.revocations!.deniedInstanceIds.map(encode), [grants[0].instanceId]);
+  const staleRenewal = await reviseDirectory(initial, authority, 'renew', 0, cutoff);
+  const { chain, agentId, instanceId } = (await verifyDirectory(staleRenewal, masterHash, cutoff)).peers[0];
+  const freshPeer = await verifyDirectory(rotated, masterHash, cutoff);
+  for (const view of [rotatedRoom, freshPeer]) {
+    await assert.rejects(view.trust.verify(chain, agentId, instanceId, cutoff), RevokedCertificateError);
+  }
   await assert.rejects(reviseDirectory(rotated, authority, 'renew', 0, cutoff), /denied instance/);
   await assert.rejects(verifyDirectory(rotated, masterHash, rotatedRoom.cutoff, revocation), /not current/);
 

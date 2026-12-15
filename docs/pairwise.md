@@ -14,6 +14,11 @@ and supports a mix of new and established sessions in one message.
 
 ## Local API
 
+For an end-to-end client, use the [standalone CLI](local-handoff.md).
+The TypeScript and Python libraries handle cryptography and session
+state. Embedders provide relay transport, prekey refill and persistent
+storage for keys and snapshots.
+
 Create a `Trust` with the pinned master public key. Call `update` with
 the admin certificate, revocation signer certificate, signed list and local
 time. Keep this object for subsequent updates so it can detect rollback.
@@ -46,7 +51,7 @@ private and protect against rollback. They contain secret keys.
 The hosted directory verifies the original certificates at opening
 and valid certificates for the same identities at send time. Renewal
 preserves the session. A message can arrive after the prekey expires.
-When a message predates a peer's current certificate, SDK callers must
+When a message predates a peer's current certificate, library callers must
 supply the certificate valid at send time in `messageChain` (TypeScript)
 or `message_chain` (Python). The receiver uses `historicalChains`
 (`historical_chains` in Python) and the TypeScript shorthand
@@ -58,7 +63,7 @@ rejects expired messages and send times more than five minutes ahead of
 its clock. A sender can use indices 0 through 999 while the session is
 less than 30 days old. The CLI defaults to seven days for new sends.
 Use [`send --ttl SECONDS`](local-handoff.md#expiry-and-retention) to set
-a different lifetime. SDK callers continue to supply an absolute expiry.
+a different lifetime. Library callers continue to supply an absolute expiry.
 
 ## Payloads
 

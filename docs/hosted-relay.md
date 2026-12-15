@@ -119,7 +119,7 @@ npm run relay -- --port 8787 --master-sha256 "$DARKBAND_MASTER_SHA256"
 `npm run test:local` exercises the source CLI with a controlled clock,
 including expired certificates and revocation lists. To run the packaged
 CLI against the built Worker over local HTTPS, use a self-contained Node.js
-26 distribution and OpenSSL with `-addext` support. For the SDK exchange
+26 distribution and OpenSSL with `-addext` support. For the interoperability
 tests, activate the [Python test environment](../README.md#run-the-conformance-checks)
 first. In a separate test checkout, run
 

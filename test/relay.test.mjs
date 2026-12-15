@@ -988,15 +988,20 @@ test("relay enforces fallback validity and rate limits on legacy claims", async 
   const extra = await prekey(1, "fallback", clock + 90, clock + 80);
   assert.deepEqual(await publish(extra), [409, { error: "fallback_pool_full" }]);
   const first = id();
-  const last = id();
   const opening = await new Sender(room.trust, pairFor(0, current.record), peers[0].privateSeed)
     .seal("expires before admission", clock, clock + 90, decode(first));
   assert.deepEqual(await claim(first), [200, { record: current.record }]);
   assert.deepEqual(await call(0, "claim", { id: first }, clock + 10), [409, { error: "expired_claim" }]);
   assert.deepEqual(await claim(first), [200, { record: current.record }]);
   db.prepare("UPDATE claim_rates SET count = 119 WHERE sender = 0 AND recipient = 1").run();
-  assert.deepEqual(await claim(last), [200, { record: current.record }]);
-  assert.deepEqual(await claim(last), [200, { record: current.record }]);
+  const claims = await Promise.all([id(), id()].map(async (messageId) => ({ messageId, reply: await claim(messageId) })));
+  const [winner, denied] = claims.sort((a, b) => a.reply[0] - b.reply[0]);
+  assert.deepEqual(winner.reply, [200, { record: current.record }]);
+  assert.deepEqual(denied.reply, [429, { error: "claim_rate_limited" }]);
+  const saved = db.prepare("SELECT key_id FROM fallback_claims WHERE message_id = ?");
+  assert.equal(saved.get(winner.messageId).key_id, current.keyId);
+  assert.equal(saved.get(denied.messageId), undefined);
+  assert.deepEqual(await claim(winner.messageId), winner.reply);
   assert.deepEqual(await claim(id()), [429, { error: "claim_rate_limited" }]);
 
   clock += 10;

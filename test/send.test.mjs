@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { stdin } from 'node:process';
@@ -11,18 +11,19 @@ import { setTimeout } from 'node:timers/promises';
 import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage, sendStatus } from '../cli/send.ts';
-import { openState, SESSION_AGE, storeMetadata } from '../cli/state.ts';
+import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW, Trust } from '../src/crypto/identity.ts';
-import { Sender } from '../src/crypto/pairwise.ts';
+import { Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { MAX_WIRE_BYTES, parseEnvelope, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey, verifyPrekey } from '../src/crypto/prekey.ts';
-import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { decode, encode, issue, prove } from '../src/local.ts';
 import { makeControl, MAX_SESSION_OFFERS, verifyControl } from '../src/session-control.ts';
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
+import { recordedOpening, recordedWrapKey, unwrapRecorded } from './fixtures/recorded.mjs';
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
 
 function send(agent, flag, id, body) {
@@ -425,6 +426,92 @@ test('offline sends keep one ratchet across CLI restarts and recover from receiv
   assert.notDeepEqual(rekeyed.sessionId, first.sessionId);
   assert.equal(JSON.parse(await open()).body, 'rekeyed');
 });
+
+for (const kind of ['one-time', 'fallback']) {
+  test(`recorded traffic is protected after ${kind} prekey and used ratchet key erasure`, { timeout: 30000 }, async (t) => {
+    const fallback = kind === 'fallback';
+    const [author, reviewer] = await fixture(t, { publishReviewer: !fallback, fallbackDays: fallback ? 1 : 0 });
+    if (fallback) await refillFallback(reviewer.db, reviewer.context);
+    const record = async (id) => {
+      successful(await send(author, '--request-id', id, id));
+      return author.db.prepare('SELECT wire FROM sends WHERE request_id = ?').get(id).wire;
+    };
+    const receive = async (body) => assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).body, body);
+
+    const firstWire = await record('recorded-opening');
+    const first = parseEnvelope(firstWire);
+    assert.equal(first.n, 0);
+    const prekey = reviewer.db.prepare('SELECT record, seed, expires_at, retired FROM prekeys WHERE key_id = ?');
+    const keyId = encode(first.prekeyId);
+    const initial = prekey.get(keyId);
+    const stateFile = (agent) => readFile(join(agent.state, 'state.sqlite'));
+    assert.ok((await stateFile(reviewer)).includes(initial.seed));
+    const { room } = reviewer.context;
+    const signed = decode(initial.record);
+    const verified = await verifyPrekey(signed, room.keys[1], first.openedAt);
+    assert.equal(verified.kind, kind);
+    assert.equal(initial.expires_at, verified.expiresAt);
+    const pair = pairFor(reviewer.context, 0, 1, signed);
+    assert.equal(await new Receiver(room.trust, pair, initial.seed).open(firstWire, first.ts), 'recorded-opening');
+    const { shared, chain: root } = recordedOpening(first, initial.seed);
+
+    const sender = author.db.prepare('SELECT state FROM outgoing_sessions');
+    const recipient = reviewer.db.prepare('SELECT state FROM incoming_sessions WHERE session_id = ?');
+    const persistedChain = (next) => {
+      const sent = JSON.parse(sender.get().state);
+      const received = JSON.parse(recipient.get(encode(first.sessionId)).state);
+      assert.deepEqual([sent.next, received.next, received.skipped], [next, next, []]);
+      assert.equal(sent.chainKey, received.chainKey);
+      return decode(received.chainKey, 32);
+    };
+
+    await receive('recorded-opening');
+    if (!fallback) assert.equal(prekey.get(keyId), undefined);
+    const previousChain = persistedChain(1);
+    const secondWire = await record('recorded-continuation');
+    const second = parseEnvelope(secondWire);
+    assert.deepEqual([second.n, second.hasSetup, encode(second.sessionId)], [1, false, encode(first.sessionId)]);
+    const entries = [first, second];
+    const erased = [initial.seed, shared, root, previousChain];
+    for (const [index, chain] of [root, previousChain].entries()) {
+      const key = await unwrapRecorded(entries[index], chain);
+      assert.deepEqual(createHash('sha256').update('asm/v1/commit').update(key).digest(), Buffer.from(entries[index].commitment));
+      erased.push(recordedWrapKey(chain), key);
+    }
+    await receive('recorded-continuation');
+
+    if (fallback) {
+      const deadline = verified.expiresAt + SESSION_AGE;
+      pruneSecrets(reviewer.db, deadline - 1);
+      const retained = prekey.get(keyId);
+      assert.equal(retained.retired, 1);
+      assert.ok((await stateFile(reviewer)).includes(retained.seed));
+      // Evaluate the recorded envelopes at their original timestamps.
+      const recovered = new Receiver(room.trust, pair, retained.seed);
+      assert.equal(await recovered.open(firstWire, first.ts), 'recorded-opening');
+      assert.equal(await recovered.open(secondWire, second.ts), 'recorded-continuation');
+      pruneSecrets(reviewer.db, deadline);
+    }
+    assert.equal(prekey.get(keyId), undefined);
+    const current = persistedChain(2);
+    for (const entry of entries) {
+      await assert.rejects(unwrapRecorded(entry, current), { name: 'OperationError' });
+    }
+    for (const agent of [author, reviewer]) {
+      const prekeys = agent.db.prepare('SELECT seed FROM prekeys').all();
+      const signing = decode(metadata(agent.db, 'enrollment').seed, 32);
+      for (const seed of [...prekeys.map((key) => key.seed), signing]) {
+        const candidate = decapsulate(XWING_SUITE, first.kemCiphertext, seed);
+        assert.ok(!Buffer.from(candidate).equals(shared), 'current seed recovers the recorded opening');
+      }
+      const state = await stateFile(agent);
+      assert.ok(state.includes(encode(current)));
+      for (const secret of erased) {
+        assert.ok(!state.includes(secret) && !state.includes(encode(secret)), 'used secret remains in SQLite');
+      }
+    }
+  });
+}
 
 test('a group send skips an empty pool and includes the peer after refill', { timeout: 30000 }, async (t) => {
   const [author, reviewer, tester] = await fixture(t, { members: 3 });

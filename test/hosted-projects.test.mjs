@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
-import { sealRoom } from "../src/crypto/pairwise.ts";
+import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
+import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
@@ -14,6 +15,7 @@ import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove } from "../src/local.ts";
 import { changeRoom, createRoom, MAX_MEMBERSHIP_ENTRIES, verifyMembership } from "../src/membership.ts";
 import { post, start } from "./fixtures/hosted-relay.mjs";
+import { recordedOpening, unwrapRecorded } from "./fixtures/recorded.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
 const randomId = () => encode(crypto.getRandomValues(new Uint8Array(16)));
@@ -72,12 +74,18 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   assert.deepEqual(await list(1), [200, { rooms: [{ log: promoted, seq: 0 }] }]);
   assert.deepEqual(await list(3), [200, { rooms: [{ log: privateLog, seq: 0 }] }]);
 
-  async function key(owner) {
+  const retainedSecrets = new Map();
+  t.after(() => {
+    for (const secret of retainedSecrets.values()) secret.fill(0);
+  });
+  async function key(owner, keepSecret = false) {
     const pair = generateKeyPair(XWING_SUITE);
-    pair.secretKey.fill(0);
-    return encode(await signPrekey(pair.publicKey, "one-time", issued, issued + 600, peers[owner].privateSeed));
+    const record = encode(await signPrekey(pair.publicKey, "one-time", issued, issued + 600, peers[owner].privateSeed));
+    if (keepSecret) retainedSecrets.set(record, pair.secretKey);
+    else pair.secretKey.fill(0);
+    return record;
   }
-  const keys = await Promise.all([0, 1, 1, 1, 2, 2, 3].map(key));
+  const keys = await Promise.all([0, 1, 1, 1, 2, 2, 3].map((owner) => key(owner, owner === 2)));
   const publish = (owner, records, room) => call(owner, "publish", { manifest, records }, room);
   assert.deepEqual(await publish(0, [keys[0]], room), [200, { ok: true, available: 1 }]);
   assert.deepEqual(await publish(1, keys.slice(1, 4), room), [200, { ok: true, available: 3 }]);
@@ -95,8 +103,8 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
       room: decode(project.id), epoch, strict: true, sender: root.peers[actor],
       recipient: root.peers[grants.findIndex(({ instanceId }) => instance === instanceId)], prekey: decode(record),
     }));
-    const wire = await sealRoom(project.trust, pairs, peers[actor].privateSeed, "project", now(), exp, decode(messageId));
-    return { wire, msg_id: messageId, records };
+    const wire = await sealRoom(project.trust, pairs, peers[actor].privateSeed, `project at epoch ${epoch}`, now(), exp, decode(messageId));
+    return { wire, msg_id: messageId, records, pairs };
   };
   const fromRemoved = await draft(2, room);
   const retained = await draft(0, room);
@@ -113,6 +121,12 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   assert.deepEqual(await list(3), [200, { rooms: [{ log: privateLog, seq: 1 }] }]);
   assert.deepEqual(await call(1, "pull", { after: 1 }, room), [200, { seq: 2, wire: retained.wire }]);
   assert.deepEqual(await call(1, "ack", { seq: 2 }, room), [200, { ok: true }]);
+  const removedInstance = grants[2].instanceId;
+  const removedPair = retained.pairs.find(({ recipient }) => encode(recipient.instanceId) === removedInstance);
+  const removedPrekey = retainedSecrets.get(encode(removedPair.prekey));
+  const removedReceiver = new Receiver(room.trust, removedPair, removedPrekey);
+  assert.equal(await removedReceiver.open(retained.wire, now()), "project at epoch 2");
+  const priorRatchet = removedReceiver.snapshot();
 
   const removals = await Promise.all([0, 1].map((actor) => change(promoted, actor, "remove", 2)));
   const attempts = await Promise.all(removals.map((log, actor) => membership(actor, log)));
@@ -151,7 +165,7 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   }
   assert.equal(await storedWire(2), null, "The removed member was the last pending delivery");
   assert.deepEqual(await call(0, "claim", { id: randomId(), epoch: 3 }, current), [409, { error: "pending" }]);
-  const freshKey = await key(1);
+  const freshKey = await key(1, true);
   assert.deepEqual(await publish(1, [freshKey], current), [200, { ok: true, available: 1 }]);
   const recovered = await draft(0, current, stale.msg_id, true);
   assert.ok(stale.records.every(({ record }) => record !== freshKey));
@@ -160,7 +174,33 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   assert.deepEqual(await call(0, "send", { wire: recovered.wire }, current), recoveredReceipt);
   assert.deepEqual(await call(0, "send", { wire: recovered.wire }, current), recoveredReceipt);
   assert.deepEqual(await call(0, "send", { wire: retained.wire }, current), receipt);
-  assert.deepEqual(await call(1, "pull", { after: 2 }, current), [200, { seq: 3, wire: recovered.wire }]);
+  const laterDelivery = await call(1, "pull", { after: 2 }, current);
+  assert.deepEqual(laterDelivery, [200, { seq: 3, wire: recovered.wire }]);
+  const { wire: laterWire } = laterDelivery[1];
+  const wraps = parseEnvelopes(laterWire);
+  assert.equal(wraps.length, 1);
+  const [survivingWrap] = wraps;
+  assert.ok(survivingWrap.hasSetup);
+  assert.deepEqual([survivingWrap.epoch, survivingWrap.n, encode(survivingWrap.recipientInstance)], [3, 0, grants[1].instanceId]);
+  const survivingPrekey = retainedSecrets.get(freshKey);
+  const survivor = new Receiver(current.trust, recovered.pairs[0], survivingPrekey);
+  assert.equal(await survivor.open(laterWire, now()), "project at epoch 3");
+  await assert.rejects(removedReceiver.open(laterWire, now()), /Envelope does not match the pair/);
+  const survivingOpening = recordedOpening(survivingWrap, survivingPrekey);
+  const wrongOpening = recordedOpening(survivingWrap, removedPrekey);
+  const priorChain = decode(priorRatchet.chainKey);
+  try {
+    const contentKey = await unwrapRecorded(survivingWrap, survivingOpening.chain);
+    contentKey.fill(0);
+    await assert.rejects(unwrapRecorded(survivingWrap, wrongOpening.chain), { name: "OperationError" });
+    await assert.rejects(unwrapRecorded(survivingWrap, priorChain), { name: "OperationError" });
+  } finally {
+    survivingOpening.shared.fill(0);
+    survivingOpening.chain.fill(0);
+    wrongOpening.shared.fill(0);
+    wrongOpening.chain.fill(0);
+    priorChain.fill(0);
+  }
   assert.deepEqual(await call(1, "ack", { seq: 3 }, current), [200, { ok: true }]);
   assert.deepEqual(await call(3, "pull", { after: 0 }, privateRoom), [200, { seq: 1, wire: isolated.wire }]);
   const readded = await change(removed, 0, "add", 2);
