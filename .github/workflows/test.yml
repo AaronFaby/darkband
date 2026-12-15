@@ -79,9 +79,9 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/tap.txt"
           if [ -n "$PATTERN" ]; then
-            node --test --test-name-pattern="$PATTERN" $FILES | tee "$out"
+            node --test --test-reporter=tap --test-name-pattern="$PATTERN" $FILES | tee "$out"
           else
-            node --test $FILES | tee "$out"
+            node --test --test-reporter=tap $FILES | tee "$out"
           fi
           test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
 
@@ -141,7 +141,7 @@ jobs:
           set -euo pipefail
           chmod +x "$DARKBAND_BIN"
           out="$RUNNER_TEMP/tap.txt"
-          node --test --test-shard=${{ matrix.shard }} \
+          node --test --test-reporter=tap --test-shard=${{ matrix.shard }} \
             test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs | tee "$out"
           test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
 

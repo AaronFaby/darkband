@@ -55,3 +55,12 @@ test('unit job still runs the package test scripts', () => {
   assert.match(pkg.scripts['test:node'] ?? '', /--test-concurrency=/);
   assert.match(pkg.scripts['test:interop'] ?? '', /--test-concurrency=/);
 });
+
+test('local and packaged empty-shard guards read TAP', () => {
+  const local = localJob();
+  const packaged = workflow.slice(workflow.search(/^\s+packaged:\s*$/m));
+  assert.equal([...local.matchAll(/--test-reporter=tap/g)].length, 2);
+  assert.match(local, /\^# tests /);
+  assert.match(packaged, /--test-reporter=tap/);
+  assert.match(packaged, /\^# tests /);
+});
