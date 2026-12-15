@@ -1,6 +1,7 @@
+import { equalBytes } from "@noble/post-quantum/utils.js";
 import { verify } from "../src/crypto/mldsa.ts";
 import { decodeField } from "../src/crypto/pairwise-wire.ts";
-import { verifyControl } from "../src/session-control.ts";
+import { controlBytes, verifyControl } from "../src/session-control.ts";
 import fixture from "../test-vectors/session-control-v1.json" with { type: "json" };
 import { raw } from "./interop-pairwise.mjs";
 
@@ -8,6 +9,9 @@ export function checkSessionControlVector() {
   const { signerPublicKey, signedBytes, body, signatures, cases } = fixture;
   const key = raw(signerPublicKey);
   const bytes = raw(signedBytes);
+  if (!equalBytes(controlBytes(body), bytes)) {
+    throw new Error("Fixed session control body does not match the pinned signed bytes");
+  }
   const checks = [];
   for (const kind of ["ack", "reset"]) {
     const { context, signature } = signatures[kind];

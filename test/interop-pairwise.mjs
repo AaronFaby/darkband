@@ -13,6 +13,7 @@ export const pairwiseMessages = [
   { type: "application/json", body: null },
   { type: "text/plain", body: "See attached", attachments: inlineAttachments },
 ];
+const fixedCiphertextBytes = 1_024 + 16; // Padding bucket plus authentication tag.
 const now = 1;
 const random = (length) => crypto.getRandomValues(new Uint8Array(length));
 const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -130,7 +131,7 @@ export function expectPairwiseVector(result, { messages, setup, commitments, wir
   }
   for (const [index, wire] of wires.entries()) {
     const { n, ciphertext, commitment } = parseEnvelope(wire);
-    if (n !== index || ciphertext.length !== 1040 || base64url(commitment) !== commitments[index]) {
+    if (n !== index || ciphertext.length !== fixedCiphertextBytes || base64url(commitment) !== commitments[index]) {
       throw new Error(`Fixed pairwise envelope ${index} mismatch`);
     }
   }

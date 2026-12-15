@@ -16,7 +16,7 @@ type UnsignedControl = {
 };
 export type SessionControl = UnsignedControl & { sig: string };
 
-function controlBytes({ room, sender, recipient, session_id, iat, exp }: UnsignedControl) {
+export function controlBytes({ room, sender, recipient, session_id, iat, exp }: UnsignedControl) {
   requireInteger(iat);
   requireInteger(exp);
   if (sender === recipient || exp <= iat || exp - iat > 86400) {
