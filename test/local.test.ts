@@ -7,7 +7,7 @@ import { parseEnvelope } from '../src/crypto/pairwise-wire.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import {
-  authenticate, decode, encode, issue, prove, relayOrigin, verifyRequest, verifyRoom, type Manifest, type Retention,
+  authenticate, decode, encode, issue, issueWithAdmin, prove, readRoomManifest, relayOrigin, verifyRequest, verifyRoom, type Manifest, type Retention,
 } from '../src/local.ts';
 
 const now = 1_780_000_000;
@@ -81,6 +81,23 @@ test('room manifest requires the certified admin signature and canonical strict 
   altered.members[0].publicKey = encode(generateSigningKeyPair(seed(6)).publicKey);
   await assert.rejects(verifyRoom(signedManifest(JSON.stringify(altered)), now), /certified key/);
   await assert.rejects(verifyRoom(manifest, now + 86400 - 300), /not current/);
+});
+
+test('hosting policy is a canonical optional opt-in and genesis agents remain independent', async () => {
+  const independent = await fixture;
+  assert.equal((await verifyRoom(independent, now)).allowCoHosted, undefined);
+  const admin = decode(readRoomManifest(independent).data.admin);
+  const manifest = await issueWithAdmin(admin, seed(2), seed(3), grants, proofs, now, 0, undefined, true);
+  const text = new TextDecoder().decode(decode(manifest.body));
+  assert.ok(text.startsWith('{"epoch":1,"strict":true,"allowCoHosted":true,'));
+  assert.equal((await verifyRoom(manifest, now)).allowCoHosted, true);
+  const changed = encode(Buffer.from(text.replace('"allowCoHosted":true,', '')));
+  await assert.rejects(verifyRoom({ ...manifest, body: changed }, now), /manifest signature/);
+  await assert.rejects(verifyRoom(signedManifest(text.replace('"allowCoHosted":true', '"allowCoHosted":false')), now),
+    /co-hosting policy/);
+  const hosted = { ...grants[0], coHosted: true as const };
+  await assert.rejects(issueWithAdmin(admin, seed(2), seed(3), [hosted, grants[1]], [prove(hosted, seed(4), now), proofs[1]],
+    now, 0, undefined, true), /independently hosted agents/);
 });
 
 test('fallback duration is canonical, bounded and signed in the room manifest', async () => {

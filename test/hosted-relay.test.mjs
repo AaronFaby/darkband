@@ -14,7 +14,7 @@ import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
 import { createDirectory, deliveryRoom, directoryMembers, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
-import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { authenticate, decode, encode, issue, issueWithAdmin, prove, readRoomManifest } from "../src/local.ts";
 import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
 import { makeControl } from "../src/session-control.ts";
 
@@ -150,6 +150,13 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
     [approved, approved]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
+  const joining = member();
+  const sibling = { ...joining.grant, agentId: reviewer.grant.agentId };
+  const enrollment = (grant) => enroll({
+    key: joining.key, invite: invite(grant, admin.privateSeed, adminCert), proof: prove(grant, joining.key.privateSeed, enrolledAt),
+  });
+  assert.deepEqual(await enrollment({ ...sibling, coHosted: true }), [403, { error: "co_hosting_disabled" }]);
+  assert.deepEqual(await enrollment(sibling), [200, { status: "pending" }]);
   assert.deepEqual(await hosted("enroll", { invite: author.invite, proof: author.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", { proof: reviewer.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", await signed("directory", { proof: reviewer.proof }, author.key)), unauthorized);
@@ -537,7 +544,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   });
 });
 
-async function hostedAlarmRoom(t, faults = {}) {
+async function hostedAlarmRoom(t, { allowCoHosted = false, ...faults } = {}) {
   const { Room } = await loadWorker(t);
   let clock = now() * 1000 + 750;
   t.mock.method(Date, "now", () => clock);
@@ -549,7 +556,11 @@ async function hostedAlarmRoom(t, faults = {}) {
     master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now() + 600,
   }));
   const proofs = grants.map((grant, i) => prove(grant, peers[i].privateSeed, now()));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now());
+  const validFrom = now() - CLOCK_SKEW;
+  const adminCert = await signAdmin(master.privateSeed, {
+    publicKey: admin.publicKey, serial: decode(randomId()), validFrom, expiresAt: validFrom + 365 * 86400,
+  });
+  const manifest = await issueWithAdmin(adminCert, admin.privateSeed, revoker.privateSeed, grants, proofs, now(), 0, undefined, allowCoHosted);
   const directory = await createDirectory(manifest, authority, now());
   const room = await verifyDirectory(directory, pin, now());
   const db = new DatabaseSync(":memory:");
@@ -816,6 +827,40 @@ test("delegated sibling enrollment preserves project identity, recipient checks,
 
 test("a relay upgrade preserves unread deliveries and inherited project membership and rejects a stale legacy send plan", (t) =>
   verifySiblingEnrollment(t, true));
+
+test("an independent project excludes newly enrolled co-hosted siblings at the relay", async (t) => {
+  const { Room } = await loadWorker(t);
+  let child;
+  const rooms = { getByName: () => child };
+  const { admin, authority, directory, grants, peers, pin, room, call, hosted, publish } =
+    await hostedAlarmRoom(t, { rooms, allowCoHosted: true });
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  child = new Room(sqliteRoomContext(db), { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const log = await createRoom(room, 0, [0, 1], peers[0].privateSeed);
+  const project = await verifyMembership(room, log);
+  assert.deepEqual(await call(0, "membership", { log }), [200, { ok: true, id: project.id, epoch: 1 }]);
+
+  const adminCert = readRoomManifest(directory.manifest).data.admin;
+  let latest = directory;
+  async function enrollSibling(coHosted) {
+    const key = generateSigningKeyPair();
+    const grant = { ...grants[1], instanceId: randomId(), nonce: randomId(), ...(coHosted ? { coHosted: true } : {}) };
+    const proof = prove(grant, key.privateSeed, now());
+    const signed = invite(grant, admin.privateSeed, adminCert);
+    assert.deepEqual(await hosted("enroll", { invite: signed, proof }, key), [200, { status: "pending" }]);
+    latest = await reviseDirectory(latest, authority, "enroll", undefined, now(), proof);
+    assert.deepEqual(await publish(latest), { status: 200, result: { ok: true, version: peers.length } });
+    grants.push(grant);
+    return peers.push(key) - 1;
+  }
+  const coHosted = await enrollSibling(true);
+  const independent = await enrollSibling(false);
+  assert.deepEqual(await call(coHosted, "rooms", {}), [200, { rooms: [] }]);
+  assert.deepEqual(await call(coHosted, "pull", { after: 0 }, project), [401, { error: "invalid_auth" }]);
+  assert.deepEqual(await call(independent, "rooms", {}), [200, { rooms: [{ log, seq: 0 }] }]);
+  assert.deepEqual(await call(independent, "pull", { after: 0 }, project), [200, {}]);
+});
 
 async function legacyDirectoryFixture(t, origin, at) {
   const [master, admin, revoker, ...peers] = Array.from({ length: 6 }, (_, i) =>

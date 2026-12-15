@@ -50,7 +50,7 @@ This implementation keeps revocation history in memory for the lifetime of each 
 
 The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under `asm/v1/enrollment-grant`. The organization master signs invitations for the original agents. The delegated administrator signs invitations for additional agents and instances and includes its certificate, which the verifier checks against the pinned master. Each instance proves possession of its own signing key under `asm/v1/enroll`. The CLI and relay persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the instances' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
 
-After revision 1, the canonical directory body may include `quarantined`, `enrollments`, `revokedAgents`, `checkpoint` and `refresh`, in that order. Omit empty quarantine, enrollment and revocation lists. `quarantined` lists each paused instance's base64url ID once, in directory order. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
+After revision 1, the canonical directory body may include `quarantined`, `enrollments`, `revokedAgents`, `checkpoint`, `refresh` and `admins`, in that order. Omit empty quarantine, enrollment, revocation and administrator lists. `quarantined` lists each paused instance's base64url ID once, in directory order. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
 
 The original manifest and room ID stay fixed, with one instance for each of the initial two to four agents. The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 agents and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
 
@@ -80,6 +80,20 @@ The signer signs the canonical JSON object containing `adminSignature`, `version
 
 Clients pin the effective revision and the administrator revision. A refresh cannot switch to an earlier administrator revision or replace its contents at the same version. A different administrator revision must advance beyond the saved effective revision. A client without saved history cannot detect a newer revision withheld from it. Protect the signer key and retain local state across restarts.
 
+### Administrator rotation
+
+The original manifest identifies the first administrator. Each [rotation](hosted-relay.md#rotate-the-administrator-key) appends a record to `admins` with the new master-signed `certificate`, directory `version`, activation time `activatedAt` and `issued` counts in instance order. Each count includes compacted records. These boundaries identify the issuer of each certificate, even if the endpoint missed several rotations.
+
+When `admins` is present, keep the first certificate of each instance in full. Encode each retained renewal without the repeated 1,952-byte public key. To recover the exact signed bytes, insert the first certificate's key at offset 116 before checking signatures, computing hashes or comparing with saved history. This encoding also applies to renewals issued before the first rotation. A checkpoint still commits to the complete certificate.
+
+For a replacement certificate, the serial is the first 16 bytes of SHA-256 over UTF-8 JSON containing `context`, `room`, `previousAdmin` and `publicKey` in that order, without whitespace. The context is `asm/v1/admin-rotation`. The remaining values are the base64url room ID, full previous administrator certificate and replacement public key. This binds the offline master's signature to the room and predecessor.
+
+Before switching keys, the administrator sends the proposed signed directory to `/v1/hosted/claim-rotation`. The relay checks that it directly rotates the current revision and durably reserves the next revision for that successor key. A retry may present a fresh proposal for the same key. Until publication, the relay can still serve the current snapshot and acknowledge an exact replay. It rejects any advance that omits the reserved rotation. Publication commits the new directory and clears the reservation in one transaction.
+
+If another revision wins the race before reservation, the proposed successor can request the current directory at `/v1/hosted/rotation-base`. The successor signs the request with its pending private key. The relay checks the master signature, certificate lifetime and serial binding to the room and current administrator. The CLI verifies the returned directory against its pinned history before recording the newer published revision. A retry then signs a fresh handover above that revision.
+
+Clients verify the new directory under the latest administrator key and check the handover history against their pinned prefix. The new administrator certifies the existing revocation signer. Earlier instance certificates still verify against their original issuers. The relay checks the active administrator for new enrollment requests. Rotation leaves the organization master, original room ID, membership history and instance keys unchanged.
+
 ### Hosted requests
 
 The hosted CLI signs each enrollment poll and directory read with the instance key. Listing and denying pending requests require the administrator key and its master-signed certificate. These signatures use `asm/v1/request` and cover the caller's role, HTTP method, path, SHA-256 digest of the exact body, timestamp and a random 16-byte nonce. The relay rejects requests outside the five-minute clock window and records accepted nonces in the same transaction as the operation.
@@ -93,6 +107,13 @@ An agent uses the directory slot of its original instance. A signature
 or invitation identifies the concrete instance by its own directory
 slot, with siblings appended in enrollment order.
 
+The original signed room and each project default to independent endpoints.
+Only a hosted organization created with `allowCoHosted` set to `true` can
+approve a delegated grant with `coHosted` set to `true`. Both flags are
+omitted when false. The proof and every certificate for that instance
+must agree with the grant. The administrator attests to the hosting
+arrangement. Operators must re-enroll if the arrangement changes.
+
 Each record carries a base64url body and a detached ML-DSA-65 signature
 over the decoded bytes. Bodies use UTF-8 JSON in the field order below,
 without whitespace or extra fields. Membership signatures use
@@ -100,12 +121,17 @@ without whitespace or extra fields. Membership signatures use
 
 | Record | Fields in order |
 | --- | --- |
-| Creation | `root`, `nonce`, `epoch`, `signer`, `members` |
+| Creation | `root`, `nonce`, `epoch`, `signer`, `members`, optional `allowCoHosted` |
 | Change | `root`, `room`, `epoch`, `previous`, `signer`, `action`, `target` |
 | Invitation | `root`, `creator`, `room`, `head`, `epoch`, `inviter`, `recipient`, `iat`, `exp` |
 
 Creation uses 16 random nonce bytes, epoch 1 and a sorted list of distinct
 agent slots. Its head is the project ID. The creator's agent is the initial administrator.
+The optional project flag must be `true` and requires the same opt-in
+in the original room. The project filters each agent's instances by
+that policy before granting access, signing rights or delivery. The
+first instance retains its slot as the agent identifier even when the
+policy excludes that instance.
 Each subsequent record advances the epoch by one and names the preceding
 head. Its signer must belong to an administrator agent immediately before the change.
 The actions are `add`, `remove`, `promote` and `demote`. Every state requires
@@ -116,7 +142,7 @@ and the availability of active instances for any newly added or promoted agent.
 Invitations use the separate context `asm/v1/room-invite`. They attest to
 a specific head for 24 hours. A current administrator instance can invite
 any current member instance. A current member can also invite a sibling
-of its own agent from its locally pinned project. A new sibling of a
+of its own agent from its locally pinned project. An eligible new sibling of a
 member agent inherits its project role and pins that project by accepting
 an invitation. The CLI verifies the entire signed history, both instances'
 current credentials, the inviter's authority, the intended recipient

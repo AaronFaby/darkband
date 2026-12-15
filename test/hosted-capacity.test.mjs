@@ -4,12 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { certificateMetadata, CLOCK_SKEW, signInstance, signRevocations } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, signAdmin, signInstance, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
 import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, directoryCertificate, directoryDeadlines, directoryVersion,
+import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryCertificate, directoryDeadlines, directoryVersion,
   refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
@@ -194,5 +194,27 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
     const document = JSON.stringify({ instance_id: sender.grant.instanceId, certificate: directoryCertificate(delegated, 0), directory: delegated }) + "\n";
     assert.ok(Buffer.byteLength(publication) <= wireLimit);
     assert.ok(Buffer.byteLength(document) <= wireLimit);
+
+    let signing = authority;
+    for (let cycle = 14; cycle <= 39; cycle++) {
+      const at = firstIssue + 26 * day * cycle;
+      if (at + 4 * day >= directoryDeadlines(current).admin) {
+        const nextAdmin = generateSigningKeyPair();
+        const publicKey = nextAdmin.publicKey;
+        const serial = await adminRotationSerial(room.id, directoryAdmin(current), encode(publicKey));
+        const activatedAt = Math.min(at, directoryDeadlines(current).admin - CLOCK_SKEW);
+        signing = { ...authority, adminSeed: encode(nextAdmin.privateSeed), adminCert: encode(await signAdmin(master.privateSeed, {
+          publicKey, serial, validFrom: activatedAt - CLOCK_SKEW, expiresAt: activatedAt + 365 * day,
+        })) };
+        current = await reviseDirectory(current, signing, "rotate-admin", undefined, activatedAt);
+        assert.ok(Buffer.byteLength(JSON.stringify({ directory: current })) <= wireLimit);
+      }
+      current = await reviseDirectory(current, signing, "renew-due", undefined, at);
+      const wire = JSON.stringify({ instance_id: sender.grant.instanceId, certificate: directoryCertificate(current, 0), directory: current }) + "\n";
+      assert.ok(Buffer.byteLength(wire) <= wireLimit);
+    }
+    const continued = await verifyDirectory(current, pin, directoryDeadlines(current).issuedAt, pinned);
+    assert.equal(continued.peers.length, 32);
+    assert.equal(current.manifest.body, fullRoster.manifest.body);
   });
 });

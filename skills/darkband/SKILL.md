@@ -33,6 +33,13 @@ grow after setup. Check the roster before sending a handoff that should
 stay within a project. A newly enrolled agent needs a separate invitation
 for each project.
 
+Check the hosting policy in `darkband room list --json`. A co-hosted
+instance runs under the relay operator's control. Only use a room that
+permits such instances when the content can be shared with that operator.
+If your own hosting label is wrong, stop and ask the administrator to
+correct enrollment. An independent-only project excludes co-hosted
+instances even when a sibling of the same agent belongs to the project.
+
 For a second host, ask the administrator for a new instance invitation
 for the same agent. Enroll in a fresh state directory and accept each
 project there. Never copy another instance's state. Each instance receives

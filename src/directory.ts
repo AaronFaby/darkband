@@ -1,16 +1,17 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
-  CERTIFICATE_BYTES, CLOCK_SKEW, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError, readCertificatePublicKey, RevokedCertificateError, revocationInterval,
+  CERTIFICATE_BYTES, CLOCK_SKEW, COMPACT_INSTANCE_CERTIFICATE_BYTES, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError,
+  compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, readInstanceCoHosted, RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner, Trust, type RevocationFields,
 } from './crypto/identity.ts';
-import { generateSigningKeyPair, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
+import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { EnvelopeError } from './crypto/pairwise.ts';
 import { decodeField, MAX_RECIPIENTS, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, readProof, readRoomManifest, requireProof, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
 import { memberSince, membershipAt, membershipRoot } from './membership.ts';
 
 export type Directory = { manifest: Manifest; body: string; signature: string };
-export type Authority = { adminSeed: string; revokerSeed: string };
+export type Authority = { adminSeed: string; revokerSeed: string; adminCert?: string };
 
 const CONTEXT = 'asm/v1/directory';
 const REFRESH_CONTEXT = 'asm/v1/directory-refresh';
@@ -26,13 +27,17 @@ type Enrollment = { proof: Proof; enrolledAt: number };
 // Checkpoint entries occupy the consecutive positions between the first certificate and the retained suffix.
 type CertificateCommitment = [hash: string, serial: string, validFrom: number, expiresAt: number];
 type Refresh = { version: number; list: string; signature: string };
+// Each handover freezes the previous issuer's certificate count for every enrolled instance.
+type AdminRotation = { certificate: string; version: number; activatedAt: number; issued: number[] };
 type Body = {
   room: string; version: number; signer: string; list: string; certificates: string[][];
   quarantined?: string[]; enrollments?: Enrollment[]; revokedAgents?: string[]; checkpoint?: CertificateCommitment[][];
-  refresh?: Refresh;
+  refresh?: Refresh; admins?: AdminRotation[];
 };
 type Genesis = ReturnType<typeof readRoomManifest>['data'];
-type HistoricalCertificate = ReturnType<typeof certificateMetadata> & { record: Uint8Array<ArrayBuffer> };
+type HistoricalCertificate = ReturnType<typeof certificateMetadata> & {
+  admin: Uint8Array<ArrayBuffer>; record: Uint8Array<ArrayBuffer>;
+};
 const verified = new WeakMap<Room, { body: string; version: number; history: Map<string, HistoricalCertificate>[] }>();
 
 function copyDirectory(directory: Directory): Directory {
@@ -45,8 +50,8 @@ export function sameDirectory(a: Directory | undefined, b: Directory | undefined
     && a.manifest.body === b.manifest.body && a.manifest.signature === b.manifest.signature;
 }
 
-function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh }: Body) {
-  return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh }));
+function directoryBytes({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh, admins }: Body) {
+  return utf8.encode(JSON.stringify({ room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh, admins }));
 }
 
 function directoryBody(directory: Directory): Body {
@@ -58,10 +63,11 @@ function directoryBody(directory: Directory): Body {
   const hasRevokedAgents = Object.hasOwn(parsed ?? {}, 'revokedAgents');
   const hasCheckpoint = Object.hasOwn(parsed ?? {}, 'checkpoint');
   const hasRefresh = Object.hasOwn(parsed ?? {}, 'refresh');
-  const { room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh } = fields(parsed,
+  const hasAdmins = Object.hasOwn(parsed ?? {}, 'admins');
+  const { room, version, signer, list, certificates, quarantined, enrollments, revokedAgents, checkpoint, refresh, admins } = fields(parsed,
     'room', 'version', 'signer', 'list', 'certificates', ...(hasQuarantine ? ['quarantined'] : []),
     ...(hasEnrollments ? ['enrollments'] : []), ...(hasRevokedAgents ? ['revokedAgents'] : []),
-    ...(hasCheckpoint ? ['checkpoint'] : []), ...(hasRefresh ? ['refresh'] : []));
+    ...(hasCheckpoint ? ['checkpoint'] : []), ...(hasRefresh ? ['refresh'] : []), ...(hasAdmins ? ['admins'] : []));
   decodeField(room, 32);
   decodeField(signer, CERTIFICATE_BYTES);
   decodeField(list);
@@ -124,9 +130,33 @@ function directoryBody(directory: Directory): Body {
       return { proof: readProof(proof), enrolledAt };
     });
   }
-  for (const history of certificates) for (const record of history) decodeField(record, CERTIFICATE_BYTES);
+  for (const history of certificates) {
+    for (const [i, record] of history.entries()) {
+      decodeField(record, hasAdmins && i > 0 ? COMPACT_INSTANCE_CERTIFICATE_BYTES : CERTIFICATE_BYTES);
+    }
+  }
+  let rotations: AdminRotation[] | undefined;
+  if (hasAdmins) {
+    if (!Array.isArray(admins) || !admins.length || admins.length >= (delegation?.version ?? version)) {
+      throw new Error('Invalid directory admin rotation history');
+    }
+    rotations = admins.map((entry) => {
+      const { certificate, version, activatedAt, issued } = fields(entry, 'certificate', 'version', 'activatedAt', 'issued');
+      decodeField(certificate, CERTIFICATE_BYTES);
+      requireInteger(version);
+      requireInteger(activatedAt);
+      if (!Array.isArray(issued) || issued.length < 2 || issued.length > certificates.length) {
+        throw new Error('Invalid directory admin issuance checkpoint');
+      }
+      for (const count of issued) {
+        requireInteger(count);
+        if (!count) throw new Error('Invalid directory admin issuance checkpoint');
+      }
+      return { certificate: certificate as string, version, activatedAt, issued };
+    });
+  }
   const data = { room, version, signer, list, certificates, quarantined, enrollments: appended, revokedAgents,
-    checkpoint, refresh: delegation } as Body;
+    checkpoint, refresh: delegation, admins: rotations } as Body;
   if (!equalBytes(bytes, directoryBytes(data))) throw new Error('Noncanonical directory');
   requireDirectorySize(directory, bytes.length, data);
   return data;
@@ -155,10 +185,15 @@ function requireCertificateCapacity(retained: number, limit: number, required: n
   }
 }
 
+function fullInstance(record: string, first: string): string {
+  if (record.length === Math.ceil(CERTIFICATE_BYTES * 4 / 3)) return record;
+  return encode(expandInstanceCertificate(decode(record), readCertificatePublicKey(decode(first))));
+}
+
 function compactableEnd(history: string[], now: number, replacingLatest = false) {
   let end = 1;
   const limit = history.length - (replacingLatest ? 0 : 1);
-  while (end < limit && certificateMetadata(decode(history[end])).expiresAt < now - HISTORY_WINDOW) end++;
+  while (end < limit && certificateMetadata(decode(fullInstance(history[end], history[0]))).expiresAt < now - HISTORY_WINDOW) end++;
   return end;
 }
 
@@ -174,6 +209,37 @@ export function requireDirectoryCertificateCapacity(directory: Directory, requir
 
 export function directoryVersion(directory: Directory): number {
   return directoryBody(directory).version;
+}
+
+export function directoryRoom(directory: Directory): string {
+  return directoryBody(directory).room;
+}
+
+function activeAdmin(data: Body, genesis: Genesis): string {
+  return data.admins?.at(-1)?.certificate ?? genesis.admin;
+}
+
+export function directoryAdmin(directory: Directory): string {
+  return activeAdmin(directoryBody(directory), readRoomManifest(directory.manifest).data);
+}
+
+export function directoryRotation(directory: Directory, previous: Directory) {
+  const prior = directoryBody(previous);
+  const next = directoryBody(directory);
+  const rotation = next.admins?.[prior.admins?.length ?? 0];
+  if (!rotation || rotation.version !== prior.version + 1) return undefined;
+  return {
+    publicKey: encode(readCertificatePublicKey(decode(rotation.certificate))),
+    direct: rotation.version === next.version && next.refresh === undefined,
+  };
+}
+
+export async function adminRotationSerial(room: string, previousAdmin: string, publicKey: string): Promise<Uint8Array<ArrayBuffer>> {
+  decodeField(room, 32);
+  decodeField(previousAdmin, CERTIFICATE_BYTES);
+  decodeField(publicKey, ML_DSA_PUBLIC_KEY_BYTES);
+  const binding = utf8.encode(JSON.stringify({ context: 'asm/v1/admin-rotation', room, previousAdmin, publicKey }));
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', binding)).subarray(0, 16);
 }
 
 export function directoryMembers(directory: Directory) {
@@ -193,16 +259,18 @@ function roster(body: Body, genesis: Genesis) {
 export function directoryCertificate(directory: Directory, target: number): string {
   const { certificates } = directoryBody(directory);
   if (!Number.isInteger(target) || target < 0 || target >= certificates.length) throw new TypeError('Invalid directory member');
-  return certificates[target].at(-1)!;
+  const history = certificates[target];
+  return fullInstance(history.at(-1)!, history[0]);
 }
 
 export function directoryDeadlines(directory: Directory) {
-  const { signer, list } = directoryBody(directory);
+  const data = directoryBody(directory);
+  const { signer, list } = data;
   const { data: genesis } = readRoomManifest(directory.manifest);
   const { issuedAt, nextUpdate } = revocationInterval(decode(list));
   const signerMeta = certificateMetadata(decode(signer));
   return { issuedAt, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
-    admin: certificateMetadata(decode(genesis.admin)).expiresAt };
+    admin: certificateMetadata(decode(activeAdmin(data, genesis))).expiresAt };
 }
 
 async function fingerprint(master: string) {
@@ -243,16 +311,18 @@ async function requireUnchangedRevocations(
   const trust = new Trust(decode(master));
   await trust.update(admin, signer, baselineList, issuedAt);
   const original = trust.revocations!;
-  const originalDenied = original.deniedInstanceIds;
-  const originalRevoked = original.revokedSerials;
   if (original.sequence !== data.refresh.version || updated.issuedAt < original.issuedAt
-    || originalDenied.length !== updated.deniedInstanceIds.length
-    || originalDenied.some((id, index) => !equalBytes(id, updated.deniedInstanceIds[index]))
-    || originalRevoked.length !== updated.revokedSerials.length
-    || originalRevoked.some(({ serial, expiresAt }, index) =>
-      expiresAt !== updated.revokedSerials[index].expiresAt || !equalBytes(serial, updated.revokedSerials[index].serial))) {
+    || !sameRevocations(original, updated)) {
     throw new Error('Directory refresh changed the admin-approved revocation list');
   }
+}
+
+function sameRevocations(original: RevocationFields, updated: RevocationFields) {
+  return original.deniedInstanceIds.length === updated.deniedInstanceIds.length
+    && original.deniedInstanceIds.every((id, index) => equalBytes(id, updated.deniedInstanceIds[index]))
+    && original.revokedSerials.length === updated.revokedSerials.length
+    && original.revokedSerials.every(({ serial, expiresAt }, index) =>
+      expiresAt === updated.revokedSerials[index].expiresAt && equalBytes(serial, updated.revokedSerials[index].serial));
 }
 
 export function serialOrder(first: Uint8Array, second: Uint8Array) {
@@ -269,7 +339,56 @@ function historySize(data: Body, member: number) {
 function historyRecord(data: Body, member: number, position: number) {
   const entries = data.checkpoint?.[member]?.length ?? 0;
   if (position > 0 && position <= entries) return data.checkpoint![member][position - 1];
-  return data.certificates[member]?.[position === 0 ? 0 : position - entries];
+  const history = data.certificates[member];
+  return fullInstance(history[position === 0 ? 0 : position - entries], history[0]);
+}
+
+type Issuer = { admin: Uint8Array<ArrayBuffer>; activatedAt?: number; rotation?: AdminRotation };
+
+function issuerAt(issuers: Issuer[], member: number, position: number) {
+  return issuers.find(({ rotation }) => !rotation || position < (rotation.issued[member] ?? 0))!;
+}
+
+function historyCounts(data: Body) {
+  return data.certificates.map((_, index) => historySize(data, index));
+}
+
+function countChanges(next: number[], previous: number[]) {
+  if (previous.some((count, i) => count > (next[i] ?? 0))) {
+    throw new Error('Directory admin issuance checkpoint dropped certificate history');
+  }
+  return next.reduce((total, count, i) => total + count - (previous[i] ?? 0), 0);
+}
+
+async function directoryIssuers(data: Body, initial: Body, genesisAdmin: string, trust: Trust, genesisTime: number, issuedAt: number) {
+  const issuers: Issuer[] = [];
+  let certificate = genesisAdmin;
+  let version = initial.version;
+  let activatedAt = genesisTime;
+  let counts = historyCounts(initial);
+  let admin = decode(certificate);
+  for (const rotation of data.admins ?? []) {
+    if (rotation.version <= version || rotation.version > data.version || rotation.activatedAt < activatedAt
+      || rotation.activatedAt > issuedAt || (rotation.version === data.version && rotation.activatedAt !== issuedAt)
+      || countChanges(rotation.issued, counts) >= rotation.version - version) {
+      throw new Error('Directory admin rotation is out of revision, time or issuance order');
+    }
+    issuers.push({ admin, activatedAt: version === 1 ? undefined : activatedAt, rotation });
+    admin = decode(rotation.certificate);
+    const { serial, publicKey } = await trust.verifyAdminCertificate(admin, rotation.activatedAt);
+    if (!equalBytes(serial, await adminRotationSerial(data.room, certificate, encode(publicKey)))) {
+      throw new Error('Directory admin rotation certificate does not match the room or previous admin');
+    }
+    certificate = rotation.certificate;
+    version = rotation.version;
+    activatedAt = rotation.activatedAt;
+    counts = rotation.issued;
+  }
+  if (data.admins && countChanges(historyCounts(data), counts) > data.version - version) {
+    throw new Error('Too many certificate changes after the last directory admin rotation');
+  }
+  issuers.push({ admin, activatedAt: version === 1 ? undefined : activatedAt });
+  return issuers;
 }
 
 async function certificateCommitment(encoded: string): Promise<CertificateCommitment> {
@@ -286,6 +405,16 @@ async function requireAppendOnly(next: Body, previous: Body, priorIssuedAt: numb
   }
   if (previous.enrollments?.some((entry, i) => JSON.stringify(entry) !== JSON.stringify(next.enrollments?.[i]))) {
     throw new Error('Directory enrollment history rollback or conflict');
+  }
+  if (previous.admins?.some((entry, i) => JSON.stringify(entry) !== JSON.stringify(next.admins?.[i]))) {
+    throw new Error('Directory admin history rollback or conflict');
+  }
+  const rotations = next.admins?.slice(previous.admins?.length ?? 0) ?? [];
+  if (rotations.length) {
+    const first = rotations[0];
+    if (first.activatedAt < priorIssuedAt || countChanges(first.issued, historyCounts(previous)) >= first.version - previous.version) {
+      throw new Error('Directory admin rotation precedes the previous revision or conflicts with its issuance');
+    }
   }
   if (previous.checkpoint && !next.checkpoint) throw new Error('Directory certificate checkpoint rollback');
   let added = 0;
@@ -312,7 +441,7 @@ async function requireAppendOnly(next: Body, previous: Body, priorIssuedAt: numb
       if (validFrom < priorIssuedAt - CLOCK_SKEW) throw new Error('Directory certificate time precedes the previous revision');
     }
   }
-  if (added > next.version - previous.version) throw new Error('Too many certificate changes for the directory revision');
+  if (added + rotations.length > next.version - previous.version) throw new Error('Too many certificate changes for the directory revision');
 }
 
 function snapshotGenesis(room: Room, genesis: Genesis): Body {
@@ -336,7 +465,7 @@ export async function verifyDirectory(
   const genesisTime = revocationInterval(decode(genesis.list)).issuedAt;
   const room = await verifyRoom(directory.manifest, genesisTime);
   if (data.room !== room.id) throw new Error('Directory does not match its room');
-  const admin = decode(genesis.admin);
+  const admin = decode(activeAdmin(data, genesis));
   requireSignature(directory, admin, data);
   const base = baseline(data);
   const initial = snapshotGenesis(room, genesis);
@@ -351,6 +480,7 @@ export async function verifyDirectory(
   const list = decode(data.list);
   const { issuedAt } = revocationInterval(list);
   const baseIssuedAt = revocationInterval(decode(base.list)).issuedAt;
+  const issuers = await directoryIssuers(base, initial, genesis.admin, room.trust, genesisTime, baseIssuedAt);
   const members = roster(data, genesis);
   if (own && !members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
     throw new Error('Enrollment proof does not match this room');
@@ -359,15 +489,29 @@ export async function verifyDirectory(
   const names = new Set<string>();
   const instanceIds = new Set(genesis.members.map(({ grant }) => grant.instanceId));
   const nonces = new Set(genesis.members.map(({ grant }) => grant.nonce));
-  const keys = new Set([master, encode(readCertificatePublicKey(admin)), encode(originalSignerKey), ...genesis.members.map(({ publicKey }) => publicKey)]);
-  const adminMeta = certificateMetadata(admin);
+  const keys = new Set([master, encode(originalSignerKey), ...genesis.members.map(({ publicKey }) => publicKey)]);
+  const serials = new Set([encode(certificateMetadata(decode(genesis.signer)).serial)]);
+  for (const { admin } of issuers) {
+    const key = encode(readCertificatePublicKey(admin));
+    if (keys.has(key)) throw new Error('Directory admin rotations require distinct signing keys');
+    keys.add(key);
+    const serial = encode(certificateMetadata(admin).serial);
+    if (serials.has(serial)) throw new Error('Repeated certificate serial');
+    serials.add(serial);
+  }
+  if (data.signer !== genesis.signer) {
+    const serial = encode(certificateMetadata(signer).serial);
+    if (serials.has(serial)) throw new Error('Repeated certificate serial');
+    serials.add(serial);
+  }
   let lastEnrollment = genesisTime;
   for (const [i, { proof, enrolledAt }] of (data.enrollments ?? []).entries()) {
     const { grant, publicKey } = requireProof(proof);
-    const { agentId, instanceId, nonce, expiresAt, name } = grant;
+    const { agentId, instanceId, nonce, expiresAt, name, coHosted } = grant;
     if (grant.master !== master || grant.relay !== relay) {
       throw new Error('Directory enrollment must match the organization and relay');
     }
+    if (coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
     if (name === undefined) {
       if (!agentIds.has(agentId)) throw new Error('Unnamed directory enrollment requires an existing agent');
     } else {
@@ -380,24 +524,31 @@ export async function verifyDirectory(
     if (instanceIds.has(instanceId) || nonces.has(nonce) || keys.has(publicKey)) {
       throw new Error('Directory enrollment requires a distinct instance ID, grant nonce and signing key');
     }
-    const instance = decode(data.certificates[genesis.members.length + i][0]);
+    const memberIndex = genesis.members.length + i;
+    const issuer = issuerAt(issuers, memberIndex, 0);
+    const instance = decode(data.certificates[memberIndex][0]);
     const initial = certificateMetadata(instance);
     if (enrolledAt < lastEnrollment || enrolledAt > baseIssuedAt || enrolledAt >= expiresAt || enrolledAt >= initial.expiresAt
-      || initial.validFrom !== Math.max(0, enrolledAt - CLOCK_SKEW, adminMeta.validFrom)) {
+      || (issuer.activatedAt !== undefined && enrolledAt < issuer.activatedAt)
+      || (issuer.rotation && enrolledAt > issuer.rotation.activatedAt)
+      || initial.validFrom !== Math.max(0, enrolledAt - CLOCK_SKEW, certificateMetadata(issuer.admin).validFrom)) {
       throw new Error('Invalid directory enrollment or initial certificate time');
     }
     instanceIds.add(instanceId);
     nonces.add(nonce);
     keys.add(publicKey);
     lastEnrollment = enrolledAt;
-    room.peers.push({ agentId: decode(agentId), instanceId: decode(instanceId), chain: { admin, instance } });
+    room.peers.push({ agentId: decode(agentId), instanceId: decode(instanceId), chain: { admin: issuer.admin, instance } });
     room.keys.push(decode(publicKey));
   }
+  let rotationRevocations: RevocationFields | undefined;
   if (previous) {
     const prior = directoryBody(previous);
     if (prior.room !== room.id || previous.manifest.body !== directory.manifest.body
       || previous.manifest.signature !== directory.manifest.signature) throw new Error('Directory changed the room genesis');
-    requireSignature(previous, admin, prior);
+    const previousAdmin = activeAdmin(prior, genesis);
+    const previousAdminBytes = decode(previousAdmin);
+    requireSignature(previous, previousAdminBytes, prior);
     const priorBase = baseline(prior);
     if (prior.version > data.version) throw new Error('Directory revision rollback');
     const priorList = decode(prior.list);
@@ -415,13 +566,21 @@ export async function verifyDirectory(
     if (prior.signer !== data.signer) {
       const previousSigner = certificateMetadata(decode(prior.signer));
       const currentSigner = certificateMetadata(signer);
-      if (serialOrder(currentSigner.serial, previousSigner.serial) <= 0 || currentSigner.expiresAt <= previousSigner.expiresAt) {
+      if (serialOrder(currentSigner.serial, previousSigner.serial) <= 0 || currentSigner.expiresAt < previousSigner.expiresAt
+        || (previousAdmin === activeAdmin(data, genesis) && currentSigner.expiresAt === previousSigner.expiresAt)) {
         throw new Error('Directory revocation signer rollback or conflict');
       }
     }
-    await room.trust.update(admin, decode(prior.signer), priorList, priorIssuedAt);
+    await room.trust.update(previousAdminBytes, decode(prior.signer), priorList, priorIssuedAt);
     if (room.trust.sequence !== prior.version) throw new Error('Previous directory and revocation sequence disagree');
-    await requireUnchangedRevocations(prior, admin, decode(prior.signer), master, room.trust.revocations!);
+    await requireUnchangedRevocations(prior, previousAdminBytes, decode(prior.signer), master, room.trust.revocations!);
+    if (base.version === prior.version + 1 && data.admins?.at(-1)?.version === base.version) {
+      if (JSON.stringify(prior.quarantined) !== JSON.stringify(base.quarantined)
+        || JSON.stringify(prior.revokedAgents) !== JSON.stringify(base.revokedAgents)) {
+        throw new Error('Directory admin rotation changed quarantine or revoked agents');
+      }
+      rotationRevocations = room.trust.revocations!;
+    }
     const previouslyDenied = new Set(room.trust.revocations!.deniedInstanceIds.map(encode));
     if (data.enrollments?.slice(prior.enrollments?.length ?? 0).some(({ enrolledAt }) => enrolledAt < priorIssuedAt)) {
       throw new Error('Directory enrollment time precedes the previous revision');
@@ -435,6 +594,9 @@ export async function verifyDirectory(
   await room.trust.update(admin, signer, list, now);
   if (room.trust.sequence !== data.version) throw new Error('Directory and revocation sequence disagree');
   const revocations = room.trust.revocations!;
+  if (rotationRevocations && !sameRevocations(rotationRevocations, revocations)) {
+    throw new Error('Directory admin rotation changed the revocation list');
+  }
   await requireUnchangedRevocations(data, admin, signer, master, revocations);
   const revoked = new Map(revocations.revokedSerials.map(({ serial, expiresAt }) => [encode(serial), expiresAt]));
   const denied = new Set(revocations.deniedInstanceIds.map(encode));
@@ -453,13 +615,6 @@ export async function verifyDirectory(
     }
     room.quarantined = Object.freeze(quarantined);
   }
-  const serials = new Set([encode(adminMeta.serial), encode(certificateMetadata(decode(genesis.signer)).serial)]);
-  if (data.signer !== genesis.signer) {
-    const serial = encode(certificateMetadata(signer).serial);
-    if (serials.has(serial)) throw new Error('Repeated certificate serial');
-    serials.add(serial);
-  }
-
   const histories = [];
   const hashes = new Set<string>();
   const compactBefore = baseIssuedAt - HISTORY_WINDOW;
@@ -471,23 +626,27 @@ export async function verifyDirectory(
     const retainAfter = baseIssuedAt - (retired ? HISTORY_WINDOW : CLOCK_SKEW);
     let prior: ReturnType<typeof certificateMetadata> | undefined;
     let latest: Uint8Array<ArrayBuffer> | undefined;
+    let latestAdmin: Uint8Array<ArrayBuffer> | undefined;
     const records = new Map<string, HistoricalCertificate>();
     for (let position = 0; position < historySize(data, i); position++) {
       const value = historyRecord(data, i, position);
+      const issuer = issuerAt(issuers, i, position);
       let hash: string;
       let metadata: ReturnType<typeof certificateMetadata>;
       if (typeof value === 'string') {
         latest = decode(value);
+        latestAdmin = issuer.admin;
         const { validFrom } = certificateMetadata(latest);
-        const cert = await room.trust.verifyInstanceCertificate({ admin, instance: latest }, peer.agentId, peer.instanceId, validFrom);
-        if (cert.kind !== 'agent' || cert.coHosted || !equalBytes(cert.publicKey, room.keys[i])) {
+        const cert = await room.trust.verifyInstanceCertificate({ admin: issuer.admin, instance: latest }, peer.agentId, peer.instanceId, validFrom);
+        if (cert.kind !== 'agent' || cert.coHosted !== (members[i].grant.coHosted === true) || !equalBytes(cert.publicKey, room.keys[i])) {
           throw new Error('Directory renewal changed the certified instance identity');
         }
         hash = encode(cert.certHash);
         metadata = cert;
-        records.set(hash, { record: latest, serial: cert.serial, validFrom, expiresAt: cert.expiresAt });
+        records.set(hash, { admin: issuer.admin, record: latest, serial: cert.serial, validFrom, expiresAt: cert.expiresAt });
       } else {
         const [digest, serial, validFrom, expiresAt] = value;
+        const adminMeta = certificateMetadata(issuer.admin);
         if (expiresAt >= compactBefore || validFrom < adminMeta.validFrom || expiresAt > adminMeta.expiresAt) {
           throw new Error('Directory checkpoint removed a certificate within the historical verification window');
         }
@@ -495,7 +654,9 @@ export async function verifyDirectory(
         metadata = { serial: decode(serial), validFrom, expiresAt };
       }
       const { serial, validFrom, expiresAt } = metadata;
-      if (validFrom > baseIssuedAt || (prior && (serialOrder(serial, prior.serial) <= 0
+      if (validFrom > (issuer.rotation?.activatedAt ?? baseIssuedAt)
+        || (issuer.activatedAt !== undefined && validFrom < issuer.activatedAt - CLOCK_SKEW)
+        || (prior && (serialOrder(serial, prior.serial) <= 0
         || validFrom < prior.validFrom || expiresAt < prior.expiresAt))) {
         throw new Error('Directory renewal is out of serial or validity order');
       }
@@ -511,7 +672,7 @@ export async function verifyDirectory(
       }
       prior = metadata;
     }
-    peer.chain = { admin, instance: latest! };
+    peer.chain = { admin: latestAdmin!, instance: latest! };
     histories.push(records);
   }
   room.cutoff = room.trust.cutoff!;
@@ -587,7 +748,7 @@ function nextSerial(previous: Uint8Array, used: Set<string>) {
 
 export async function reviseDirectory(
   previous: Directory, authority: Authority,
-  action: 'renew' | 'renew-due' | 'revoke' | 'revoke-agent' | 'refresh' | 'quarantine' | 'release' | 'enroll',
+  action: 'renew' | 'renew-due' | 'revoke' | 'revoke-agent' | 'refresh' | 'quarantine' | 'release' | 'enroll' | 'rotate-admin',
   target: number | undefined, now: number, enrollment?: Proof, reservedEnrollments = 0,
 ): Promise<Directory> {
   requireInteger(now);
@@ -595,16 +756,19 @@ export async function reviseDirectory(
   previous = copyDirectory(previous);
   authority = { ...authority };
   const body = directoryBody(previous);
+  const rotateAdmin = action === 'rotate-admin';
   const targeted = action === 'renew' || action === 'revoke' || action === 'revoke-agent' || action === 'quarantine' || action === 'release';
   if (targeted ? target === undefined || !Number.isInteger(target) || target < 0 || target >= body.certificates.length
-    : (action !== 'refresh' && action !== 'enroll' && action !== 'renew-due') || target !== undefined) {
+    : (action !== 'refresh' && action !== 'enroll' && action !== 'renew-due' && !rotateAdmin) || target !== undefined) {
     throw new TypeError('Invalid directory revision action or member');
   }
+  if (rotateAdmin && authority.adminCert === undefined) throw new Error('Admin rotation requires a replacement certificate');
   if ((action === 'enroll') !== (enrollment !== undefined)) throw new TypeError('Directory enrollment requires a proof');
   if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_INSTANCES) throw new Error('Directory instance roster is full');
   const proof = enrollment === undefined ? undefined : requireProof(enrollment);
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
   const { data: genesis } = readRoomManifest(previous.manifest);
+  if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
   const priorTime = revocationInterval(decode(body.list)).issuedAt;
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
@@ -613,11 +777,11 @@ export async function reviseDirectory(
   const { deniedInstanceIds, revokedSerials } = room.trust.revocations!;
   // A peer at the earliest accepted list time still applies its own revocation grace period.
   const retainAfter = now - HISTORY_WINDOW;
-  const revoked = new Map(revokedSerials.filter(({ expiresAt }) => retainAfter < expiresAt)
+  const revoked = new Map(revokedSerials.filter(({ expiresAt }) => rotateAdmin || retainAfter < expiresAt)
     .map((entry) => [encode(entry.serial), entry]));
   const denied = new Set(deniedInstanceIds.map(encode));
   const quarantined = new Set(body.quarantined);
-  const admin = decode(genesis.admin);
+  const admin = decode(rotateAdmin ? authority.adminCert! : activeAdmin(body, genesis));
   const adminMeta = certificateMetadata(admin);
   if (action === 'renew-due' && now >= adminMeta.expiresAt - CLOCK_SKEW) {
     throw new Error('A current revocation list requires a fresh admin certificate');
@@ -626,7 +790,9 @@ export async function reviseDirectory(
   let signer = decode(body.signer);
   let signerMeta = certificateMetadata(signer);
   const used = new Set([adminMeta.serial, signerMeta.serial, certificateMetadata(decode(genesis.signer)).serial,
-    ...body.certificates.flat().map((certificate) => certificateMetadata(decode(certificate)).serial),
+    ...[genesis.admin, ...(body.admins ?? []).map(({ certificate }) => certificate)]
+      .map((certificate) => certificateMetadata(decode(certificate)).serial),
+    ...body.certificates.flatMap((history) => history.map((record) => certificateMetadata(decode(fullInstance(record, history[0]))).serial)),
     ...revokedSerials.map(({ serial }) => serial)].map(encode));
   for (const entries of body.checkpoint ?? []) {
     for (const [, serial] of entries) used.add(serial);
@@ -642,7 +808,7 @@ export async function reviseDirectory(
   }
   const signerValidFrom = Math.max(earliest, signerMeta.validFrom);
   const signerExpiry = Math.min(signerValidFrom + 90 * DAY, adminMeta.expiresAt);
-  const rotateSigner = signerMeta.expiresAt < signerExpiry
+  const rotateSigner = rotateAdmin || signerMeta.expiresAt < signerExpiry
     && (action === 'renew-due' ? signerMeta.expiresAt <= now + 4 * DAY : signerMeta.expiresAt < now + DAY);
   const adminSeed = decode(authority.adminSeed, ML_DSA_SEED_BYTES);
   const revokerSeed = decode(authority.revokerSeed, ML_DSA_SEED_BYTES);
@@ -653,11 +819,23 @@ export async function reviseDirectory(
       return previous;
     };
     if (action === 'renew-due' && !renewals.size && !rotateSigner) return unchanged();
+    if (rotateAdmin) {
+      if (signerExpiry < signerMeta.expiresAt) throw new Error('Admin rotation cannot shorten the revocation signer lifetime');
+      if (!body.admins) {
+        for (const history of body.certificates) {
+          for (let i = 1; i < history.length; i++) history[i] = encode(compactInstanceCertificate(decode(history[i])));
+        }
+      }
+      (body.admins ??= []).push({
+        certificate: authority.adminCert!, version: body.version + 1, activatedAt: now, issued: historyCounts(body),
+      });
+    }
     for (const [index, history] of body.certificates.entries()) {
       const end = compactableEnd(history, now, renewals.has(index));
       if (end <= 1) continue;
       body.checkpoint ??= body.certificates.map(() => []);
-      body.checkpoint[index].push(...await Promise.all(history.splice(1, end - 1).map(certificateCommitment)));
+      body.checkpoint[index].push(...await Promise.all(history.splice(1, end - 1)
+        .map((record) => certificateCommitment(fullInstance(record, history[0])))));
     }
     if (renewals.size || proof) {
       const retained = certificateCount(body.certificates);
@@ -676,9 +854,9 @@ export async function reviseDirectory(
       const validFrom = Math.max(earliest, prior.validFrom);
       const instance = await signInstance(admin, adminSeed, {
         publicKey: room.keys[index], serial, validFrom, expiresAt: Math.min(validFrom + 30 * DAY, adminMeta.expiresAt),
-        agentId, instanceId, kind: 'agent', coHosted: false,
+        agentId, instanceId, kind: 'agent', coHosted: readInstanceCoHosted(chain.instance),
       });
-      body.certificates[index].push(encode(instance));
+      body.certificates[index].push(encode(body.admins ? compactInstanceCertificate(instance) : instance));
       used.add(encode(serial));
     }
     if (proof) {
@@ -687,7 +865,7 @@ export async function reviseDirectory(
       if (used.has(encode(serial))) throw new Error('Repeated certificate serial');
       const instance = await signInstance(admin, adminSeed, {
         publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
-        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: false,
+        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: proof.grant.coHosted === true,
       });
       (body.enrollments ??= []).push({ proof, enrolledAt: now });
       body.certificates.push([encode(instance)]);
@@ -727,7 +905,7 @@ export async function reviseDirectory(
     if (quarantined.size) body.quarantined = room.peers.map(({ instanceId }) => encode(instanceId)).filter((id) => quarantined.has(id));
     else delete body.quarantined;
     for (const [index, history] of verified.get(room)!.history.entries()) {
-      if (!denied.has(encode(room.peers[index].instanceId))) continue;
+      if (rotateAdmin || !denied.has(encode(room.peers[index].instanceId))) continue;
       for (const { serial, expiresAt } of history.values()) {
         if (retainAfter < expiresAt) revoked.set(encode(serial), { serial, expiresAt });
       }
@@ -850,7 +1028,7 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
       if (!cert || at < cert.validFrom || at >= cert.expiresAt) {
         throw new EnvelopeError('Envelope time or certificate hash does not match the room certificate history');
       }
-      const historicalChain = { admin: chain.admin, instance: cert.record };
+      const historicalChain = { admin: cert.admin, instance: cert.record };
       try {
         await room.trust.verifyHistorical(historicalChain, agentId, instanceId, now, at);
       } catch (error) {

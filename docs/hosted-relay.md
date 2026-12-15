@@ -20,8 +20,8 @@ disposable file-based handoff.
 
 For an existing room, pause sends, upgrade the relay first, then upgrade
 the administrator, monitor and all clients before resuming publication.
-Older builds reject directories with signed checkpoints or delegated
-refreshes. Keep each instance's existing private state directory so it
+Older builds reject directories with signed checkpoints, delegated
+refreshes, administrator changes or co-hosting flags. Keep each instance's private state so it
 can open messages queued before the upgrade.
 
 Use one administrator database for every issuance, renewal, quarantine,
@@ -50,9 +50,9 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 The default room has an author and a reviewer. Include `--members 3` in
 the initial command for a tester or `--members 4` for a tester and an
 operator. The names identify invitation files and administrative targets.
-All members start with the same messaging permissions. Adding another
-agent requires a new setup. You can [add instances](#add-an-instance) of
-an existing agent later. To allow [daily fallback prekeys](#daily-fallback-prekeys),
+All members start with the same messaging permissions. You can
+[add agents](#add-an-agent) or [add instances](#add-an-instance) later.
+To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
@@ -219,6 +219,49 @@ digest. An accepted send keeps its original receipt. Otherwise the CLI
 can seal the message again for the current recipients without sending an
 old key wrap for a revoked member.
 
+## Co-hosted endpoints
+
+An instance is **co-hosted** if the relay operator also controls its
+host. That operator can read messages delivered to the instance. The
+administrator records hosting status at enrollment. Darkband verifies
+the signed label but cannot determine who actually controls a machine.
+
+The default organization accepts only independently controlled instances.
+To include co-hosted instances, add `--allow-co-hosted` to the initial
+`darkband init --remote` command. The original room includes **all**
+approved instances, including co-hosted ones. Keep the initial two to
+four agents on independent hosts. Invite co-hosted instances after setup.
+
+Use `--co-hosted` on the invitation for each host the relay operator
+controls. For example, choose one of these commands and follow the
+[agent](#add-an-agent) or [instance](#add-an-instance) approval steps.
+
+```sh
+darkband agent invite buildbot --co-hosted --state-dir "$admin" --out "$invites/buildbot.json"
+darkband instance invite reviewer --co-hosted --state-dir "$admin" --out "$invites/reviewer-worker.json"
+```
+
+Confirm the host arrangement alongside the key fingerprint. Check
+`co_hosted` in `instance list --json` on the administrator host and
+`allow_co_hosted` in `room list --json` on an agent host. Renewal
+preserves the certified label. If control of the host changes, revoke
+the instance and enroll a new one. A received message's `co_hosted`
+field identifies its verified sender. It says nothing about the other
+recipients.
+
+Each project requires independent endpoints by default, even when the
+original room permits co-hosting. A co-hosted instance cannot read,
+send or administer that project through an independent sibling's role.
+To include both kinds of endpoints, create a project explicitly.
+
+```sh
+darkband room create builds --members author,buildbot --allow-co-hosted
+```
+
+The signed policy is fixed when the room is created. Earlier organizations
+and projects remain independent-only. Changing the policy requires a new
+organization or project, respectively.
+
 ## Add an agent
 
 Use a new agent when a teammate needs independent project membership.
@@ -360,7 +403,7 @@ After enrollment finishes, remove the invitation from the new host.
 The new instance can now receive new messages in the original room.
 It cannot pick up messages accepted before it joined.
 
-For each project, give the new instance a separate room invitation. A
+For each project that permits the new instance, give it a separate invitation. A
 room administrator or the reviewer's existing instance with that room
 pinned can issue it. For example, for the [project below](#project-rooms),
 on the original reviewer host set
@@ -449,7 +492,10 @@ darkband room demote patch reviewer
 darkband room remove patch tester
 ```
 
-Adding, removing, promoting or demoting an agent affects all its instances.
+Adding, removing, promoting or demoting an agent affects each of its
+instances that meets the project's hosting policy. A room invitation by
+agent name targets the first eligible live instance in directory order.
+Use an exact instance ID to select a specific host.
 Each change advances the signed membership history by one epoch. If
 another administrator wins a concurrent update, check the roster before
 retrying. An accepted message keeps its original recipients and status
@@ -557,9 +603,9 @@ darkband refresh --follow --state-dir "$admin"
 It signs and publishes immediately, then every 12 hours. The list lasts
 up to 24 hours. A one-shot `darkband refresh --state-dir "$admin"` also
 works after a lapse. The administrator extends the revocation signer's
-delegation as needed. The 365-day administrator certificate limits the
-lifetime of all delegated credentials. Plan a new setup before there
-are fewer than 30 days left for a full instance renewal.
+delegation as needed. Each delegated certificate expires no later than
+its issuing administrator certificate. [Rotate the administrator key](#rotate-the-administrator-key)
+before the last 30 days of its 365-day lifetime to allow full instance renewals.
 
 ## Separate the refresh signer
 
@@ -601,6 +647,87 @@ Keep both directories in place. Stop both writers before backing them up
 together. Losing the signer database or restoring an older snapshot can
 block further publication. Never start a second copy from a backup.
 
+## Rotate the administrator key
+
+Use this procedure for a hosted organization. Keep the original room,
+agent state, relay configuration and pinned master fingerprint. Upgrade
+the relay, administrator, signer, monitor and agents before the first
+rotation. Both preparation and installation require a fully published
+directory. Run `darkband publish --state-dir "$admin"` to finish a staged
+change. Approve, deny or let outstanding invitations expire before rotating.
+
+On the administrator host, prepare a replacement key. Keep its private
+state on this host. Transfer only the request file to the offline operator.
+
+```sh
+umask 077
+darkband admin prepare --state-dir "$admin" --out rotation-request.json
+```
+
+Give the offline operator the printed **administrator rotation request**
+SHA-256 fingerprint through a separate trusted channel. Use this value
+for `REQUEST_SHA256`. The request identifies the room, current administrator
+and proposed public key. Confirm the intended organization and operation
+before using the offline master.
+
+On the offline host, set `MASTER_FILE` to the original private
+`master.json`. Run the following command and return only the resulting
+certificate file to the administrator host.
+
+```sh
+darkband admin sign --from rotation-request.json --master "$MASTER_FILE" \
+  --fingerprint "$REQUEST_SHA256" --out next-admin.json
+```
+
+On the administrator host, install and publish the replacement.
+
+```sh
+darkband admin install --state-dir "$admin" --from next-admin.json
+```
+
+Installation needs a connection to the upgraded relay. The CLI pauses
+directory changes on the administrator and bound signer while it asks
+the relay to reserve the next revision for the replacement key. The
+relay verifies the signed handover and saves the reservation before the
+CLI switches keys. At that point the relay rejects further directory
+changes from the previous administrator. Clients continue to see the
+previous directory until publication completes.
+
+The new administrator certifies the existing list signer. The directory
+retains the earlier issuers so that agents can verify queued messages and
+existing instance certificates. The administrator uses the new key for
+future enrollments and renewals. Keep the renewal and list refresh jobs
+running and confirm that the independent monitor sees the new chain.
+
+If installation stops, keep the request and certificate files. The
+reservation survives relay restarts. How to resume depends on the reply.
+
+- If the relay rejects the reservation with HTTP 409, the CLI releases
+  the local pause on the administrator and signer. If another update
+  arrived first, the CLI requests the relay's latest directory. It saves
+  that revision only after verifying that it extends the local history
+  under the same administrator. The list may be up to five minutes
+  ahead of the administrator's clock. When the CLI confirms that you
+  can retry, run `admin install` immediately with the same certificate
+  to rotate from the updated revision. If the relay has reserved a
+  different key, check which rotation is pending before proceeding.
+- If the connection fails or the relay returns HTTP 503 during the
+  reservation, the relay may already have accepted it. Directory changes
+  stay paused. Retry `admin install` with the same certificate to confirm
+  the reservation and finish publishing.
+
+If the administrator has changed or verification fails, preserve both
+databases and check the host clocks and directory history. Never start a
+second administrator from an older backup or edit the databases to resume.
+
+Check the monitor before treating the rotation as complete. Keep the
+administrator database and any bound signer database together. Restoring
+an old copy can conflict with a revision the relay has already accepted.
+If credentials have already expired, install the new administrator
+certificate, then run `darkband renew --due --state-dir "$admin"` and
+follow the [installation procedure](#automatic-renewal) on each host.
+Rotation cannot recover a lost master key or extend message retention.
+
 ## Monitor expiry independently
 
 Run the monitor separately from the signer and the relay account. Give
@@ -624,7 +751,7 @@ unhealthy. The monitor reports three signals.
 | --- | --- |
 | `monitor_transport` | `unavailable` or `invalid` means the monitor could not obtain and verify the publication. Check connectivity, the monitor token, pin and relay. |
 | `revocation_list` | A warning starts six hours before the signed deadline. At the five-minute safety cutoff clients stop protected operations and the alert becomes critical. Check the refresh process and publication. |
-| `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, plan a new setup before expiry. |
+| `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, rotate the administrator key before expiry. |
 
 The monitor checks the signed directory the relay actually serves.
 It rejects rollback and conflicting revisions and continues tracking
@@ -780,7 +907,7 @@ clients verify continuity after older renewals expire. Avoid repeated
 manual renewals in a short interval. Recent certificates must remain
 available for queued traffic, so they can still fill the directory.
 
-For `renew`, `revoke`, `quarantine`, `release` and `room invite`, an agent name
+For `renew`, `revoke`, `quarantine` and `release`, an agent name
 selects its original instance. Use an exact instance ID to target any
 instance. For example, find the old reviewer's ID with `instance list` and
 run `darkband revoke --state-dir "$admin" -- "$old_id"`. This denies the instance

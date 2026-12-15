@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
-import { certificateMetadata, CLOCK_SKEW, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
 import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
-import { deliveryRoom, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryVersion,
-  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
+import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
+  directoryRotation, directoryVersion, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
@@ -27,7 +27,7 @@ const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
-const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|directory|deny|monitor)$/;
+const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -548,12 +548,13 @@ export class Room extends DurableObject {
     require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
     require(grant.relay === directory.origin, 403, "invalid_origin");
     const snapshot = json(directory.snapshot);
-    const { data } = readRoomManifest(snapshot.manifest);
-    require(invite.adminCert === data.admin, 403, "invalid_invite");
+    require(invite.adminCert === directoryAdmin(snapshot), 403, "invalid_invite");
     return snapshot;
   }
 
   #checkEnrollmentAgent(grant, snapshot, operation) {
+    require(grant.coHosted !== true || readRoomManifest(snapshot.manifest).data.allowCoHosted === true,
+      403, "co_hosting_disabled");
     const members = directoryMembers(snapshot);
     const agent = members.find((member) => member.grant.agentId === grant.agentId);
     require(agent || grant.name !== undefined, 403, "unknown_agent");
@@ -569,18 +570,28 @@ export class Room extends DurableObject {
     require(members.length < MAX_DIRECTORY_INSTANCES, 409, "directory_instance_limit");
   }
 
-  async #publishDirectory(input, origin) {
+  async #publishDirectory(input, origin, claim) {
     const { manifest, body, signature } = fields(fields(input, ["directory"]).directory, ["manifest", "body", "signature"]);
     fields(manifest, ["body", "signature"]);
     const directory = { manifest: { body: manifest.body, signature: manifest.signature }, body, signature };
     const snapshot = JSON.stringify(directory);
     const saved = this.#directory.current();
     require(!saved || origin === saved.origin, 403, "invalid_origin");
-    if (saved?.snapshot === snapshot) return { ok: true, version: saved.version };
+    if (saved?.snapshot === snapshot) {
+      require(!claim, 400, "invalid_rotation");
+      return { ok: true, version: saved.version };
+    }
     const version = await verified(() => directoryVersion(directory), 400, "invalid_directory");
-    require(!saved || version > saved.version, 409, "directory_rollback");
-
+    if (claim) require(!saved || version > saved.version, 409, "directory_rollback");
     const previous = saved && json(saved.snapshot);
+    const successor = this.#directory.rotationClaim();
+    const rotation = previous && (claim || successor)
+      ? await verified(() => directoryRotation(directory, previous), 400, "invalid_directory")
+      : undefined;
+    if (claim) require(rotation?.direct, 400, "invalid_rotation");
+    require(!successor || rotation?.publicKey === successor, 409, "rotation_pending");
+    if (!claim) require(!saved || version > saved.version, 409, "directory_rollback");
+
     const now = nowSeconds();
     const room = await verified(async () => {
       try {
@@ -594,9 +605,39 @@ export class Room extends DurableObject {
     }, 400, "invalid_directory");
     require(room.relay === origin, 403, "invalid_origin");
     require(now < room.cutoff, 403, "stale_directory");
+    if (claim) {
+      this.ctx.storage.transactionSync(() => {
+        this.#directory.checkRevision(saved.version);
+        const committedAt = nowSeconds();
+        require(committedAt >= now && committedAt < room.cutoff, 403, "stale_directory");
+        this.#directory.claimRotation(rotation.publicKey);
+      });
+      await this.ctx.storage.sync();
+      return { ok: true, version };
+    }
     const members = directoryMembers(directory);
     const priorCount = previous ? directoryMembers(previous).length : 0;
     require(saved || members.length === readRoomManifest(directory.manifest).data.members.length, 400, "invalid_directory");
+    let activeSerial, genesisSerial;
+    if (saved && members.length > priorCount) {
+      activeSerial = encode(certificateMetadata(decode(directoryAdmin(directory))).serial);
+      genesisSerial = encode(certificateMetadata(decode(readRoomManifest(directory.manifest).data.admin)).serial);
+    }
+    const siblings = [];
+    for (let index = priorCount; saved && index < members.length; index++) {
+      if (membershipAgent(room, index) !== index) siblings.push(index);
+    }
+    const projectJoins = [];
+    if (siblings.length) {
+      // Directory and project updates share the coordinator's ordered queue.
+      for (const { id, log } of this.sql.exec("SELECT id,log FROM projects").toArray()) {
+        const project = await verified(() => verifyMembership(room, json(log)), 400, "invalid_directory");
+        for (const index of siblings) {
+          const joined = memberSince(project, index);
+          if (joined !== undefined) projectJoins.push([id, index, joined]);
+        }
+      }
+    }
     const genesis = JSON.stringify(directory.manifest);
     for (const { room } of this.sql.exec("SELECT room FROM project_requests WHERE pending = 1").toArray()) {
       await this.#fenceProject(room);
@@ -613,12 +654,12 @@ export class Room extends DurableObject {
         const row = this.#directory.enrollment(grant);
         require(!row?.denied, 403, "enrollment_denied");
         require(row?.proof && (!saved || row.sibling) && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
+        // Delegated proofs saved before issuer tracking could only have used the genesis administrator.
+        require(!saved || (row.admin_serial ?? genesisSerial) === activeSerial, 403, "invalid_invite");
         this.#directory.approve(grant.nonce);
-        const agent = membershipAgent(room, index);
-        if (saved && agent !== index) {
-          this.sql.exec("INSERT INTO project_members (room,recipient,joined) SELECT room,?,joined FROM project_members WHERE recipient = ?",
-            index, agent);
-        }
+      }
+      for (const join of projectJoins) {
+        this.sql.exec("INSERT INTO project_members (room,recipient,joined) VALUES (?,?,?)", ...join);
       }
       if (!current) this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
       this.#directory.publish(version, origin, snapshot);
@@ -652,14 +693,15 @@ export class Room extends DurableObject {
       if (!enrolling) require(directory && row?.approved && json(row.proof).publicKey === publicKey, 404, "unknown_enrollment");
       this.#acceptNonce(`member:${grant.instanceId}`, signed, now, 401);
       if (enrolling) {
-        const delegated = Object.hasOwn(invite, "adminCert");
-        if (delegated || directory && !row?.approved) {
+        let adminSerial = null;
+        if (!row?.approved && (directory || Object.hasOwn(invite, "adminCert"))) {
           const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
-          const { validFrom, expiresAt } = certificateMetadata(decode(invite.adminCert));
-          require(row?.approved || now >= validFrom && now < expiresAt, 403, "invalid_invite");
-          if (!row?.approved) this.#checkEnrollmentAgent(grant, snapshot, operation);
+          const { validFrom, expiresAt, serial } = certificateMetadata(decode(invite.adminCert));
+          require(now >= validFrom && now < expiresAt, 403, "invalid_invite");
+          this.#checkEnrollmentAgent(grant, snapshot, operation);
+          adminSerial = encode(serial);
         }
-        this.#directory.recordEnrollment(grant, proof, delegated, row);
+        this.#directory.recordEnrollment(grant, proof, adminSerial, row);
       }
       this.#limitRequest(`directory:${grant.instanceId}`, now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
       if (directory && row?.approved) {
@@ -696,6 +738,8 @@ export class Room extends DurableObject {
         if (denying || !this.#directory.enrollment(grants[0])?.approved) {
           this.#checkEnrollmentAgent(grants[0], snapshot, operation);
         }
+      } else {
+        require(!directory || directoryAdmin(json(directory.snapshot)) === adminCert, 401, "invalid_auth");
       }
       if (!denying) return { proofs: grants.map((grant) => {
         const row = this.#directory.enrollment(grant);
@@ -707,6 +751,38 @@ export class Room extends DurableObject {
       require(!row?.approved, 409, "enrollment_closed");
       this.#directory.deny(grant);
       return { ok: true };
+    });
+  }
+
+  async #rotationBase(origin, input) {
+    const { auth, body, data } = hostedEnvelope(input);
+    const { adminCert } = fields(data, ["adminCert"]);
+    const saved = this.#directory.current();
+    require(saved, 404, "unknown_room");
+    require(saved.origin === origin, 403, "invalid_origin");
+    const directory = json(saved.snapshot);
+    const { data: manifest } = readRoomManifest(directory.manifest);
+    const previous = directoryAdmin(directory);
+    const now = nowSeconds();
+    const { certificate, signed } = await verified(async () => {
+      const trust = new Trust(decode(manifest.members[0].grant.master));
+      const certificate = await trust.verifyAdminCertificate(decode(adminCert), now);
+      const key = encode(certificate.publicKey);
+      const serial = await adminRotationSerial(directoryRoom(directory), previous, key);
+      require(key !== encode(readCertificatePublicKey(decode(previous))) && encode(certificate.serial) === encode(serial),
+        401, "invalid_auth");
+      const signed = await verifyHostedRequest("rotation-base", body, auth, certificate.publicKey, now);
+      return { certificate, signed };
+    }, 401, "invalid_auth");
+    return this.ctx.storage.transactionSync(() => {
+      this.#directory.checkRevision(saved.version);
+      const committedAt = nowSeconds();
+      require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
+      const serial = encode(certificate.serial);
+      this.#acceptNonce(`admin:${serial}`, signed, committedAt, 401);
+      this.#limitRequest(`rotation-base:${serial}`, committedAt, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
+      // A successor can recover from an expired list before publishing a fresh rotation.
+      return { directory };
     });
   }
 
@@ -724,7 +800,11 @@ export class Room extends DurableObject {
           result = await this.#adminRequest(operation, origin, input);
           break;
         case "publish":
-          result = await this.#orderedProject(() => this.#publishDirectory(input, origin));
+        case "claim-rotation":
+          result = await this.#orderedProject(() => this.#publishDirectory(input, origin, operation === "claim-rotation"));
+          break;
+        case "rotation-base":
+          result = await this.#rotationBase(origin, input);
           break;
         case "monitor": {
           fields(input, []);
@@ -979,13 +1059,15 @@ export class Room extends DurableObject {
         const proposal = active && offered.get(`${instance}:${active.session_id}`);
         const ack = this.#validAck(active, ts, now);
         const usable = this.#usableSession(active, ts, exp);
-        if (reconcile && usable && !proposal && this.#hasNextIndex(caller, recipient)) {
-          unavailable[instance] = active.session_id;
-          return { instance, pending: true };
-        }
         const cannotContinue = proposal?.next === MAX_SESSION_MESSAGES || proposal?.next === null;
         const needsAck = usable && proposal && !proposal.acknowledged && !ack && exp - active.prekey_expiry > MAX_MESSAGE_AGE;
         const reusable = usable && proposal && !cannotContinue && !needsAck && this.#hasNextIndex(caller, recipient, proposal.next);
+        // A concurrent send may have advanced the caller's saved index since it made the offer.
+        const canReconcile = usable && !cannotContinue && !needsAck && !reusable && this.#hasNextIndex(caller, recipient);
+        if (reconcile && canReconcile) {
+          unavailable[instance] = active.session_id;
+          return { instance, pending: true };
+        }
         const rotate = reusable && active.ack_iat !== null && ts - active.opened >= SESSION_REKEY_AGE;
         const key = (!reusable || rotate) && this.#prekeys.available(recipient, now, ts, room.strict);
         if (key) {
@@ -1002,10 +1084,7 @@ export class Room extends DurableObject {
         require(persistent, 409, "pending");
         if (usable && cannotContinue) openings[recipient] = { unusable: active.session_id };
         else if (needsAck) openings[recipient] = { needsAck: active.session_id };
-        else if (usable && this.#hasNextIndex(caller, recipient)) {
-          require(reconcile, 409, "session_changed");
-          unavailable[instance] = active.session_id;
-        }
+        else require(!canReconcile, 409, "session_changed");
         return { instance, pending: true };
       });
       if (Object.keys(unavailable).length) return { active: live, unavailable };
@@ -1293,7 +1372,8 @@ export default {
         const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.get("Authorization") ?? "")?.[1];
         require(secret && token && crypto.subtle.timingSafeEqual(utf8.encode(secret), utf8.encode(token)), 401, "invalid_auth");
       }
-      const envelope = await readRequest(request, hosted?.[1] === "publish" ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
+      const directoryUpload = hosted?.[1] === "publish" || hosted?.[1] === "claim-rotation";
+      const envelope = await readRequest(request, directoryUpload ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
         ? await stub.directoryRequest(hosted[1], url.origin, envelope)

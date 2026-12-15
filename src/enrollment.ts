@@ -5,7 +5,7 @@ import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, requireGrant, type Grant } from './local.ts';
 
 export type Invite = { grant: Grant; signature: string; adminCert?: string };
-export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny';
+export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base';
 
 const context = 'asm/v1/enrollment-grant';
 const requestContext = 'asm/v1/request';
@@ -15,6 +15,7 @@ export class EnrollmentExpiredError extends Error {}
 export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string): Invite {
   const approved = requireGrant(grant);
   if (approved.name !== undefined && adminCert === undefined) throw new Error('Named agent grants require a delegated admin');
+  if (approved.coHosted && adminCert === undefined) throw new Error('Co-hosted grants require a delegated admin');
   const body = utf8.encode(JSON.stringify(adminCert === undefined ? approved : { grant: approved, adminCert }));
   const signature = sign(context, body, signingSeed);
   const key = adminCert === undefined ? decode(approved.master) : readCertificatePublicKey(decode(adminCert, CERTIFICATE_BYTES));
@@ -27,6 +28,7 @@ export async function verifyInviteSignature(value: Invite, masterHash: string, n
   fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []));
   const grant = requireGrant(value.grant);
   if (grant.name !== undefined && !delegated) throw new Error('Named agent grants require a delegated admin');
+  if (grant.coHosted && !delegated) throw new Error('Co-hosted grants require a delegated admin');
   const master = decode(grant.master);
   const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));
@@ -55,7 +57,8 @@ export async function verifyInvite(value: Invite, masterHash: string, now: numbe
 
 async function requestMessage(operation: HostedOperation, body: string, ts: number, nonce: string) {
   if (typeof body !== 'string' || !body.isWellFormed()) throw new TypeError('Invalid hosted request body text');
-  const purpose = operation === 'pending' || operation === 'deny' ? 'darkband-hosted-admin' : 'darkband-hosted-member';
+  const purpose = operation === 'pending' || operation === 'deny' || operation === 'rotation-base'
+    ? 'darkband-hosted-admin' : 'darkband-hosted-member';
   const digest = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(body))));
   return utf8.encode(JSON.stringify({ purpose, method: 'POST', path: `/v1/hosted/${operation}`, digest, ts, nonce }));
 }

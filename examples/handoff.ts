@@ -4,7 +4,7 @@ import { Receiver, Sender, type Pair, type Peer } from '../src/crypto/pairwise.t
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 
-export async function setupPairwise(now = Math.floor(Date.now() / 1000)) {
+export async function setupPairwise(now = Math.floor(Date.now() / 1000), reviewerCoHosted = false) {
   const id = () => crypto.getRandomValues(new Uint8Array(16));
   const fields = (publicKey: Uint8Array) => ({
     publicKey, serial: id(), validFrom: now - 900, expiresAt: now + 172800,
@@ -14,18 +14,18 @@ export async function setupPairwise(now = Math.floor(Date.now() / 1000)) {
   const listSigner = generateSigningKeyPair();
   const adminCert = await signAdmin(master.privateSeed, fields(admin.publicKey));
   master.privateSeed.fill(0);
-  async function peer() {
+  async function peer(coHosted = false) {
     const keys = generateSigningKeyPair();
     const agentId = id();
     const instanceId = id();
     const instance = await signInstance(adminCert, admin.privateSeed, {
-      ...fields(keys.publicKey), agentId, instanceId, kind: 'agent', coHosted: false,
+      ...fields(keys.publicKey), agentId, instanceId, kind: 'agent', coHosted,
     });
     const credentials: Peer = { agentId, instanceId, chain: { admin: adminCert, instance } };
     return { credentials, signingSeed: keys.privateSeed };
   }
   const author = await peer();
-  const reviewer = await peer();
+  const reviewer = await peer(reviewerCoHosted);
   const signerCert = await signRevocationSigner(adminCert, admin.privateSeed, fields(listSigner.publicKey));
   admin.privateSeed.fill(0);
 

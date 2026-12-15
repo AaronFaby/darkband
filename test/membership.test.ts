@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { CLOCK_SKEW } from '../src/crypto/identity.ts';
+import { certificateMetadata, CLOCK_SKEW, readInstanceCoHosted, signInstance } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { Receiver, sealRoom, type Pair } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
-import { createDirectory, deliveryRoom, eligibleRecipients, reviseDirectory, verifyDirectory } from '../src/directory.ts';
-import { authenticate, decode, encode, issue, prove, verifyRequest } from '../src/local.ts';
+import { createDirectory, deliveryRoom, directoryAdmin, eligibleRecipients, reviseDirectory, verifyDirectory } from '../src/directory.ts';
+import { invite, verifyInvite } from '../src/enrollment.ts';
+import { authenticate, decode, encode, issue, issueWithAdmin, prove, verifyRequest, type Grant } from '../src/local.ts';
 import {
   changeRoom, createRoom, createRoomInvite, MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog,
@@ -256,4 +257,78 @@ test('projects record a dynamically registered agent at its original directory i
   assert.deepEqual(project.membership, room.membership);
   assert.deepEqual(await eligibleRecipients(project, 0, now + 2), [1, 4]);
   await assert.rejects(verifyLiveAgents(current, [5], now + 2), /Revoked/);
+});
+
+test('co-hosting is an explicit signed policy and independent projects admit only independent siblings', async () => {
+  const legacy = await fixture;
+  await assert.rejects(createRoom(legacy.root, 0, [0, 1], seed(4), true), /co-hosting policy/);
+  const adminCert = directoryAdmin(legacy.directory);
+  const manifest = await issueWithAdmin(decode(adminCert), seed(2), seed(3), grants, proofs, now, 0, undefined, true);
+  const genesis = await createDirectory(manifest, authority, now);
+  const root = await verifyDirectory(genesis, pin, now);
+  assert.equal(root.allowCoHosted, true);
+  const independent = await createRoom(root, 0, [0, 1], seed(4));
+  await assert.rejects(verifyMembership(root, [resigned(independent[0], { allowCoHosted: false }, 0)]), /co-hosting policy/);
+  const altered = { ...independent[0], body: resigned(independent[0], { allowCoHosted: true }, 0).body };
+  await assert.rejects(verifyMembership(root, [altered]), /membership signature/);
+
+  const at = now + 1;
+  const grant = (index: number, fields: Partial<Grant>): Grant => ({
+    ...grants[0], instanceId: encode(id(20 + index)), nonce: encode(id(30 + index)), ...fields,
+  });
+  const sibling = grant(4, { coHosted: true });
+  assert.throws(() => invite(sibling, master.privateSeed), /delegated admin/);
+  assert.deepEqual(await verifyInvite(invite(sibling, seed(2), adminCert), pin, at), sibling);
+  await assert.rejects(reviseDirectory(legacy.directory, authority, 'enroll', undefined, at, prove(sibling, seed(8), at)),
+    /does not permit co-hosted/);
+  const first = await reviseDirectory(genesis, authority, 'enroll', undefined, at, prove(sibling, seed(8), at));
+  const runner = grant(5, { agentId: encode(id(90)), name: 'runner', coHosted: true });
+  const registered = await reviseDirectory(first, authority, 'enroll', undefined, at, prove(runner, seed(9), at));
+  const enrolled = await verifyDirectory(registered, pin, at, genesis);
+  await assert.rejects(verifyLiveAgents(enrolled, [5], at, false), /independently hosted instance/);
+  await assert.rejects(changeRoom(enrolled, independent, 0, 'add', 5, seed(4)), /independently hosted instance/);
+  await assert.rejects(createRoom(enrolled, 4, [0, 1], seed(8)), /signer must be independently hosted/);
+
+  const permissive = await createRoom(enrolled, 4, [0, 5], seed(8), true);
+  const shared = await verifyMembership(enrolled, permissive);
+  assert.equal(shared.allowCoHosted, true);
+  assert.deepEqual(await eligibleRecipients(shared, 4, at), [0, 5]);
+  const invitation = await createRoomInvite(shared, 4, 5, at, seed(8));
+  await verifyRoomInvite(shared, invitation, 5, at);
+  const independentView = await verifyMembership(enrolled, independent);
+  assert.equal(independentView.allowCoHosted, false);
+  assert.equal(memberSince(independentView, 4), undefined);
+  await assert.rejects(createRoomInvite(independentView, 0, 4, at, seed(4)), /current room member/);
+  for (const view of [enrolled, shared, independentView]) {
+    const path = `/v1/${view.id}/pull`;
+    const auth = await authenticate(path, '{}', sibling.instanceId, seed(8), at);
+    if (view.allowCoHosted) assert.equal(await verifyRequest(path, '{}', auth, view, at), 4);
+    else await assert.rejects(verifyRequest(path, '{}', auth, view, at), /outside the room/);
+  }
+
+  const siblingProof = prove(grant(6, { agentId: runner.agentId }), seed(10), at);
+  const mixed = await reviseDirectory(registered, authority, 'enroll', undefined, at, siblingProof);
+  const renewed = await reviseDirectory(mixed, authority, 'renew', 5, at + 1);
+  const current = await verifyDirectory(renewed, pin, at + 1, registered);
+  assert.equal(readInstanceCoHosted(current.peers[5].chain.instance), true);
+  assert.equal(readInstanceCoHosted(current.peers[6].chain.instance), false);
+  const { chain, agentId, instanceId } = current.peers[5];
+  const relabeled = await signInstance(chain.admin, seed(2), {
+    ...certificateMetadata(chain.instance), publicKey: current.keys[5], agentId, instanceId, kind: 'agent', coHosted: false,
+  });
+  const alteredDirectory = JSON.parse(Buffer.from(renewed.body, 'base64url').toString('utf8'));
+  alteredDirectory.certificates[5][1] = encode(relabeled);
+  const alteredBytes = Buffer.from(JSON.stringify(alteredDirectory));
+  await assert.rejects(verifyDirectory({
+    ...renewed, body: encode(alteredBytes), signature: encode(sign('asm/v1/directory', alteredBytes, seed(2))),
+  }, pin, at + 1, mixed), /renewal changed the certified instance identity/);
+  await verifyLiveAgents(current, [5], at + 1, false);
+  const added = await changeRoom(current, independent, 0, 'add', 5, seed(4));
+  const promoted = await changeRoom(current, added, 0, 'promote', 5, seed(4));
+  const view = await verifyMembership(current, promoted, independent);
+  assert.deepEqual(view.membership?.members, [0, 1, 6]);
+  assert.deepEqual(view.membership?.admins, [0, 6]);
+  const removed = await changeRoom(current, promoted, 6, 'remove', 1, seed(10));
+  await assert.rejects(verifyMembership(current, [...promoted, resigned(removed[3], { signer: 5 }, 5)], promoted),
+    /signer must be independently hosted/);
 });

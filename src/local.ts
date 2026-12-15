@@ -5,7 +5,9 @@ import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SE
 import type { Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 
-export type Grant = { master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number; name?: string };
+export type Grant = {
+  master: string; relay: string; agentId: string; instanceId: string; nonce: string; expiresAt: number; name?: string; coHosted?: true;
+};
 export type Proof = { grant: Grant; publicKey: string; signature: string };
 export type Manifest = { body: string; signature: string };
 export type Retention = 'ephemeral' | 'persistent';
@@ -14,7 +16,7 @@ export type RoomMembership = Readonly<{
 }>;
 export type Room = {
   id: string; strict: boolean; fallbackDays: number; retention: Retention; relay: string; cutoff: number;
-  trust: Trust; peers: Peer[]; keys: Uint8Array[]; quarantined?: readonly string[]; membership?: RoomMembership;
+  trust: Trust; peers: Peer[]; keys: Uint8Array[]; allowCoHosted?: boolean; quarantined?: readonly string[]; membership?: RoomMembership;
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
@@ -73,19 +75,22 @@ export function requireAgentName(value: unknown): string {
 
 export function requireGrant(value: unknown): Grant {
   const named = Object.hasOwn(value ?? {}, 'name');
-  const { master, relay, agentId, instanceId, nonce, expiresAt, name } = fields(value,
-    'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt', ...(named ? ['name'] : []));
+  const hasHosting = Object.hasOwn(value ?? {}, 'coHosted');
+  const { master, relay, agentId, instanceId, nonce, expiresAt, name, coHosted } = fields(value,
+    'master', 'relay', 'agentId', 'instanceId', 'nonce', 'expiresAt', ...(named ? ['name'] : []), ...(hasHosting ? ['coHosted'] : []));
   if (typeof relay !== 'string') throw new TypeError('Expected a relay origin');
+  if (hasHosting && coHosted !== true) throw new TypeError('Invalid co-hosted enrollment label');
   requireInteger(expiresAt);
   return {
     master: encodedField(master, KEY_BYTES), relay: relayOrigin(relay), agentId: encodedField(agentId, ID_BYTES),
     instanceId: encodedField(instanceId, ID_BYTES), nonce: encodedField(nonce, ID_BYTES), expiresAt,
     ...(named ? { name: requireAgentName(name) } : {}),
+    ...(hasHosting ? { coHosted: true } : {}),
   };
 }
 
 function proofBody(grant: Grant, publicKey: string) {
-  return utf8.encode(JSON.stringify({ grant, publicKey, kind: 'agent', coHosted: false }));
+  return utf8.encode(JSON.stringify({ grant, publicKey, kind: 'agent', coHosted: grant.coHosted === true }));
 }
 
 export function readProof(value: unknown): Proof {
@@ -126,6 +131,7 @@ export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
 function requireDistinctMembers(grants: Grant[]) {
   const [first] = grants;
   if (grants.some(({ name }) => name !== undefined)) throw new Error('Genesis enrollment grants cannot name agents');
+  if (grants.some(({ coHosted }) => coHosted)) throw new Error('Genesis enrollment requires independently hosted agents');
   if (grants.some(({ master, relay }) => master !== first.master || relay !== first.relay)) {
     throw new Error('Enrollment grants disagree on the organization or relay');
   }
@@ -149,11 +155,12 @@ export function requireRetention(value: unknown = 'ephemeral'): Retention {
   return value;
 }
 
-function roomPolicy(fallbackDays: unknown, retention: Retention) {
+function roomPolicy(fallbackDays: unknown, retention: Retention, allowCoHosted: boolean) {
   requireInteger(fallbackDays);
   if (fallbackDays > MAX_FALLBACK_DAYS) throw new RangeError('Invalid fallback prekey policy duration');
+  if (typeof allowCoHosted !== 'boolean') throw new TypeError('Invalid room co-hosting policy');
   const fallback = fallbackDays === 0 ? { strict: true } : { strict: false, fallbackDays };
-  return { ...fallback, ...(retention === 'persistent' ? { retention } : {}) };
+  return { ...fallback, ...(retention === 'persistent' ? { retention } : {}), ...(allowCoHosted ? { allowCoHosted: true as const } : {}) };
 }
 
 export async function issue(
@@ -163,7 +170,7 @@ export async function issue(
   requireBytes(masterSeed, ML_DSA_SEED_BYTES, 'Master seed');
   const master = new Uint8Array(masterSeed);
   try {
-    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, (publicKey, grant) => {
+    return await issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, false, (publicKey, grant) => {
       if (grant.master !== encode(signingPublicKey(master))) {
         throw new Error('Enrollment grant does not match the issuing master');
       }
@@ -177,20 +184,20 @@ export async function issue(
 
 export async function issueWithAdmin(
   adminRecord: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention, allowCoHosted = false,
 ): Promise<Manifest> {
   requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
   const adminCert = new Uint8Array(adminRecord);
-  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, () => adminCert);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, allowCoHosted, () => adminCert);
 }
 
 async function issueRoom(
   adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number, fallbackDays: number,
-  retention: Retention | undefined,
+  retention: Retention | undefined, allowCoHosted: boolean,
   issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
 ): Promise<Manifest> {
   requireInteger(now);
-  const policy = roomPolicy(fallbackDays, requireRetention(retention));
+  const policy = roomPolicy(fallbackDays, requireRetention(retention), allowCoHosted);
   if (!Array.isArray(grants) || !Array.isArray(proofs)
     || grants.length < 2 || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
     throw new Error('Enrollment requires two to four matching grants and proofs');
@@ -254,10 +261,12 @@ export function readRoomManifest(manifest: Manifest) {
   const parsed = JSON.parse(decoder.decode(body));
   const fallback = parsed?.strict === false;
   const hasRetention = Object.hasOwn(parsed ?? {}, 'retention');
+  const hasHosting = Object.hasOwn(parsed ?? {}, 'allowCoHosted');
   const object = fields(parsed, 'epoch', 'strict', 'admin', 'signer', 'list', 'members',
-    ...(fallback ? ['fallbackDays'] : []), ...(hasRetention ? ['retention'] : []));
+    ...(fallback ? ['fallbackDays'] : []), ...(hasRetention ? ['retention'] : []), ...(hasHosting ? ['allowCoHosted'] : []));
   if (hasRetention && object.retention !== 'persistent') throw new Error('Invalid room retention policy');
-  const policy = roomPolicy(fallback ? object.fallbackDays : 0, hasRetention ? 'persistent' : 'ephemeral');
+  if (hasHosting && object.allowCoHosted !== true) throw new Error('Invalid room co-hosting policy');
+  const policy = roomPolicy(fallback ? object.fallbackDays : 0, hasRetention ? 'persistent' : 'ephemeral', hasHosting);
   if (object.strict !== policy.strict) throw new Error('Invalid strict room policy');
   if (object.epoch !== 1 || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
     throw new Error('Expected an epoch 1 room with two to four members');
@@ -304,7 +313,7 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   }));
   return {
     id: await digest(body), strict: data.strict, fallbackDays: data.fallbackDays ?? 0, retention: data.retention ?? 'ephemeral',
-    relay, cutoff, trust, peers, keys,
+    relay, cutoff, trust, peers, keys, ...(data.allowCoHosted ? { allowCoHosted: true } : {}),
   };
 }
 
@@ -360,7 +369,7 @@ export async function verifyRequest(path: string, body: string, auth: Auth, room
   const sequence = room.trust.sequence;
   const member = await room.trust.verify(chain, agentId, instanceId, now);
   if (room.trust.sequence !== sequence) throw new Error('Trust changed during request authentication');
-  if (member.kind !== 'agent' || member.coHosted || !verify(REQUEST_CONTEXT, message, signature, member.publicKey)) {
+  if (member.kind !== 'agent' || (member.coHosted && !room.allowCoHosted) || !verify(REQUEST_CONTEXT, message, signature, member.publicKey)) {
     throw new Error('Invalid request signature or room credential');
   }
   return index;

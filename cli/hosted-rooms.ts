@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { CertificateValidityError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { directoryMembers } from '../src/directory.ts';
 import { decode, encode, fields, type Room } from '../src/local.ts';
@@ -59,15 +60,20 @@ export async function listHostedRooms(db: DatabaseSync, enrollment: HostedEnroll
     id: room.id, alias: pinned.get(room.id)?.alias ?? null,
     roles: roleNames(room.membership?.members ?? room.peers.map((_, index) => index)),
     admins: roleNames(room.membership?.admins ?? []), epoch: room.membership?.epoch ?? 1,
+    allow_co_hosted: room.allowCoHosted === true,
     head: room.membership?.head ?? null, seq, cursor: pinned.get(room.id)?.cursor ?? null,
   }));
   if (json) console.log(JSON.stringify(records));
-  else for (const record of records) console.log(`${record.alias ?? '(unpinned)'} ${record.id} epoch=${record.epoch} seq=${record.seq ?? '-'} ${record.roles.join(',')}`);
+  else for (const record of records) {
+    console.log(`${record.alias ?? '(unpinned)'} ${record.id} epoch=${record.epoch} seq=${record.seq ?? '-'} ${record.roles.join(',')} ${record.allow_co_hosted ? 'co-hosted allowed' : 'independent only'}`);
+  }
 }
 
-export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, names: string): Promise<void> {
+export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, names: string,
+  allowCoHosted = false): Promise<void> {
   requireAlias(alias);
   const root = await resolveHostedRoot(db, enrollment);
+  if (allowCoHosted && !root.room.allowCoHosted) throw new Error('This organization does not allow co-hosted instances');
   const agents = agentIndexes(root);
   const members = names.split(',').map((name) => requireRoomAgent(agents, name)).sort((a, b) => a - b);
   if (!members.includes(membershipAgent(root.room, root.own))) throw new Error('The room members must include the creator');
@@ -75,10 +81,10 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   let log = metadata<RoomLog>(db, key);
   const retry = log !== undefined;
   if (!log) {
-    await verifyLiveAgents(root.room, members, nowSeconds());
+    await verifyLiveAgents(root.room, members, nowSeconds(), allowCoHosted);
     const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
     try {
-      const created = await createRoom(root.room, root.own, members, seed);
+      const created = await createRoom(root.room, root.own, members, seed, allowCoHosted);
       log = transaction(db, () => {
         requireOperational(root);
         const saved = metadata<RoomLog>(db, key);
@@ -92,7 +98,8 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
     }
   }
   const room = await verifyMembership(root.room, log);
-  const createdRoles = [...new Set(room.membership!.members.map((index) => membershipAgent(root.room, index)))];
+  if ((room.allowCoHosted === true) !== allowCoHosted) throw new Error('Room alias already has a creation request with a different hosting policy');
+  const createdRoles = [...new Set(room.membership!.members.map((index) => membershipAgent(root.room, index)))].sort((a, b) => a - b);
   if (JSON.stringify(createdRoles) !== JSON.stringify(members)) {
     throw new Error('Room alias already has a creation request with different members');
   }
@@ -138,14 +145,30 @@ export async function inviteHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   const row = db.prepare('SELECT id FROM rooms WHERE alias = ?').get(alias);
   if (!row) throw new Error('No room is pinned under that alias');
   const root = await resolveHostedRoot(db, enrollment);
-  const target = agentIndexes(root).get(instance) ?? root.room.peers.findIndex(({ instanceId }) => encode(instanceId) === instance);
-  if (target === -1) throw new Error('Choose a configured organization role, named agent or instance ID');
   if (row.id === root.room.id) throw new Error('Room invitations require a project room');
   const project = listedProject(await discoverHostedRooms(root), String(row.id));
+  const anchor = agentIndexes(root).get(instance);
+  const { members, admins } = project.room.membership!;
+  const candidates = anchor === undefined ? [root.room.peers.findIndex(({ instanceId }) => encode(instanceId) === instance)]
+    : members.filter((index) => membershipAgent(root.room, index) === anchor);
+  if (candidates[0] === -1) throw new Error('Choose a configured organization role, named agent or instance ID');
+  if (candidates.length === 0) throw new Error('Room invitation requires a current room member');
+  const targets = anchor === undefined || admins.includes(root.own) ? candidates : candidates.filter((index) => index !== root.own);
   await rememberProject(db, root, project);
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   try {
-    const invite = await createRoomInvite(project.room, root.own, target, nowSeconds(), seed);
+    let invite;
+    let failure;
+    for (const target of targets.length ? targets : candidates) {
+      try {
+        invite = await createRoomInvite(project.room, root.own, target, nowSeconds(), seed);
+        break;
+      } catch (error) {
+        if (!(error instanceof CertificateValidityError || error instanceof RevokedCertificateError)) throw error;
+        failure = error;
+      }
+    }
+    if (!invite) throw failure;
     transaction(db, () => {
       requireOperational(prepareProject(db, root, project));
       writeDocument(out, { id: project.room.id, invite });
@@ -165,8 +188,11 @@ export async function changeHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   await rememberProject(db, root, project);
   const { members, admins } = project.room.membership!;
   if (!admins.includes(root.own)) throw new Error('Only a room administrator can change membership');
-  if ((action === 'add' && members.includes(target)) || (action === 'remove' && !members.includes(target))
-    || (action === 'promote' && admins.includes(target)) || (action === 'demote' && members.includes(target) && !admins.includes(target))) return;
+  const hasMember = members.some((index) => membershipAgent(root.room, index) === target);
+  const hasAdmin = admins.some((index) => membershipAgent(root.room, index) === target);
+  if ((action === 'add' && hasMember) || (action === 'remove' && !hasMember) || (action === 'promote' && hasAdmin)
+    || (action === 'demote' && hasMember && !hasAdmin)) return;
+  if (action === 'add' || action === 'promote') await verifyLiveAgents(project.room, [target], nowSeconds());
   const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
   try {
     const log = await changeRoom(root.room, project.log, root.own, action, target, seed);

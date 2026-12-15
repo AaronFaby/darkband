@@ -32,6 +32,7 @@ const LIST_CONTEXT = 'asm/v1/revocation';
 const CERT_FIELDS_END = 116;
 const CERT_BODY_BYTES = CERT_FIELDS_END + KEY_BYTES;
 export const CERTIFICATE_BYTES = CERT_BODY_BYTES + ML_DSA_SIGNATURE_BYTES;
+export const COMPACT_INSTANCE_CERTIFICATE_BYTES = CERTIFICATE_BYTES - KEY_BYTES;
 const LIST_HEADER_BYTES = 81;
 const SERIAL_ENTRY_BYTES = ID_BYTES + 8;
 const ZERO_ID = new Uint8Array(ID_BYTES);
@@ -44,6 +45,24 @@ function copy(bytes: Uint8Array, name: string, length?: number) {
 // Read the key only after verifying the certificate chain.
 export function readCertificatePublicKey(record: Uint8Array) {
   return copy(record, 'Certificate', CERTIFICATE_BYTES).subarray(CERT_FIELDS_END, CERT_BODY_BYTES);
+}
+
+export function compactInstanceCertificate(record: Uint8Array) {
+  requireBytes(record, CERTIFICATE_BYTES, 'Instance certificate');
+  const compact = new Uint8Array(COMPACT_INSTANCE_CERTIFICATE_BYTES);
+  compact.set(record.subarray(0, CERT_FIELDS_END));
+  compact.set(record.subarray(CERT_BODY_BYTES), CERT_FIELDS_END);
+  return compact;
+}
+
+export function expandInstanceCertificate(compact: Uint8Array, publicKey: Uint8Array) {
+  requireBytes(compact, COMPACT_INSTANCE_CERTIFICATE_BYTES, 'Compact instance certificate');
+  requireBytes(publicKey, KEY_BYTES, 'Instance certificate public key');
+  const record = new Uint8Array(CERTIFICATE_BYTES);
+  record.set(compact.subarray(0, CERT_FIELDS_END));
+  record.set(publicKey, CERT_FIELDS_END);
+  record.set(compact.subarray(CERT_FIELDS_END), CERT_BODY_BYTES);
+  return record;
 }
 
 async function digest(bytes: Uint8Array<ArrayBuffer>) {
@@ -119,6 +138,11 @@ export function certificateMetadata(record: Uint8Array) {
   }
   const { serial, validFrom, expiresAt } = readCertificate(bytes, bytes[1]);
   return { serial, validFrom, expiresAt };
+}
+
+// Read the hosting label only from an already verified instance certificate.
+export function readInstanceCoHosted(record: Uint8Array): boolean {
+  return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).coHosted;
 }
 
 function requireChild(child: CertificateFields, admin: CertificateFields) {
