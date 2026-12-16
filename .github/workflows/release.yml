@@ -72,12 +72,13 @@ jobs:
             cp "node_modules/@noble/$package/LICENSE" "$staging/licenses/noble-$package.txt"
           done
           cp test-vectors/NOTICE "$staging/licenses/xwing.txt"
-          COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE" -C "$staging" darkband LICENSE licenses
+          cp scripts/verify-release.sh "$staging/"
+          COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE" -C "$staging" darkband LICENSE licenses verify-release.sh
 
           extracted=$(mktemp -d)
           tar -xzf "dist/$ARCHIVE" -C "$extracted"
           cd "$extracted"
-          PATH="$extracted" NODE_PATH='' NODE_OPTIONS='' HOME="$extracted" XDG_STATE_HOME="$extracted" ./darkband self-test
+          sh ./verify-release.sh
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/${{ env.ARCHIVE }}

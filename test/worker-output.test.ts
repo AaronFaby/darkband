@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { deploymentRequests } from '../cli/deploy.ts';
 import { workerOutput } from '../cli/worker-output.ts';
 
 test('guided deployment prepares the bundled relay and binds it to the supplied Worker and pin', async () => {
@@ -20,4 +21,11 @@ test('guided deployment prepares the bundled relay and binds it to the supplied 
   assert.match(bundle, /DARKBAND_MASTER_SHA256/);
   assert.doesNotMatch(bundle, /sourceMappingURL/);
   assert.ok(!bundle.includes(fileURLToPath(new URL('../', import.meta.url))));
+  assert.throws(() => deploymentRequests({ config, bundle }, workerName, '0'.repeat(64)),
+    /Invalid bundled deployment configuration/);
+  assert.throws(() => deploymentRequests({ config, bundle }, 'another-worker', pin),
+    /Invalid bundled deployment configuration/);
+  config.env.DARKBAND_MASTER_SHA256.value = 'invalid';
+  assert.throws(() => deploymentRequests({ config, bundle }, workerName, 'invalid'),
+    /Invalid bundled deployment configuration/);
 });

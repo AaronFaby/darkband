@@ -187,13 +187,16 @@ first. In a separate test checkout, run
 
 ```sh
 npm ci
-DARKBAND_MASTER_SHA256=$(printf '%064d' 0) npx --no-install vite build
+DARKBAND_MASTER_SHA256=$(printf '%064d' 0) npx --no-install vite build --configLoader native --sourcemap false --minify oxc
 npm run build:cli
 DARKBAND_BIN="$PWD/dist/darkband" \
   DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js" \
   node --test test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs
 ```
 
+Use the same minification and source map settings as the standalone
+build. The packaged test compares the SHA-256 digest of the embedded
+Worker with the independently built `index.js`.
 The all-zero build pin is for tests only. The local runtime binds a fresh
 test organization and trusts a temporary certificate for the test processes.
 Always rebuild with the real organization pin before deploying.

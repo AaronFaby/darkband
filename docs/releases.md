@@ -25,11 +25,14 @@ gh attestation verify "$archive" --repo "$repo" \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners &&
 shasum -a 256 --ignore-missing -c SHA256SUMS &&
 tar -xzf "$archive" &&
-./darkband self-test
+sh ./verify-release.sh
 ```
 
 The signed GitHub attestation covers the entire archive, including the
-executable and license notices.
+executable, verification script and license notices. The script runs the
+X-Wing self-test and previews deployment of the bundled Cloudflare Worker
+offline using temporary administrator state. The script removes the temporary
+state when it exits.
 
 ## Prepare a draft
 

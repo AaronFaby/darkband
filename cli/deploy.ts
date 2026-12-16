@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { hostedDeployment } from './hosted-admin.ts';
 import { responseJSON } from './http.ts';
@@ -9,14 +10,16 @@ const hexSecret = /^[0-9a-f]{64}$/;
 const accountOrWorkerId = /^[0-9a-f]{32}$/;
 const credentialHelp = 'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access to that account';
 
-export function deploymentRequests(output: Awaited<ReturnType<typeof workerOutput>>, monitorToken?: string) {
+export function deploymentRequests(
+  output: Awaited<ReturnType<typeof workerOutput>>, name: string, masterHash: string, monitorToken?: string,
+) {
   const { config, bundle } = output;
   const room = config.env?.ROOMS;
   const pin = config.env?.DARKBAND_MASTER_SHA256;
   const roomExport = config.exports?.Room;
   const mainModule = config.manifest?.mainModule;
-  if (room?.type !== 'durable-object' || room.worker !== config.name || room.exportName !== 'Room'
-    || pin?.type !== 'text' || pin.value.length !== 64 || !hexSecret.test(pin.value)
+  if (config.name !== name || room?.type !== 'durable-object' || room.worker !== name || room.exportName !== 'Room'
+    || pin?.type !== 'text' || pin.value !== masterHash || pin.value.length !== 64 || !hexSecret.test(pin.value)
     || roomExport?.type !== 'durable-object' || !('storage' in roomExport) || roomExport.storage !== 'sqlite'
     || mainModule !== 'index.js' || !bundle || !config.compatibilityDate || config.previewUrls !== false
     || config.observability?.redactQueryString !== true) {
@@ -111,10 +114,11 @@ export async function deploy(statePath: string, apply: boolean): Promise<void> {
   }
   const [, name, subdomain] = origin;
   const output = await workerOutput(name, masterHash);
-  const requests = deploymentRequests(output, process.env.DARKBAND_MONITOR_TOKEN);
+  const requests = deploymentRequests(output, name, masterHash, process.env.DARKBAND_MONITOR_TOKEN);
   if (!apply) {
     console.log(`Preview for ${relay}`);
     console.log(`Worker ${requests.worker.name} uses a SQLite Durable Object and bindings ${requests.version.bindings.map(({ name }) => name).join(', ')}.`);
+    console.log(`Worker module SHA-256: ${hash('sha256', output.bundle)}`);
     console.log('Run this command with --apply to create and deploy the Worker.');
     return;
   }

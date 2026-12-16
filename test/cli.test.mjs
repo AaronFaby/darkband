@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync,
   unlinkSync, writeFileSync } from 'node:fs';
@@ -116,6 +117,13 @@ test('packaged CLI previews deployment without external tools', { skip: !process
   assert.ok(preview.includes(relay));
   assert.match(preview, /SQLite Durable Object/);
   assert.match(preview, /ROOMS, DARKBAND_MASTER_SHA256/);
+  const moduleDigest = /^Worker module SHA-256: ([0-9a-f]{64})$/m.exec(preview);
+  assert.ok(moduleDigest, 'expected a digest for the packaged Worker module');
+  const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
+  if (workerBundle) {
+    assert.equal(moduleDigest[1], hash('sha256', readFileSync(workerBundle)),
+      'the packaged Worker module must match the independently built module');
+  }
   assert.match(preview, /--apply/);
   assert.ok(!preview.includes('ab'.repeat(32)));
   assert.deepEqual(readdirSync(cwd), ['admin', 'darkband']);

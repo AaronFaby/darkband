@@ -88,6 +88,8 @@ test('deployment validates hosted state before using credentials or the network'
 test('apply creates the named relay, deploys to the created ID, and waits for health', async (t) => {
   credentials(t);
   const state = administrator(t);
+  const stateFile = join(state, 'state.sqlite');
+  const before = readFileSync(stateFile);
   const messages = t.mock.method(console, 'log', () => {});
   let healthChecks = 0;
   const fetch = t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
@@ -124,6 +126,7 @@ test('apply creates the named relay, deploys to the created ID, and waits for he
     return success({ id: '00000000-0000-0000-0000-000000000001' });
   });
   await deploy(state, true);
+  assert.deepEqual(readFileSync(stateFile), before);
   assert.deepEqual(fetch.mock.calls.map(({ arguments: [url] }) => url), [
     `${workers}/subdomain`, `${workers}/workers`, `${workers}/workers/${workerId}/versions?deploy=true`,
     `${relay}/health`, `${relay}/health`,
