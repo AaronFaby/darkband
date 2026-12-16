@@ -12,7 +12,7 @@ const assets = new Map([
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
 ]);
-const actions = new Set(['open', 'lock', 'rooms', 'inbox', 'send', 'status']);
+const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status']);
 const launchLifetime = 5 * 60 * 1000;
 const sessionLifetime = 60 * 60 * 1000;
 const bodyLimit = 512 * 1024;
@@ -21,7 +21,7 @@ function webEnrollment(db: DatabaseSync) {
   const role = metadata<string>(db, 'state:role');
   if ((role !== undefined && role !== 'agent-or-admin')
     || db.prepare("SELECT 1 FROM metadata WHERE name IN ('admin', 'hosted:admin') LIMIT 1").get()) {
-    throw new Error('The web inbox requires enrolled agent state');
+    throw new Error('The web inbox requires enrolled instance state');
   }
   const enrollment = requireEnrollment(db);
   if (enrollment.hosted && !enrollment.installed) throw new Error('Complete hosted enrollment before opening the web inbox');
@@ -30,7 +30,7 @@ function webEnrollment(db: DatabaseSync) {
 }
 
 function checkState(workspace: string) {
-  const db = openExistingState(workspace, 'Enroll an agent and accept a room before opening the web inbox');
+  const db = openExistingState(workspace, 'Enroll an instance and accept a room before opening the web inbox');
   try { webEnrollment(db); } finally { db.close(); }
 }
 
@@ -78,6 +78,8 @@ export async function startWeb(path?: string) {
   let db: DatabaseSync | undefined;
   let client: ReturnType<typeof createWebClient> | undefined;
   let busy = false;
+  let previewed = false;
+  let confirmed = false;
   let origin: string;
 
   function closeState() {
@@ -93,6 +95,8 @@ export async function startWeb(path?: string) {
   function lock() {
     launchToken = undefined;
     sessionToken = undefined;
+    previewed = false;
+    confirmed = false;
     clearTimeout(expiry);
     if (!busy) closeState();
   }
@@ -157,7 +161,7 @@ export async function startWeb(path?: string) {
       return failure(response, 413, 'Invalid request length.');
     }
 
-    if (action === 'open' || action === 'lock') {
+    if (action === 'open' || action === 'confirm' || action === 'lock') {
       const input = await readBody(request, length);
       if (!input || Object.keys(input).length !== 0) return failure(response, 400, 'Expected an empty JSON object.');
       if (!authorized(authorization, action === 'open')) {
@@ -165,6 +169,11 @@ export async function startWeb(path?: string) {
       }
       if (action === 'lock') {
         lock();
+        return reply(response, 200, { ok: true });
+      }
+      if (action === 'confirm') {
+        if (!previewed) return failure(response, 409, 'Verify the inbox identity before continuing.');
+        confirmed = true;
         return reply(response, 200, { ok: true });
       }
       checkState(workspace);
@@ -185,10 +194,13 @@ export async function startWeb(path?: string) {
       }
       launchToken = undefined;
       sessionToken = randomBytes(32).toString('base64url');
+      previewed = false;
+      confirmed = false;
       startExpiry(sessionLifetime);
-      return reply(response, 200, { token: sessionToken });
+      return reply(response, 200, { token: sessionToken, expiresAt: Date.now() + sessionLifetime });
     }
 
+    if (action !== 'rooms' && !confirmed) return failure(response, 403, 'Confirm access before opening the inbox.');
     if (busy) return failure(response, 409, 'The web inbox is busy. Try again.');
     busy = true;
     try {
@@ -197,6 +209,7 @@ export async function startWeb(path?: string) {
       if (!authorized(authorization) || !client) return failure(response, 401, 'The web inbox is locked.');
       const result = await client(action, input);
       if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (action === 'rooms') previewed = true;
       reply(response, 200, result);
     } catch (error) {
       if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');

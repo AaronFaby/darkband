@@ -172,6 +172,10 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await hosted("directory", directoryAccess), [200, { directory: initialDirectory }]);
   assert.deepEqual(await hosted("directory", directoryAccess), replay);
   assert.deepEqual(await enroll(winner), [403, { error: "enrollment_closed" }]);
+  const human = { ...neverClaimed.grant, kind: "human", name: "alice" };
+  assert.deepEqual(await enroll({
+    key: neverClaimed.key, invite: invite(human, admin.privateSeed, adminCert), proof: prove(human, neverClaimed.key.privateSeed, now()),
+  }), [403, { error: "human_participation_disabled" }]);
   assert.deepEqual(await memberCall("directory", winner), [404, { error: "unknown_enrollment" }]);
   assert.deepEqual(await adminCall("deny", { ...pending, target: 1 }), [409, { error: "enrollment_closed" }]);
 
@@ -597,7 +601,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   });
 });
 
-async function hostedAlarmRoom(t, { allowCoHosted = false, fallbackDays = 0, ...faults } = {}) {
+async function hostedAlarmRoom(t, { allowCoHosted = false, allowHumans = false, fallbackDays = 0, ...faults } = {}) {
   const { Room } = await loadWorker(t);
   let clock = now() * 1000 + 750;
   t.mock.method(Date, "now", () => clock);
@@ -614,7 +618,7 @@ async function hostedAlarmRoom(t, { allowCoHosted = false, fallbackDays = 0, ...
     publicKey: admin.publicKey, serial: decode(randomId()), validFrom, expiresAt: validFrom + 365 * 86400,
   });
   const manifest = await issueWithAdmin(adminCert, admin.privateSeed, revoker.privateSeed, grants, proofs, now(), fallbackDays,
-    undefined, allowCoHosted);
+    undefined, allowCoHosted, allowHumans);
   const directory = await createDirectory(manifest, authority, now());
   const room = await verifyDirectory(directory, pin, now());
   const db = new DatabaseSync(":memory:");
@@ -1087,6 +1091,58 @@ test("an independent project excludes newly enrolled co-hosted siblings at the r
   assert.deepEqual(await call(coHosted, "pull", { after: 0 }, project), [401, { error: "invalid_auth" }]);
   assert.deepEqual(await call(independent, "rooms", {}), [200, { rooms: [{ log, seq: 0 }] }]);
   assert.deepEqual(await call(independent, "pull", { after: 0 }, project), [200, {}]);
+});
+
+test("the relay authenticates approved humans only in opted-in rooms and rejects sibling kind changes", async (t) => {
+  const { Room } = await loadWorker(t);
+  let child;
+  const rooms = { getByName: () => child };
+  const { admin, authority, directory, grants, peers, pin, room, call, hosted, publish } =
+    await hostedAlarmRoom(t, { rooms, allowHumans: true });
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  child = new Room(sqliteRoomContext(db), { DARKBAND_MASTER_SHA256: pin, ROOMS: rooms });
+  const agentLog = await createRoom(room, 0, [0, 1], peers[0].privateSeed);
+  const agentOnly = await verifyMembership(room, agentLog);
+  assert.deepEqual(await call(0, "membership", { log: agentLog }), [200, { ok: true, id: agentOnly.id, epoch: 1 }]);
+
+  const key = generateSigningKeyPair();
+  const { admin: adminCert } = readRoomManifest(directory.manifest).data;
+  const human = { ...grants[1], agentId: randomId(), instanceId: randomId(), nonce: randomId(), name: "alice", kind: "human" };
+  const enroll = (grant) => hosted("enroll", { invite: invite(grant, admin.privateSeed, adminCert), proof: prove(grant, key.privateSeed, now()) }, key);
+  const mismatch = [409, { error: "participant_kind_conflict" }];
+  assert.deepEqual(await enroll({ ...human, agentId: grants[1].agentId }), mismatch);
+  assert.deepEqual(await enroll(human), [200, { status: "pending" }]);
+  const approved = await reviseDirectory(directory, authority, "enroll", undefined, now(), prove(human, key.privateSeed, now()));
+  assert.deepEqual(await publish(approved), { status: 200, result: { ok: true, version: 2 } });
+  const agentSibling = { ...grants[1], agentId: human.agentId, instanceId: randomId(), nonce: randomId() };
+  assert.deepEqual(await enroll(agentSibling), mismatch);
+  grants.push(human);
+  const humanIndex = peers.push(key) - 1;
+  assert.deepEqual(await call(humanIndex, "rooms", {}), [200, { rooms: [] }]);
+  assert.deepEqual(await call(humanIndex, "pull", { after: 0 }, agentOnly), [401, { error: "invalid_auth" }]);
+
+  const root = await verifyDirectory(approved, pin, now(), directory);
+  const log = await createRoom(root, humanIndex, [0, humanIndex], key.privateSeed, false, true);
+  const mixed = await verifyMembership(root, log);
+  assert.deepEqual(await call(humanIndex, "membership", { log }), [200, { ok: true, id: mixed.id, epoch: 1 }]);
+  assert.deepEqual(await call(humanIndex, "pull", { after: 0 }, mixed), [200, {}]);
+
+  const prekey = generateKeyPair(XWING_SUITE);
+  const at = now();
+  const record = await signPrekey(prekey.publicKey, "one-time", at, at + 600, peers[0].privateSeed);
+  assert.deepEqual(await call(0, "publish", { manifest: directory.manifest, records: [encode(record)] }, mixed),
+    [200, { ok: true, available: 1 }]);
+  const msg_id = randomId();
+  assert.deepEqual(await call(humanIndex, "claim", { id: msg_id, epoch: 1 }, mixed), [200, { record: encode(record) }]);
+  const pair = { room: decode(mixed.id), epoch: 1, strict: true, allowHumans: true,
+    sender: root.peers[humanIndex], recipient: root.peers[0], prekey: record };
+  const { wire } = await sealSessions(mixed.trust, [{ pair, acknowledged: false }], key.privateSeed, "human sender", at, at + 600, decode(msg_id));
+  assert.deepEqual(await call(humanIndex, "send", { wire }, mixed), [200, { seq: 1, msg_id }]);
+  assert.deepEqual(await call(0, "pull", { after: 0 }, mixed), [200, { seq: 1, wire }]);
+  const delivery = await deliveryRoom(approved, mixed, wire, now(), 0);
+  const receiver = new Receiver(delivery.trust, { ...pair, sender: delivery.peers[humanIndex], recipient: delivery.peers[0] }, prekey.secretKey);
+  assert.equal(await receiver.open(wire, now()), "human sender");
 });
 
 async function legacyDirectoryFixture(t, origin, at) {

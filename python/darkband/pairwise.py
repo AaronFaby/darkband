@@ -76,6 +76,7 @@ class Pair(NamedTuple):
     prekey: bytes
     strict: bool
     allow_co_hosted: bool = False
+    allow_humans: bool = False
 
 
 class SessionTarget(NamedTuple):
@@ -114,7 +115,7 @@ def _bytes(value, size: int, field: str) -> None:
 def _validate_pair(pair: Pair) -> None:
     if (
         type(pair) is not Pair or type(pair.strict) is not bool or type(pair.allow_co_hosted) is not bool
-        or type(pair.prekey) is not bytes
+        or type(pair.allow_humans) is not bool or type(pair.prekey) is not bytes
     ):
         raise ValueError("Invalid pair configuration")
     _bytes(pair.room, 32, "room ID")
@@ -172,7 +173,7 @@ def _signature_input(header: bytes, ciphertext: bytes) -> bytes:
 
 
 def _require_pair_policy(pair: Pair, *peers: VerifiedInstance) -> None:
-    if any(peer.kind != "agent" for peer in peers):
+    if not pair.allow_humans and any(peer.kind != "agent" for peer in peers):
         raise EnvelopeError("Room membership requires agents")
     if not pair.allow_co_hosted and any(peer.co_hosted for peer in peers):
         raise EnvelopeError("Room membership requires independently hosted agents")
@@ -543,7 +544,8 @@ def seal_sessions(
         if type(acknowledged) is not bool or (acknowledged and state is None):
             raise ValueError("Invalid acknowledgment")
         if (
-            pair.strict != first.strict or pair.allow_co_hosted != first.allow_co_hosted or pair.epoch == 0
+            pair.strict != first.strict or pair.allow_co_hosted != first.allow_co_hosted
+            or pair.allow_humans != first.allow_humans or pair.epoch == 0
             or pair.epoch != first.epoch or pair.room != first.room or pair.sender[:3] != first.sender[:3]
         ):
             raise ValueError("Room envelope requires the same sender, policy and positive room epoch")

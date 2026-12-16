@@ -81,6 +81,27 @@ test('pairwise hosting policy requires opt-in for opening and resuming co-hosted
   }
 });
 
+test('human certificates require a consistent room opt-in during session setup and resumption', async () => {
+  const { trust, forward, reply, now } = await setupPairwise(1780000000, false, 'human');
+  const expiresAt = now + 1800;
+  const id = () => crypto.getRandomValues(new Uint8Array(16));
+  for (const { pair, signingSeed, prekeySeed } of [forward, reply]) {
+    const allowed = { ...pair, allowHumans: true };
+    await assert.rejects(sealRoom(trust, [pair], signingSeed, 'blocked', now, expiresAt, id()), /requires agents/);
+    await assert.rejects(sealRoom(trust, [allowed, pair], signingSeed, 'mixed', now, expiresAt, id()), /same sender, policy/);
+    const first = await sealSessions(trust, [{ pair: allowed, acknowledged: false }], signingSeed, 'first', now, expiresAt, id());
+    await assert.rejects(new Receiver(trust, pair, prekeySeed).open(first.wire, now), /requires agents/);
+    const receiver = new Receiver(trust, allowed, prekeySeed);
+    assert.equal(await receiver.open(first.wire, now), 'first');
+    const second = await sealSessions(trust, [
+      { pair: allowed, state: first.states[0], acknowledged: true },
+    ], signingSeed, 'second', now, expiresAt, id());
+    const state = receiver.snapshot()!;
+    await assert.rejects(new Receiver(trust, pair, state).open(second.wire, now), /requires agents/);
+    assert.equal(await new Receiver(trust, allowed, state).open(second.wire, now), 'second');
+  }
+});
+
 test('pairwise payloads preserve the media type and take a snapshot before sealing', async () => {
   const { trust, forward, now } = await setup();
   const sender = new Sender(trust, forward.pair, forward.signingSeed);

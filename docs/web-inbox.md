@@ -12,21 +12,33 @@ checkout with Node.js 24.7 or later, use `npm ci` followed by
 `npm run web -- --demo`. Messages and delivery updates are simulated.
 The demo has no API, agent state or relay connection. Reload to reset it.
 
-## Connect an agent
+## Who can open an inbox?
+
+The CLI uses the private state directory on this computer to sign relay
+requests. The relay checks the instance certificate and room access.
+The browser gets a short-lived local session. It never needs the signing
+seed or a relay account password.
+
+For your own identity, ask the administrator to
+[enroll you as a human](hosted-relay.md#add-a-human). You get your own
+keys, certificate and delivery stream. If you open an automation's state
+directory instead, other members see its agent identity and you share its
+inbox. An agent-only policy restricts certified identities. Anyone with
+access to an agent's private files or live session can still act as that
+agent.
+
+## Connect an instance
 
 1. Use an enrolled instance that has accepted a room. For a disposable
    test, follow the [local walkthrough](local-handoff.md#provision-the-two-agents)
-   through both `room accept` commands. For ongoing use, consider
-   [enrolling a dedicated agent](hosted-relay.md#add-an-agent) for the
-   operator. Anyone using the tab can send as that agent. Other members
-   see the agent's identity.
+   through both `room accept` commands.
 2. Stop any other inbox using its state directory. **The web inbox
    consumes messages across the instance's pinned rooms**, including
    rooms you haven't selected. It shares the CLI's delivery positions.
    Acknowledged messages won't appear again when you switch back to the
    CLI. Use a separate instance if an automation needs its own copy.
 3. From a private terminal, run `darkband web --state-dir PATH` with the
-   agent's state directory. In the local walkthrough, use
+   instance's state directory. In the local walkthrough, use
    `"$db" web --state-dir "$run/reviewer"`. From source, use
    `npm run web -- --state-dir PATH`.
 4. Open the entire link on this computer within five minutes. Treat it
@@ -34,6 +46,10 @@ The demo has no API, agent state or relay connection. Reload to reset it.
    terminal. Use a trusted browser profile without untrusted extensions.
    Only one tab can redeem the link. If another inbox is running, close
    it and reopen the original link before it expires.
+5. Check the name, certified kind, instance ID and relay. Choose
+   **Continue to inbox** to start receiving messages or **Lock inbox**
+   to cancel. The confirmation helps you spot the wrong profile.
+   Possession of the link grants access, so keep it private.
 
 ## Work in a room
 

@@ -44,7 +44,7 @@ jobs:
         include:
           - name: hosted-cli-a
             files: test/hosted-cli.test.mjs
-            pattern: an unpublished|recovers a rejected|rotates the administrator|enforces independent|installs them only on opted-in|rejects an older certificate
+            pattern: an unpublished|recovers a rejected|rotates the administrator|enforces independent|preserves human enrollment|installs them only on opted-in|rejects an older certificate
           - name: hosted-cli-b
             files: test/hosted-cli.test.mjs
             pattern: delegates list refresh|after a staged enrollment|enrolls sibling|registers named agents|reserves roster capacity

@@ -63,16 +63,16 @@ test('web startup refuses missing, administrator and incomplete enrollment state
   const path = temporary(t);
   const file = join(path, 'state.sqlite');
   const absent = join(path, 'absent');
-  await assert.rejects(startWeb(absent), /Enroll an agent and accept a room/);
+  await assert.rejects(startWeb(absent), /Enroll an instance and accept a room/);
   assert.equal(existsSync(absent), false);
-  await assert.rejects(startWeb(path), /Enroll an agent and accept a room/);
+  await assert.rejects(startWeb(path), /Enroll an instance and accept a room/);
   assert.equal(existsSync(file), false);
   {
     using db = openState(path);
     storeMetadata(db, 'hosted:admin', { masterSeed: 'private' });
   }
   const administrator = readFileSync(file);
-  await assert.rejects(startWeb(path), /enrolled agent state/);
+  await assert.rejects(startWeb(path), /enrolled instance state/);
   assert.deepEqual(readFileSync(file), administrator);
   {
     using db = openState(path);
@@ -139,9 +139,13 @@ test('live web API checks request provenance and authenticates exactly one sessi
   const { token: bearer } = JSON.parse(opened.body);
   assert.match(bearer, /^[-_\w]{43}$/);
   assert.notEqual(bearer, token);
+  assert.equal((await post(origin, 'confirm', bearer)).status, 409);
+  for (const action of ['send', 'inbox', 'status']) assert.equal((await post(origin, action, bearer)).status, 403);
   const rooms = await post(origin, 'rooms', bearer);
   assert.equal(rooms.status, 200, rooms.body);
   assert.deepEqual(JSON.parse(rooms.body).rooms.map((room: { alias: string }) => room.alias), ['handoff']);
+  assert.equal((await post(origin, 'inbox', bearer)).status, 403);
+  assert.equal((await post(origin, 'confirm', bearer)).status, 200);
   assert.equal((await post(origin, 'send', bearer, '{}', { 'Content-Length': 512 * 1024 + 1 })).status, 413);
   assert.equal((await post(origin, 'lock', bearer)).status, 200);
   lockInbox(path).close();
@@ -199,6 +203,8 @@ test('an open web inbox excludes the CLI and other web sessions until an in-flig
   const opened = await post(active.origin, 'open', active.hash.slice(1));
   assert.equal(opened.status, 200, opened.body);
   const { token } = JSON.parse(opened.body);
+  assert.equal((await post(active.origin, 'rooms', token)).status, 200);
+  assert.equal((await post(active.origin, 'confirm', token)).status, 200);
   const cliResult = await cli(reviewer.state, ['inbox']);
   assert.equal(cliResult.code, 1);
   assert.match(cliResult.stderr, /An inbox is already running for this state directory/);
@@ -238,6 +244,8 @@ test('a completed web send upload can wait for a relay response beyond the recei
   const opened = await post(origin, 'open', hash.slice(1));
   assert.equal(opened.status, 200, opened.body);
   const { token } = JSON.parse(opened.body);
+  assert.equal((await post(origin, 'rooms', token)).status, 200);
+  assert.equal((await post(origin, 'confirm', token)).status, 200);
   server.headersTimeout = 100;
   server.requestTimeout = 250;
 

@@ -11,7 +11,7 @@ import { adminRotationSerial, createDirectory, directoryAdmin, directoryCertific
   requireDirectoryCertificateCapacity, reviseDirectory, sameDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof,
-  type Retention } from '../src/local.ts';
+  type Grant, type Retention } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
@@ -26,6 +26,7 @@ interface Admin extends Authority {
   fallbackDays?: number;
   retention?: Retention;
   allowCoHosted?: true;
+  allowHumans?: true;
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
@@ -74,7 +75,7 @@ function requireUnused(db: DatabaseSync): void {
 
 export async function initializeHosted(
   db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
-  allowCoHosted = false,
+  allowCoHosted = false, allowHumans = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
   const policy = requireRetention(retention);
@@ -117,6 +118,7 @@ export async function initializeHosted(
         ...(fallbackDays === undefined ? {} : { fallbackDays }),
         ...(policy === 'persistent' ? { retention: policy } : {}),
         ...(allowCoHosted ? { allowCoHosted: true } : {}),
+        ...(allowHumans ? { allowHumans: true } : {}),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -134,6 +136,7 @@ export async function initializeHosted(
   if (fallbackDays !== undefined && admin.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
   if (retention !== undefined && (admin.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
   if ((admin.allowCoHosted === true) !== allowCoHosted) throw new Error('This room already has a different hosting policy');
+  if ((admin.allowHumans === true) !== allowHumans) throw new Error('This room already has a different human membership policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(`Keep ${masterPath} offline after initialization`);
@@ -182,9 +185,9 @@ async function denyInvite(admin: Admin, invites: Invite[], target: number): Prom
 }
 
 export function directoryAgents(members: ReturnType<typeof directoryMembers>) {
-  const agents = new Map<string, { name: string; index: number }>();
+  const agents = new Map<string, { name: string; index: number; kind?: Grant['kind'] }>();
   for (const [index, { grant }] of members.entries()) {
-    if (!agents.has(grant.agentId)) agents.set(grant.agentId, { name: grant.name ?? roles[index], index });
+    if (!agents.has(grant.agentId)) agents.set(grant.agentId, { name: grant.name ?? roles[index], index, kind: grant.kind });
   }
   return agents;
 }
@@ -199,7 +202,7 @@ function activeInvitations(saved: EnrollmentInvite[], members: ReturnType<typeof
     && !enrolled.has(grant.instanceId) && !revoked.includes(grant.agentId));
 }
 
-export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean, coHosted = false): void {
+export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean, coHosted = false, human = false): void {
   const name = newAgent ? requireAgentName(value) : value;
   const role = roles.findIndex((role) => role === name);
   const file = resolve(output);
@@ -213,9 +216,11 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     const directory = wantedDirectory(db);
     const members = directoryMembers(directory);
     const agents = directoryAgents(members);
-    const agentId = [...agents].find(([, agent]) => agent.name === name)?.[0];
+    const [agentId, identity] = [...agents].find(([, agent]) => agent.name === name) ?? [];
     const revoked = directoryRevokedAgents(directory);
     if (!newAgent && agentId === undefined) throw new Error('Choose a configured organization role or named agent');
+    const kind = newAgent ? (human ? 'human' : undefined) : identity?.kind;
+    if (kind === 'human' && !admin.allowHumans) throw new Error('This organization does not allow human identities');
     if (agentId !== undefined && revoked.includes(agentId)) {
       throw new Error(`The agent ${name} has been revoked`);
     }
@@ -228,6 +233,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
         throw new Error('That path belongs to another enrollment invitation');
       }
       if ((grant.coHosted === true) !== coHosted) throw new Error('That enrollment invitation has a different hosting label');
+      if (grant.kind !== kind) throw new Error('That enrollment invitation has a different identity kind');
       const approved = members.some(({ grant: member }) => member.instanceId === grant.instanceId);
       if (!approved && (existing.denied || grant.expiresAt <= now)) {
         throw new Error('That enrollment invitation was denied or expired. Choose a new output path');
@@ -253,7 +259,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     const seed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
     try {
       const signed = invite({ master, relay, agentId: agentId ?? randomId(), instanceId: randomId(), nonce: randomId(),
-        expiresAt: now + 3600, ...(newAgent ? { name } : {}), ...(coHosted ? { coHosted: true } : {}) },
+        expiresAt: now + 3600, ...(newAgent ? { name } : {}), ...(coHosted ? { coHosted: true } : {}), ...(kind ? { kind } : {}) },
         seed, admin.adminCert);
       const created = { invite: signed, output: file };
       setMetadata(db, enrollmentInvitesKey, [...saved, created]);
@@ -263,6 +269,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     }
   });
   writeDocument(file, record.invite);
+  if (record.invite.grant.kind === 'human') console.error('Invited human identity');
   console.log(record.invite.grant.instanceId);
 }
 
@@ -274,7 +281,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
   const revoked = directoryRevokedAgents(directory);
   const entries = [];
   for (const { invite } of activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())) {
-    const { agentId, instanceId, expiresAt, name, coHosted } = invite.grant;
+    const { agentId, instanceId, expiresAt, name, coHosted, kind } = invite.grant;
     if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds()) continue;
     let proof;
     try {
@@ -286,6 +293,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
     entries.push({
       ...(newAgent ? { name } : { role: agents.get(agentId)!.name }),
       agent_id: agentId, instance_id: instanceId, co_hosted: coHosted === true,
+      ...(kind ? { kind } : {}),
       ...(proof ? { fingerprint: publicKeyFingerprint(proof.publicKey) } : { status: 'awaiting_enrollment' }),
     });
   }
@@ -534,6 +542,7 @@ async function organizationRoster(db: DatabaseSync) {
     return {
       role: agents.get(grant.agentId)!.name, co_hosted: grant.coHosted === true,
       agent_id: grant.agentId, instance_id: grant.instanceId, fingerprint: publicKeyFingerprint(publicKey),
+      ...(grant.kind ? { kind: grant.kind } : {}),
       status: denied.has(grant.instanceId) ? 'revoked' : expiresAt <= now ? 'expired' : 'active',
       quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
     };
@@ -544,25 +553,26 @@ async function organizationRoster(db: DatabaseSync) {
 export async function listInstances(db: DatabaseSync, json: boolean): Promise<void> {
   const { instances: entries } = await organizationRoster(db);
   if (json) console.log(JSON.stringify(entries));
-  else for (const { role, instance_id, status, quarantined, co_hosted } of entries) {
-    console.log(`${role} ${instance_id} ${status}${quarantined ? ' quarantined' : ''} ${co_hosted ? 'co-hosted' : 'independent'}`);
+  else for (const { role, instance_id, status, quarantined, co_hosted, kind } of entries) {
+    console.log(`${role} ${instance_id} ${status}${quarantined ? ' quarantined' : ''} ${co_hosted ? 'co-hosted' : 'independent'}${kind ? ` ${kind}` : ''}`);
   }
 }
 
 export async function listAgents(db: DatabaseSync, json: boolean): Promise<void> {
   const { directory, agents, instances } = await organizationRoster(db);
   const revoked = directoryRevokedAgents(directory);
-  const entries = [...agents].map(([agent_id, { name }]) => {
+  const entries = [...agents].map(([agent_id, { name, kind }]) => {
     const siblings = instances.filter((instance) => instance.agent_id === agent_id);
     const active_instances = siblings.filter(({ status }) => status === 'active').length;
     return {
       name, agent_id, status: revoked.includes(agent_id) ? 'revoked' : active_instances ? 'active' : 'inactive',
+      ...(kind ? { kind } : {}),
       instance_count: siblings.length, active_instances,
     };
   });
   if (json) console.log(JSON.stringify(entries));
-  else for (const { name, agent_id, status, active_instances, instance_count } of entries) {
-    console.log(`${name} ${agent_id} ${status} ${active_instances}/${instance_count} active instances`);
+  else for (const { name, agent_id, status, active_instances, instance_count, kind } of entries) {
+    console.log(`${name} ${agent_id} ${status} ${active_instances}/${instance_count} active instances${kind ? ` ${kind}` : ''}`);
   }
 }
 
@@ -609,7 +619,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     const known = directoryMembers(previous).find(({ grant }) => grant.instanceId === instance);
     if (known) {
       if (publicKeyFingerprint(known.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
-      console.error(`Approved ${known.grant.coHosted ? 'co-hosted' : 'independent'} instance ${instance}`);
+      console.error(`Approved ${known.grant.coHosted ? 'co-hosted' : 'independent'} ${known.grant.kind === 'human' ? 'human ' : ''}instance ${instance}`);
       return;
     }
     if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
@@ -685,7 +695,8 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     try {
       const now = nowSeconds();
       const manifest = await issueWithAdmin(decode(admin.adminCert), adminSeed, revokerSeed,
-        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention, admin.allowCoHosted === true);
+        admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention,
+        admin.allowCoHosted === true, admin.allowHumans === true);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
         const concurrent = adminDirectoryState<Directory>(db, directoryKey);

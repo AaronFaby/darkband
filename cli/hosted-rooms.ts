@@ -61,19 +61,21 @@ export async function listHostedRooms(db: DatabaseSync, enrollment: HostedEnroll
     roles: roleNames(room.membership?.members ?? room.peers.map((_, index) => index)),
     admins: roleNames(room.membership?.admins ?? []), epoch: room.membership?.epoch ?? 1,
     allow_co_hosted: room.allowCoHosted === true,
+    ...(room.allowHumans ? { allow_humans: true } : {}),
     head: room.membership?.head ?? null, seq, cursor: pinned.get(room.id)?.cursor ?? null,
   }));
   if (json) console.log(JSON.stringify(records));
   else for (const record of records) {
-    console.log(`${record.alias ?? '(unpinned)'} ${record.id} epoch=${record.epoch} seq=${record.seq ?? '-'} ${record.roles.join(',')} ${record.allow_co_hosted ? 'co-hosted allowed' : 'independent only'}`);
+    console.log(`${record.alias ?? '(unpinned)'} ${record.id} epoch=${record.epoch} seq=${record.seq ?? '-'} ${record.roles.join(',')} ${record.allow_co_hosted ? 'co-hosted allowed' : 'independent only'}${record.allow_humans ? ', humans allowed' : ''}`);
   }
 }
 
 export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment, alias: string, names: string,
-  allowCoHosted = false): Promise<void> {
+  allowCoHosted = false, allowHumans = false): Promise<void> {
   requireAlias(alias);
   const root = await resolveHostedRoot(db, enrollment);
   if (allowCoHosted && !root.room.allowCoHosted) throw new Error('This organization does not allow co-hosted instances');
+  if (allowHumans && !root.room.allowHumans) throw new Error('This organization does not allow human identities');
   const agents = agentIndexes(root);
   const members = names.split(',').map((name) => requireRoomAgent(agents, name)).sort((a, b) => a - b);
   if (!members.includes(membershipAgent(root.room, root.own))) throw new Error('The room members must include the creator');
@@ -81,10 +83,10 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   let log = metadata<RoomLog>(db, key);
   const retry = log !== undefined;
   if (!log) {
-    await verifyLiveAgents(root.room, members, nowSeconds(), allowCoHosted);
+    await verifyLiveAgents(root.room, members, nowSeconds(), allowCoHosted, allowHumans);
     const seed = decode(enrollment.seed, ML_DSA_SEED_BYTES);
     try {
-      const created = await createRoom(root.room, root.own, members, seed, allowCoHosted);
+      const created = await createRoom(root.room, root.own, members, seed, allowCoHosted, allowHumans);
       log = transaction(db, () => {
         requireOperational(root);
         const saved = metadata<RoomLog>(db, key);
@@ -99,6 +101,7 @@ export async function createHostedRoom(db: DatabaseSync, enrollment: HostedEnrol
   }
   const room = await verifyMembership(root.room, log);
   if ((room.allowCoHosted === true) !== allowCoHosted) throw new Error('Room alias already has a creation request with a different hosting policy');
+  if ((room.allowHumans === true) !== allowHumans) throw new Error('Room alias already has a creation request with a different human membership policy');
   const createdRoles = [...new Set(room.membership!.members.map((index) => membershipAgent(root.room, index)))].sort((a, b) => a - b);
   if (JSON.stringify(createdRoles) !== JSON.stringify(members)) {
     throw new Error('Room alias already has a creation request with different members');

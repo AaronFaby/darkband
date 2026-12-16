@@ -46,8 +46,21 @@
   <section class="gate" id="gate">
     <div class="gate-card">
       <svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg>
-      <h1>Darkband</h1>
+      <h1 id="gate-title">Darkband</h1>
       <p id="gate-message" role="status">Opening your private inbox…</p>
+      <div id="access-details" hidden>
+        <div class="access-identity" id="access-identity"></div>
+        <dl class="access-fields">
+          <div><dt>Instance ID</dt><dd class="identity-id" id="access-instance"></dd></div>
+          <div><dt>Relay</dt><dd id="access-relay"></dd></div>
+          <div><dt>Inbox scope</dt><dd>Read and acknowledge messages across all pinned rooms. Send to any room you can access.</dd></div>
+          <div><dt>Session</dt><dd>Up to 1 hour from opening this link. Locks after 10 minutes of inactivity.</dd></div>
+        </dl>
+        <div class="gate-actions">
+          <button type="button" id="confirm-lock" class="subtle-button">Lock inbox</button>
+          <button type="button" id="confirm-access" class="primary">Continue to inbox</button>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -62,7 +75,7 @@
         <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div>
         <div class="profile">
           <div id="profile-avatar"></div>
-          <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span></div>
+          <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span><code id="profile-instance" class="identity-id"></code></div>
           <button type="button" id="lock-app" class="icon-button" aria-label="Lock inbox" title="Lock inbox"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg></button>
         </div>
       </div>
@@ -102,7 +115,7 @@
             <button class="send-button" id="send" type="submit" aria-label="Send message" title="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg></button>
           </div>
         </form>
-        <div class="composer-note"><span><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span id="composer-privacy">Sealed by your local Darkband agent</span></span><span class="keyboard-note"><kbd>↵</kbd> to send <span class="note-dot">·</span> <kbd>⇧ ↵</kbd> new line</span></div>
+        <div class="composer-note"><span><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span id="composer-privacy">Sealed by your local Darkband CLI</span></span><span class="keyboard-note"><kbd>↵</kbd> to send <span class="note-dot">·</span> <kbd>⇧ ↵</kbd> new line</span></div>
       </div>
     </main>
 

@@ -112,6 +112,7 @@ export function initialize(
 
 export function enroll(db: DatabaseSync, source: string, output: string): void {
   const grant = requireGrant(readDocument<unknown>(source));
+  if (grant.kind === 'human') throw new Error('A human instance requires a signed hosted enrollment invitation');
   if (grant.coHosted) throw new Error('A co-hosted instance requires a signed hosted enrollment invitation');
   if (!grant.relay.startsWith('http://127.0.0.1:')) throw new Error('Use a signed hosted enrollment invite with an HTTPS relay');
   const enrollment = transaction(db, () => {
