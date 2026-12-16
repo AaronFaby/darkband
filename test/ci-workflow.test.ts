@@ -64,10 +64,15 @@ test('hosted-cli name-pattern shards partition every top-level case', () => {
 
 test('unit job still runs the package test scripts', () => {
   const unit = workflow.slice(workflow.search(/^\s+unit:\s*$/m), workflow.search(/^\s+local:\s*$/m));
-  assert.match(unit, /npm test\b/);
+  assert.match(unit, /if ! command -v shellcheck\b[\s\S]*?sudo apt-get install -y shellcheck\b[\s\S]*?- run: npm test\b/);
   assert.match(unit, /npm run test:interop\b/);
   assert.match(pkg.scripts['test:node'] ?? '', /--test-concurrency=/);
   assert.match(pkg.scripts['test:interop'] ?? '', /--test-concurrency=/);
+});
+
+test('Cursor cloud environments provision ShellCheck and npm dependencies', () => {
+  const environment = JSON.parse(readFileSync(join(root, '.cursor/environment.json'), 'utf8'));
+  assert.match(environment.install, /command -v shellcheck\b.*\|\|.*apt-get update && sudo apt-get install -y shellcheck\b.*&& npm ci\b/);
 });
 
 test('local and packaged empty-shard guards read TAP', () => {

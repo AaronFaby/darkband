@@ -65,17 +65,35 @@ test('installer protects unrelated hooks and installs or refreshes owned scripts
   put(runner, '#!/bin/bash\nexit 0\n');
   install(/Missing local CI script or ownership marker: scripts\/local-ci.sh/);
   copy(runner);
-  put('bin/gh', '#!/bin/bash\nexit 0\n', 0o755);
+  for (const tool of ['gh', 'shellcheck']) put(`bin/${tool}`, '#!/bin/bash\nexit 0\n', 0o755);
   const node24 = '.git/darkband-ci/node24/bin/node';
   put(node24, '#!/bin/bash\necho v23.0.0\n', 0o755);
   install(/Provision Node 24/);
   assert.equal(existsSync(join(cwd, installedRunner)), false);
   assert.equal(existsSync(join(cwd, prePush)), false);
 
-  put(node24, '#!/bin/bash\nif [[ $1 == --version ]]; then echo v24.7.0; fi\n', 0o755);
-  put('.git/darkband-ci/node26/bin/node', '#!/bin/bash\n[[ $1 == -e ]]\n', 0o755);
+  put(node24, `#!/bin/bash
+if [[ $# == 1 && $1 == --version ]]; then
+  echo v24.7.0
+else
+  [[ $# == 3 && $1 == --input-type=module && $2 == -e && $3 == *chromium.launch* &&
+    -d "$PLAYWRIGHT_BROWSERS_PATH" ]]
+fi
+`, 0o755);
+  put('.git/darkband-ci/node26/bin/node', '#!/bin/bash\n[[ $# == 2 && $1 == -e && $2 == *node_shared* ]]\n', 0o755);
   put('.git/darkband-ci/node26/bin/npm', '#!/bin/bash\n[[ $1 == --version ]]\n', 0o755);
-  put('.git/darkband-ci/python/bin/python', '#!/bin/bash\nif [[ $1 == --version ]]; then echo Python 3.13.0; fi\n', 0o755);
+  put('.git/darkband-ci/python/bin/python', `#!/bin/bash
+if [[ $# == 1 && $1 == --version ]]; then
+  echo Python 3.13.0
+else
+  [[ $# == 3 && $1 == -I && $2 == -c && $3 == 'import cryptography' ]]
+fi
+`, 0o755);
+
+  install(/playwright-core install chromium --only-shell/);
+  assert.equal(existsSync(join(cwd, installedRunner)), false);
+  assert.deepEqual(readdirSync(join(cwd, '.git/hooks')), []);
+  mkdirSync(env.PLAYWRIGHT_BROWSERS_PATH);
 
   function checkInstalled() {
     for (const path of [runner, ...hooks]) {

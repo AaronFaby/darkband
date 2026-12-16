@@ -45,6 +45,15 @@ commit](#verify-a-published-commit-or-retry-reporting) on the trusted Mac.
 If you enable branch protection on `main`, require `ci/local-macos` and
 remove any requirement for the old Actions `test` job.
 
+### Cloud agent setup
+
+`npm test` runs ShellCheck on the CI scripts. The manual Tests workflow
+and [Cursor configuration](../.cursor/environment.json) provision it on
+Ubuntu. For a [saved Cursor environment](https://docs.grok.com/build/agents-window/cloud-agent/configuration-in-code),
+select this repository's `.cursor/environment.json` or add
+`sudo apt-get update && sudo apt-get install -y shellcheck` to the
+environment's setup. Use Node.js 24.7+ and run `npm ci` before testing.
+
 ## Install or update
 
 Use an Apple Silicon Mac with Git 2.31+, ShellCheck, GitHub CLI
