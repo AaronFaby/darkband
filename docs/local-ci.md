@@ -18,7 +18,9 @@ The suite includes TypeScript checks, Node and Python tests, headless
 Chromium, the demo, SDK interoperability, local and hosted relay tests,
 a Worker build, dry run and startup check, the standalone CLI build,
 isolated self-test and packaged CLI tests. Allow several minutes per
-branch. The Worker runs locally. No Cloudflare deployment is needed.
+branch. Each parallel source test group gets its own home and temporary
+directory. Packaging starts after all source groups finish. The Worker
+runs locally. No Cloudflare deployment is needed.
 
 ## Scope
 
@@ -37,11 +39,19 @@ branch deletions skip the suite. The Tests and [release](releases.md)
 workflows are manual and may incur GitHub charges. Leave Tests disabled
 unless you explicitly want to run the hosted matrix.
 
+Cloud agents can push and open PRs after running the checks available
+to them. Before merging, review the changes and [verify the published
+commit](#verify-a-published-commit-or-retry-reporting) on the trusted Mac.
+If you enable branch protection on `main`, require `ci/local-macos` and
+remove any requirement for the old Actions `test` job.
+
 ## Install or update
 
-Use an Apple Silicon Mac with Git, GitHub CLI authenticated for commit
-statuses, OpenSSL with `-addext`, Python 3.13 and official Node.js 24
-and 26 distributions. The examples use `uv` for Python. From a trusted
+Use an Apple Silicon Mac with Git 2.31+, ShellCheck, GitHub CLI
+authenticated for commit statuses, OpenSSL with `-addext`, Python 3.13
+and official Node.js 24 and 26 distributions. The hooks use
+`reference-transaction` and the [Git 2.31 option `--path-format=absolute`](https://raw.githubusercontent.com/git/git/master/Documentation/RelNotes/2.31.0.adoc).
+The examples use `uv` for Python. From a trusted
 checkout, set `NODE24` and `NODE26` to the absolute directories of
 the extracted macOS arm64 Node releases, each containing `bin/node`.
 Use a standalone Node 26 build with its bundled npm for packaging.

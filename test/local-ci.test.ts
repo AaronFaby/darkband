@@ -27,11 +27,16 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   function git(...args: string[]) {
     return run('git', args).stdout.trim();
   }
-  const url = 'https://github.com/AaronFaby/darkband.git';
+  const origin = 'https://github.com/AaronFaby/darkband.git';
+  const credentials = 'ci-user:dummy%40token';
+  const rewrittenBase = `https://${credentials}@github.com/`;
+  const url = `${rewrittenBase}AaronFaby/darkband.git`;
   git('init', '-q', '--object-format=sha1');
   git('config', 'user.name', 'Local CI test');
   git('config', 'user.email', 'test@example.invalid');
-  git('remote', 'add', 'origin', url);
+  git('remote', 'add', 'origin', origin);
+  git('config', `url.${rewrittenBase}.insteadOf`, 'https://github.com/');
+  assert.equal(git('remote', 'get-url', '--push', 'origin'), url);
   writeFileSync(join(cwd, 'snapshot'), 'first\n');
   git('add', 'snapshot');
   git('commit', '-qm', 'First');
@@ -77,8 +82,9 @@ fi
   const zero = '0'.repeat(40);
   const feature = `refs/heads/main ${first} refs/heads/feature ${zero}\n`;
   const secondBranch = `refs/heads/main ${second} refs/heads/second ${zero}\n`;
-  run(prePush, ['origin', url], feature + secondBranch + feature.replace('feature', 'duplicate') +
+  const checkedPush = run(prePush, ['origin', url], feature + secondBranch + feature.replace('feature', 'duplicate') +
     `(delete) ${zero} refs/heads/delete ${first}\nrefs/tags/test ${second} refs/tags/test ${zero}\n`);
+  assert.ok(!(checkedPush.stdout + checkedPush.stderr).includes(credentials));
   assert.deepEqual(log('suite-log'), ['first', 'second']);
   assert.deepEqual(log('gh-log'), []);
   assert.equal(readFileSync(join(cwd, 'snapshot'), 'utf8'), 'uncommitted\n');
@@ -100,8 +106,33 @@ fi
   git('update-ref', 'refs/remotes/origin/second', second);
   assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${second}`);
   run(helper, ['report', 'origin', 'second', second], '', false);
+  git('remote', 'set-url', 'origin', url);
   run(helper, ['verify', 'origin', 'second', second]);
   assert.deepEqual(log('suite-log'), ['first', 'second', 'second']);
+
+  const ghLog = log('gh-log');
+  const wrongHost = 'https://github.com@elsewhere.invalid/AaronFaby/darkband.git';
+  for (const invalid of [
+    wrongHost,
+    `${rewrittenBase}someone-else/darkband.git`,
+    `${url}?key=value`,
+    `${url}#fragment`,
+    'https://ci@user@github.com/AaronFaby/darkband',
+    'https://ci%xx@github.com/AaronFaby/darkband',
+  ]) {
+    git('remote', 'set-url', 'origin', invalid);
+    assert.match(run(helper, ['verify', 'origin', 'feature', first], '', false).stderr, /Status reporting requires origin/);
+  }
+  git('remote', 'set-url', 'origin', origin);
+  mock('tip', first);
+  run(prePush, ['origin', wrongHost], feature);
+  run(helper, ['report', 'origin', 'feature', first], '', false);
+
+  git('config', '--add', 'remote.origin.url', '');
+  run(prePush, ['origin', url], feature);
+  git('config', '--unset-all', 'remote.origin.url', '^$');
+  run(helper, ['report', 'origin', 'feature', first], '', false);
+  assert.deepEqual(log('gh-log'), ghLog);
 
   // Exercise an actual rejected push with the trusted hook and a disposable local remote.
   const remote = join(cwd, 'upstream');

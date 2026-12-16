@@ -41,7 +41,7 @@ for line in Path("python/requirements.txt").read_text().splitlines():
         sys.exit(f"Darkband CI requires {requirement}, found {package}=={installed}")
 PY
 
-logs=$(mktemp -d "${TMPDIR:-/tmp}/darkband-local-ci.XXXXXX")
+logs=$(mktemp -d "${TMPDIR:-/tmp}/ci.XXXXXX")
 trap 'rm -rf "$logs"' EXIT
 
 run_check() {
@@ -57,6 +57,15 @@ run_check() {
   fi
   return "$status"
 }
+
+run_source_check() (
+  local worker=$1
+  shift
+  # Keep paths short for macOS Unix sockets.
+  export HOME="$logs/h$worker" TMPDIR="$logs/t$worker"
+  mkdir "$HOME" "$TMPDIR"
+  run_check "$@"
+)
 
 test_shard() {
   local label=$1
@@ -107,12 +116,12 @@ for file in test/hosted-*.test.mjs; do
   if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
 done
 
-run_check unit unit_checks &
+run_source_check 0 unit unit_checks &
 workers=("$!")
-run_check local test_shard local "${local_files[@]}" &
+run_source_check 1 local test_shard local "${local_files[@]}" &
 workers+=("$!")
 for i in "${!patterns[@]}"; do
-  run_check "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
+  run_source_check "$((i + 2))" "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
 done
 

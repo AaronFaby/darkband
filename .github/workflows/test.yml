@@ -149,7 +149,7 @@ jobs:
             test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs | tee "$out"
           test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
 
-  # Same check name as the old monolithic job for branch protection.
+  # Summarize the manually dispatched matrix.
   test:
     needs: [unit, local, packaged]
     if: always()

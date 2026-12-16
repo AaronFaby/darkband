@@ -6,9 +6,9 @@ open a ready-for-review pull request against `main` without waiting for
 approval. Push follow-up fixes to the existing pull request. Leave merging
 to Aaron unless he explicitly asks you to merge.
 
-Use [local CI](docs/local-ci.md) for branch pushes. Run focused checks
-before committing. The installed pre-push hook runs the full suite on
-the exact commit before transmission. Fix failures and verify that
-`ci/local-macos` appears on the pushed SHA. If the hook is missing, set
-it up on the trusted Mac first. Do not bypass the hook or launch a paid
-GitHub Actions run without Aaron's explicit request.
+Run focused checks before committing. On Aaron's Mac, keep the
+[local CI](docs/local-ci.md) hooks enabled and verify `ci/local-macos`
+on the pushed commit. Cloud agents should run the available checks,
+push and open or update the PR as usual. Include the branch and full
+commit SHA in the handoff for `darkband-ci verify` on Aaron's Mac.
+Do not launch paid GitHub Actions without Aaron's explicit request.

@@ -16,17 +16,17 @@ is_sha() {
 
 is_darkband_url() (
   shopt -s nocasematch
-  case "$1" in
-    https://github.com/AaronFaby/darkband|git@github.com:AaronFaby/darkband|ssh://git@github.com/AaronFaby/darkband) return 0 ;;
-    *) return 1 ;;
-  esac
+  local userinfo="([a-z0-9._~!\$&'()*+,;=:-]|%[0-9a-f]{2})+"
+  local url="^(https://($userinfo@)?github\\.com/|git@github\\.com:|ssh://git@github\\.com/)AaronFaby/darkband(\\.git)?$"
+  [[ $1 =~ $url ]]
 )
 
 is_darkband_origin() {
   local fetch_url push_url
-  fetch_url=$(git remote get-url --all origin 2>/dev/null) || return 1
-  push_url=$(git remote get-url --push --all origin 2>/dev/null) || return 1
-  is_darkband_url "${fetch_url%.git}" && is_darkband_url "${push_url%.git}"
+  # Keep empty entries visible when Git returns more than one URL.
+  fetch_url=$(git remote get-url --all origin 2>/dev/null && printf '.') || return 1
+  push_url=$(git remote get-url --push --all origin 2>/dev/null && printf '.') || return 1
+  is_darkband_url "${fetch_url%$'\n.'}" && is_darkband_url "${push_url%$'\n.'}"
 }
 
 run_suite() (
@@ -99,7 +99,7 @@ case ${1:-} in
       branches+=("${remote_ref#refs/heads/}")
       tips+=("$sha")
     done
-    if [[ $2 == origin ]] && is_darkband_url "${3%.git}" && is_darkband_origin; then
+    if [[ $2 == origin ]] && is_darkband_url "$3" && is_darkband_origin; then
       for ((i = 0; i < ${#tips[@]}; i++)); do
         record_receipt "${branches[i]}" "${tips[i]}"
       done

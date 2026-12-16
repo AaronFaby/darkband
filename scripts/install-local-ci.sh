@@ -43,6 +43,7 @@ node26="$ci_home/node26/bin/node"
 npm26="$ci_home/node26/bin/npm"
 python="$ci_home/python/bin/python"
 command -v gh >/dev/null || fail "Install the GitHub CLI (gh) and put it on PATH."
+command -v shellcheck >/dev/null || fail "Install ShellCheck and put it on PATH."
 [[ -x "$node24" && $("$node24" --version) == v24.* ]] ||
   fail "Provision Node 24 in $ci_home/node24."
 if ! [[ -x "$node26" && -x "$npm26" ]] ||

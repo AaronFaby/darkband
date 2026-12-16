@@ -254,8 +254,8 @@ release workflows require manual dispatch and can consume billed minutes.
 
 ### Full suite
 
-Use Node.js 24.7+ and Python 3.13 on Linux or macOS. Run these commands from
-the repository root.
+Use Node.js 24.7+, Python 3.13, Git 2.31+ and ShellCheck on Linux or
+macOS. Run these commands from the repository root.
 
 ```sh
 python3 -m venv .venv
