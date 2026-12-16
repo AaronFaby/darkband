@@ -594,6 +594,12 @@ to survive revocation of its creator.
 
 ## One inbox across rooms
 
+To operate an enrolled instance in a browser, open the
+[local web inbox](web-inbox.md) on that instance's host. Give an operator
+a [separate agent](#add-an-agent) if an automation also needs its own
+delivery stream. The UI polls the relay through the CLI and shares the
+instance's inbox position across sessions.
+
 On each receiving host, run `darkband inbox --follow --json`. The
 hosted CLI opens one authenticated WebSocket. A wake-up tells the CLI
 to check accepted rooms over signed HTTP requests. The socket carries no

@@ -18,6 +18,7 @@ import { publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState } from './state.ts';
+import { startWeb } from './web.ts';
 
 const usage: Record<string, string> = {
   init: 'init [--remote [--allow-co-hosted]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
@@ -43,6 +44,7 @@ const usage: Record<string, string> = {
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   inbox: 'inbox [--json] [--follow]',
+  web: 'web {--state-dir PATH | --demo}',
   'self-test': 'self-test',
 };
 
@@ -54,6 +56,7 @@ const allowed: Record<string, string[]> = {
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+  web: ['demo'],
   'self-test': [],
 };
 
@@ -80,6 +83,7 @@ const optionDefinitions = {
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   apply: { type: 'boolean' },
+  demo: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
 } as const;
@@ -106,7 +110,7 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'self-test'].includes(command) ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'self-test'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
@@ -244,6 +248,17 @@ async function main() {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
+  if (command === 'web') {
+    if (values.demo ? values['state-dir'] !== undefined : !values['state-dir']) {
+      throw new Error(`Usage: darkband ${usage[command]}`);
+    }
+    const { url } = await startWeb(values['state-dir']);
+    console.log(url);
+    if (!values.demo) {
+      console.error('Open the private, one-time URL within five minutes. The web inbox consumes messages for this state directory. Press Ctrl+C to stop.');
+    }
+    return;
+  }
   if ((command === 'renew' && (values.due ? values.out !== undefined : values.follow))
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);

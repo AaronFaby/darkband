@@ -1,0 +1,1096 @@
+const $ = (id) => document.getElementById(id);
+const namespace = 'http://www.w3.org/2000/svg';
+const phone = matchMedia('(max-width: 600px)');
+const compact = matchMedia('(max-width: 860px)');
+const maxBytes = 96 * 1024;
+const maxSessionMessages = 400;
+const pageSize = 60;
+const filesPerPage = 8;
+const maxSessionBytes = 16 * 1024 * 1024;
+const idleMs = 10 * 60 * 1000;
+const textEncoder = new TextEncoder();
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+
+let mode = 'opening';
+let token;
+let workspace;
+let selected;
+let roomsOpen = false;
+let detailsOpen = !compact.matches;
+let searchOpen = false;
+let busy = false;
+let ack;
+let pollTimer;
+let idleTimer;
+let toastTimer;
+let pollFailures = 0;
+let polling = false;
+let queue = Promise.resolve();
+let apiAbort = new AbortController();
+let lastActivity = Date.now();
+let serial = 0;
+let messageLimit = pageSize;
+let sharedFileLimit = filesPerPage;
+let viewingDelivery;
+let verifiedAt;
+let drafts = new Map();
+let unread = new Map();
+let entries = [];
+let messagesSeen = new Set();
+let downloads = new Set();
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function icon(name, className = 'icon') {
+  const svg = document.createElementNS(namespace, 'svg');
+  const use = document.createElementNS(namespace, 'use');
+  svg.setAttribute('class', className);
+  svg.setAttribute('aria-hidden', 'true');
+  use.setAttribute('href', '#' + name);
+  svg.append(use);
+  return svg;
+}
+
+function button(label, graphic, callback, className = 'icon-button') {
+  const node = element('button', className);
+  node.type = 'button';
+  node.setAttribute('aria-label', label);
+  node.title = label;
+  if (graphic) node.append(icon(graphic));
+  else node.textContent = label;
+  node.addEventListener('click', callback);
+  return node;
+}
+
+function avatar(name, id, tone) {
+  const initials = name.trim().split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, 2)
+    .map((part) => Array.from(part)[0].toUpperCase()).join('') || '?';
+  let hash = 0;
+  for (const char of id) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  const node = element('span', 'avatar tone-' + (tone ?? hash % 5), initials);
+  node.setAttribute('aria-hidden', 'true');
+  return node;
+}
+
+function roomMark() {
+  const node = element('div', 'room-mark');
+  node.append(icon('hash'));
+  return node;
+}
+
+const active = () => mode === 'live' || mode === 'demo';
+const currentRoom = () => workspace?.rooms.find(({ id }) => id === selected);
+const currentMember = () => workspace?.rooms.flatMap(({ members }) => members).find(({ id }) => id === workspace.self);
+const roomEntries = () => entries.filter(({ room_id }) => room_id === selected);
+const roomTitle = (room) => room?.alias || 'Inbox';
+
+function toast(message) {
+  if (!active()) return;
+  clearTimeout(toastTimer);
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3400);
+}
+
+function connection(text, state) {
+  $('connection-label').textContent = text;
+  $('connection').dataset.state = state;
+}
+
+function lock(message = 'Inbox locked. Run darkband web again and open the new private link.', revoke = true) {
+  const session = token;
+  mode = 'locked';
+  token = undefined;
+  apiAbort.abort();
+  clearTimeout(pollTimer);
+  clearTimeout(idleTimer);
+  clearTimeout(toastTimer);
+  for (const url of downloads) URL.revokeObjectURL(url);
+  downloads.clear();
+  workspace = undefined;
+  selected = undefined;
+  ack = undefined;
+  entries = [];
+  messagesSeen.clear();
+  drafts.clear();
+  unread.clear();
+  viewingDelivery = undefined;
+  verifiedAt = undefined;
+  $('rooms-dialog').close();
+  $('delivery-dialog').close();
+  $('message-input').placeholder = 'Write a message…';
+  $('ttl').value = '604800';
+  for (const id of ['profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
+  for (const id of ['message-input', 'room-query', 'message-query', 'file-input']) $(id).value = '';
+  $('app').hidden = true;
+  $('gate').hidden = false;
+  $('gate-message').textContent = message;
+  if (revoke && session) fetch('/api/lock', {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session },
+    body: '{}',
+  }).catch(() => {});
+}
+
+async function request(action, input, credential) {
+  if (mode === 'locked') throw new Error('Inbox locked');
+  const response = await fetch('/api/' + action, {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', signal: apiAbort.signal,
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
+    body: JSON.stringify(input),
+  });
+  if (response.status === 401) {
+    lock('This private link or session has expired. Run darkband web to get a new link.', false);
+    throw new Error('Session expired');
+  }
+  const result = await response.json();
+  if (mode === 'locked') throw new Error('Inbox locked');
+  if (!response.ok) {
+    const error = new Error(typeof result.error === 'string' ? result.error : 'Darkband could not complete this request');
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+function api(action, input = {}) {
+  const operation = queue.then(() => request(action, input, token));
+  queue = operation.catch(() => {});
+  return operation;
+}
+
+function activity() {
+  if (!active()) return;
+  const now = Date.now();
+  if (mode === 'live' && now - lastActivity >= idleMs) {
+    checkIdle();
+    return;
+  }
+  lastActivity = now;
+  if (mode === 'live' && !idleTimer) idleTimer = setTimeout(checkIdle, idleMs);
+}
+
+function checkIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  if (mode !== 'live') return;
+  const remaining = idleMs - (Date.now() - lastActivity);
+  if (remaining <= 0) lock('Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
+  else idleTimer = setTimeout(checkIdle, remaining);
+}
+
+function showLayout(focus) {
+  const overlayRooms = phone.matches && roomsOpen;
+  const overlayDetails = compact.matches && detailsOpen;
+  $('app').classList.toggle('rooms-open', overlayRooms);
+  $('app').classList.toggle('details-closed', !detailsOpen);
+  $('details').hidden = !detailsOpen;
+  $('scrim').hidden = !(overlayRooms || overlayDetails);
+  $('sidebar').inert = overlayDetails;
+  $('main').inert = overlayRooms || overlayDetails;
+  $('show-rooms').setAttribute('aria-expanded', String(overlayRooms));
+  $('details-toggle').setAttribute('aria-expanded', String(detailsOpen));
+  if (overlayRooms) $('scrim').setAttribute('aria-label', 'Close rooms');
+  if (overlayDetails) $('scrim').setAttribute('aria-label', 'Close room details');
+  if (focus) $(focus).focus();
+}
+
+function toggleDetails(open, focus) {
+  detailsOpen = Boolean(currentRoom()) && open;
+  if (detailsOpen) roomsOpen = false;
+  showLayout(focus);
+}
+
+function openSearch(open, focus = true) {
+  searchOpen = open;
+  $('message-search').hidden = !open;
+  $('message-search-toggle').setAttribute('aria-expanded', String(open));
+  if (!open) $('message-query').value = '';
+  renderThread();
+  if (focus) $(open ? 'message-query' : 'message-search-toggle').focus();
+}
+
+function renderRooms() {
+  const query = $('room-query').value.toLowerCase().trim();
+  const list = $('rooms');
+  const focused = document.activeElement?.dataset.room;
+  list.replaceChildren();
+  for (const room of workspace.rooms) {
+    if (!room.alias.toLowerCase().includes(query)) continue;
+    const item = button(room.alias, null, () => selectRoom(room.id), 'room-link');
+    item.dataset.room = room.id;
+    item.setAttribute('aria-current', String(room.id === selected));
+    const graphic = element('span', 'room-glyph');
+    graphic.append(icon('hash'));
+    const label = element('span', 'room-link-label');
+    label.append(element('strong', '', room.alias));
+    label.append(element('small', '', room.description || `${room.members.length} ${room.members.length === 1 ? 'member' : 'members'}`));
+    item.replaceChildren(graphic, label);
+    const count = unread.get(room.id);
+    if (count) {
+      item.append(element('span', 'unread', count > 99 ? '99+' : count));
+      item.setAttribute('aria-label', `${room.alias}, ${count} unread`);
+    }
+    list.append(item);
+    if (focused === room.id) item.focus();
+  }
+  if (!list.children.length) list.append(element('p', 'room-empty', query ? 'No matching rooms' : 'No rooms available'));
+}
+
+function selectRoom(id) {
+  const previous = selected;
+  selected = id;
+  unread.delete(id);
+  roomsOpen = false;
+  if (previous !== id) {
+    messageLimit = pageSize;
+    sharedFileLimit = filesPerPage;
+    openSearch(false, false);
+  }
+  showLayout(phone.matches ? 'show-rooms' : undefined);
+  renderRoom();
+}
+
+function renderRoom() {
+  const room = currentRoom();
+  const self = currentMember();
+  const name = self?.name || 'Local identity';
+  $('profile-avatar').replaceChildren(avatar(name, workspace.self, self?.tone));
+  $('profile-name').textContent = name;
+  $('profile-detail').textContent = mode === 'demo' ? 'Demo identity' : 'Local identity';
+  $('room-title').textContent = roomTitle(room);
+  $('room-mark').hidden = !room;
+  $('room-security').hidden = !room;
+  $('room-security').lastElementChild.textContent = mode === 'demo' ? 'Demo room' : 'End-to-end encrypted';
+  $('message-search-toggle').disabled = !room;
+  $('details-toggle').disabled = !room;
+  $('composer-area').hidden = !room;
+  const stack = $('member-stack');
+  stack.replaceChildren();
+  stack.hidden = !room?.members.length;
+  if (room) {
+    for (const member of room.members.slice(0, 3)) stack.append(avatar(member.name, member.id, member.tone));
+    if (room.members.length > 3) stack.append(element('span', 'member-count', '+' + (room.members.length - 3)));
+  }
+  renderRooms();
+  renderThread(true);
+  renderDetails();
+  loadDraft();
+}
+
+function stayAtBottom() {
+  const thread = $('thread');
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function emptyState(title, message) {
+  const empty = element('div', 'empty-thread');
+  empty.append(roomMark(), element('h2', '', title), element('p', '', message));
+  return empty;
+}
+
+function memberName(member, room) {
+  const duplicates = room?.members.filter(({ name }) => name === member.name).length || 0;
+  return duplicates > 1 ? `${member.name} · ${member.id.slice(-8)}` : member.name;
+}
+
+function recordAuthor(record, room) {
+  const id = record.sender_instance;
+  const member = room.members.find((member) => member.id === id);
+  if (member) return member;
+  if (record.member) return record.member;
+  return { id, name: `Member ${id.slice(0, 8)}`, kind: record.sender_kind, coHosted: record.co_hosted };
+}
+
+function textFor(record) {
+  if (record.type !== 'application/json') return record.body;
+  const compact = JSON.stringify(record.body);
+  return compact.length > 3000 ? compact : JSON.stringify(record.body, null, 2);
+}
+
+function copy(value, message = 'Copied') {
+  if (!navigator.clipboard?.writeText) {
+    toast('Clipboard unavailable');
+    return;
+  }
+  navigator.clipboard.writeText(value).then(() => toast(message), () => toast('Clipboard unavailable'));
+}
+
+function binaryData(data) {
+  const padded = data.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - data.length % 4) % 4);
+  return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
+}
+
+function validFilename(name) {
+  return typeof name === 'string' && Boolean(name) && name !== '.' && name !== '..' && !/^\s|\s$/u.test(name)
+    && name.isWellFormed() && !/[/\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(name);
+}
+
+function validAttachment(attachment) {
+  return validFilename(attachment?.name) && typeof attachment.data === 'string'
+    && /^[A-Za-z0-9_-]*$/.test(attachment.data) && attachment.data.length % 4 !== 1
+    && attachment.data.length <= 262144;
+}
+
+function download(file) {
+  if (!active() || !validAttachment(file)) return;
+  try {
+    const bytes = binaryData(file.data);
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    bytes.fill(0);
+    downloads.add(url);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = file.name;
+    anchor.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      downloads.delete(url);
+    }, 3000);
+  } catch {
+    toast('This attachment could not be downloaded');
+  }
+}
+
+function bytesLabel(size) {
+  return size < 1024 ? size + ' B' : (size / 1024).toFixed(1) + ' KB';
+}
+
+function fileCard(file) {
+  const row = element('div', 'file-card');
+  const symbol = element('span', 'file-icon');
+  const label = element('div', 'file-meta');
+  symbol.append(icon('file'));
+  const name = element('strong', '', file.name);
+  name.title = file.name;
+  label.append(name, element('small', '', bytesLabel(Math.floor(file.data.length * 3 / 4))));
+  row.append(symbol, label, button('Download ' + file.name, 'down', () => download(file)));
+  return row;
+}
+
+function codeBlock(text) {
+  const frame = element('div', 'code-block');
+  const heading = element('div', 'code-heading', 'JSON');
+  heading.append(button('Copy JSON', 'copy', () => copy(text)));
+  const pre = element('pre');
+  pre.tabIndex = 0;
+  if (text.length > 1600) {
+    pre.textContent = text;
+    frame.append(heading, pre);
+    return frame;
+  }
+  let end = 0;
+  for (const match of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b/g)) {
+    pre.append(text.slice(end, match.index));
+    const tone = match[2] ? 'json-key' : match[1] ? 'json-string' : match[3] ? 'json-number' : 'json-literal';
+    pre.append(element('span', tone, match[1] || match[3] || match[4]));
+    if (match[2]) pre.append(match[2]);
+    end = match.index + match[0].length;
+  }
+  pre.append(text.slice(end));
+  frame.append(heading, pre);
+  return frame;
+}
+
+function outgoing(record) {
+  const status = element('div', 'outgoing-meta');
+  if (record.error) {
+    status.append(element('span', '', record.error));
+    if (!record.rejected) status.append(button('Retry', null, () => retrySend(record), 'inline-button'));
+    else status.append(button('Restore draft', null, () => restoreDraft(record), 'inline-button'));
+  } else if (record.sending) {
+    status.append(icon('clock'), element('span', '', 'Sending…'));
+  } else if (record.receipt) {
+    const acknowledged = record.delivery?.recipients?.filter(({ status }) => status === 'acknowledged').length || 0;
+    const recipients = record.delivery?.recipients || record.receipt.recipients || [];
+    const label = acknowledged === 0 ? 'Accepted by relay' : `Acknowledged by ${acknowledged} of ${recipients.length}`;
+    status.append(icon('check'), element('span', '', label));
+    status.append(button('Delivery details', null, () => showDelivery(record), 'inline-button'));
+  }
+  return status;
+}
+
+function renderMessage(record) {
+  const message = element('div', 'message');
+  const text = textFor(record);
+  if (record.type === 'application/json') message.append(codeBlock(text));
+  else if (text) {
+    message.append(element('p', 'message-body', text));
+    message.append(button('Copy message', 'copy', () => copy(text), 'icon-button message-copy'));
+  }
+  const attachments = record.attachments || [];
+  if (attachments.length) {
+    const files = attachments.filter(validAttachment);
+    const list = element('div', 'attachment-list');
+    function appendFiles(start) {
+      list.querySelector('.more-files')?.remove();
+      const end = start + filesPerPage;
+      list.append(...files.slice(start, end).map(fileCard));
+      if (end < files.length) {
+        list.append(button('Show more files', null, () => appendFiles(end), 'subtle-button more-files'));
+      }
+    }
+    appendFiles(0);
+    if (files.length !== attachments.length) message.append(element('p', 'details-empty', 'Some attachment names cannot be downloaded safely.'));
+    message.append(list);
+  }
+  if (record.outgoing) message.append(outgoing(record));
+  return message;
+}
+
+function renderThread(scrollDown = false, preserve = false) {
+  const thread = $('thread');
+  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 55;
+  const content = $('thread-content');
+  content.replaceChildren();
+  const room = currentRoom();
+  const query = $('message-query').value.trim().toLowerCase();
+  const records = roomEntries().filter((record) => {
+    if (!query) return true;
+    return record.record_type === 'message' && [textFor(record), memberName(recordAuthor(record, room), room),
+      ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
+  });
+  if (searchOpen) $('search-count').textContent = query ? `${records.length} ${records.length === 1 ? 'match' : 'matches'}` : '';
+  if (!room) {
+    const empty = emptyState('No rooms available', 'Create or accept a room in the CLI, then refresh the verified room list.');
+    empty.append(button('Manage rooms', null, () => $('rooms-dialog').showModal(), 'subtle-button'));
+    content.append(empty);
+    return;
+  }
+  if (!records.length) {
+    content.append(query ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
+      : emptyState('No messages yet', 'New messages will appear here while this inbox is open.'));
+    return;
+  }
+  if (records.length > messageLimit) {
+    const earlier = element('div', 'system-entry');
+    earlier.append(button('Show earlier messages', null, () => {
+      const oldHeight = thread.scrollHeight;
+      messageLimit += pageSize;
+      renderThread(false, true);
+      thread.scrollTop = thread.scrollHeight - oldHeight;
+    }, 'subtle-button'));
+    content.append(earlier);
+  }
+  let group;
+  let previous;
+  let day;
+  const now = new Date().toDateString();
+  for (const record of records.slice(-messageLimit)) {
+    const recordDate = new Date(record.at);
+    const nextDay = recordDate.toDateString();
+    if (day !== nextDay) {
+      content.append(element('div', 'day-divider', now === nextDay ? 'Today' : dateFormat.format(recordDate)));
+      previous = undefined;
+      day = nextDay;
+    }
+    if (record.record_type === 'expired_gap') {
+      const entry = element('div', 'system-entry');
+      entry.append(icon('clock'), element('span', '', 'A message expired before this inbox could receive it.'));
+      content.append(entry);
+      previous = undefined;
+      continue;
+    }
+    if (!previous || previous.sender_instance !== record.sender_instance || record.at - previous.at > 300000) {
+      const author = recordAuthor(record, room);
+      const article = element('article', 'entry');
+      group = element('div', 'entry-content');
+      const heading = element('div', 'entry-heading');
+      const timestamp = element('time', '', timeFormat.format(recordDate));
+      timestamp.dateTime = recordDate.toISOString();
+      if (mode === 'live' && !record.outgoing) timestamp.title = 'Received by this inbox';
+      heading.append(element('strong', '', memberName(author, room)));
+      if (record.sender_instance === workspace.self) heading.append(element('span', 'agent-label', 'You'));
+      else if (author.kind === 'agent') heading.append(element('span', 'agent-label', 'Agent'));
+      heading.append(timestamp);
+      group.append(heading);
+      article.append(avatar(author.name, author.id, author.tone), group);
+      content.append(article);
+    }
+    group.append(renderMessage(record));
+    previous = record;
+  }
+  if (!preserve && (scrollDown || (nearBottom && !query))) stayAtBottom();
+}
+
+function detailsSection(title, count) {
+  const section = element('section', 'details-section');
+  const label = element('h3', 'section-label', title);
+  if (count !== undefined) label.append(element('span', 'section-count', count));
+  section.append(label);
+  return section;
+}
+
+function renderDetails() {
+  const container = $('details-content');
+  const room = currentRoom();
+  container.replaceChildren();
+  if (!room) {
+    container.append(element('p', 'details-empty', 'Choose a room to see its members and security details.'));
+    return;
+  }
+  const intro = element('div', 'details-intro');
+  const title = element('div');
+  const retention = room.retention === 'ephemeral' ? 'Ephemeral relay retention' : 'Persistent relay retention';
+  title.append(element('h3', '', room.alias), element('p', '', room.description || retention));
+  intro.append(roomMark(), title);
+  const trust = element('div', 'trust-card');
+  const trustLabel = element('div');
+  const trustTitle = mode === 'demo' ? 'Preview only' : 'End-to-end encrypted';
+  const trustText = mode === 'demo' ? 'Sample messages stay in this tab.' : 'Your local agent seals messages and verifies senders.';
+  trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
+  trust.append(icon('shield'), trustLabel);
+  const people = detailsSection('Members', room.members.length);
+  if (mode === 'live') {
+    const snapshot = element('div', 'member-snapshot');
+    const timestamp = element('span', '', 'Last verified snapshot');
+    if (verifiedAt) timestamp.title = new Date(verifiedAt).toLocaleString();
+    snapshot.append(timestamp, button('Refresh verified rooms and members', 'refresh', () => void refreshRooms()));
+    people.append(snapshot);
+  }
+  for (const person of room.members) {
+    const row = element('div', 'member');
+    const label = element('div', 'member-label');
+    const kind = person.id === workspace.self ? 'You' : person.kind === 'agent' ? 'Agent' : 'Human';
+    const displayName = memberName(person, room);
+    const display = element('strong', '', displayName);
+    display.title = displayName;
+    label.append(display, element('small', '', kind + (person.coHosted ? ' · Co-hosted' : '')));
+    row.append(avatar(person.name, person.id, person.tone), label);
+    if (person.admin) row.append(element('span', 'member-role', 'Admin'));
+    row.append(button('Copy instance ID for ' + displayName, 'copy', () => copy(person.id, 'Instance ID copied')));
+    people.append(row);
+  }
+  if (!room.members.length) people.append(element('p', 'details-empty', 'No active members are currently listed.'));
+  const identity = detailsSection('Room identity');
+  const fields = element('dl', 'identity');
+  fields.append(element('dt', '', 'Membership epoch'), element('dd', '', room.epoch));
+  fields.append(element('dt', '', 'Relay retention'), element('dd', '', room.retention));
+  if (mode === 'live' && room.cutoff > 0) {
+    fields.append(element('dt', '', 'Trust valid until'), element('dd', '', new Date(room.cutoff * 1000).toLocaleString()));
+  }
+  const fingerprint = element('div', 'fingerprint');
+  const roomId = element('span', '', room.id);
+  roomId.title = room.id;
+  fingerprint.append(roomId, button('Copy room ID', 'copy', () => copy(room.id, 'Room ID copied')));
+  identity.append(fields, fingerprint);
+  const files = roomEntries().flatMap(({ attachments }) => (attachments || []).filter(validAttachment)).reverse();
+  const shared = detailsSection('Shared files', files.length);
+  if (files.length) {
+    const list = element('div', 'details-files');
+    list.append(...files.slice(0, sharedFileLimit).map(fileCard));
+    if (files.length > sharedFileLimit) list.append(button('Show more files', null, () => {
+      const position = container.scrollTop;
+      sharedFileLimit += filesPerPage;
+      renderDetails();
+      container.scrollTop = position;
+    }, 'subtle-button'));
+    shared.append(list);
+  } else {
+    shared.append(element('p', 'details-empty', 'Files received this session will appear here.'));
+  }
+  container.append(intro, trust, people, identity, shared);
+}
+
+function localDraft() {
+  if (!drafts.has(selected)) drafts.set(selected, { text: '', type: 'text/plain', files: [], ttl: 604800 });
+  return drafts.get(selected);
+}
+
+function updateSendButton() {
+  const draft = localDraft();
+  $('send').disabled = busy || (!draft.text.trim() && !draft.files.length);
+}
+
+function renderChips() {
+  const chips = $('chips');
+  const draft = localDraft();
+  chips.replaceChildren();
+  chips.hidden = !draft.files.length;
+  for (const file of draft.files) {
+    const chip = element('span', 'chip');
+    chip.append(icon('file'), element('span', '', file.name));
+    chip.append(button('Remove ' + file.name, 'close', () => {
+      draft.files = draft.files.filter((item) => item !== file);
+      renderChips();
+      updateSendButton();
+      $('message-input').focus();
+    }));
+    chips.append(chip);
+  }
+}
+
+function loadDraft() {
+  $('composer-error').textContent = '';
+  if (!currentRoom()) return;
+  const draft = localDraft();
+  $('message-input').value = draft.text;
+  $('ttl').value = draft.ttl;
+  $('message-input').placeholder = draft.type === 'application/json' ? 'Write a JSON value…' : 'Message #' + currentRoom().alias;
+  $('message-input').classList.toggle('json-input', draft.type === 'application/json');
+  $('format').setAttribute('aria-pressed', String(draft.type === 'application/json'));
+  renderChips();
+  updateSendButton();
+}
+
+function addFiles(event) {
+  const draft = localDraft();
+  const files = [...event.target.files];
+  const names = new Set(draft.files.map(({ name }) => name));
+  let size = draft.files.reduce((total, file) => total + file.size, 0);
+  let error = '';
+  for (const file of files) {
+    if (!validFilename(file.name)) { error = 'An attachment has an unsupported file name.'; continue; }
+    if (names.has(file.name)) { error = 'Attachment names must be unique.'; continue; }
+    if (size + file.size > maxBytes || draft.files.length >= 12) { error = 'Attach up to 12 files totaling no more than 96 KB.'; continue; }
+    draft.files.push(file);
+    size += file.size;
+    names.add(file.name);
+  }
+  event.target.value = '';
+  $('composer-error').textContent = error;
+  renderChips();
+  updateSendButton();
+}
+
+async function encodeFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  bytes.fill(0);
+  return { name: file.name, data: btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') };
+}
+
+function remember(record) {
+  record.size = textEncoder.encode(JSON.stringify(record)).byteLength;
+  entries.push(record);
+  let size = entries.reduce((total, entry) => total + entry.size, 0);
+  while (entries.length > maxSessionMessages || size > maxSessionBytes) size -= entries.shift().size;
+}
+
+function validJson(value, depth = 0) {
+  if (typeof value === 'string') return value.isWellFormed();
+  if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+  if (value === null || typeof value !== 'object') return true;
+  return depth < 64 && Object.entries(value).every(([key, item]) => key.isWellFormed() && validJson(item, depth + 1));
+}
+
+async function submitMessage(event) {
+  event.preventDefault();
+  const room = currentRoom();
+  if (!active() || !room || busy) return;
+  const draft = localDraft();
+  const { text, type, ttl } = draft;
+  const files = draft.files.slice();
+  if (!text.trim() && !files.length) return;
+  const error = $('composer-error');
+  if (!text.isWellFormed() || textEncoder.encode(text).length + files.reduce((total, file) => total + file.size, 0) > maxBytes) {
+    error.textContent = 'Keep the combined message and attachments below 96 KB.';
+    return;
+  }
+  let body = text;
+  if (type === 'application/json') {
+    try { body = JSON.parse(text); }
+    catch { error.textContent = 'Enter a valid JSON value.'; return; }
+    if (!validJson(body)) {
+      error.textContent = 'Use well-formed strings, finite numbers, and no more than 64 nested objects or arrays.';
+      return;
+    }
+  }
+  busy = true;
+  error.textContent = '';
+  updateSendButton();
+  try {
+    const attachments = await Promise.all(files.map(encodeFile));
+    if (!active()) return;
+    const record = {
+      record_type: 'message', room_id: room.id, sender_instance: workspace.self, body, type, attachments,
+      at: Date.now(), outgoing: true, sending: true, member: currentMember(),
+      input: { alias: room.alias, requestId: crypto.randomUUID(), type, text, attachments, ttl },
+    };
+    remember(record);
+    if (drafts.get(room.id) === draft && draft.text === text && draft.type === type
+      && draft.ttl === ttl && draft.files.length === files.length && files.every((file, index) => draft.files[index] === file)) {
+      drafts.delete(room.id);
+      if (selected === room.id) loadDraft();
+    }
+    if (selected === room.id) {
+      openSearch(false, false);
+      renderThread(true);
+      renderDetails();
+    }
+    await sendRecord(record);
+  } catch {
+    if (active() && selected === room.id) error.textContent = 'A file could not be read. Choose the file again.';
+  } finally {
+    busy = false;
+    if (active() && currentRoom()) updateSendButton();
+  }
+}
+
+async function sendRecord(record, retry = false) {
+  record.sending = true;
+  record.error = undefined;
+  if (record.room_id === selected) renderThread();
+  try {
+    const { ttl, ...input } = record.input;
+    const receipt = mode === 'demo' ? {
+      status: 'accepted', msg_id: 'demo-' + (++serial), request_id: input.requestId,
+      recipients: workspace.rooms.find(({ id }) => id === record.room_id).members.filter(({ id }) => id !== workspace.self).map(({ id }) => ({ instance_id: id, status: 'queued' })),
+    } : await api('send', retry ? { ...input, retry: true } : { ...input, ttl });
+    if (!active()) return;
+    if (receipt.status === 'accepted') record.receipt = receipt;
+    else record.error = 'Waiting for a recipient key.';
+  } catch (error) {
+    if (active()) {
+      record.error = error.message;
+      record.notStarted = !retry && error.status === 409;
+      record.rejected = error.status === 400 && /^(Check the message format|Invalid or oversized input|Payload exceeds the wire size limit|This room has no eligible recipients)/.test(error.message);
+    }
+  } finally {
+    record.sending = false;
+    if (active() && record.room_id === selected) renderThread();
+  }
+}
+
+function retrySend(record) {
+  if (!record.sending && !record.receipt && record.input) void sendRecord(record, !record.notStarted);
+}
+
+function restoreDraft(record) {
+  const draft = localDraft();
+  if (draft.text || draft.files.length) {
+    toast('Clear the current draft before restoring this message.');
+    return;
+  }
+  draft.text = record.input.text;
+  draft.type = record.input.type;
+  draft.ttl = record.input.ttl;
+  draft.files = record.input.attachments.map((file) => new File([binaryData(file.data)], file.name));
+  entries = entries.filter((entry) => entry !== record);
+  loadDraft();
+  renderThread();
+  renderDetails();
+  $('message-input').focus();
+}
+
+function renderDelivery(record, failure) {
+  const content = $('delivery-content');
+  content.replaceChildren();
+  if (failure) content.append(element('p', '', failure));
+  const recipients = record.delivery?.recipients || record.receipt.recipients || [];
+  const room = workspace.rooms.find(({ id }) => id === record.room_id);
+  if (!recipients.length) content.append(element('p', '', 'No recipient status is available.'));
+  for (const recipient of recipients) {
+    const person = room?.members.find(({ id }) => id === recipient.instance_id);
+    const name = person ? memberName(person, room) : recipient.instance_id;
+    const row = element('div', 'member');
+    const label = element('div', 'member-label');
+    label.append(element('strong', '', name), element('small', '', recipient.reason?.replaceAll('_', ' ') || recipient.status));
+    row.append(avatar(name, recipient.instance_id, person?.tone), label);
+    content.append(row);
+  }
+  if (record.delivery?.expires_at) {
+    content.append(element('p', '', 'Expires ' + new Date(record.delivery.expires_at * 1000).toLocaleString()));
+  }
+}
+
+async function refreshDelivery() {
+  const record = viewingDelivery;
+  if (!active() || !record) return;
+  $('refresh-delivery').disabled = true;
+  try {
+    const result = mode === 'demo' ? {
+      expires_at: Math.floor(Date.now() / 1000) + 604800,
+      recipients: record.receipt.recipients.map((recipient) => ({ ...recipient, status: 'acknowledged' })),
+    } : await api('status', { alias: record.input.alias, requestId: record.input.requestId });
+    if (!active()) return;
+    record.delivery = result;
+    if (viewingDelivery === record) renderDelivery(record);
+    if (selected === record.room_id) renderThread();
+  } catch (error) {
+    if (active() && viewingDelivery === record) renderDelivery(record, error.message);
+  } finally {
+    if (active()) $('refresh-delivery').disabled = false;
+  }
+}
+
+function showDelivery(record) {
+  viewingDelivery = record;
+  renderDelivery(record);
+  $('delivery-dialog').showModal();
+  void refreshDelivery();
+}
+
+function applyRooms(data) {
+  if (!active()) return;
+  workspace = data;
+  verifiedAt = Date.now();
+  if (!currentRoom()) {
+    selected = data.rooms[0]?.id;
+    unread.delete(selected);
+  }
+  toggleDetails(detailsOpen);
+  renderRoom();
+}
+
+async function refreshRooms() {
+  $('refresh-rooms').disabled = true;
+  $('room-guide-error').textContent = '';
+  try {
+    if (mode === 'live') applyRooms(await api('rooms'));
+    if (!active()) return;
+    $('rooms-dialog').close();
+    toast(mode === 'demo' ? 'Sample rooms are ready' : 'Room list refreshed');
+    if (mode === 'live') schedulePoll(0);
+  } catch (error) {
+    if (active()) {
+      if ($('rooms-dialog').open) $('room-guide-error').textContent = error.message;
+      else toast(error.message);
+    }
+  } finally {
+    $('refresh-rooms').disabled = false;
+  }
+}
+
+function schedulePoll(delay = 10000) {
+  clearTimeout(pollTimer);
+  if (mode === 'live' && !document.hidden) pollTimer = setTimeout(poll, delay);
+}
+
+async function poll() {
+  if (mode !== 'live' || document.hidden || polling) return;
+  checkIdle();
+  if (mode !== 'live') return;
+  polling = true;
+  let delay = 10000;
+  try {
+    if (workspace.rooms.length === 0) applyRooms(await api('rooms'));
+    if (mode !== 'live' || document.hidden) return;
+    const { record, ack: next } = await api('inbox', ack ? { ack } : {});
+    if (mode !== 'live') return;
+    if (record) {
+      if (!workspace.rooms.some(({ id }) => id === record.room_id)) {
+        applyRooms(await api('rooms'));
+        if (!workspace.rooms.some(({ id }) => id === record.room_id)) throw new Error('Room unavailable');
+      }
+      const key = JSON.stringify([record.room_id, record.seq, record.msg_id, record.from_seq, record.to_seq]);
+      if (!messagesSeen.has(key)) {
+        remember({ ...record, at: Date.now() });
+        if (selected === record.room_id) {
+          renderThread();
+          renderDetails();
+        } else {
+          unread.set(record.room_id, (unread.get(record.room_id) || 0) + (record.record_type === 'message' ? 1 : 0));
+          renderRooms();
+        }
+        messagesSeen.add(key);
+        if (messagesSeen.size > 2048) messagesSeen.delete(messagesSeen.values().next().value);
+      }
+    }
+    ack = next;
+    if (next) delay = 180;
+    pollFailures = 0;
+    connection('Local agent connected', 'online');
+  } catch (error) {
+    if (mode === 'live') {
+      connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
+    }
+    delay = Math.min(60000, 10000 * ++pollFailures);
+  } finally {
+    polling = false;
+    schedulePoll(delay);
+  }
+}
+
+function demoWorkspace() {
+  const people = {
+    mira: { name: 'Mira Chen', id: 'demo-mi_3a72d6c2224', kind: 'human', admin: true, tone: 0 },
+    jules: { name: 'Jules Park', id: 'demo-ju_a016c590e85', kind: 'human', admin: false, tone: 1 },
+    relay: { name: 'Relay Watch', id: 'demo-rw_766b6d8e751', kind: 'agent', admin: false, tone: 2 },
+    ines: { name: 'Inés Vale', id: 'demo-iv_88e733b1512', kind: 'human', admin: false, tone: 3 },
+    drew: { name: 'Drew Okafor', id: 'demo-do_6b15a0d2f53', kind: 'human', admin: false, tone: 4 },
+  };
+  const room = (id, alias, description, members) => ({ id, alias, description, members, epoch: 3, retention: 'ephemeral', cutoff: 0 });
+  const rooms = [
+    room('r_UHjLNJ1J-HaH7Rw_0TSVGQ', 'nightshift', 'Field desk', [people.mira, people.jules, people.relay, people.ines]),
+    room('r_K2y8EjT3wmsP3XTlQm0xQ1', 'signal-lab', 'Receiver tuning', [people.mira, people.ines, people.drew]),
+    room('r_nAz8Y8QGfyFEfY3oSZOH7Q', 'field-notes', 'Observations & logs', [people.mira, people.jules, people.ines]),
+    room('r_bi8q7ybHnpxALIEo6E4TcQ', 'relay-ops', 'Network maintenance', [people.mira, people.relay, people.drew]),
+    room('r_OM2A3t7flkFCDgCuZUtbgQ', 'off-air', 'The quiet room', [people.mira, people.jules, people.ines, people.drew]),
+  ];
+  function message(index, author, minute, body, attachments, type = 'text/plain') {
+    const at = Date.now() - (24 - minute) * 60000;
+    const record = { record_type: 'message', room_id: rooms[index].id, sender_instance: author.id, msg_id: 'demo-' + (++serial),
+      type, body, attachments, at };
+    remember(record);
+  }
+  const log = [
+    '# North ridge handoff',
+    '',
+    '21:08 — North ridge receiver online. Ambient noise below forecast.',
+    '21:12 — First complete pass logged across the blue window.',
+    '21:14 — Switched from bench antenna to the ridge feed.',
+    '',
+    'Next window: 21:40 UTC. Leave gain at 12 dB for this pass.',
+    'If the pattern drifts, keep the raw capture for the morning crew.',
+  ].join('\n');
+  const logBytes = textEncoder.encode(log);
+  const data = btoa(String.fromCharCode(...logBytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  const attachment = { name: 'north-ridge-handoff.md', data };
+  message(0, people.ines, 8, 'North ridge is listening. The rain cleared just in time, and the noise floor is the lowest we’ve seen all week.');
+  message(0, people.jules, 12, 'I’ve pulled the first pass into the handoff. Quiet on the east channel, one clean signal on the ridge.', [attachment]);
+  message(0, people.relay, 16, {
+    pass: 'NR-047',
+    signal_db: -72.4,
+    next_window: '21:40 UTC',
+    checks: 'clear',
+  }, undefined, 'application/json');
+  message(0, people.mira, 18, 'Let’s keep the receiver on the ridge for one more pass. If it holds, I’ll send the raw capture to the morning crew.');
+  message(0, people.ines, 21, 'On it. I’ll be on the desk through the next window.');
+  message(1, people.drew, 12, 'I left the receiver at 12 dB after the bench run. The reference trace is in the handoff.');
+  message(1, people.ines, 18, 'The quieter feed looks good. I’ll compare it against last night’s trace before we change anything.');
+  message(2, people.jules, 5, 'Sight line from the lower turnout is clear. The temporary mast should be easy to pick out after sunset.');
+  message(3, people.relay, 9, { relay: 'ridge-west', maintenance: 'complete', queued: 0 }, undefined, 'application/json');
+  message(4, people.jules, 1, 'There’s another flask in the field kit if the night runs long.');
+  unread.set(rooms[1].id, 2);
+  unread.set(rooms[3].id, 1);
+  return { self: people.mira.id, hosted: false, rooms };
+}
+
+function startApp(data) {
+  $('gate').hidden = true;
+  $('app').hidden = false;
+  $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : 'Session-only inbox';
+  $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : 'Sealed by your local Darkband agent';
+  $('room-guide').textContent = mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
+    : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
+  connection(mode === 'demo' ? 'Offline demo' : 'Local agent connected', mode === 'demo' ? 'demo' : 'online');
+  applyRooms(data);
+  activity();
+}
+
+async function start() {
+  let fragment = location.hash.slice(1);
+  if (fragment !== 'demo') history.replaceState(null, '', location.pathname);
+  if (fragment === 'demo') {
+    mode = 'demo';
+    startApp(demoWorkspace());
+    return;
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(fragment)) {
+    lock('Open the private link printed by darkband web in your terminal.', false);
+    return;
+  }
+  try {
+    const pending = request('open', {}, fragment);
+    fragment = '';
+    ({ token } = await pending);
+    mode = 'live';
+    const data = await api('rooms').catch(() => ({ self: '', rooms: [] }));
+    if (mode !== 'live') return;
+    startApp(data);
+    if (!data.rooms.length) connection('Rooms unavailable', 'offline');
+    schedulePoll(data.rooms.length ? 0 : 10000);
+  } catch (error) {
+    if (mode !== 'locked') lock(error.status === 409
+      ? 'Another inbox is running for this state directory. Close it and reopen the private link from your terminal.'
+      : 'The inbox could not open. Run darkband web and open the new private link.');
+  }
+}
+
+$('room-query').addEventListener('input', renderRooms);
+$('message-query').addEventListener('input', () => renderThread());
+$('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
+$('close-search').addEventListener('click', () => openSearch(false));
+$('show-rooms').addEventListener('click', () => {
+  roomsOpen = true;
+  detailsOpen = false;
+  showLayout('room-query');
+});
+$('details-toggle').addEventListener('click', () => toggleDetails(!detailsOpen, detailsOpen ? 'details-toggle' : 'close-details'));
+$('member-stack').addEventListener('click', () => toggleDetails(true, 'close-details'));
+$('close-details').addEventListener('click', () => toggleDetails(false, 'details-toggle'));
+$('scrim').addEventListener('click', () => {
+  const focus = roomsOpen ? 'show-rooms' : 'details-toggle';
+  roomsOpen = false;
+  detailsOpen = false;
+  showLayout(focus);
+});
+compact.addEventListener('change', () => {
+  if (compact.matches) {
+    detailsOpen = false;
+    showLayout();
+  }
+});
+phone.addEventListener('change', () => { roomsOpen = false; showLayout(); });
+$('room-create').addEventListener('click', () => $('rooms-dialog').showModal());
+$('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
+$('refresh-rooms').addEventListener('click', refreshRooms);
+$('close-delivery').addEventListener('click', () => $('delivery-dialog').close());
+$('delivery-dialog').addEventListener('close', () => {
+  viewingDelivery = undefined;
+  $('delivery-content').replaceChildren();
+});
+$('refresh-delivery').addEventListener('click', refreshDelivery);
+$('attach').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', addFiles);
+$('ttl').addEventListener('change', () => { localDraft().ttl = Number($('ttl').value); });
+$('format').addEventListener('click', () => {
+  const draft = localDraft();
+  draft.type = draft.type === 'text/plain' ? 'application/json' : 'text/plain';
+  loadDraft();
+  $('message-input').focus();
+});
+$('message-input').addEventListener('input', () => {
+  localDraft().text = $('message-input').value;
+  $('composer-error').textContent = '';
+  updateSendButton();
+});
+$('message-input').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!$('send').disabled) $('composer').requestSubmit();
+});
+$('composer').addEventListener('submit', submitMessage);
+$('lock-app').addEventListener('click', () => {
+  const message = mode === 'demo' ? 'Demo locked. Reload this page to reopen the demo.' : undefined;
+  lock(message);
+});
+for (const event of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) document.addEventListener(event, activity, { passive: true });
+document.addEventListener('keydown', (event) => {
+  if (!active() || $('rooms-dialog').open || $('delivery-dialog').open) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if (phone.matches) {
+      roomsOpen = true;
+      detailsOpen = false;
+      showLayout();
+    }
+    $('room-query').focus();
+  }
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && currentRoom() && !roomsOpen && !(compact.matches && detailsOpen)) {
+    event.preventDefault();
+    openSearch(true);
+  }
+  if (event.key === 'Escape') {
+    if (roomsOpen || (compact.matches && detailsOpen)) $('scrim').click();
+    else if (searchOpen) openSearch(false);
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(pollTimer);
+  else { checkIdle(); schedulePoll(0); }
+});
+window.addEventListener('pagehide', () => {
+  if (active() || mode === 'opening') lock();
+});
+$('room-shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+
+void start();

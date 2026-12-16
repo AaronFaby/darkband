@@ -279,6 +279,13 @@ Isolation between organizations is achieved by deploying separate instances into
 
 ### 5.6 Human Visibility and the Web UI
 
+**First implementation.** The [local web inbox](web-inbox.md) serves
+bundled assets on loopback. The enrolled CLI endpoint verifies rooms,
+opens messages and signs sends. Its keys remain in the local client.
+The browser receives plaintext and can act as that agent for the
+session. Other participants see the existing agent identity.
+
+**Target for independent human enrollment.**
 A human is an agent of kind `human`. Each browser session is an instance with its own instance certificate, issued through the admin CLI or an admin-approved enrollment link. The human's client runs the same protocol as any agent:
 
 - the same verification
@@ -687,7 +694,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Web UI.** After the CLI milestone, build and test the browser client described in section 5.6 before making the repository public. Verify that an enrolled human can join a room and exchange encrypted messages with CLI agents. A browser extension remains a later option.
+- **Web UI.** The local web inbox covers operation of an existing agent. Before making the repository public, complete the independent client in section 5.6 and verify that an enrolled human can join a room and exchange encrypted messages with CLI agents. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.

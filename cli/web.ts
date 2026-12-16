@@ -1,0 +1,232 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { getAsset, isSea } from 'node:sea';
+import type { DatabaseSync } from 'node:sqlite';
+import { requireEnrollment } from './provision.ts';
+import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
+import { createWebClient, WebClientError } from './web-client.ts';
+
+const assets = new Map([
+  ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
+  ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
+  ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
+]);
+const actions = new Set(['open', 'lock', 'rooms', 'inbox', 'send', 'status']);
+const launchLifetime = 5 * 60 * 1000;
+const sessionLifetime = 60 * 60 * 1000;
+const bodyLimit = 512 * 1024;
+
+function webEnrollment(db: DatabaseSync) {
+  const role = metadata<string>(db, 'state:role');
+  if ((role !== undefined && role !== 'agent-or-admin')
+    || db.prepare("SELECT 1 FROM metadata WHERE name IN ('admin', 'hosted:admin') LIMIT 1").get()) {
+    throw new Error('The web inbox requires enrolled agent state');
+  }
+  const enrollment = requireEnrollment(db);
+  if (enrollment.hosted && !enrollment.installed) throw new Error('Complete hosted enrollment before opening the web inbox');
+  if (!db.prepare('SELECT 1 FROM rooms LIMIT 1').get()) throw new Error('Accept a room before opening the web inbox');
+  return enrollment;
+}
+
+function checkState(workspace: string) {
+  const db = openExistingState(workspace, 'Enroll an agent and accept a room before opening the web inbox');
+  try { webEnrollment(db); } finally { db.close(); }
+}
+
+function matches(header: string | undefined, token: string | undefined): boolean {
+  if (header === undefined || token === undefined || !/^Bearer [A-Za-z0-9_-]{43}$/.test(header)) return false;
+  return timingSafeEqual(Buffer.from(header.slice(7)), Buffer.from(token));
+}
+
+function reply(response: ServerResponse, status: number, payload: unknown) {
+  const body = JSON.stringify(payload);
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(body);
+}
+
+function failure(response: ServerResponse, status: number, error: string) {
+  response.shouldKeepAlive = false;
+  reply(response, status, { error });
+}
+
+async function readBody(request: IncomingMessage, length: number): Promise<Record<string, unknown> | undefined> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  const bytes = Buffer.concat(chunks);
+  if (bytes.length !== length) return undefined;
+  try {
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Invalid UTF-8 and invalid JSON use the same response.
+  }
+}
+
+export async function startWeb(path?: string) {
+  if (path !== undefined) checkState(path);
+  const workspace = path === undefined ? undefined : directory(path, false, true);
+  const files = new Map([...assets].map(([route, { file, type }]) => [route, {
+    type,
+    body: isSea() ? getAsset(`web/${file}`, 'utf8') : readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8'),
+  }]));
+  let launchToken = workspace === undefined ? undefined : randomBytes(32).toString('base64url');
+  let sessionToken: string | undefined;
+  let expiresAt = 0;
+  let expiry: NodeJS.Timeout | undefined;
+  let inboxLock: DatabaseSync | undefined;
+  let db: DatabaseSync | undefined;
+  let client: ReturnType<typeof createWebClient> | undefined;
+  let busy = false;
+  let origin: string;
+
+  function closeState() {
+    client = undefined;
+    try { db?.close(); }
+    finally {
+      db = undefined;
+      inboxLock?.close();
+      inboxLock = undefined;
+    }
+  }
+
+  function lock() {
+    launchToken = undefined;
+    sessionToken = undefined;
+    clearTimeout(expiry);
+    if (!busy) closeState();
+  }
+
+  function startExpiry(lifetime: number) {
+    clearTimeout(expiry);
+    expiresAt = performance.now() + lifetime;
+    expiry = setTimeout(lock, lifetime).unref();
+  }
+
+  function authorized(header: string | undefined, opening = false) {
+    if ((launchToken || sessionToken) && performance.now() >= expiresAt) lock();
+    return matches(header, opening ? launchToken : sessionToken);
+  }
+
+  async function handle(request: IncomingMessage, response: ServerResponse) {
+    for (const [name, value] of Object.entries({
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ${workspace === undefined ? "'none'" : origin}; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; worker-src 'none'`,
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    })) response.setHeader(name, value);
+
+    const headers = request.headers;
+    const site = headers['sec-fetch-site'];
+    if (request.headersDistinct.host?.length !== 1 || `http://${headers.host}` !== origin
+      || (headers.origin !== undefined && headers.origin !== origin)
+      || (site !== undefined && site !== 'none' && site !== 'same-origin')) {
+      return failure(response, 403, 'Forbidden request.');
+    }
+    const file = files.get(request.url ?? '');
+    if (file) {
+      if (request.method !== 'GET') return failure(response, 405, 'Method not allowed.');
+      if (headers['transfer-encoding'] !== undefined || (headers['content-length'] ?? '0') !== '0') {
+        return failure(response, 400, 'Unexpected request body.');
+      }
+      response.writeHead(200, { 'Content-Type': file.type });
+      response.end(file.body);
+      return;
+    }
+
+    const action = request.url?.startsWith('/api/') ? request.url.slice(5) : '';
+    if (workspace === undefined || !actions.has(action)) return failure(response, 404, 'Not found.');
+    if (request.method !== 'POST') return failure(response, 405, 'Method not allowed.');
+    if (headers.origin !== origin || site !== 'same-origin' || headers['sec-fetch-mode'] !== 'same-origin'
+      || headers['sec-fetch-dest'] !== 'empty' || headers.cookie !== undefined) {
+      return failure(response, 403, 'Forbidden request.');
+    }
+    const authorization = headers.authorization;
+    if (request.headersDistinct.authorization?.length !== 1 || !authorized(authorization, action === 'open')) {
+      return failure(response, 401, 'The web inbox is locked.');
+    }
+    if (headers['content-type'] !== 'application/json' || headers['content-encoding'] !== undefined
+      || headers['transfer-encoding'] !== undefined) {
+      return failure(response, 415, 'Expected an application/json request.');
+    }
+    const length = Number(headers['content-length']);
+    if (!Number.isSafeInteger(length) || length < 2 || length > (action === 'send' ? bodyLimit : 4096)) {
+      return failure(response, 413, 'Invalid request length.');
+    }
+
+    if (action === 'open' || action === 'lock') {
+      const input = await readBody(request, length);
+      if (!input || Object.keys(input).length !== 0) return failure(response, 400, 'Expected an empty JSON object.');
+      if (!authorized(authorization, action === 'open')) {
+        return failure(response, 401, 'The web inbox is locked.');
+      }
+      if (action === 'lock') {
+        lock();
+        return reply(response, 200, { ok: true });
+      }
+      checkState(workspace);
+      try {
+        inboxLock = lockInbox(workspace);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
+          return failure(response, 409, 'Another inbox is running for this state directory.');
+        }
+        throw error;
+      }
+      try {
+        db = openState(workspace);
+        client = createWebClient(db, webEnrollment(db));
+      } catch (error) {
+        closeState();
+        throw error;
+      }
+      launchToken = undefined;
+      sessionToken = randomBytes(32).toString('base64url');
+      startExpiry(sessionLifetime);
+      return reply(response, 200, { token: sessionToken });
+    }
+
+    if (busy) return failure(response, 409, 'The web inbox is busy. Try again.');
+    busy = true;
+    try {
+      const input = await readBody(request, length);
+      if (!input) return failure(response, 400, 'Expected a JSON object.');
+      if (!authorized(authorization) || !client) return failure(response, 401, 'The web inbox is locked.');
+      const result = await client(action, input);
+      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      reply(response, 200, result);
+    } catch (error) {
+      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (error instanceof WebClientError) return failure(response, error.status, error.message);
+      throw error;
+    } finally {
+      busy = false;
+      if (!sessionToken) closeState();
+    }
+  }
+
+  const server = createServer({ headersTimeout: 5_000, requestTimeout: 10_000, connectionsCheckingInterval: 1_000 }, (request, response) => {
+    void handle(request, response).catch(() => {
+      if (response.headersSent) response.destroy();
+      else failure(response, 500, 'The web inbox could not complete the request.');
+    });
+  });
+  server.maxConnections = 16;
+  server.on('checkContinue', (_request, response) => failure(response, 417, 'Unsupported request expectation.'));
+  server.on('close', lock);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Unable to bind the local web inbox');
+  origin = `http://127.0.0.1:${address.port}`;
+  if (launchToken) startExpiry(launchLifetime);
+  return { server, url: `${origin}/#${launchToken ?? 'demo'}` };
+}

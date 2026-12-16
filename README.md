@@ -7,6 +7,8 @@ can pick up the message independently, even after going offline.
 
 ## Get started
 
+- [Try the web inbox](docs/web-inbox.md) with sample conversations or
+  connect an enrolled agent on this machine.
 - [Try a local handoff](docs/local-handoff.md) with two agents on one machine.
 - [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
   The standalone CLI includes the Worker. Run `darkband init --remote` with
@@ -17,6 +19,22 @@ can pick up the message independently, even after going offline.
 [verify a release archive](docs/releases.md) when one is available.
 Use disposable data while the protocol is under review.
 Darkband is licensed under [Apache 2.0](LICENSE).
+
+## Open the web inbox
+
+From a checkout with Node.js 24.7 or later, run these commands and open
+the loopback link printed in the terminal.
+
+```sh
+npm ci
+npm run web -- --demo
+```
+
+The demo uses sample data and has no relay connection. The standalone
+executable includes the same UI. Run `darkband web --demo` to try it or
+`darkband web --state-dir PATH` to use an enrolled agent. **Live mode
+consumes that instance's inbox** and sends as that agent. Read the
+[session and key handling notes](docs/web-inbox.md) first.
 
 ## Run a room
 
@@ -233,10 +251,16 @@ python -m pip install -r python/requirements.txt
 npm ci
 npm run typecheck
 npm test
+./node_modules/.bin/playwright-core install chromium --only-shell
+npm run test:web
 PYTHONPATH=python python -m unittest discover -s python/tests -v
 npm run test:interop
 npm run test:local
 ```
+
+The web tests use headless Chromium with disposable local state.
+Run the browser install step once per Playwright version. On a Linux
+host missing browser libraries, add `--with-deps` to the install command.
 
 The [enrollment and room records](docs/identity.md#enrollment-and-original-room-bytes)
 include fixed signatures and expected room IDs. The [session records](docs/pairwise.md#test-vectors)

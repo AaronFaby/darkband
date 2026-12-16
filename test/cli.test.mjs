@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { hash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync,
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -104,6 +104,7 @@ test('CLI self-test checks the bundled X-Wing vectors without local state', (t) 
 test('packaged CLI previews deployment without external tools', { skip: !process.env.DARKBAND_BIN }, (t) => {
   const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
   assert.ok(workerBundle, 'DARKBAND_WORKER_BUNDLE is required when DARKBAND_BIN is set');
+  assert.ok(existsSync(workerBundle), `DARKBAND_WORKER_BUNDLE must name an existing file: ${workerBundle}`);
   const expectedDigest = hash('sha256', readFileSync(workerBundle));
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-deploy-preview-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -130,6 +131,34 @@ test('packaged CLI previews deployment without external tools', { skip: !process
   assert.match(preview, /--apply/);
   assert.ok(!preview.includes('ab'.repeat(32)));
   assert.deepEqual(readdirSync(cwd), ['admin', 'darkband']);
+});
+
+test('packaged web demo serves bundled assets without agent state or API', { skip: !process.env.DARKBAND_BIN }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-web-demo-'));
+  const { cli, command, prefix, options } = localCli(cwd);
+  options.env = { ...options.env, HOME: cwd, XDG_STATE_HOME: cwd };
+  let web;
+  t.after(async () => {
+    try { await web?.stop(); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+  cli(['web'], { failure: /Usage: darkband web/ });
+  cli(['web', '--demo', '--state-dir', 'state'], { failure: /Usage: darkband web/ });
+  web = launch(command, [...prefix, 'web', '--demo'], options);
+  const url = await web.line;
+  assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+\/#demo$/);
+  for (const [route, asset] of [['/', 'index.html'], ['/style.css', 'style.css'], ['/app.js', 'app.js']]) {
+    const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-security-policy'), /connect-src 'none'/);
+    assert.equal(await response.text(), readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8'));
+  }
+  const api = await fetch(new URL('/api/open', url), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(api.status, 404);
+  await api.body.cancel();
+  assert.deepEqual(readdirSync(cwd), ['darkband']);
 });
 
 test('opt-in CLI rotates a fallback and opens other queued sessions across restart', { timeout: 60000 }, async (t) => {
