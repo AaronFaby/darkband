@@ -553,11 +553,13 @@ export class Room extends DurableObject {
   }
 
   #checkEnrollmentAgent(grant, snapshot, operation) {
-    require(grant.coHosted !== true || readRoomManifest(snapshot.manifest).data.allowCoHosted === true,
-      403, "co_hosting_disabled");
+    const { allowCoHosted, allowHumans } = readRoomManifest(snapshot.manifest).data;
+    require(grant.coHosted !== true || allowCoHosted === true, 403, "co_hosting_disabled");
+    require(grant.kind !== "human" || allowHumans === true, 403, "human_participation_disabled");
     const members = directoryMembers(snapshot);
     const agent = members.find((member) => member.grant.agentId === grant.agentId);
     require(agent || grant.name !== undefined, 403, "unknown_agent");
+    require(!agent || agent.grant.kind === grant.kind, 409, "participant_kind_conflict");
     if (operation === "deny") return;
     require(!directoryRevokedAgents(snapshot).includes(grant.agentId), 403, "agent_revoked");
     if (operation !== "enroll") return;

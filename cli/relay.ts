@@ -170,6 +170,7 @@ export function pairFor(context: PreparedRoom, sender: number, recipient: number
   const { room } = context;
   return {
     room: decode(room.id, 32), epoch, strict: room.strict, allowCoHosted: room.allowCoHosted === true,
+    allowHumans: room.allowHumans === true,
     sender: room.peers[sender], recipient: room.peers[recipient], prekey: record,
   };
 }

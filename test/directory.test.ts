@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { certificateMetadata, CLOCK_SKEW, compactInstanceCertificate, MAX_HISTORICAL_AGE, RevokedCertificateError,
+import { certificateMetadata, CLOCK_SKEW, compactInstanceCertificate, MAX_HISTORICAL_AGE, readInstanceKind, RevokedCertificateError,
   signAdmin, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
@@ -13,7 +13,7 @@ import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, dir
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
-import { decode, encode, issue, prove, readRoomManifest, relayOrigin, requireAgentName, type Grant, type Proof } from '../src/local.ts';
+import { decode, encode, issue, prove, readRoomManifest, relayOrigin, requireAgentName, requireGrant, type Grant, type Proof } from '../src/local.ts';
 
 const day = 86400;
 const now = 1_780_000_000;
@@ -240,6 +240,44 @@ test('only delegated enrollment can name an agent and the first signed name rema
     full = await enroll(full, sibling(60 + index, { ...grants[0], agentId: encode(id(60 + index)), name: `agent-${index}` }));
   }
   await assert.rejects(enroll(full, sibling(80, { ...grant, agentId: encode(id(80)), name: 'overflow' })), /agent roster is full/);
+});
+
+test('human grants are delegated, policy gated, and retain their signed kind across siblings and renewal', async () => {
+  const initial = await fixture;
+  const { admin } = readRoomManifest(initial.manifest).data;
+  const human = { ...grants[0], agentId: encode(id(89)), kind: 'human' as const };
+  const { grant: named } = sibling(53, { ...human, name: 'alice' });
+  const newHuman = prove(named, seed(53), now);
+  assert.throws(() => requireGrant({ ...named, kind: 'agent' }), /Invalid enrollment kind/);
+  const masterSigned = { grant: human, signature: encode(sign('asm/v1/enrollment-grant', Buffer.from(JSON.stringify(human)), master.privateSeed)) };
+  assert.throws(() => invite(human, master.privateSeed), /Human grants require a delegated admin/);
+  await assert.rejects(verifyInvite(masterSigned, masterHash, now), /Human grants require a delegated admin/);
+  const delegated = invite(named, seed(2), admin);
+  assert.deepEqual(await verifyInvite(delegated, masterHash, now), named);
+  const { kind: ignored, ...agentLabel } = named;
+  await assert.rejects(verifyInvite({ ...delegated, grant: agentLabel }, masterHash, now), /invitation signature/);
+  const humanGenesis = [human, grants[1]];
+  await assert.rejects(issue(master.privateSeed, seed(2), seed(3), humanGenesis, [prove(human, seed(53), now), proofs[1]],
+    now, 0, undefined, true), /Genesis enrollment requires agent grants/);
+
+  const enroll = (directory: Directory, proof: Proof) => reviseDirectory(directory, authority, 'enroll', undefined, now + 1, proof);
+  await assert.rejects(enroll(initial, newHuman), /does not permit human enrollment/);
+  const manifest = await issue(master.privateSeed, seed(2), seed(3), grants, proofs, now, 0, undefined, true);
+  const optedIn = await createDirectory(manifest, authority, now);
+  await assert.rejects(enroll(optedIn, { ...newHuman, grant: agentLabel }), /enrollment proof signature/);
+  await assert.rejects(enroll(optedIn, sibling(54, { ...grants[0], kind: 'human' })), /changed the participant kind/);
+  const joined = await enroll(optedIn, newHuman);
+  await assert.rejects(enroll(joined, sibling(54, { ...grants[0], agentId: human.agentId })), /changed the participant kind/);
+  const expanded = await enroll(joined, sibling(54, human));
+  assert.deepEqual(directoryMembers(expanded).map(({ grant }) => grant.kind), [undefined, undefined, 'human', 'human']);
+
+  const nextAuthority = await replacement(expanded, now + 2);
+  const rotated = await reviseDirectory(expanded, nextAuthority, 'rotate-admin', undefined, now + 2);
+  const renewed = await reviseDirectory(rotated, nextAuthority, 'renew', 2, now + 3);
+  const room = await verifyDirectory(renewed, masterHash, now + 3, expanded, newHuman);
+  assert.equal(room.allowHumans, true);
+  assert.deepEqual(room.peers.map(({ chain }) => readInstanceKind(chain.instance)), ['agent', 'agent', 'human', 'human']);
+  assert.equal(encode(room.peers[2].chain.admin), nextAuthority.adminCert);
 });
 
 test('agent revocation denies every sibling and serial while preserving permanent roster anchors', async () => {

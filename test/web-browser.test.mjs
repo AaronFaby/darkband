@@ -91,15 +91,34 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     };
   });
   const url = await web(t, reviewer.state);
+  const apiRequests = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/')) apiRequests.push(path);
+  });
   const [opened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
   assert.equal(opened.status(), 200);
   const { token } = await opened.json();
   assert.equal(new URL(page.url()).hash, '');
+  await page.getByRole('heading', { name: 'Open live inbox' }).waitFor();
+  assert.equal(await page.locator('#access-identity strong').textContent(), 'reviewer');
+  assert.equal(await page.locator('#access-identity .kind-badge').textContent(), 'Agent');
+  const { instanceId, relay } = reviewer.context.enrollment.proof.grant;
+  assert.equal(await page.locator('#access-instance').textContent(), instanceId);
+  assert.equal(await page.locator('#access-relay').textContent(), relay);
+  assert.equal(await page.locator('#app').isVisible(), false);
+  await page.clock.fastForward('00:12');
+  assert.deepEqual(apiRequests, ['/api/open', '/api/rooms']);
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
   const thread = page.locator('#thread-content');
   const message = thread.locator('.message-body');
   await message.waitFor();
+  assert.deepEqual(apiRequests.slice(0, 4), ['/api/open', '/api/rooms', '/api/confirm', '/api/inbox']);
   assert.equal(await message.textContent(), body);
   assert.equal(await thread.locator('[data-untrusted]').count(), 0);
+  assert.equal(await thread.locator('.entry-heading .kind-badge').textContent(), 'Agent');
+  assert.equal(await page.locator('#profile-instance').textContent(), instanceId);
+  await page.getByText('Agents only', { exact: true }).waitFor();
 
   for (const [index, { name }] of attachments.entries()) {
     const [download] = await Promise.all([
@@ -136,4 +155,16 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` }, body: '{}',
   })).status, token);
   assert.equal(status, 401);
+
+  const decline = await tab(t);
+  await decline.goto(competingUrl);
+  await decline.getByRole('heading', { name: 'Open live inbox' }).waitFor();
+  const [declined] = await Promise.all([
+    decline.waitForResponse('**/api/lock'),
+    decline.locator('#confirm-lock').click(),
+  ]);
+  assert.equal(declined.status(), 200);
+  await decline.getByText(/^Inbox locked\./).waitFor();
+  assert.equal(await decline.locator('#access-instance').textContent(), '');
+  assert.equal(await decline.locator('#app').isVisible(), false);
 });

@@ -11,14 +11,17 @@ import { createWebClient, WebClientError } from '../cli/web-client.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { createDirectory, directoryCertificate, reviseDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
-import { encode, issue, prove } from '../src/local.ts';
+import { encode, issue, prove, readRoomManifest, type Grant } from '../src/local.ts';
 import { createRoom, verifyMembership } from '../src/membership.ts';
 // @ts-expect-error Reuse the untyped hosted relay fixture.
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
 // @ts-expect-error Reuse the untyped CLI integration fixture.
-import { alias, fixture } from './fixtures/send.mjs';
+import { alias, cli, fixture, successful } from './fixtures/send.mjs';
 
-type Delivery = { record: { msg_id: string; type: string; body: unknown; attachments?: unknown } | null; ack?: string };
+type Delivery = {
+  record: { msg_id: string; type: string; body: unknown; attachments?: unknown; sender_kind: string; sender_instance: string } | null;
+  ack?: string;
+};
 
 test('web inbox replays staged records until confirmed and recovers a lost relay acknowledgment', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
@@ -112,7 +115,7 @@ test('web uses verified hosted project pins and blocks replay of a revoked sende
     master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now + 3600,
   }));
   const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, now));
-  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now);
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now, 0, undefined, true);
   const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
   const initial = await createDirectory(manifest, authority, now);
   for (const [index, grant] of grants.entries()) {
@@ -123,18 +126,18 @@ test('web uses verified hosted project pins and blocks replay of a revoked sende
   const publish = (value: typeof initial) => hostedPost(relay, '/v1/hosted/publish', { directory: value });
   assert.deepEqual(await publish(initial), [200, { ok: true, version: 1 }]);
 
-  const enroll = async (index: number) => {
+  const enroll = async (index: number, snapshot = initial) => {
     const workspace = directory(join(path, String(index)), true, true);
     const db = openState(workspace);
     t.after(() => db.close());
     const enrollment: HostedEnrollment = {
       hosted: true, masterHash, alias, seed: encode(peers[index].privateSeed), proof: proofs[index],
-      installed: directoryCertificate(initial, index),
+      installed: directoryCertificate(snapshot, index),
     };
     storeMetadata(db, 'hosted:enrollment', enrollment);
     const root = await resolveHostedRoot(db, enrollment);
     pinRoom(db, root.room, root.manifest, alias, root.assertCurrent);
-    return { db, root, action: createWebClient(db, enrollment) };
+    return { db, root, workspace, action: createWebClient(db, enrollment) };
   };
   const author = await enroll(0);
   const reviewer = await enroll(1);
@@ -181,4 +184,57 @@ test('web uses verified hosted project pins and blocks replay of a revoked sende
   assert.deepEqual(await publish(reviewerRevoked), [200, { ok: true, version: 3 }]);
   await assert.rejects(reviewer.action('rooms', {}), { status: 503 });
   await assert.rejects(reviewer.action('inbox', {}), { status: 503 });
+
+  const humanKey = generateSigningKeyPair();
+  const humanGrant: Grant = {
+    ...grants[0], agentId: randomId(), instanceId: randomId(), nonce: randomId(), name: 'casey', kind: 'human',
+  };
+  const humanProof = prove(humanGrant, humanKey.privateSeed, nowSeconds());
+  const humanInvite = invite(humanGrant, admin.privateSeed, readRoomManifest(manifest).data.admin);
+  const body = JSON.stringify({ invite: humanInvite, proof: humanProof });
+  const auth = await signHostedRequest('enroll', body, humanKey.privateSeed, nowSeconds());
+  assert.deepEqual(await hostedPost(relay, '/v1/hosted/enroll', { auth, body }), [200, { status: 'pending' }]);
+  const joined = await reviseDirectory(reviewerRevoked, authority, 'enroll', undefined, nowSeconds(), humanProof);
+  assert.deepEqual(await publish(joined), [200, { ok: true, version: 4 }]);
+  peers.push(humanKey);
+  const humanIndex = proofs.push(humanProof) - 1;
+  const agent = await enroll(2, joined);
+  const human = await enroll(humanIndex, joined);
+  const mixedLog = await createRoom(agent.root.room, agent.root.own, [agent.root.own, humanIndex], peers[2].privateSeed, false, true);
+  const mixed = await verifyMembership(agent.root.room, mixedLog);
+  assert.deepEqual(await post(agent.root, 'membership', { log: mixedLog }), { ok: true, id: mixed.id, epoch: 1 });
+  for (const peer of [agent, human]) {
+    const entry = listedProject(await discoverHostedRooms(peer.root), mixed.id);
+    await refill(peer.db, pinHostedProject(peer.db, peer.root, entry, 'mixed'));
+  }
+
+  const roomList = await human.action('rooms', {}) as {
+    self: string; relay: string; rooms: { alias: string; allowHumans: boolean; allowCoHosted: boolean;
+      members: { name: string; kind: string; id: string }[] }[];
+  };
+  assert.equal(roomList.self, humanGrant.instanceId);
+  assert.equal(roomList.relay, relay);
+  const mixedRoom = roomList.rooms.find((room) => room.alias === 'mixed');
+  assert.equal(mixedRoom?.allowHumans, true);
+  assert.equal(mixedRoom.allowCoHosted, false);
+  assert.deepEqual(mixedRoom.members.map(({ name, kind }) => ({ name, kind })), [
+    { name: 'casey', kind: 'human' }, { name: 'tester', kind: 'agent' },
+  ]);
+
+  const cliBody = 'encrypted handoff from the CLI';
+  const cliSend = JSON.parse(successful(await cli(agent.workspace, ['send', 'mixed', '--request-id', 'cli-to-web', '--json'], cliBody)));
+  const fromAgent = await human.action('inbox', {}) as Delivery;
+  assert.ok(fromAgent.ack);
+  assert.equal(fromAgent.record?.msg_id, cliSend.msg_id);
+  assert.equal(fromAgent.record?.sender_kind, 'agent');
+  assert.equal(fromAgent.record?.sender_instance, grants[2].instanceId);
+  assert.equal(fromAgent.record?.body, cliBody);
+
+  const webBody = 'encrypted reply from the human inbox';
+  const webSend = await human.action('send', { ...request, alias: 'mixed', requestId: 'web-to-cli', text: webBody }) as { msg_id: string };
+  const fromHuman = JSON.parse(successful(await cli(agent.workspace, ['inbox'])));
+  assert.equal(fromHuman.msg_id, webSend.msg_id);
+  assert.equal(fromHuman.sender_kind, 'human');
+  assert.equal(fromHuman.sender_instance, humanGrant.instanceId);
+  assert.equal(fromHuman.body, webBody);
 });

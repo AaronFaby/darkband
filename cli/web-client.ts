@@ -59,7 +59,7 @@ function unavailableRoom(error: unknown): boolean {
 async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrollment, cache: RoomCache) {
   const context = await resolveRoom(db, room, enrollment, cache);
   const { own, directory, manifest } = context;
-  const { id, peers, membership, retention, cutoff } = context.room;
+  const { id, peers, membership, retention, cutoff, allowCoHosted, allowHumans } = context.room;
   const now = nowSeconds();
   const { eligible } = await recipientEligibility(context.room, own, now);
   const names = directoryAgents(directory ? directoryMembers(directory) : readRoomManifest(manifest).data.members);
@@ -71,7 +71,10 @@ async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrol
     return { name: names.get(agent)?.name ?? agent, id: instance, agent, kind, admin: membership?.admins.includes(index) ?? false, coHosted };
   }));
   requireOperational(context);
-  return { id, alias: room.alias, epoch: membership?.epoch ?? 1, retention, cutoff, members };
+  return {
+    id, alias: room.alias, epoch: membership?.epoch ?? 1, retention, cutoff, members,
+    allowCoHosted: allowCoHosted === true, allowHumans: allowHumans === true,
+  };
 }
 
 export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {

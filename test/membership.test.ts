@@ -259,6 +259,45 @@ test('projects record a dynamically registered agent at its original directory i
   await assert.rejects(verifyLiveAgents(current, [5], now + 2), /Revoked/);
 });
 
+test('human participants and signers require a separately signed project opt-in', async () => {
+  const legacy = await fixture;
+  await assert.rejects(createRoom(legacy.root, 0, [0, 1], seed(4), false, true), /human participation policy/);
+  const adminCert = directoryAdmin(legacy.directory);
+  const manifest = await issueWithAdmin(decode(adminCert), seed(2), seed(3), grants, proofs, now, 0, undefined, false, true);
+  const genesis = await createDirectory(manifest, authority, now);
+  const human = { ...grants[0], agentId: encode(id(70)), instanceId: encode(id(71)), nonce: encode(id(72)), name: 'alice', kind: 'human' } as const;
+  const joined = await reviseDirectory(genesis, authority, 'enroll', undefined, now, prove(human, seed(8), now));
+  const root = await verifyDirectory(joined, pin, now, genesis);
+  const agentLog = await createRoom(root, 0, [0, 1], seed(4));
+  const agentOnly = await verifyMembership(root, agentLog);
+  await assert.rejects(verifyMembership(root, [resigned(agentLog[0], { allowHumans: false }, 0)]), /human participation policy/);
+  const altered = { ...agentLog[0], body: resigned(agentLog[0], { allowHumans: true }, 0).body };
+  await assert.rejects(verifyMembership(root, [altered]), /membership signature/);
+  await assert.rejects(verifyLiveAgents(agentOnly, [4], now), /does not permit human participants/);
+  await assert.rejects(verifyLiveAgents(agentOnly, [4], now, false, true), /does not permit human participants/);
+  await assert.rejects(changeRoom(root, agentLog, 0, 'add', 4, seed(4)), /does not permit human participants/);
+  await assert.rejects(createRoom(root, 4, [0, 4], seed(8)), /does not permit human participants/);
+
+  const permissive = await createRoom(root, 0, [0, 1], seed(4), false, true);
+  const additions = await changeRoom(root, permissive, 0, 'add', 4, seed(4));
+  const forbiddenAdd = resigned(additions[1], { room: agentOnly.id, previous: agentOnly.id }, 0);
+  await assert.rejects(verifyMembership(root, [...agentLog, forbiddenAdd]), /does not permit human participants/);
+  const promoted = await changeRoom(root, additions, 0, 'promote', 4, seed(4));
+  const changed = await changeRoom(root, promoted, 4, 'add', 2, seed(8));
+  const mixed = await verifyMembership(root, changed, permissive);
+  assert.deepEqual(mixed.membership?.admins, [0, 4]);
+  assert.deepEqual(await eligibleRecipients(mixed, 4, now), [0, 1, 2]);
+  assert.equal((await verifyLiveAgents(mixed, [4], now))[0].kind, 'human');
+  const invitation = await createRoomInvite(mixed, 4, 1, now, seed(8));
+  await verifyRoomInvite(mixed, invitation, 1, now);
+  for (const room of [root, agentOnly, mixed]) {
+    const path = `/v1/${room.id}/pull`;
+    const auth = await authenticate(path, '{}', human.instanceId, seed(8), now);
+    if (room.allowHumans) assert.equal(await verifyRequest(path, '{}', auth, room, now), 4);
+    else await assert.rejects(verifyRequest(path, '{}', auth, room, now), /outside the room/);
+  }
+});
+
 test('co-hosting is an explicit signed policy and independent projects admit only independent siblings', async () => {
   const legacy = await fixture;
   await assert.rejects(createRoom(legacy.root, 0, [0, 1], seed(4), true), /co-hosting policy/);

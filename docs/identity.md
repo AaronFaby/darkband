@@ -58,18 +58,19 @@ regardless of the order in which its fields arrived.
 | Original grant | `master`, `relay`, `agentId`, `instanceId`, `nonce`, `expiresAt` | Master, `asm/v1/enrollment-grant` |
 | Delegated invitation | `grant`, `adminCert` | Administrator, `asm/v1/enrollment-grant` |
 | Proof of possession | `grant`, `publicKey`, `kind`, `coHosted` | Instance, `asm/v1/enroll` |
-| Original room | `epoch`, `strict`, optional `fallbackDays`, optional `retention`, optional `allowCoHosted`, `admin`, `signer`, `list`, `members` | Administrator, `asm/v1/membership` |
+| Original room | `epoch`, `strict`, optional `fallbackDays`, optional `retention`, optional `allowCoHosted`, optional `allowHumans`, `admin`, `signer`, `list`, `members` | Administrator, `asm/v1/membership` |
 
 The grant carries the master public key, relay origin, two 16-byte IDs
-and a 16-byte nonce. A delegated grant can append `name` and then
-`coHosted`. Omit absent names and false hosting flags. The transmitted
-proof contains `grant`, `publicKey` and `signature`. For the signed input
-use `"agent"` for `kind` and always include the boolean `coHosted`, which
-defaults to false.
+and a 16-byte nonce. A delegated grant can append `name`, `coHosted` and
+`kind` in that order. Omit absent names and false hosting flags. Include
+`kind` only for `"human"`. Original grants always enroll agents. The
+transmitted proof contains `grant`, `publicKey` and `signature`. The signed
+input always includes the resolved `kind` (default `"agent"`) and boolean
+`coHosted` (default false).
 
 The original room starts at epoch 1. Include `fallbackDays` only when
-`strict` is false, `retention` only for `"persistent"` and `allowCoHosted`
-only when true. Each member contains `grant`, `publicKey` and `instance`
+`strict` is false, `retention` only for `"persistent"` and each of
+`allowCoHosted` and `allowHumans` only when true. Each member contains `grant`, `publicKey` and `instance`
 in order. The room ID is the SHA-256 digest of the decoded body bytes.
 
 To check an implementation against the [fixed records](../test-vectors/membership-v1.json),
@@ -87,7 +88,11 @@ The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under 
 
 After revision 1, the canonical directory body may include `quarantined`, `enrollments`, `revokedAgents`, `checkpoint`, `refresh` and `admins`, in that order. Omit empty quarantine, enrollment, revocation and administrator lists. `quarantined` lists each paused instance's base64url ID once, in directory order. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
 
-The original manifest and room ID stay fixed, with one instance for each of the initial two to four agents. The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 agents and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
+The original manifest and room ID stay fixed, with one instance for each of the initial two to four agents. The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 identities and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
+
+An [enrolled human](hosted-relay.md#add-a-human) uses the same agent ID,
+directory slot, project roles and revocation rules as an automated agent.
+The signed kind distinguishes the two.
 
 The first grant for a [new agent](hosted-relay.md#add-an-agent) carries a fresh agent ID and a unique `name` after `expiresAt`. Both the invitation signature and the proof bind that name. Original grants and subsequent instances omit the field. A subsequent unnamed enrollment must refer to an existing agent ID. Project membership refers to the first instance's index, even after that instance is revoked.
 
@@ -149,6 +154,11 @@ omitted when false. The proof and every certificate for that instance
 must agree with the grant. The administrator attests to the hosting
 arrangement. Operators must re-enroll if the arrangement changes.
 
+Human participation requires a separate `allowHumans` opt-in. Every
+instance of a given identity must have the same kind, including after
+certificate renewal. A human certificate identifies the enrolled
+profile. It cannot establish who operated that profile for a given send.
+
 Each record carries a base64url body and a detached ML-DSA-65 signature
 over the decoded bytes. Bodies use UTF-8 JSON in the field order below,
 without whitespace or extra fields. Membership signatures use
@@ -156,15 +166,16 @@ without whitespace or extra fields. Membership signatures use
 
 | Record | Fields in order |
 | --- | --- |
-| Creation | `root`, `nonce`, `epoch`, `signer`, `members`, optional `allowCoHosted` |
+| Creation | `root`, `nonce`, `epoch`, `signer`, `members`, optional `allowCoHosted`, optional `allowHumans` |
 | Change | `root`, `room`, `epoch`, `previous`, `signer`, `action`, `target` |
 | Invitation | `root`, `creator`, `room`, `head`, `epoch`, `inviter`, `recipient`, `iat`, `exp` |
 
 Creation uses 16 random nonce bytes, epoch 1 and a sorted list of distinct
 agent slots. Its head is the project ID. The creator's agent is the initial administrator.
-The optional project flag must be `true` and requires the same opt-in
-in the original room. The project filters each agent's instances by
-that policy before granting access, signing rights or delivery. The
+Each optional project flag must be `true` when present and requires the
+same opt-in in the original room. Agent-only projects reject human
+membership and signatures. The project filters each member's instances
+by hosting policy before granting access, signing rights or delivery. The
 first instance retains its slot as the agent identifier even when the
 policy excludes that instance.
 Each subsequent record advances the epoch by one and names the preceding

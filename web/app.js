@@ -29,6 +29,7 @@ let polling = false;
 let queue = Promise.resolve();
 let apiAbort = new AbortController();
 let lastActivity = Date.now();
+let sessionDeadline = 0;
 let serial = 0;
 let messageLimit = pageSize;
 let sharedFileLimit = filesPerPage;
@@ -78,6 +79,19 @@ function avatar(name, id, tone) {
   return node;
 }
 
+function kindLabel(kind) {
+  if (kind === 'human') return 'Human';
+  if (kind === 'agent') return 'Agent';
+  return 'Unknown identity';
+}
+
+function kindBadge(person) {
+  const badge = element('span', 'kind-badge', kindLabel(person.kind));
+  badge.dataset.kind = person.kind || 'unknown';
+  if (mode !== 'demo' && person.kind) badge.title = 'Certified identity';
+  return badge;
+}
+
 function roomMark() {
   const node = element('div', 'room-mark');
   node.append(icon('hash'));
@@ -122,14 +136,18 @@ function lock(message = 'Inbox locked. Run darkband web again and open the new p
   unread.clear();
   viewingDelivery = undefined;
   verifiedAt = undefined;
+  sessionDeadline = 0;
   $('rooms-dialog').close();
   $('delivery-dialog').close();
   $('message-input').placeholder = 'Write a message…';
   $('ttl').value = '604800';
-  for (const id of ['profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
+  for (const id of ['access-identity', 'access-instance', 'access-relay', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
+  $('profile-instance').removeAttribute('title');
   for (const id of ['message-input', 'room-query', 'message-query', 'file-input']) $(id).value = '';
   $('app').hidden = true;
   $('gate').hidden = false;
+  $('access-details').hidden = true;
+  $('gate-title').textContent = 'Darkband';
   $('gate-message').textContent = message;
   if (revoke && session) fetch('/api/lock', {
     method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
@@ -160,29 +178,37 @@ async function request(action, input, credential) {
 }
 
 function api(action, input = {}) {
-  const operation = queue.then(() => request(action, input, token));
+  const operation = queue.then(() => {
+    if (mode !== 'live' && !(mode === 'confirming' && (action === 'rooms' || action === 'confirm'))) {
+      throw new Error('Inbox access is pending');
+    }
+    checkIdle();
+    return request(action, input, token);
+  });
   queue = operation.catch(() => {});
   return operation;
 }
 
 function activity() {
-  if (!active()) return;
+  if (mode !== 'live' && mode !== 'confirming') return;
   const now = Date.now();
-  if (mode === 'live' && now - lastActivity >= idleMs) {
+  if (now >= sessionDeadline || now - lastActivity >= idleMs) {
     checkIdle();
     return;
   }
   lastActivity = now;
-  if (mode === 'live' && !idleTimer) idleTimer = setTimeout(checkIdle, idleMs);
+  if (!idleTimer) checkIdle();
 }
 
 function checkIdle() {
   clearTimeout(idleTimer);
   idleTimer = undefined;
-  if (mode !== 'live') return;
-  const remaining = idleMs - (Date.now() - lastActivity);
-  if (remaining <= 0) lock('Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
-  else idleTimer = setTimeout(checkIdle, remaining);
+  if (mode !== 'live' && mode !== 'confirming') return;
+  const now = Date.now();
+  const idleRemaining = idleMs - (now - lastActivity);
+  if (now >= sessionDeadline) lock('This inbox session has expired. Run darkband web to get a new link.');
+  else if (idleRemaining <= 0) lock('Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
+  else idleTimer = setTimeout(checkIdle, Math.min(idleRemaining, sessionDeadline - now));
 }
 
 function showLayout(focus) {
@@ -263,7 +289,11 @@ function renderRoom() {
   const name = self?.name || 'Local identity';
   $('profile-avatar').replaceChildren(avatar(name, workspace.self, self?.tone));
   $('profile-name').textContent = name;
-  $('profile-detail').textContent = mode === 'demo' ? 'Demo identity' : 'Local identity';
+  $('profile-detail').textContent = mode === 'demo' ? 'Demo identity'
+    : kindLabel(self?.kind) + (self?.coHosted ? ' · Co-hosted' : '');
+  $('profile-instance').hidden = mode === 'demo';
+  $('profile-instance').title = workspace.self;
+  $('profile-instance').textContent = workspace.self;
   $('room-title').textContent = roomTitle(room);
   $('room-mark').hidden = !room;
   $('room-security').hidden = !room;
@@ -302,10 +332,11 @@ function memberName(member, room) {
 
 function recordAuthor(record, room) {
   const id = record.sender_instance;
-  const member = room.members.find((member) => member.id === id);
-  if (member) return member;
-  if (record.member) return record.member;
-  return { id, name: `Member ${id.slice(0, 8)}`, kind: record.sender_kind, coHosted: record.co_hosted };
+  const member = room.members.find((person) => person.id === id) ?? record.member
+    ?? { id, name: `Member ${id.slice(0, 8)}` };
+  return mode === 'live' && !record.outgoing
+    ? { ...member, kind: record.sender_kind, coHosted: record.co_hosted }
+    : member;
 }
 
 function textFor(record) {
@@ -497,7 +528,8 @@ function renderThread(scrollDown = false, preserve = false) {
       previous = undefined;
       continue;
     }
-    if (!previous || previous.sender_instance !== record.sender_instance || record.at - previous.at > 300000) {
+    if (!previous || previous.sender_instance !== record.sender_instance || record.at - previous.at > 300000
+      || previous.sender_kind !== record.sender_kind || previous.co_hosted !== record.co_hosted) {
       const author = recordAuthor(record, room);
       const article = element('article', 'entry');
       group = element('div', 'entry-content');
@@ -506,8 +538,9 @@ function renderThread(scrollDown = false, preserve = false) {
       timestamp.dateTime = recordDate.toISOString();
       if (mode === 'live' && !record.outgoing) timestamp.title = 'Received by this inbox';
       heading.append(element('strong', '', memberName(author, room)));
-      if (record.sender_instance === workspace.self) heading.append(element('span', 'agent-label', 'You'));
-      else if (author.kind === 'agent') heading.append(element('span', 'agent-label', 'Agent'));
+      heading.append(kindBadge(author));
+      if (record.sender_instance === workspace.self) heading.append(element('span', 'identity-note', 'You'));
+      if (author.coHosted) heading.append(element('span', 'identity-note', 'Co-hosted'));
       heading.append(timestamp);
       group.append(heading);
       article.append(avatar(author.name, author.id, author.tone), group);
@@ -543,7 +576,7 @@ function renderDetails() {
   const trust = element('div', 'trust-card');
   const trustLabel = element('div');
   const trustTitle = mode === 'demo' ? 'Preview only' : 'End-to-end encrypted';
-  const trustText = mode === 'demo' ? 'Sample messages stay in this tab.' : 'Your local agent seals messages and verifies senders.';
+  const trustText = mode === 'demo' ? 'Sample messages stay in this tab.' : 'Your local Darkband CLI seals messages and verifies senders.';
   trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
   trust.append(icon('shield'), trustLabel);
   const people = detailsSection('Members', room.members.length);
@@ -557,11 +590,14 @@ function renderDetails() {
   for (const person of room.members) {
     const row = element('div', 'member');
     const label = element('div', 'member-label');
-    const kind = person.id === workspace.self ? 'You' : person.kind === 'agent' ? 'Agent' : 'Human';
     const displayName = memberName(person, room);
     const display = element('strong', '', displayName);
     display.title = displayName;
-    label.append(display, element('small', '', kind + (person.coHosted ? ' · Co-hosted' : '')));
+    const certification = element('div', 'member-certification');
+    certification.append(kindBadge(person));
+    if (person.id === workspace.self) certification.append(element('span', 'identity-note', 'You'));
+    if (person.coHosted) certification.append(element('span', 'identity-note', 'Co-hosted'));
+    label.append(display, certification);
     row.append(avatar(person.name, person.id, person.tone), label);
     if (person.admin) row.append(element('span', 'member-role', 'Admin'));
     row.append(button('Copy instance ID for ' + displayName, 'copy', () => copy(person.id, 'Instance ID copied')));
@@ -580,6 +616,11 @@ function renderDetails() {
   roomId.title = room.id;
   fingerprint.append(roomId, button('Copy room ID', 'copy', () => copy(room.id, 'Room ID copied')));
   identity.append(fields, fingerprint);
+  const policy = detailsSection('Room policy');
+  const rules = element('dl', 'identity');
+  rules.append(element('dt', '', 'Participants'), element('dd', '', room.allowHumans ? 'Humans and agents' : 'Agents only'),
+    element('dt', '', 'Co-hosted instances'), element('dd', '', room.allowCoHosted ? 'Allowed' : 'Blocked'));
+  policy.append(rules);
   const files = roomEntries().flatMap(({ attachments }) => (attachments || []).filter(validAttachment)).reverse();
   const shared = detailsSection('Shared files', files.length);
   if (files.length) {
@@ -595,7 +636,7 @@ function renderDetails() {
   } else {
     shared.append(element('p', 'details-empty', 'Files received this session will appear here.'));
   }
-  container.append(intro, trust, people, identity, shared);
+  container.append(intro, trust, policy, people, identity, shared);
 }
 
 function localDraft() {
@@ -871,13 +912,12 @@ async function poll() {
   polling = true;
   let delay = 10000;
   try {
-    if (workspace.rooms.length === 0) applyRooms(await api('rooms'));
-    if (mode !== 'live' || document.hidden) return;
     const { record, ack: next } = await api('inbox', ack ? { ack } : {});
     if (mode !== 'live') return;
     if (record) {
       if (!workspace.rooms.some(({ id }) => id === record.room_id)) {
         applyRooms(await api('rooms'));
+        if (mode !== 'live') return;
         if (!workspace.rooms.some(({ id }) => id === record.room_id)) throw new Error('Room unavailable');
       }
       const key = JSON.stringify([record.room_id, record.seq, record.msg_id, record.from_seq, record.to_seq]);
@@ -897,7 +937,7 @@ async function poll() {
     ack = next;
     if (next) delay = 180;
     pollFailures = 0;
-    connection('Local agent connected', 'online');
+    connection('Local Darkband connected', 'online');
   } catch (error) {
     if (mode === 'live') {
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
@@ -917,7 +957,9 @@ function demoWorkspace() {
     ines: { name: 'Inés Vale', id: 'demo-iv_88e733b1512', kind: 'human', admin: false, tone: 3 },
     drew: { name: 'Drew Okafor', id: 'demo-do_6b15a0d2f53', kind: 'human', admin: false, tone: 4 },
   };
-  const room = (id, alias, description, members) => ({ id, alias, description, members, epoch: 3, retention: 'ephemeral', cutoff: 0 });
+  const room = (id, alias, description, members) => ({
+    id, alias, description, members, epoch: 3, retention: 'ephemeral', cutoff: 0, allowHumans: true,
+  });
   const rooms = [
     room('r_UHjLNJ1J-HaH7Rw_0TSVGQ', 'nightshift', 'Field desk', [people.mira, people.jules, people.relay, people.ines]),
     room('r_K2y8EjT3wmsP3XTlQm0xQ1', 'signal-lab', 'Receiver tuning', [people.mira, people.ines, people.drew]),
@@ -966,14 +1008,51 @@ function demoWorkspace() {
 
 function startApp(data) {
   $('gate').hidden = true;
+  $('access-details').hidden = true;
   $('app').hidden = false;
   $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : 'Session-only inbox';
-  $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : 'Sealed by your local Darkband agent';
+  $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
     : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
-  connection(mode === 'demo' ? 'Offline demo' : 'Local agent connected', mode === 'demo' ? 'demo' : 'online');
+  connection(mode === 'demo' ? 'Offline demo' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
   applyRooms(data);
   activity();
+}
+
+function showAccess(data) {
+  workspace = data;
+  const self = currentMember();
+  $('gate-title').textContent = 'Open live inbox';
+  $('gate-message').textContent = 'Confirm the identity this browser will use.';
+  $('access-instance').textContent = self.id;
+  $('access-relay').textContent = data.relay;
+  const identity = element('div', 'access-person');
+  const label = element('div', 'access-label');
+  label.append(icon('shield'), element('span', '', 'Verified identity'));
+  const name = element('div', 'access-name');
+  name.append(element('strong', '', self.name), kindBadge(self));
+  if (self.coHosted) name.append(element('span', 'identity-note', 'Co-hosted'));
+  identity.append(label, name);
+  $('access-identity').replaceChildren(avatar(self.name, self.id), identity);
+  $('access-details').hidden = false;
+  $('confirm-access').focus();
+}
+
+async function confirmAccess() {
+  if (mode !== 'confirming' || !workspace) return;
+  $('confirm-access').disabled = true;
+  try {
+    await api('confirm');
+    if (mode !== 'confirming') return;
+    mode = 'live';
+    startApp(workspace);
+    $('thread').focus();
+    schedulePoll(0);
+  } catch (error) {
+    if (mode === 'confirming') $('gate-message').textContent = error.message;
+  } finally {
+    $('confirm-access').disabled = false;
+  }
 }
 
 async function start() {
@@ -991,20 +1070,19 @@ async function start() {
   try {
     const pending = request('open', {}, fragment);
     fragment = '';
-    ({ token } = await pending);
-    mode = 'live';
-    const data = await api('rooms').catch(() => ({ self: '', rooms: [] }));
-    if (mode !== 'live') return;
-    startApp(data);
-    if (!data.rooms.length) connection('Rooms unavailable', 'offline');
-    schedulePoll(data.rooms.length ? 0 : 10000);
+    ({ token, expiresAt: sessionDeadline } = await pending);
+    mode = 'confirming';
+    lastActivity = Date.now();
+    showAccess(await api('rooms'));
   } catch (error) {
     if (mode !== 'locked') lock(error.status === 409
       ? 'Another inbox is running for this state directory. Close it and reopen the private link from your terminal.'
-      : 'The inbox could not open. Run darkband web and open the new private link.');
+      : 'The inbox identity could not be verified. Run darkband web and open the new private link.');
   }
 }
 
+$('confirm-access').addEventListener('click', confirmAccess);
+$('confirm-lock').addEventListener('click', () => lock());
 $('room-query').addEventListener('input', renderRooms);
 $('message-query').addEventListener('input', () => renderThread());
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
@@ -1089,7 +1167,7 @@ document.addEventListener('visibilitychange', () => {
   else { checkIdle(); schedulePoll(0); }
 });
 window.addEventListener('pagehide', () => {
-  if (active() || mode === 'opening') lock();
+  if (mode !== 'locked') lock();
 });
 $('room-shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 

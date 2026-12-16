@@ -29,6 +29,7 @@ export interface Pair {
   prekey: Uint8Array;
   strict: boolean;
   allowCoHosted?: boolean;
+  allowHumans?: boolean;
 }
 
 // Permanent rejection of an incoming wire. Other errors leave its delivery undecided.
@@ -100,8 +101,8 @@ function copyPair(pair: Pair): Pair {
   requireBytes(pair.room, 32, 'Room ID');
   requireBytes(pair.prekey, 4575, 'Signed prekey');
   requireInteger(pair.epoch);
-  const { strict, allowCoHosted = false } = pair;
-  if (typeof strict !== 'boolean' || typeof allowCoHosted !== 'boolean') {
+  const { strict, allowCoHosted = false, allowHumans = false } = pair;
+  if (typeof strict !== 'boolean' || typeof allowCoHosted !== 'boolean' || typeof allowHumans !== 'boolean') {
     throw new TypeError('Expected a boolean room policy');
   }
   const sender = copyPeer(pair.sender);
@@ -109,12 +110,12 @@ function copyPair(pair: Pair): Pair {
   if (equalBytes(sender.instanceId, recipient.instanceId)) throw new TypeError('Pairwise roles must be distinct');
   return {
     room: new Uint8Array(pair.room), epoch: pair.epoch, prekey: new Uint8Array(pair.prekey),
-    strict, allowCoHosted, sender, recipient,
+    strict, allowCoHosted, allowHumans, sender, recipient,
   };
 }
 
 function requirePairPolicy(pair: Pair, ...peers: Credentials[]) {
-  if (peers.some(({ kind }) => kind !== 'agent')) throw new EnvelopeError('Room membership requires agents');
+  if (!pair.allowHumans && peers.some(({ kind }) => kind !== 'agent')) throw new EnvelopeError('Room membership requires agents');
   if (!pair.allowCoHosted && peers.some(({ coHosted }) => coHosted)) {
     throw new EnvelopeError('Room membership requires independently hosted agents');
   }
@@ -358,8 +359,9 @@ export async function sealSessions(trust: Trust, targets: { pair: Pair; state?: 
     return { pair: copyPair(pair), state: state === undefined ? undefined : { ...state }, acknowledged };
   });
   const [{ pair: first }] = peers;
-  if (first.epoch === 0 || peers.some(({ pair: { room, strict, allowCoHosted, epoch, sender } }) =>
-    strict !== first.strict || allowCoHosted !== first.allowCoHosted || epoch !== first.epoch || !equalBytes(room, first.room)
+  if (first.epoch === 0 || peers.some(({ pair: { room, strict, allowCoHosted, allowHumans, epoch, sender } }) =>
+    strict !== first.strict || allowCoHosted !== first.allowCoHosted || allowHumans !== first.allowHumans
+    || epoch !== first.epoch || !equalBytes(room, first.room)
     || !equalBytes(sender.agentId, first.sender.agentId) || !equalBytes(sender.instanceId, first.sender.instanceId)
     || !equalBytes(sender.chain.admin, first.sender.chain.admin) || !equalBytes(sender.chain.instance, first.sender.chain.instance))) {
     throw new TypeError('Room envelope requires the same sender, policy and positive room epoch');

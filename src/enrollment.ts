@@ -16,6 +16,7 @@ export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string
   const approved = requireGrant(grant);
   if (approved.name !== undefined && adminCert === undefined) throw new Error('Named agent grants require a delegated admin');
   if (approved.coHosted && adminCert === undefined) throw new Error('Co-hosted grants require a delegated admin');
+  if (approved.kind === 'human' && adminCert === undefined) throw new Error('Human grants require a delegated admin');
   const body = utf8.encode(JSON.stringify(adminCert === undefined ? approved : { grant: approved, adminCert }));
   const signature = sign(context, body, signingSeed);
   const key = adminCert === undefined ? decode(approved.master) : readCertificatePublicKey(decode(adminCert, CERTIFICATE_BYTES));
@@ -29,6 +30,7 @@ export async function verifyInviteSignature(value: Invite, masterHash: string, n
   const grant = requireGrant(value.grant);
   if (grant.name !== undefined && !delegated) throw new Error('Named agent grants require a delegated admin');
   if (grant.coHosted && !delegated) throw new Error('Co-hosted grants require a delegated admin');
+  if (grant.kind === 'human' && !delegated) throw new Error('Human grants require a delegated admin');
   const master = decode(grant.master);
   const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));

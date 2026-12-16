@@ -164,6 +164,7 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
     }
   });
   console.error(`Enrollment key SHA-256 ${fingerprint(decode(enrollment.proof.publicKey, ML_DSA_PUBLIC_KEY_BYTES))}`);
+  if (grant.kind === 'human') console.error('Enrollment kind human');
   console.error(`Enrollment hosting ${grant.coHosted ? 'co-hosted' : 'independent'}`);
   let candidate: unknown;
   let expiredByRelay = false;

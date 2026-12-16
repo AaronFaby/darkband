@@ -29,6 +29,10 @@ recipient's signed prekey record and a strict-mode flag. Each `Peer`
 contains the expected agent ID, instance ID and a chain of admin and
 instance certificates. Both endpoints must agree on these public inputs.
 Use the verified room's `strict` flag for every pair in that room.
+Pass the same room's `allowHumans` and `allowCoHosted` flags to the
+TypeScript pair (`allow_humans` and `allow_co_hosted` in Python). Both
+default to false and apply to both endpoints. Never infer permission
+from a peer's certificate or a less restrictive parent room.
 Strict mode accepts only a one-time prekey. An opt-in room also accepts
 a [signed fallback prekey](hosted-relay.md#daily-fallback-prekeys).
 

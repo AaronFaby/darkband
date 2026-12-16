@@ -1,7 +1,8 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
   CERTIFICATE_BYTES, CLOCK_SKEW, COMPACT_INSTANCE_CERTIFICATE_BYTES, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError,
-  compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, readInstanceCoHosted, RevokedCertificateError, revocationInterval,
+  compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, readInstanceCoHosted, readInstanceKind,
+  RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner, Trust, type RevocationFields,
 } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
@@ -485,7 +486,7 @@ export async function verifyDirectory(
   if (own && !members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
     throw new Error('Enrollment proof does not match this room');
   }
-  const agentIds = new Set(genesis.members.map(({ grant }) => grant.agentId));
+  const agentKinds = new Map<string, 'agent' | 'human'>(genesis.members.map(({ grant }) => [grant.agentId, 'agent']));
   const names = new Set<string>();
   const instanceIds = new Set(genesis.members.map(({ grant }) => grant.instanceId));
   const nonces = new Set(genesis.members.map(({ grant }) => grant.nonce));
@@ -507,18 +508,21 @@ export async function verifyDirectory(
   let lastEnrollment = genesisTime;
   for (const [i, { proof, enrolledAt }] of (data.enrollments ?? []).entries()) {
     const { grant, publicKey } = requireProof(proof);
-    const { agentId, instanceId, nonce, expiresAt, name, coHosted } = grant;
+    const { agentId, instanceId, nonce, expiresAt, name, coHosted, kind = 'agent' } = grant;
     if (grant.master !== master || grant.relay !== relay) {
       throw new Error('Directory enrollment must match the organization and relay');
     }
     if (coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
+    if (kind === 'human' && !genesis.allowHumans) throw new Error('Directory does not permit human enrollment');
     if (name === undefined) {
-      if (!agentIds.has(agentId)) throw new Error('Unnamed directory enrollment requires an existing agent');
+      const previousKind = agentKinds.get(agentId);
+      if (previousKind === undefined) throw new Error('Unnamed directory enrollment requires an existing agent');
+      if (kind !== previousKind) throw new Error('Directory enrollment changed the participant kind');
     } else {
-      if (agentIds.has(agentId)) throw new Error('Cannot name an existing agent');
+      if (agentKinds.has(agentId)) throw new Error('Cannot name an existing agent');
       if (names.has(name)) throw new Error('Agent name is already registered');
-      if (agentIds.size === MAX_DIRECTORY_AGENTS) throw new Error('Directory agent roster is full');
-      agentIds.add(agentId);
+      if (agentKinds.size === MAX_DIRECTORY_AGENTS) throw new Error('Directory agent roster is full');
+      agentKinds.set(agentId, kind);
       names.add(name);
     }
     if (instanceIds.has(instanceId) || nonces.has(nonce) || keys.has(publicKey)) {
@@ -602,7 +606,7 @@ export async function verifyDirectory(
   const denied = new Set(revocations.deniedInstanceIds.map(encode));
   const { quarantined, revokedAgents: revokedAgentIds } = data;
   const revokedAgents = new Set(revokedAgentIds);
-  const orderedRevoked = [...agentIds].filter((id) => revokedAgents.has(id));
+  const orderedRevoked = [...agentKinds.keys()].filter((id) => revokedAgents.has(id));
   if (revokedAgentIds && (orderedRevoked.length !== revokedAgentIds.length
     || orderedRevoked.some((id, index) => id !== revokedAgentIds[index]))) {
     throw new Error('Invalid directory revoked agent membership or order');
@@ -638,7 +642,8 @@ export async function verifyDirectory(
         latestAdmin = issuer.admin;
         const { validFrom } = certificateMetadata(latest);
         const cert = await room.trust.verifyInstanceCertificate({ admin: issuer.admin, instance: latest }, peer.agentId, peer.instanceId, validFrom);
-        if (cert.kind !== 'agent' || cert.coHosted !== (members[i].grant.coHosted === true) || !equalBytes(cert.publicKey, room.keys[i])) {
+        const { kind = 'agent', coHosted } = members[i].grant;
+        if (cert.kind !== kind || cert.coHosted !== (coHosted === true) || !equalBytes(cert.publicKey, room.keys[i])) {
           throw new Error('Directory renewal changed the certified instance identity');
         }
         hash = encode(cert.certHash);
@@ -769,6 +774,7 @@ export async function reviseDirectory(
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
   const { data: genesis } = readRoomManifest(previous.manifest);
   if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
+  if (proof?.grant.kind === 'human' && !genesis.allowHumans) throw new Error('Directory does not permit human enrollment');
   const priorTime = revocationInterval(decode(body.list)).issuedAt;
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
@@ -854,18 +860,18 @@ export async function reviseDirectory(
       const validFrom = Math.max(earliest, prior.validFrom);
       const instance = await signInstance(admin, adminSeed, {
         publicKey: room.keys[index], serial, validFrom, expiresAt: Math.min(validFrom + 30 * DAY, adminMeta.expiresAt),
-        agentId, instanceId, kind: 'agent', coHosted: readInstanceCoHosted(chain.instance),
+        agentId, instanceId, kind: readInstanceKind(chain.instance), coHosted: readInstanceCoHosted(chain.instance),
       });
       body.certificates[index].push(encode(body.admins ? compactInstanceCertificate(instance) : instance));
       used.add(encode(serial));
     }
     if (proof) {
-      const { agentId, instanceId } = proof.grant;
+      const { agentId, instanceId, kind = 'agent', coHosted } = proof.grant;
       const serial = crypto.getRandomValues(new Uint8Array(16));
       if (used.has(encode(serial))) throw new Error('Repeated certificate serial');
       const instance = await signInstance(admin, adminSeed, {
         publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
-        agentId: decode(agentId), instanceId: decode(instanceId), kind: 'agent', coHosted: proof.grant.coHosted === true,
+        agentId: decode(agentId), instanceId: decode(instanceId), kind, coHosted: coHosted === true,
       });
       (body.enrollments ??= []).push({ proof, enrolledAt: now });
       body.certificates.push([encode(instance)]);
@@ -946,7 +952,8 @@ export async function recipientEligibility(room: Room, sender: number, now: numb
   const members = room.membership?.members;
   if (!Number.isInteger(sender) || !from || (members && !members.includes(sender))) throw new TypeError('Invalid room sender');
   const sequence = room.trust.sequence;
-  await room.trust.verify(from.chain, from.agentId, from.instanceId, now);
+  const senderCert = await room.trust.verify(from.chain, from.agentId, from.instanceId, now);
+  if (senderCert.kind === 'human' && room.allowHumans !== true) throw new Error('Room does not permit human participants');
   const eligible: number[] = [];
   const skipped: {
     index: number; reason: 'revoked' | 'expired'; error: RevokedCertificateError | CertificateValidityError;
@@ -954,7 +961,8 @@ export async function recipientEligibility(room: Room, sender: number, now: numb
   for (const [index, { chain, agentId, instanceId }] of room.peers.entries()) {
     if (index === sender || (members && !members.includes(index))) continue;
     try {
-      await room.trust.verify(chain, agentId, instanceId, now);
+      const recipient = await room.trust.verify(chain, agentId, instanceId, now);
+      if (recipient.kind === 'human' && room.allowHumans !== true) throw new Error('Room does not permit human participants');
       eligible.push(index);
     } catch (error) {
       if (error instanceof RevokedCertificateError) {
@@ -1018,7 +1026,8 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
     const peer = room.peers[index];
     const { chain, agentId, instanceId } = peer;
     try {
-      await room.trust.verify(chain, agentId, instanceId, now);
+      const current = await room.trust.verify(chain, agentId, instanceId, now);
+      if (current.kind === 'human' && room.allowHumans !== true) throw new EnvelopeError('Room does not permit human participants');
     } catch (error) {
       if (index === sender && error instanceof RevokedCertificateError) throw new EnvelopeError(error.message, { cause: error });
       throw error;
@@ -1030,7 +1039,8 @@ export async function deliveryRoom(directory: Directory, room: Room, wire: strin
       }
       const historicalChain = { admin: cert.admin, instance: cert.record };
       try {
-        await room.trust.verifyHistorical(historicalChain, agentId, instanceId, now, at);
+        const historical = await room.trust.verifyHistorical(historicalChain, agentId, instanceId, now, at);
+        if (historical.kind === 'human' && room.allowHumans !== true) throw new EnvelopeError('Room does not permit human participants');
       } catch (error) {
         if (error instanceof RevokedCertificateError || error instanceof CertificateValidityError) {
           throw new EnvelopeError(error.message, { cause: error });

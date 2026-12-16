@@ -46,10 +46,22 @@ svg { display: block; }
 .subtle-button:hover { background: #2b2b39; }
 
 .gate { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: radial-gradient(ellipse at 50% 27%, #231a37, var(--main) 63%); }
-.gate-card { border: 1px solid #353047; border-radius: 17px; background: var(--sidebar); max-width: 455px; width: 100%; padding: 36px; box-shadow: 0 20px 85px #08070e70; }
+.gate-card { border: 1px solid #353047; border-radius: 17px; background: var(--sidebar); max-width: 470px; width: 100%; padding: clamp(20px, 6vw, 36px); box-shadow: 0 20px 85px #08070e70; }
 .gate .brand-mark { width: 52px; height: 52px; margin-bottom: 20px; }
 .gate h1 { font-size: 25px; letter-spacing: -.8px; }
 .gate p { margin-top: 12px; color: var(--muted); line-height: 1.6; }
+.access-identity { display: flex; align-items: center; gap: 12px; padding: 13px; margin-top: 20px; background: #211b31; border: 1px solid #3c2e50; border-radius: 11px; }
+.access-identity .avatar { width: 42px; height: 42px; }
+.access-person { min-width: 0; }
+.access-label, .access-name, .gate-actions { display: flex; align-items: center; gap: 7px; }
+.access-label { color: var(--green); font-size: 11px; font-weight: 650; margin-bottom: 4px; }
+.access-label .icon { width: 13px; height: 13px; }
+.access-name { flex-wrap: wrap; overflow-wrap: anywhere; }
+.access-fields { margin: 14px 0 19px; }
+.access-fields > div { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 8px; border-bottom: 1px solid var(--line); padding: 9px 0; align-items: baseline; }
+.access-fields dt { font-size: 12px; color: var(--dim); }
+.access-fields dd { margin: 0; color: var(--body); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.gate-actions { justify-content: flex-end; flex-wrap: wrap; gap: 9px; }
 code, kbd, pre, .fingerprint, .identity-id { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 
 .app { display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--details-width); height: 100dvh; overflow: hidden; }
@@ -94,6 +106,7 @@ kbd { color: #afa8c5; font-size: 10px; white-space: nowrap; }
 .profile-label { display: grid; gap: 3px; flex: 1; min-width: 0; }
 .profile-label strong { font-size: 12px; font-weight: 670; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .profile-label span { font-size: 11px; color: var(--dim); }
+.profile-label code { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .avatar { width: 34px; height: 34px; display: grid; place-items: center; position: relative; isolation: isolate; color: var(--avatar-text); background: var(--avatar-bg); border: 1px solid var(--avatar-line); border-radius: 10px; font-weight: 750; font-size: 12px; letter-spacing: -.3px; flex: 0 0 auto; }
 .avatar::before { position: absolute; z-index: -1; content: ""; inset: 0; border-radius: inherit; background: linear-gradient(135deg, #ffffff0d 30%, transparent 30%, transparent 52%, #ffffff0a 52%, #ffffff0a 71%, transparent 71%); }
 .profile .avatar { border-radius: 50%; width: 34px; height: 34px; }
@@ -130,7 +143,10 @@ kbd { color: #afa8c5; font-size: 10px; white-space: nowrap; }
 .entry-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; min-height: 19px; }
 .entry-heading strong { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
 .entry-heading time { color: var(--dim); font-size: 10px; }
-.agent-label { text-transform: uppercase; letter-spacing: .06em; color: #b0a3cf; background: #282039; border: 1px solid #36284e; padding: 1px 4px; font-size: 8px; font-weight: 700; border-radius: 4px; }
+.kind-badge { color: #cebaf6; background: #282039; border: 1px solid #493767; padding: 1px 5px; font-size: 10px; line-height: 1.25; font-weight: 650; border-radius: 4px; white-space: nowrap; }
+.kind-badge[data-kind="human"] { color: #a4e5ce; background: #19322e; border-color: #31554d; }
+.identity-note { color: var(--muted); font-size: 10px; white-space: nowrap; }
+.member-certification { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; margin-top: 3px; }
 .message { position: relative; }
 .message + .message { margin-top: 6px; }
 .message-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--body); font-size: 13px; line-height: 1.65; }

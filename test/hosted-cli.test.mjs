@@ -187,7 +187,7 @@ async function buildLoopbackWorker() {
   return text;
 }
 
-async function clockedHosted(t, { offlineMaster, allowCoHosted } = {}) {
+async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans } = {}) {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli } = harness;
   const clock = join(cwd, 'clock');
@@ -202,7 +202,7 @@ async function clockedHosted(t, { offlineMaster, allowCoHosted } = {}) {
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
   const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
-    ...(allowCoHosted ? ['--allow-co-hosted'] : [])]);
+    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]);
   const [, pin] = await init.match('stderr', masterPin);
   assert.equal((await init.done).status, 0);
   const master = join(cwd, 'admin/master.json');
@@ -508,6 +508,8 @@ test('hosted CLI enforces independent and co-hosted project policies for sibling
 }, async (t) => {
   const harness = await clockedHosted(t, { allowCoHosted: true });
   const { origin, meta, run } = harness;
+  await run([...admin, 'agent', 'invite', 'human', '--human', '--out', 'human.json'],
+    { failure: /does not allow human identities/ });
   const coHosted = ['--state-dir', 'co-hosted'];
   const independent = ['--state-dir', 'independent'];
   const sibling = ['--state-dir', 'sibling'];
@@ -565,6 +567,59 @@ test('hosted CLI enforces independent and co-hosted project policies for sibling
   assert.equal(record.co_hosted, true);
   await run([...admin, 'revoke', '--', originalSibling.id]);
   await accept(author, sibling, 'restricted', name, 'replacement-room.json');
+});
+
+test('hosted CLI preserves human enrollment and room policy on retries', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { cwd, origin, run, start } = await clockedHosted(t, { allowHumans: true });
+  await run(['--state-dir', 'local-admin', 'init', '--relay', origin, '--out', 'local-grants', '--allow-humans'],
+    { failure: /requires init --remote/ });
+  await run([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'],
+    { failure: /different human membership policy/ });
+  const path = 'grants/alice.json';
+  const args = [...admin, 'agent', 'invite', 'alice', '--out', path];
+  const id = (await run([...args, '--human'])).trim();
+  assert.equal((await run([...args, '--human'])).trim(), id);
+  await run(args, { failure: /different identity kind/ });
+  const signed = JSON.parse(readFileSync(join(cwd, path), 'utf8'));
+  const { kind, ...agentGrant } = signed.grant;
+  assert.equal(kind, 'human');
+  writeFileSync(join(cwd, 'grants/downgrade.json'), JSON.stringify({ ...signed, grant: agentGrant }), { mode: 0o600 });
+  await run(['--state-dir', 'alice', 'enroll', '--from', 'grants/downgrade.json'], { failure: /Invalid enrollment invitation signature/ });
+  writeFileSync(join(cwd, 'grants/unsigned.json'), JSON.stringify(signed.grant), { mode: 0o600 });
+  await run(['--state-dir', 'alice', 'enroll', '--from', 'grants/unsigned.json', '--out', 'proof.json'],
+    { failure: /requires a signed hosted enrollment invitation/ });
+  const alice = start(['--state-dir', 'alice', 'enroll', '--from', path, '--as', 'review']);
+  const [, digest] = await alice.match('stderr', fingerprint);
+  await alice.match('stderr', /Enrollment kind human/);
+  const pending = async (scope, instance) => JSON.parse(await run([...admin, scope, 'pending']))
+    .find(({ instance_id }) => instance_id === instance);
+  const submitted = await eventually(async () => {
+    const entry = await pending('agent', id);
+    return entry?.fingerprint && entry;
+  }, 'Human enrollment proof did not arrive');
+  assert.equal(submitted.kind, 'human');
+  assert.equal(submitted.fingerprint, digest);
+  const approval = start([...admin, 'agent', 'approve', '--fingerprint', digest, '--', id]);
+  const approved = await approval.done;
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.match(approved.stderr, /Approved independent human instance/);
+  const enrolled = await alice.done;
+  assert.equal(enrolled.status, 0, enrolled.stderr);
+  for (const [scope, label] of [['agent', 'name'], ['instance', 'role']]) {
+    const roster = JSON.parse(await run([...admin, scope, 'list', '--json']));
+    assert.equal(roster.find((entry) => entry[label] === 'alice').kind, 'human');
+  }
+  const siblingPath = 'grants/alice-sibling.json';
+  const sibling = (await run([...admin, 'instance', 'invite', 'alice', '--out', siblingPath])).trim();
+  assert.equal(JSON.parse(readFileSync(join(cwd, siblingPath), 'utf8')).grant.kind, 'human');
+  assert.equal((await pending('instance', sibling)).kind, 'human');
+
+  const create = [...author, 'room', 'create', 'project', '--members', 'author,reviewer'];
+  const room = (await run([...create, '--allow-humans'])).trim();
+  assert.equal((await run([...create, '--allow-humans'])).trim(), room);
+  await run(create, { failure: /different human membership policy/ });
 });
 
 test('hosted CLI renews due certificates and installs them only on opted-in agents', {

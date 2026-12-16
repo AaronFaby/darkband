@@ -145,6 +145,11 @@ export function readInstanceCoHosted(record: Uint8Array): boolean {
   return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).coHosted;
 }
 
+// Read the kind only from an already verified instance certificate.
+export function readInstanceKind(record: Uint8Array): InstanceFields['kind'] {
+  return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).kind;
+}
+
 function requireChild(child: CertificateFields, admin: CertificateFields) {
   if (equalBytes(child.serial, admin.serial) || child.validFrom < admin.validFrom || child.expiresAt > admin.expiresAt) {
     throw new Error('Invalid child certificate serial or lifetime');

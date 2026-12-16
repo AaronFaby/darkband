@@ -50,11 +50,11 @@ class PairwiseTest(unittest.TestCase):
             serial=b"r" * 16, valid_from=1, expires_at=2 * _MAX_AGE,
         )
 
-        def enroll(agent_id, instance_id, key, serial, valid_from=1, co_hosted=False, expires_at=10000):
+        def enroll(agent_id, instance_id, key, serial, valid_from=1, co_hosted=False, expires_at=10000, kind="agent"):
             cert = sign_instance(
                 self.admin_cert, admin.private_seed, public_key=key.public_key, serial=serial,
                 valid_from=valid_from, expires_at=expires_at, agent_id=agent_id, instance_id=instance_id,
-                kind="agent", co_hosted=co_hosted,
+                kind=kind, co_hosted=co_hosted,
             )
             return Peer(agent_id, instance_id, Chain(self.admin_cert, cert))
 
@@ -128,6 +128,20 @@ class PairwiseTest(unittest.TestCase):
         with self.assertRaisesRegex(EnvelopeError, blocked):
             disabled.open(next_wire, _NOW)
         self.assertEqual(Receiver(self.trust, allowed, receiver_state).open(next_wire, _NOW), "second")
+
+    def test_human_certificates_require_consistent_room_opt_in(self):
+        human = self._enroll(b"d" * 16, b"D" * 16, self.receive_key, b"3" * 16, kind="human")
+        pair = self.pair._replace(recipient=human)
+        allowed = pair._replace(allow_humans=True)
+        seed, secret, exp = self.send_key.private_seed, self.kem.private_seed, _NOW + 500
+        with self.assertRaisesRegex(EnvelopeError, "requires agents"):
+            seal_room(self.trust, [pair], seed, "blocked", _NOW, exp, token_bytes(16))
+        with self.assertRaisesRegex(ValueError, "same sender, policy"):
+            seal_room(self.trust, [allowed, pair], seed, "mixed", _NOW, exp, token_bytes(16))
+        wire = seal_room(self.trust, [allowed], seed, "first", _NOW, exp, token_bytes(16))
+        with self.assertRaisesRegex(EnvelopeError, "requires agents"):
+            Receiver(self.trust, pair, secret).open(wire, _NOW)
+        self.assertEqual(Receiver(self.trust, allowed, secret).open(wire, _NOW), "first")
 
     def test_typed_payloads_and_legacy_open_preserve_ratchet(self):
         exp = _NOW + 500

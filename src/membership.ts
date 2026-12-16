@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CertificateValidityError, CLOCK_SKEW, readInstanceCoHosted, RevokedCertificateError } from './crypto/identity.ts';
+import { CertificateValidityError, CLOCK_SKEW, readInstanceCoHosted, readInstanceKind, RevokedCertificateError } from './crypto/identity.ts';
 import { ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { encode, fields, type Room, type RoomMembership } from './local.ts';
@@ -122,11 +122,13 @@ export function membershipSigner(log: readonly SignedMembership[]): number {
   return recordSigner(log?.at(-1)?.body);
 }
 
-async function liveMember(room: Room, index: number, now: number, allowCoHosted = room.allowCoHosted === true) {
+async function liveMember(room: Room, index: number, now: number, allowCoHosted = room.allowCoHosted === true,
+  allowHumans = room.allowHumans === true) {
   member(index, room);
   const { chain, agentId, instanceId } = room.peers[index];
   const current = await room.trust.verify(chain, agentId, instanceId, now);
-  if (current.kind !== 'agent' || (current.coHosted && !allowCoHosted) || !equalBytes(current.publicKey, room.keys[index])) {
+  if (current.kind === 'human' && !allowHumans) throw new Error('Room does not permit human participants');
+  if ((current.coHosted && !allowCoHosted) || !equalBytes(current.publicKey, room.keys[index])) {
     throw new Error('Current credential does not match the enrolled room member');
   }
   return current;
@@ -139,17 +141,22 @@ export async function verifyLiveMembers(room: Room, indexes: readonly number[], 
   if (room.trust.sequence !== sequence) throw new Error('Trust changed during room credential verification');
 }
 
-export async function verifyLiveAgents(room: Room, indexes: readonly number[], now: number, allowCoHosted = room.allowCoHosted === true) {
+export async function verifyLiveAgents(room: Room, indexes: readonly number[], now: number, allowCoHosted = room.allowCoHosted === true,
+  allowHumans = room.allowHumans === true) {
   requireInteger(now);
   const sequence = room.trust.sequence;
+  const permitsHumans = allowHumans && room.allowHumans === true;
   const agents = new Set(indexes.map((index) => membershipAgent(room, index)));
   const certificates = await Promise.all([...agents].map(async (agent) => {
+    if (!permitsHumans && readInstanceKind(room.peers[agent].chain.instance) === 'human') {
+      throw new Error('Room does not permit human participants');
+    }
     let failure: unknown = new Error('Room requires an independently hosted instance for each member');
     for (let index = agent; index < room.peers.length; index++) {
       if (membershipAgent(room, index) !== agent) continue;
       if (!allowCoHosted && readInstanceCoHosted(room.peers[index].chain.instance)) continue;
       try {
-        return await liveMember(room, index, now, allowCoHosted);
+        return await liveMember(room, index, now, allowCoHosted, permitsHumans);
       } catch (error) {
         if (!(error instanceof CertificateValidityError || error instanceof RevokedCertificateError)) throw error;
         failure = error;
@@ -184,10 +191,13 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
   const history: RoomMembership[] = [];
   const agents = root.peers.map((_, index) => membershipAgent(root, index));
   const coHosted = root.peers.map(({ chain }) => readInstanceCoHosted(chain.instance));
+  const humans = root.peers.map(({ chain }) => readInstanceKind(chain.instance) === 'human');
   let allowCoHosted = false;
+  let allowHumans = false;
   const expand = (members: readonly number[]) => Object.freeze(agents.flatMap((agent, index) =>
-    members.includes(agent) && (allowCoHosted || !coHosted[index]) ? [index] : []));
+    members.includes(agent) && (allowCoHosted || !coHosted[index]) && (allowHumans || !humans[index]) ? [index] : []));
   const requireEligible = (members: readonly number[]) => {
+    if (!allowHumans && members.some((index) => humans[index])) throw new Error('Room does not permit human participants');
     if (!allowCoHosted && new Set(expand(members).map((index) => agents[index])).size !== members.length) {
       throw new Error('Room requires an independently hosted instance for each member');
     }
@@ -202,17 +212,22 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
     let canonical;
     if (index === 0) {
       const hasHosting = Object.hasOwn(data ?? {}, 'allowCoHosted');
-      const { root: organization, nonce, epoch: statedEpoch, signer, members, allowCoHosted: policy } =
-        fields(data, 'root', 'nonce', 'epoch', 'signer', 'members', ...(hasHosting ? ['allowCoHosted'] : []));
-      if (hasHosting && (policy !== true || root.allowCoHosted !== true)) throw new Error('Invalid project room co-hosting policy');
+      const hasHumans = Object.hasOwn(data ?? {}, 'allowHumans');
+      const { root: organization, nonce, epoch: statedEpoch, signer, members, allowCoHosted: hosting, allowHumans: participation } =
+        fields(data, 'root', 'nonce', 'epoch', 'signer', 'members', ...(hasHosting ? ['allowCoHosted'] : []),
+          ...(hasHumans ? ['allowHumans'] : []));
+      if (hasHosting && (hosting !== true || root.allowCoHosted !== true)) throw new Error('Invalid project room co-hosting policy');
+      if (hasHumans && (participation !== true || root.allowHumans !== true)) throw new Error('Invalid project room human participation policy');
       allowCoHosted = hasHosting;
+      allowHumans = hasHumans;
       if (organization !== root.id || statedEpoch !== epoch) throw new Error('Invalid room membership genesis');
       decodeField(nonce, 16);
       member(signer, root);
       const sorted = roster(root, members);
       if (!sorted.includes(agents[signer])) throw new Error('Room creator must be an initial member');
       requireEligible(sorted);
-      canonical = { root: organization, nonce, epoch, signer, members: sorted, ...(allowCoHosted ? { allowCoHosted: true } : {}) };
+      canonical = { root: organization, nonce, epoch, signer, members: sorted,
+        ...(allowCoHosted ? { allowCoHosted: true } : {}), ...(allowHumans ? { allowHumans: true } : {}) };
       creator = signer;
       state = { members: sorted, admins: [agents[signer]] };
     } else {
@@ -231,6 +246,7 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
       state = change(state!, agents[signer], action, target);
     }
     if (!allowCoHosted && coHosted[canonical.signer]) throw new Error('Room membership signer must be independently hosted');
+    if (!allowHumans && humans[canonical.signer]) throw new Error('Room does not permit human membership signers');
     if (!equalBytes(bytes, utf8.encode(JSON.stringify(canonical)))) throw new Error('Noncanonical room membership record');
     // Directory keys remain bound to the same identities across renewals. The relay checks live credentials at commit.
     if (!verify(CONTEXT, bytes, decodeField(signature, ML_DSA_SIGNATURE_BYTES), root.keys[canonical.signer])) {
@@ -244,7 +260,7 @@ export async function verifyMembership(root: Room, log: readonly SignedMembershi
   }
   if (root.trust.sequence !== sequence) throw new Error('Trust changed during room membership verification');
   const membership = history.at(-1)!;
-  const room = { ...root, id: id!, membership, allowCoHosted };
+  const room = { ...root, id: id!, membership, allowCoHosted, allowHumans };
   projects.set(room, { root, creator: creator! });
   histories.set(membership, history);
   return room;
@@ -305,14 +321,17 @@ export async function verifyRoomInvite(room: Room, invite: unknown, recipient: n
   await verifyLiveMembers(room, [inviter, recipient], now);
 }
 
-export async function createRoom(root: Room, caller: number, members: readonly number[], seed: Uint8Array, allowCoHosted = false): Promise<RoomLog> {
+export async function createRoom(root: Room, caller: number, members: readonly number[], seed: Uint8Array,
+  allowCoHosted = false, allowHumans = false): Promise<RoomLog> {
   if (typeof allowCoHosted !== 'boolean') throw new TypeError('Invalid project room co-hosting policy');
+  if (typeof allowHumans !== 'boolean') throw new TypeError('Invalid project room human participation policy');
   const agent = membershipAgent(root, caller);
   const sorted = roster(root, members);
   if (!sorted.includes(agent)) throw new Error('Room creator must be an initial member');
   const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
   const log = [signedRecord(root, caller, {
-    root: root.id, nonce, epoch: 1, signer: caller, members: sorted, ...(allowCoHosted ? { allowCoHosted: true } : {}),
+    root: root.id, nonce, epoch: 1, signer: caller, members: sorted,
+    ...(allowCoHosted ? { allowCoHosted: true } : {}), ...(allowHumans ? { allowHumans: true } : {}),
   }, seed)];
   await verifyMembership(root, log);
   return log;
@@ -331,6 +350,9 @@ export async function changeRoom(root: Room, log: readonly SignedMembership[], c
     const current = await verifyMembership(root, records);
     const prior = current.membership!;
     if (!prior.admins.includes(caller)) throw new Error('Room membership changes require a current room admin');
+    if (action === 'add' && !current.allowHumans && readInstanceKind(root.peers[target].chain.instance) === 'human') {
+      throw new Error('Room does not permit human participants');
+    }
     if (action === 'add' && !current.allowCoHosted && root.peers.every(({ chain }, index) =>
       membershipAgent(root, index) !== target || readInstanceCoHosted(chain.instance))) {
       throw new Error('Room requires an independently hosted instance for each member');
