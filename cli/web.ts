@@ -21,7 +21,7 @@ function webEnrollment(db: DatabaseSync) {
   const role = metadata<string>(db, 'state:role');
   if ((role !== undefined && role !== 'agent-or-admin')
     || db.prepare("SELECT 1 FROM metadata WHERE name IN ('admin', 'hosted:admin') LIMIT 1").get()) {
-    throw new Error('The web inbox requires enrolled agent state');
+    throw new Error('The web inbox requires enrolled instance state');
   }
   const enrollment = requireEnrollment(db);
   if (enrollment.hosted && !enrollment.installed) throw new Error('Complete hosted enrollment before opening the web inbox');
@@ -30,7 +30,7 @@ function webEnrollment(db: DatabaseSync) {
 }
 
 function checkState(workspace: string) {
-  const db = openExistingState(workspace, 'Enroll an agent and accept a room before opening the web inbox');
+  const db = openExistingState(workspace, 'Enroll an instance and accept a room before opening the web inbox');
   try { webEnrollment(db); } finally { db.close(); }
 }
 
@@ -95,6 +95,8 @@ export async function startWeb(path?: string) {
   function lock() {
     launchToken = undefined;
     sessionToken = undefined;
+    previewed = false;
+    confirmed = false;
     clearTimeout(expiry);
     if (!busy) closeState();
   }
@@ -192,6 +194,8 @@ export async function startWeb(path?: string) {
       }
       launchToken = undefined;
       sessionToken = randomBytes(32).toString('base64url');
+      previewed = false;
+      confirmed = false;
       startExpiry(sessionLifetime);
       return reply(response, 200, { token: sessionToken, expiresAt: Date.now() + sessionLifetime });
     }

@@ -145,7 +145,7 @@ export function readInstanceCoHosted(record: Uint8Array): boolean {
   return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).coHosted;
 }
 
-// Read the kind only from an already verified instance certificate.
+// Read the kind from a verified directory binding. Live credential checks happen separately.
 export function readInstanceKind(record: Uint8Array): InstanceFields['kind'] {
   return readCertificate(copy(record, 'Instance certificate', CERTIFICATE_BYTES), INSTANCE).kind;
 }

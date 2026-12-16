@@ -63,16 +63,16 @@ test('web startup refuses missing, administrator and incomplete enrollment state
   const path = temporary(t);
   const file = join(path, 'state.sqlite');
   const absent = join(path, 'absent');
-  await assert.rejects(startWeb(absent), /Enroll an agent and accept a room/);
+  await assert.rejects(startWeb(absent), /Enroll an instance and accept a room/);
   assert.equal(existsSync(absent), false);
-  await assert.rejects(startWeb(path), /Enroll an agent and accept a room/);
+  await assert.rejects(startWeb(path), /Enroll an instance and accept a room/);
   assert.equal(existsSync(file), false);
   {
     using db = openState(path);
     storeMetadata(db, 'hosted:admin', { masterSeed: 'private' });
   }
   const administrator = readFileSync(file);
-  await assert.rejects(startWeb(path), /enrolled agent state/);
+  await assert.rejects(startWeb(path), /enrolled instance state/);
   assert.deepEqual(readFileSync(file), administrator);
   {
     using db = openState(path);

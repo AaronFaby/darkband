@@ -616,7 +616,11 @@ test('hosted CLI preserves human enrollment and room policy on retries', {
   assert.equal(JSON.parse(readFileSync(join(cwd, siblingPath), 'utf8')).grant.kind, 'human');
   assert.equal((await pending('instance', sibling)).kind, 'human');
 
-  const create = [...author, 'room', 'create', 'project', '--members', 'author,reviewer'];
+  const blocked = /Room does not permit human participants/;
+  const create = [...author, 'room', 'create', 'project', '--members', 'author,alice'];
+  await run(create, { failure: blocked });
+  await run([...author, 'room', 'create', 'agent-only', '--members', 'author,reviewer']);
+  await run([...author, 'room', 'add', 'agent-only', 'alice'], { failure: blocked });
   const room = (await run([...create, '--allow-humans'])).trim();
   assert.equal((await run([...create, '--allow-humans'])).trim(), room);
   await run(create, { failure: /different human membership policy/ });

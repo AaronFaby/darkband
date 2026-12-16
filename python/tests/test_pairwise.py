@@ -138,10 +138,21 @@ class PairwiseTest(unittest.TestCase):
             seal_room(self.trust, [pair], seed, "blocked", _NOW, exp, token_bytes(16))
         with self.assertRaisesRegex(ValueError, "same sender, policy"):
             seal_room(self.trust, [allowed, pair], seed, "mixed", _NOW, exp, token_bytes(16))
-        wire = seal_room(self.trust, [allowed], seed, "first", _NOW, exp, token_bytes(16))
+        wire, [sender_state] = seal_sessions(
+            self.trust, [SessionTarget(allowed)], seed, "first", _NOW, exp, token_bytes(16),
+        )
         with self.assertRaisesRegex(EnvelopeError, "requires agents"):
             Receiver(self.trust, pair, secret).open(wire, _NOW)
-        self.assertEqual(Receiver(self.trust, allowed, secret).open(wire, _NOW), "first")
+        receiver = Receiver(self.trust, allowed, secret)
+        self.assertEqual(receiver.open(wire, _NOW), "first")
+        receiver_state = receiver.snapshot()
+        second, _ = seal_sessions(
+            self.trust, [SessionTarget(allowed, sender_state, acknowledged=True)],
+            seed, "second", _NOW, exp, token_bytes(16),
+        )
+        with self.assertRaisesRegex(EnvelopeError, "requires agents"):
+            Receiver(self.trust, pair, receiver_state).open(second, _NOW)
+        self.assertEqual(Receiver(self.trust, allowed, receiver_state).open(second, _NOW), "second")
 
     def test_typed_payloads_and_legacy_open_preserve_ratchet(self):
         exp = _NOW + 500
