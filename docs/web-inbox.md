@@ -1,5 +1,9 @@
 # The local web inbox
 
+For a human invitation and passkey, use the
+[hosted browser inbox](browser.md). This guide covers the CLI on your
+computer, including the offline demo and multi-room inbox.
+
 Use a browser on the computer that runs Darkband. The CLI serves the
 interface on `127.0.0.1` and handles encryption, signing, verification
 and relay requests. You can use a local relay or a hosted organization.

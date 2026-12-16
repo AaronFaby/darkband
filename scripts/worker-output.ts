@@ -13,7 +13,7 @@ export async function buildWorkerOutput(): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), 'darkband-worker-'));
   try {
     // Vite writes Build Output under its project root.
-    for (const name of ['cloudflare.config.ts', 'vite.config.ts', 'package.json', 'relay', 'src']) {
+    for (const name of ['cloudflare.config.ts', 'vite.config.ts', 'package.json', 'tsconfig.json', 'relay', 'src', 'web', 'scripts']) {
       await cp(join(repo, name), join(cwd, name), { recursive: true });
     }
     await symlink(join(repo, 'node_modules'), join(cwd, 'node_modules'), 'junction');

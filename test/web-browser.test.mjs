@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
+import { buildWorkerOutput } from '../scripts/worker-output.ts';
+import { base64url, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { alias, fixture } from './fixtures/send.mjs';
 
 let browser;
@@ -22,6 +27,370 @@ async function tab(t) {
   t.after(() => page.close());
   return page;
 }
+
+test('hosted browser resumes pending passkey enrollment and exchanges encrypted messages with the CLI', { timeout: 150_000 }, async (t) => {
+  const harness = await workspace(t, { tls: true, hostname: 'localhost' });
+  const { cwd, origin, cli, launch } = harness;
+  const role = (name) => ['--state-dir', name];
+  const admin = role('admin');
+  const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans']);
+  const [{ bundle }, pin] = await Promise.all([
+    buildWorkerOutput().then(JSON.parse), initializedMasterPin(init),
+  ]);
+  await startWorkerd(harness, bundle, pin);
+  const agents = ['author', 'reviewer'].map((name) => launch([
+    ...role(name), 'enroll', '--from', `grants/${name}.json`, '--as', 'review',
+  ]));
+  const [[, author], [, reviewer]] = await Promise.all(agents.map((agent) => agent.match('stderr', /Enrollment key SHA-256 ([a-f0-9]{64})/)));
+  await eventually(async () => {
+    const pending = JSON.parse(await cli([...admin, 'pending']));
+    return pending.length === 2 && pending.every(({ fingerprint }) => fingerprint);
+  }, 'The agents did not submit their enrollment proofs');
+  await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer]);
+  for (const { status, stderr } of await Promise.all(agents.map(({ done }) => done))) assert.equal(status, 0, stderr);
+
+  const invitation = 'grants/alice.json';
+  const instance = (await cli([...admin, 'agent', 'invite', 'alice', '--human', '--out', invitation])).trim();
+  const agentInvite = 'grants/extra-agent.json';
+  await cli([...admin, 'agent', 'invite', 'extra-agent', '--out', agentInvite]);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const authenticator = (hasPrf) => cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf,
+  } });
+  const unsupported = await authenticator(false);
+  const posts = [];
+  page.on('request', (request) => { if (request.method() === 'POST') posts.push(request); });
+  const invite = async (fingerprint, file = join(cwd, invitation)) => {
+    await page.locator('#invite-file').setInputFiles(file);
+    await page.locator('#org-fingerprint').fill(fingerprint);
+    await page.locator('#review-invitation').click();
+  };
+  const hasPull = () => posts.some((request) => new URL(request.url()).pathname.endsWith('/pull'));
+  const inbox = () => cli([...role('author'), 'inbox', '--json']);
+  const fromCLI = async (id, input) => JSON.parse(await cli([
+    ...role('author'), 'send', 'review', '--request-id', id, '--json',
+  ], { input }));
+  const toCLI = async (reply) => {
+    await page.locator('#message-input').fill(reply);
+    await page.locator('#send').click();
+    await eventually(async () => {
+      const message = await inbox();
+      return message && JSON.parse(message).body === reply;
+    }, 'The CLI did not decrypt the browser reply');
+  };
+  const unlock = () => page.locator('#unlock-passkey').click();
+  const confirm = () => page.locator('#confirm-access').click();
+  const assertLocked = async (reason) => {
+    await page.locator('#unlock-passkey').waitFor();
+    if (reason) await page.getByText(reason).waitFor();
+    assert.equal(await page.locator('#app').isVisible(), false);
+    assert.equal(await page.locator('#thread-content').textContent(), '');
+    assert.equal(await page.locator('#message-input').inputValue(), '');
+    await eventually(() => page.evaluate(async () => !(await navigator.locks.query()).held
+      .some(({ name }) => name === 'darkband-browser-vault')), 'The locked vault did not release its Web Lock');
+  };
+
+  const document = await page.goto(`${origin}/web/`);
+  assert.equal(document.status(), 200);
+  assert.equal(await page.locator('meta[name=darkband-master]').getAttribute('content'), pin);
+  const manifest = await context.request.get(`${origin}/web/manifest.json`);
+  assert.equal(manifest.status(), 200);
+  const { files, version } = await manifest.json();
+  assert.equal(version, createHash('sha256').update(JSON.stringify(files)).digest('hex'));
+  const assets = await Promise.all(['app', 'style'].map(async (name) => {
+    const extension = name === 'app' ? 'js' : 'css';
+    const path = Object.keys(files).find((file) => file.startsWith(`/web/${name}.`));
+    assert.equal(path, `/web/${name}.${files[path]}.${extension}`);
+    const asset = await context.request.get(origin + path);
+    assert.equal(asset.status(), 200);
+    const hash = createHash('sha256').update(await asset.body()).digest();
+    assert.equal(hash.toString('hex'), files[path]);
+    const tag = name === 'app' ? `script[src="${path}"]` : `link[href="${path}"]`;
+    const digest = hash.toString('base64');
+    assert.equal(await page.locator(tag).getAttribute('integrity'), 'sha256-' + digest);
+    assert.equal(asset.headers()['content-digest'], `sha-256=:${digest}:`);
+    return asset.headers();
+  }));
+  assert.equal(Object.keys(files).length, assets.length);
+  for (const headers of [await document.allHeaders(), manifest.headers(), ...assets]) {
+    assert.equal(headers['cache-control'], 'no-store');
+    assert.equal(headers['x-content-type-options'], 'nosniff');
+    assert.equal(headers['access-control-allow-origin'], undefined);
+    for (const rule of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'"]) {
+      assert.ok(headers['content-security-policy'].split('; ').includes(rule));
+    }
+  }
+  for (const path of ['/web', '/web/app.js', '/web/style.css', '/web/?extra=1', '/web/%6danifest.json']) {
+    assert.equal((await context.request.get(origin + path)).status(), 404, path);
+  }
+  assert.equal((await context.request.post(`${origin}/web/`)).status(), 404);
+  await invite(pin === 'f'.repeat(64) ? '0'.repeat(64) : 'f'.repeat(64));
+  await page.getByText('The organization fingerprint does not match this relay').waitFor();
+  await invite(pin, join(cwd, agentInvite));
+  await page.getByText('This invitation is for an agent. A human invitation is required').waitFor();
+  assert.equal(await page.locator('#create-passkey').isVisible(), false);
+  const tampered = JSON.parse(await readFile(join(cwd, invitation), 'utf8'));
+  tampered.grant.name = 'different-name';
+  await invite(pin, {
+    name: 'tampered.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(tampered)),
+  });
+  await page.getByText('The invitation could not be verified for this organization').waitFor();
+  assert.equal(await page.locator('#create-passkey').isVisible(), false);
+  assert.deepEqual((await cdp.send('WebAuthn.getCredentials', unsupported)).credentials, []);
+  assert.deepEqual(posts, []);
+  await invite(pin);
+  await page.locator('#create-passkey').click();
+  await page.getByText('This passkey does not support WebAuthn PRF').waitFor();
+  assert.deepEqual(posts, []);
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', unsupported);
+  const { authenticatorId } = await authenticator(true);
+  await page.reload();
+  await invite(pin);
+  await page.locator('#create-passkey').click();
+  const fingerprintLabel = page.locator('#enrollment-fingerprint');
+  await fingerprintLabel.waitFor();
+  const fingerprint = await fingerprintLabel.textContent();
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending']))
+    .some((entry) => entry.instance_id === instance && entry.fingerprint === fingerprint && entry.kind === 'human'),
+  'The browser did not submit its human enrollment proof');
+
+  await page.reload();
+  await unlock();
+  await fingerprintLabel.waitFor();
+  assert.equal(await fingerprintLabel.textContent(), fingerprint);
+  assert.equal(await page.locator('#gate-title').textContent(), 'Waiting for approval');
+  const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
+  assert.equal(credentials.length, 1);
+  await cli([...admin, 'agent', 'approve', '--fingerprint', fingerprint, '--', instance]);
+  await page.locator('#confirm-access').waitFor();
+  assert.equal(await page.locator('#app').isVisible(), false);
+  assert.equal(await page.locator('#access-instance').textContent(), instance);
+  assert.equal(hasPull(), false);
+  await confirm();
+  await page.locator('#member-stack').click();
+  await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
+  await page.locator('#details-content').getByText('reviewer', { exact: true }).waitFor();
+  await page.locator('#close-details').click();
+
+  const competing = await context.newPage();
+  try {
+    const requests = [];
+    competing.on('request', (request) => { if (request.method() === 'POST') requests.push(request); });
+    await competing.addInitScript(() => {
+      navigator.credentials.get = () => { throw new Error('Unexpected passkey prompt in competing tab'); };
+    });
+    await competing.goto(`${origin}/web/`);
+    await competing.locator('#unlock-passkey').click();
+    await competing.getByText('Darkband access is already open in another tab').waitFor();
+    assert.equal(await competing.locator('#app').isVisible(), false);
+    assert.deepEqual(requests, []);
+  } finally {
+    await competing.close();
+    await page.bringToFront();
+  }
+
+  const incoming = 'Private message from the CLI';
+  const reply = 'Private reply from the browser';
+  const sessionAck = page.waitForResponse((response) => response.ok() && new URL(response.url()).pathname.endsWith('/session-ack'));
+  const acknowledgments = [];
+  page.on('response', (response) => {
+    if (response.ok() && new URL(response.url()).pathname.endsWith('/ack')) {
+      acknowledgments.push(JSON.parse(response.request().postDataJSON().body).seq);
+    }
+  });
+  const { seq: firstSequence } = await fromCLI('from-cli', incoming);
+  await page.locator('#thread-content').getByText(incoming, { exact: true }).waitFor();
+  await sessionAck;
+  await eventually(() => acknowledgments.includes(firstSequence), 'The browser did not acknowledge the initial delivery');
+  await toCLI(reply);
+
+  await page.locator('#lock-app').click();
+  await assertLocked();
+  const second = 'Compact message sent while the browser is locked';
+  const secondReply = 'Reply after the browser resumes';
+  const { seq: secondSequence } = await fromCLI('from-cli-after-lock', second);
+  await page.reload();
+  posts.length = 0;
+  await page.locator('#unlock-passkey').waitFor();
+  await page.evaluate(() => {
+    window.accessTitles = [];
+    new MutationObserver((records) => {
+      for (const { addedNodes } of records) for (const node of addedNodes) window.accessTitles.push(node.textContent);
+    }).observe(document.getElementById('gate-title'), { childList: true });
+  });
+  await page.route('**/v1/hosted/directory', (route) => route.fulfill({ status: 503 }), { times: 1 });
+  await unlock();
+  await page.getByText('Relay request failed (HTTP 503)').waitFor();
+  assert.equal(await page.locator('#gate-title').textContent(), 'Checking access');
+  assert.equal(await fingerprintLabel.isVisible(), false);
+  assert.equal(await page.locator('#lock-pending').isVisible(), true);
+  await page.getByRole('button', { name: 'Check access' }).click();
+  await page.locator('#confirm-access').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.accessTitles), ['Checking access', 'Open live inbox']);
+  assert.equal(await page.locator('#access-instance').textContent(), instance);
+  assert.equal(hasPull(), false);
+  const compact = page.waitForResponse(async (response) => response.ok() && new URL(response.url()).pathname.endsWith('/pull')
+    && (await response.json()).seq === secondSequence);
+  await confirm();
+  const { wire } = await (await compact).json();
+  const envelope = parseEnvelopes(wire).find(({ recipientInstance }) => base64url(recipientInstance) === instance);
+  assert.equal(envelope?.hasSetup, false);
+  await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
+  await toCLI(secondReply);
+  assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
+  assert.ok(posts.some((request) => new URL(request.url()).pathname.endsWith('/send')));
+  for (const request of posts) {
+    const url = new URL(request.url());
+    assert.equal(url.origin, origin);
+    assert.ok(url.pathname.startsWith('/v1/'));
+    assert.ok(!request.postData()?.includes(secondReply));
+  }
+
+  await page.clock.install();
+  const expire = async (active, reason) => {
+    await page.locator('#message-input').fill('Draft to clear at expiration');
+    await page.route('**/pull', () => {});
+    try {
+      const pending = page.waitForRequest('**/pull');
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      const request = await pending;
+      const aborted = page.waitForEvent('requestfailed', (failed) => failed === request);
+      const beforeLock = posts.length;
+      await page.evaluate((active) => {
+        const now = Date.now;
+        const start = now();
+        try {
+          if (active) {
+            for (let minute = 9; minute <= 54; minute += 9) {
+              Date.now = () => start + minute * 60_000;
+              document.dispatchEvent(new Event('pointerdown'));
+            }
+          }
+          Date.now = () => start + (active ? 60 : 10) * 60_000 + 1000;
+          document.dispatchEvent(new Event('visibilitychange'));
+        } finally {
+          Date.now = now;
+        }
+      }, active);
+      assert.equal((await aborted).failure().errorText, 'net::ERR_ABORTED');
+      await assertLocked(reason);
+      await page.clock.fastForward('00:11');
+      await page.clock.setSystemTime(new Date());
+      assert.equal(posts.length, beforeLock);
+    } finally {
+      await page.unroute('**/pull');
+    }
+  };
+  await expire(false, /Locked after ten minutes of inactivity/);
+  await unlock();
+  await confirm();
+
+  await page.evaluate(() => {
+    window.sendIds = [];
+    const randomUUID = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => {
+      const id = randomUUID();
+      window.sendIds.push(id);
+      return id;
+    };
+  });
+  const submissions = [];
+  await page.route('**/send', async (route) => {
+    const { wire } = JSON.parse(route.request().postDataJSON().body);
+    const response = await route.fetch();
+    submissions.push({ wire, status: response.status(), receipt: await response.json() });
+    if (submissions.length === 1) await route.abort('failed');
+    else await route.fulfill({ response });
+  });
+  const attachmentText = 'A single confidential document';
+  const bytes = Buffer.from([253, 17, 166, 148, 241, 134, 255]);
+  await page.locator('#message-input').fill(attachmentText);
+  await page.locator('#file-input').setInputFiles({
+    name: 'draft.bin', mimeType: 'application/octet-stream', buffer: bytes,
+  });
+  await page.getByRole('button', { name: 'Remove draft.bin' }).waitFor();
+  await page.locator('#send').click();
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await retry.waitFor();
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].status, 200);
+  const [originalRequestId] = await page.evaluate(() => window.sendIds);
+  assert.match(originalRequestId, /^[0-9a-f-]{36}$/);
+  await retry.click();
+  await page.getByText('Accepted by relay', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.sendIds), [originalRequestId]);
+  assert.equal(submissions.length, 2);
+  assert.ok(submissions[0].wire);
+  assert.deepEqual(submissions[1], submissions[0]);
+  await page.unroute('**/send');
+  const received = JSON.parse(await inbox());
+  assert.equal(received.seq, submissions[0].receipt.seq);
+  assert.equal(received.msg_id, submissions[0].receipt.msg_id);
+  assert.equal(received.body, attachmentText);
+  assert.equal(received.sender_kind, 'human');
+  assert.deepEqual(received.attachments, [{ name: 'draft.bin', data: bytes.toString('base64url') }]);
+  assert.equal(await inbox(), '');
+  assert.ok(posts.every((request) => !request.postData()?.includes(attachmentText)
+    && !request.postData()?.includes('draft.bin')));
+
+  await expire(true, /This session has expired/);
+  await unlock();
+  await confirm();
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === 'vault') throw new DOMException('No space', 'QuotaExceededError');
+      return put.apply(this, args);
+    };
+  });
+  const beforeDenial = posts.length;
+  await page.locator('#message-input').fill('Cannot persist');
+  await page.locator('#send').click();
+  await assertLocked('Unable to save the encrypted profile. Unlock it again to continue.');
+  assert.ok(posts.slice(beforeDenial).every((request) => !new URL(request.url()).pathname.endsWith('/send')));
+  assert.equal(await inbox(), '');
+
+  await page.reload();
+  await unlock();
+  await confirm();
+  await cli([...admin, 'agent', 'revoke', 'alice']);
+  await assertLocked('The administrator revoked this browser identity');
+  await page.evaluate(async () => {
+    const open = indexedDB.open('darkband-browser');
+    const db = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('vault', 'readwrite');
+        const store = tx.objectStore('vault');
+        const request = store.get('profile');
+        request.onsuccess = () => {
+          const profile = request.result;
+          new Uint8Array(profile.data)[0] ^= 1;
+          store.put(profile, 'profile');
+        };
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  });
+  posts.length = 0;
+  await unlock();
+  await page.getByText('The browser could not open the encrypted Darkband vault').waitFor();
+  await assertLocked();
+  assert.deepEqual(posts, []);
+});
 
 test('demo navigates rooms, searches messages, restores drafts, and shows JSON delivery', { timeout: 90_000 }, async (t) => {
   const page = await tab(t);

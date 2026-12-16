@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, readdirSync, renameSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -26,153 +24,18 @@ import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificat
 import { invite } from '../src/enrollment.ts';
 import { authenticate, decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
+import { childProcess, eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 
-const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
-const workerd = fileURLToPath(new URL('../node_modules/.bin/workerd', import.meta.url));
-const clockModule = new URL('./fixtures/hosted-clock.mjs', import.meta.url).href;
 const seconds = () => Math.floor(Date.now() / 1000);
 const admin = ['--state-dir', 'admin'];
 const author = ['--state-dir', 'author'];
 const reviewer = ['--state-dir', 'reviewer'];
 const fingerprint = /Enrollment key SHA-256 ([a-f0-9]{64})/;
-const masterPin = /Organization master key SHA-256 ([a-f0-9]{64})/;
 const send = (state, id) => [...state, 'send', 'review', '--request-id', id, '--json'];
 const jsonType = ['--type', 'application/json'];
 const inbox = (state) => [...state, 'inbox', '--json'];
 const install = (state, path) => [...state, 'cert', 'install', '--from', path];
-
-function childProcess(command, args, options, input, stdout = 'pipe') {
-  const child = spawn(command, args, { ...options, stdio: ['pipe', stdout, 'pipe'] });
-  const chunks = { stdout: [], stderr: [] };
-  for (const name of ['stdout', 'stderr']) child[name]?.on('data', (chunk) => { chunks[name].push(chunk); });
-  const read = (name) => Buffer.concat(chunks[name]);
-  child.stdin.on('error', () => {});
-  child.stdin.end(input);
-  const done = once(child, 'close').then(([status, signal]) => {
-    const output = { stdout: read('stdout'), stderr: read('stderr') };
-    return { status, signal, stdout: output.stdout.toString(), stderr: output.stderr.toString(), output };
-  });
-  return {
-    done,
-    async match(name, pattern) {
-      for (let i = 0; i < 200; i++) {
-        const match = read(name).toString().match(pattern);
-        if (match) return match;
-        if (child.exitCode !== null || child.signalCode !== null) break;
-        await sleep(50);
-      }
-      throw new Error(`${command} ${args.join(' ')} did not emit ${pattern}\n${read('stdout')}\n${read('stderr')}`);
-    },
-    async stop(signal = 'SIGTERM') {
-      child.kill(signal);
-      const timer = setTimeout(() => child.kill('SIGKILL'), 2500).unref();
-      try { await done; }
-      finally { clearTimeout(timer); }
-    },
-  };
-}
-
-async function workspace(t, { binary, tls = false } = {}) {
-  const cwd = mkdtempSync(join(tmpdir(), 'darkband-hosted-cli-'));
-  const command = binary ? join(cwd, 'darkband') : process.execPath;
-  const children = new Set();
-  t.after(async () => {
-    try { await Promise.all([...children].map((child) => child.stop())); }
-    finally { rmSync(cwd, { force: true, recursive: true }); }
-  });
-  if (binary) cpSync(binary, command);
-  let tlsOptions;
-  const cert = join(cwd, 'loopback.crt');
-  if (tls) {
-    const key = join(cwd, 'loopback.key');
-    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-      '-nodes', '-days', '1', '-subj', '/CN=darkband-test', '-addext', 'subjectAltName=IP:127.0.0.1',
-      '-keyout', key, '-out', cert], { stdio: ['ignore', 'ignore', 'pipe'] });
-    tlsOptions = { key: readFileSync(key), cert: readFileSync(cert) };
-  }
-  function track(child) {
-    children.add(child);
-    child.done.then(() => children.delete(child), () => children.delete(child));
-    return child;
-  }
-  function launch(args, { input, stdout, clock, env } = {}) {
-    const prefix = binary ? [] : [...(clock ? ['--import', clockModule] : []), source];
-    const options = { cwd, env: { ...process.env,
-      ...(binary && { PATH: cwd, NODE_PATH: '', NODE_OPTIONS: '' }),
-      ...(tls && { NODE_EXTRA_CA_CERTS: cert, NODE_TLS_REJECT_UNAUTHORIZED: '1' }),
-      ...(clock && { DARKBAND_TEST_CLOCK: clock }), ...env,
-    } };
-    return track(childProcess(command, [...prefix, ...args], options, input, stdout));
-  }
-  async function cli(args, { failure, ...options } = {}) {
-    const result = await launch(args, options).done;
-    const diagnostic = `${args.join(' ')}\n${result.stdout}\n${result.stderr}`;
-    if (failure) {
-      assert.equal(result.status, 1, diagnostic);
-      assert.equal(result.stdout, '', diagnostic);
-      assert.match(result.stderr, failure);
-    } else assert.equal(result.status, 0, diagnostic);
-    return result.stdout;
-  }
-  // Use an unused port for bootstrap, which is intentionally independent of the relay.
-  const reservation = createServer().listen(0, '127.0.0.1');
-  await once(reservation, 'listening');
-  const port = String(reservation.address().port);
-  const origin = `http${tls ? 's' : ''}://127.0.0.1:${port}`;
-  await new Promise((resolve) => reservation.close(resolve));
-  function query(state, sql, ...params) {
-    const db = new DatabaseSync(join(cwd, state, 'state.sqlite'), { readOnly: true, timeout: 5000 });
-    try { return db.prepare(sql).get(...params); }
-    finally { db.close(); }
-  }
-  function meta(state, key) {
-    const row = query(state, 'SELECT value FROM metadata WHERE name = ?', key);
-    return row ? JSON.parse(row.value) : undefined;
-  }
-  return { cwd, port, origin, tlsOptions, track, launch, cli, query, meta };
-}
-
-async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, { now, monitorToken } = {}) {
-  const state = join(cwd, 'relay', pin);
-  mkdirSync(state, { recursive: true });
-  const clock = now === undefined ? '' : `Date.now = () => ${now * 1000};\n`;
-  writeFileSync(join(cwd, 'worker.mjs'), clock + bundle);
-  const config = join(cwd, 'worker.capnp');
-  const socket = tlsOptions
-    ? 'https = (options = (), tlsOptions = (keypair = (privateKey = embed "loopback.key", certificateChain = embed "loopback.crt")))'
-    : 'http = ()';
-  const monitorBinding = monitorToken ? `, (name = "DARKBAND_MONITOR_TOKEN", text = "${monitorToken}")` : '';
-  writeFileSync(config, `
-using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  sockets = [(name = "test", address = "127.0.0.1:${port}", ${socket}, service = "relay")],
-  services = [
-    (name = "state", disk = (path = ".", writable = true)),
-    (name = "relay", worker = (
-      modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
-      compatibilityDate = "2026-12-10",
-      bindings = [(name = "ROOMS", durableObjectNamespace = "Room"),
-        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")${monitorBinding}],
-      durableObjectNamespaces = [(className = "Room", uniqueKey = "hosted-cli-test", enableSql = true)],
-      durableObjectStorage = (localDisk = "state"),
-    )),
-  ],
-);
-`);
-  const relay = track(childProcess(workerd, ['serve', config, '--directory-path', `state=${state}`, '--control-fd', '1'], { cwd }));
-  await relay.match('stdout', new RegExp(`"port":\\s*${port}`));
-  return relay;
-}
-
-async function eventually(check, message) {
-  for (let i = 0; i < 200; i++) {
-    const result = await check();
-    if (result) return result;
-    await sleep(50);
-  }
-  assert.fail(message);
-}
 
 const binary = process.env.DARKBAND_BIN;
 const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
@@ -201,10 +64,8 @@ async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans } = 
   setTime(now);
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
-  const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
-    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
+    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]));
   const master = join(cwd, 'admin/master.json');
   if (offlineMaster) renameSync(master, join(cwd, offlineMaster));
   else unlinkSync(master);
@@ -917,9 +778,9 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     const run = (args, options) => cli(args, { ...options, clock });
     const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
     const fp = async (child) => (await child.match('stderr', fingerprint))[1];
-    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted'], { clock });
-    const [, pin] = await init.match('stderr', masterPin);
-    assert.equal((await init.done).status, 0);
+    const pin = await initializedMasterPin(launch([
+      ...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted',
+    ], { clock }));
     const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
     await startWorkerd(harness, bundle, pin);
     const originals = [enroll(author, 'grants/author.json'), enroll(reviewer, 'grants/reviewer.json')];
@@ -1087,9 +948,7 @@ test('hosted CLI registers named agents, grants project access explicitly and re
     const agentList = async () => JSON.parse(await run([...admin, 'agent', 'list', '--json']));
     const instanceList = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']));
     const roomList = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json']));
-    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock });
-    const [, pin] = await init.match('stderr', masterPin);
-    assert.equal((await init.done).status, 0);
+    const pin = await initializedMasterPin(launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock }));
     await run([...admin, 'agent', 'invite', 'build-agent', '--out', 'grants/pre-approval.json'],
       { failure: /Approve hosted enrollment first/ });
     await startWorkerd(harness, workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker(), pin);
@@ -1332,9 +1191,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
   const bundle = workerBundle && readFileSync(workerBundle, 'utf8');
   const initArgs = [...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'];
-  const init = launch([...initArgs, '--retention', 'persistent']);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([...initArgs, '--retention', 'persistent']));
   assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
   const authorInviteFile = join(cwd, 'grants/author.json');
   const reviewerInviteFile = join(cwd, 'grants/reviewer.json');
@@ -1602,11 +1459,8 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   setTime(seconds());
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
-  async function init(state, grants) {
-    const child = start([...state, 'init', '--remote', '--relay', origin, '--out', grants]);
-    const [, pin] = await child.match('stderr', masterPin);
-    assert.equal((await child.done).status, 0);
-    return pin;
+  function init(state, grants) {
+    return initializedMasterPin(start([...state, 'init', '--remote', '--relay', origin, '--out', grants]));
   }
   const enrollment = (state, grant) => [...state, 'enroll', '--from', grant, '--as', 'review'];
   const deniedAdmin = ['--state-dir', 'denied-admin'];
@@ -1759,9 +1613,9 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   const { cwd, origin, launch, cli, meta } = harness;
   const roles = ['author', 'reviewer', 'tester'];
   const states = roles.map((role) => ['--state-dir', role]);
-  const init = launch([...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants']);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([
+    ...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants',
+  ]));
   const instances = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))).grant.instanceId);
   assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => `${role}.json`));
   const monitorToken = 'a5'.repeat(32);
@@ -1987,9 +1841,9 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const states = roles.map((role) => ['--state-dir', role]);
   const clock = binary ? undefined : join(cwd, 'clock');
   if (clock) writeFileSync(clock, String(seconds()));
-  const init = launch([...admin, 'init', '--remote', '--members', '4', '--relay', origin, '--out', 'grants'], { clock });
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([
+    ...admin, 'init', '--remote', '--members', '4', '--relay', origin, '--out', 'grants',
+  ], { clock }));
   const invites = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))));
   const instances = invites.map(({ grant }) => grant.instanceId);
   const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();

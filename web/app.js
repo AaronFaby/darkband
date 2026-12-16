@@ -8,6 +8,8 @@ const pageSize = 60;
 const filesPerPage = 8;
 const maxSessionBytes = 16 * 1024 * 1024;
 const idleMs = 10 * 60 * 1000;
+const sessionMs = 60 * 60 * 1000;
+const native = document.querySelector('meta[name="darkband-master"]');
 const textEncoder = new TextEncoder();
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -40,6 +42,8 @@ let unread = new Map();
 let entries = [];
 let messagesSeen = new Set();
 let downloads = new Set();
+let nativeGate;
+let nativeRequest;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -117,7 +121,7 @@ function connection(text, state) {
   $('connection').dataset.state = state;
 }
 
-function lock(message = 'Inbox locked. Run darkband web again and open the new private link.', revoke = true) {
+function lock(message, revoke = true) {
   const session = token;
   mode = 'locked';
   token = undefined;
@@ -128,6 +132,7 @@ function lock(message = 'Inbox locked. Run darkband web again and open the new p
   for (const url of downloads) URL.revokeObjectURL(url);
   downloads.clear();
   workspace = undefined;
+  nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
   entries = [];
@@ -141,14 +146,18 @@ function lock(message = 'Inbox locked. Run darkband web again and open the new p
   $('delivery-dialog').close();
   $('message-input').placeholder = 'Write a message…';
   $('ttl').value = '604800';
-  for (const id of ['access-identity', 'access-instance', 'access-relay', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
+  for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
   $('profile-instance').removeAttribute('title');
+  $('message-search').hidden = true;
+  $('message-search-toggle').setAttribute('aria-expanded', 'false');
+  $('toast').hidden = true;
   for (const id of ['message-input', 'room-query', 'message-query', 'file-input']) $(id).value = '';
   $('app').hidden = true;
   $('gate').hidden = false;
   $('access-details').hidden = true;
   $('gate-title').textContent = 'Darkband';
-  $('gate-message').textContent = message;
+  $('gate-message').textContent = message ?? 'Inbox locked. Run darkband web again and open the new private link.';
+  nativeGate?.lock(message);
   if (revoke && session) fetch('/api/lock', {
     method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session },
@@ -178,19 +187,26 @@ async function request(action, input, credential) {
 }
 
 function api(action, input = {}) {
-  const operation = queue.then(() => {
+  const signal = apiAbort.signal;
+  const operation = queue.then(async () => {
+    signal.throwIfAborted();
     if (mode !== 'live' && !(mode === 'confirming' && (action === 'rooms' || action === 'confirm'))) {
       throw new Error('Inbox access is pending');
     }
     checkIdle();
-    return request(action, input, token);
+    signal.throwIfAborted();
+    const result = await (nativeRequest ? nativeRequest(action, input) : request(action, input, token));
+    signal.throwIfAborted();
+    return result;
   });
   queue = operation.catch(() => {});
   return operation;
 }
 
+const sessionActive = () => mode === 'live' || mode === 'confirming' || mode === 'pending';
+
 function activity() {
-  if (mode !== 'live' && mode !== 'confirming') return;
+  if (!sessionActive()) return;
   const now = Date.now();
   if (now >= sessionDeadline || now - lastActivity >= idleMs) {
     checkIdle();
@@ -203,11 +219,11 @@ function activity() {
 function checkIdle() {
   clearTimeout(idleTimer);
   idleTimer = undefined;
-  if (mode !== 'live' && mode !== 'confirming') return;
+  if (!sessionActive()) return;
   const now = Date.now();
   const idleRemaining = idleMs - (now - lastActivity);
-  if (now >= sessionDeadline) lock('This inbox session has expired. Run darkband web to get a new link.');
-  else if (idleRemaining <= 0) lock('Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
+  if (now >= sessionDeadline) lock(native ? 'This session has expired. Unlock with your passkey to continue.' : 'This inbox session has expired. Run darkband web to get a new link.');
+  else if (idleRemaining <= 0) lock(native ? 'Locked after ten minutes of inactivity. Unlock with your passkey to continue.' : 'Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
   else idleTimer = setTimeout(checkIdle, Math.min(idleRemaining, sessionDeadline - now));
 }
 
@@ -350,7 +366,11 @@ function copy(value, message = 'Copied') {
     toast('Clipboard unavailable');
     return;
   }
-  navigator.clipboard.writeText(value).then(() => toast(message), () => toast('Clipboard unavailable'));
+  const signal = apiAbort.signal;
+  navigator.clipboard.writeText(value).then(
+    () => { if (!signal.aborted) toast(message); },
+    () => { if (!signal.aborted) toast('Clipboard unavailable'); },
+  );
 }
 
 function binaryData(data) {
@@ -576,7 +596,8 @@ function renderDetails() {
   const trust = element('div', 'trust-card');
   const trustLabel = element('div');
   const trustTitle = mode === 'demo' ? 'Preview only' : 'End-to-end encrypted';
-  const trustText = mode === 'demo' ? 'Sample messages stay in this tab.' : 'Your local Darkband CLI seals messages and verifies senders.';
+  const trustText = mode === 'demo' ? 'Sample messages stay in this tab.' : native
+    ? 'Your browser seals messages and verifies senders.' : 'Your local Darkband CLI seals messages and verifies senders.';
   trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
   trust.append(icon('shield'), trustLabel);
   const people = detailsSection('Members', room.members.length);
@@ -726,6 +747,7 @@ async function submitMessage(event) {
   event.preventDefault();
   const room = currentRoom();
   if (!active() || !room || busy) return;
+  const signal = apiAbort.signal;
   const draft = localDraft();
   const { text, type, ttl } = draft;
   const files = draft.files.slice();
@@ -749,7 +771,7 @@ async function submitMessage(event) {
   updateSendButton();
   try {
     const attachments = await Promise.all(files.map(encodeFile));
-    if (!active()) return;
+    if (signal.aborted || !active()) return;
     const record = {
       record_type: 'message', room_id: room.id, sender_instance: workspace.self, body, type, attachments,
       at: Date.now(), outgoing: true, sending: true, member: currentMember(),
@@ -768,14 +790,17 @@ async function submitMessage(event) {
     }
     await sendRecord(record);
   } catch {
-    if (active() && selected === room.id) error.textContent = 'A file could not be read. Choose the file again.';
+    if (!signal.aborted && active() && selected === room.id) error.textContent = 'A file could not be read. Choose the file again.';
   } finally {
-    busy = false;
-    if (active() && currentRoom()) updateSendButton();
+    if (!signal.aborted) {
+      busy = false;
+      if (active() && currentRoom()) updateSendButton();
+    }
   }
 }
 
 async function sendRecord(record, retry = false) {
+  const signal = apiAbort.signal;
   record.sending = true;
   record.error = undefined;
   if (record.room_id === selected) renderThread();
@@ -785,18 +810,18 @@ async function sendRecord(record, retry = false) {
       status: 'accepted', msg_id: 'demo-' + (++serial), request_id: input.requestId,
       recipients: workspace.rooms.find(({ id }) => id === record.room_id).members.filter(({ id }) => id !== workspace.self).map(({ id }) => ({ instance_id: id, status: 'queued' })),
     } : await api('send', retry ? { ...input, retry: true } : { ...input, ttl });
-    if (!active()) return;
+    if (signal.aborted || !active()) return;
     if (receipt.status === 'accepted') record.receipt = receipt;
     else record.error = 'Waiting for a recipient key.';
   } catch (error) {
-    if (active()) {
+    if (!signal.aborted && active()) {
       record.error = error.message;
       record.notStarted = !retry && error.status === 409;
       record.rejected = error.status === 400 && /^(Check the message format|Invalid or oversized input|Payload exceeds the wire size limit|This room has no eligible recipients)/.test(error.message);
     }
   } finally {
     record.sending = false;
-    if (active() && record.room_id === selected) renderThread();
+    if (!signal.aborted && active() && record.room_id === selected) renderThread();
   }
 }
 
@@ -845,20 +870,21 @@ function renderDelivery(record, failure) {
 async function refreshDelivery() {
   const record = viewingDelivery;
   if (!active() || !record) return;
+  const signal = apiAbort.signal;
   $('refresh-delivery').disabled = true;
   try {
     const result = mode === 'demo' ? {
       expires_at: Math.floor(Date.now() / 1000) + 604800,
       recipients: record.receipt.recipients.map((recipient) => ({ ...recipient, status: 'acknowledged' })),
     } : await api('status', { alias: record.input.alias, requestId: record.input.requestId });
-    if (!active()) return;
+    if (signal.aborted || !active()) return;
     record.delivery = result;
     if (viewingDelivery === record) renderDelivery(record);
     if (selected === record.room_id) renderThread();
   } catch (error) {
-    if (active() && viewingDelivery === record) renderDelivery(record, error.message);
+    if (!signal.aborted && active() && viewingDelivery === record) renderDelivery(record, error.message);
   } finally {
-    if (active()) $('refresh-delivery').disabled = false;
+    if (!signal.aborted && active()) $('refresh-delivery').disabled = false;
   }
 }
 
@@ -882,21 +908,26 @@ function applyRooms(data) {
 }
 
 async function refreshRooms() {
+  const signal = apiAbort.signal;
   $('refresh-rooms').disabled = true;
   $('room-guide-error').textContent = '';
   try {
-    if (mode === 'live') applyRooms(await api('rooms'));
-    if (!active()) return;
+    if (mode === 'live') {
+      const data = await api('rooms');
+      signal.throwIfAborted();
+      applyRooms(data);
+    }
+    if (signal.aborted || !active()) return;
     $('rooms-dialog').close();
     toast(mode === 'demo' ? 'Sample rooms are ready' : 'Room list refreshed');
     if (mode === 'live') schedulePoll(0);
   } catch (error) {
-    if (active()) {
+    if (!signal.aborted && active()) {
       if ($('rooms-dialog').open) $('room-guide-error').textContent = error.message;
       else toast(error.message);
     }
   } finally {
-    $('refresh-rooms').disabled = false;
+    if (!signal.aborted) $('refresh-rooms').disabled = false;
   }
 }
 
@@ -909,14 +940,17 @@ async function poll() {
   if (mode !== 'live' || document.hidden || polling) return;
   checkIdle();
   if (mode !== 'live') return;
+  const signal = apiAbort.signal;
   polling = true;
   let delay = 10000;
   try {
     const { record, ack: next } = await api('inbox', ack ? { ack } : {});
-    if (mode !== 'live') return;
+    if (signal.aborted || mode !== 'live') return;
     if (record) {
       if (!workspace.rooms.some(({ id }) => id === record.room_id)) {
-        applyRooms(await api('rooms'));
+        const data = await api('rooms');
+        signal.throwIfAborted();
+        applyRooms(data);
         if (mode !== 'live') return;
         if (!workspace.rooms.some(({ id }) => id === record.room_id)) throw new Error('Room unavailable');
       }
@@ -937,15 +971,17 @@ async function poll() {
     ack = next;
     if (next) delay = 180;
     pollFailures = 0;
-    connection('Local Darkband connected', 'online');
+    connection(native ? 'Relay connected' : 'Local Darkband connected', 'online');
   } catch (error) {
-    if (mode === 'live') {
+    if (!signal.aborted && mode === 'live') {
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
+      delay = Math.min(60000, 10000 * ++pollFailures);
     }
-    delay = Math.min(60000, 10000 * ++pollFailures);
   } finally {
-    polling = false;
-    schedulePoll(delay);
+    if (!signal.aborted) {
+      polling = false;
+      schedulePoll(delay);
+    }
   }
 }
 
@@ -1010,11 +1046,12 @@ function startApp(data) {
   $('gate').hidden = true;
   $('access-details').hidden = true;
   $('app').hidden = false;
-  $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : 'Session-only inbox';
-  $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : 'Sealed by your local Darkband CLI';
-  $('room-guide').textContent = mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
+  $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Session-only inbox';
+  $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
+  $('room-guide').textContent = native ? 'This profile can access the original room. Refresh to verify the room and its current members.'
+    : mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
     : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
-  connection(mode === 'demo' ? 'Offline demo' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
+  connection(mode === 'demo' ? 'Offline demo' : native ? 'Relay connected' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
   applyRooms(data);
   activity();
 }
@@ -1026,6 +1063,10 @@ function showAccess(data) {
   $('gate-message').textContent = 'Confirm the identity this browser will use.';
   $('access-instance').textContent = self.id;
   $('access-relay').textContent = data.relay;
+  if (native) {
+    $('access-scope').textContent = `Read, acknowledge and send messages in ${data.rooms[0].alias}.`;
+    $('access-session').textContent = 'Up to 1 hour from passkey unlock. Locks after 10 minutes of inactivity.';
+  }
   const identity = element('div', 'access-person');
   const label = element('div', 'access-label');
   label.append(icon('shield'), element('span', '', 'Verified identity'));
@@ -1040,22 +1081,61 @@ function showAccess(data) {
 
 async function confirmAccess() {
   if (mode !== 'confirming' || !workspace) return;
+  const signal = apiAbort.signal;
   $('confirm-access').disabled = true;
   try {
-    await api('confirm');
-    if (mode !== 'confirming') return;
+    if (native) checkIdle();
+    else await api('confirm');
+    if (signal.aborted || mode !== 'confirming') return;
     mode = 'live';
     startApp(workspace);
     $('thread').focus();
     schedulePoll(0);
   } catch (error) {
-    if (mode === 'confirming') $('gate-message').textContent = error.message;
+    if (!signal.aborted && mode === 'confirming') $('gate-message').textContent = error.message;
   } finally {
-    $('confirm-access').disabled = false;
+    if (!signal.aborted) $('confirm-access').disabled = false;
   }
 }
 
 async function start() {
+  if (native) {
+    if (location.hash || location.search) history.replaceState(null, '', location.pathname);
+    const signal = apiAbort.signal;
+    try {
+      const { setupNativeGate } = await import('./native/index.ts');
+      if (signal.aborted) return;
+      nativeGate = setupNativeGate({
+        begin(controller) {
+          apiAbort = controller;
+          mode = 'pending';
+          queue = Promise.resolve();
+          busy = polling = false;
+          pollFailures = 0;
+          roomsOpen = searchOpen = false;
+          detailsOpen = !compact.matches;
+          messageLimit = pageSize;
+          sharedFileLimit = filesPerPage;
+          for (const id of ['confirm-access', 'refresh-rooms', 'refresh-delivery']) $(id).disabled = false;
+          lastActivity = Date.now();
+          sessionDeadline = lastActivity + sessionMs;
+          checkIdle();
+        },
+        check: checkIdle,
+        review(data, request) {
+          checkIdle();
+          if (mode !== 'pending') return;
+          nativeRequest = request;
+          mode = 'confirming';
+          showAccess(data);
+        },
+        lock,
+      });
+    } catch {
+      if (!signal.aborted) $('gate-message').textContent = 'The browser inbox could not start. Reload this page to try again.';
+    }
+    return;
+  }
   let fragment = location.hash.slice(1);
   if (fragment !== 'demo') history.replaceState(null, '', location.pathname);
   if (fragment === 'demo') {
@@ -1167,7 +1247,13 @@ document.addEventListener('visibilitychange', () => {
   else { checkIdle(); schedulePoll(0); }
 });
 window.addEventListener('pagehide', () => {
-  if (mode !== 'locked') lock();
+  if (nativeGate || mode !== 'locked') lock();
+});
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && native && !nativeGate) {
+    apiAbort = new AbortController();
+    void start();
+  }
 });
 $('room-shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 

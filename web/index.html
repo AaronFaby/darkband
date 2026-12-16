@@ -46,15 +46,63 @@
   <section class="gate" id="gate">
     <div class="gate-card">
       <svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg>
-      <h1 id="gate-title">Darkband</h1>
+      <h1 id="gate-title" tabindex="-1">Darkband</h1>
       <p id="gate-message" role="status">Opening your private inbox…</p>
+      <div id="native-gate" hidden>
+        <form id="import-invitation" class="gate-form" hidden>
+          <label for="invite-file">Signed invitation</label>
+          <input type="file" id="invite-file" accept=".json,application/json" required>
+          <label for="org-fingerprint">Organization fingerprint</label>
+          <input type="text" id="org-fingerprint" class="identity-id" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="pin-guide" required>
+          <p id="pin-guide" class="gate-hint">Enter the SHA-256 fingerprint from a trusted conversation with your administrator.</p>
+          <div class="gate-actions"><button type="submit" id="review-invitation" class="primary">Review invitation</button></div>
+        </form>
+        <div id="invitation-review" hidden>
+          <dl class="access-fields">
+            <div><dt>Name</dt><dd id="invitation-name"></dd></div>
+            <div><dt>Instance ID</dt><dd id="invitation-instance" class="identity-id"></dd></div>
+            <div><dt>Relay</dt><dd id="invitation-relay"></dd></div>
+            <div><dt>Organization fingerprint</dt><dd id="invitation-pin" class="identity-id"></dd></div>
+          </dl>
+          <div class="gate-actions">
+            <button type="button" id="cancel-invitation" class="subtle-button">Back</button>
+            <button type="button" id="create-passkey" class="primary">Create passkey</button>
+          </div>
+        </div>
+        <div id="approval-pending" hidden>
+          <div id="enrollment-details" hidden>
+            <div class="fingerprint-panel">
+              <span>Enrollment key fingerprint</span>
+              <code id="enrollment-fingerprint"></code>
+            </div>
+            <dl class="access-fields"><div><dt>Instance ID</dt><dd id="enrollment-instance" class="identity-id"></dd></div></dl>
+          </div>
+          <div class="gate-actions">
+            <button type="button" id="lock-pending" class="subtle-button">Lock profile</button>
+            <button type="button" id="check-approval" class="primary">Check approval</button>
+          </div>
+        </div>
+        <div id="unlock-profile" class="gate-actions gate-unlock" hidden>
+          <button type="button" id="unlock-passkey" class="primary"><svg class="icon" aria-hidden="true"><use href="#key"></use></svg> Unlock with passkey</button>
+          <button type="button" id="forget-profile" class="subtle-button">Forget this profile</button>
+        </div>
+        <div id="forget-warning" hidden>
+          <p class="forget-warning">This removes this browser’s saved keys and enrollment. The passkey cannot recover them. You will need a new invitation, and messages already delivered to this profile may be lost.</p>
+          <div class="gate-actions">
+            <button type="button" id="cancel-forget" class="subtle-button">Keep profile</button>
+            <button type="button" id="confirm-forget" class="primary danger">Forget and delete keys</button>
+          </div>
+        </div>
+        <div id="retry-profile-view" class="gate-actions" hidden><button type="button" id="retry-profile" class="primary">Try again</button></div>
+        <p id="native-error" class="gate-error" role="alert"></p>
+      </div>
       <div id="access-details" hidden>
         <div class="access-identity" id="access-identity"></div>
         <dl class="access-fields">
           <div><dt>Instance ID</dt><dd class="identity-id" id="access-instance"></dd></div>
           <div><dt>Relay</dt><dd id="access-relay"></dd></div>
-          <div><dt>Inbox scope</dt><dd>Read and acknowledge messages across all pinned rooms. Send to any room you can access.</dd></div>
-          <div><dt>Session</dt><dd>Up to 1 hour from opening this link. Locks after 10 minutes of inactivity.</dd></div>
+          <div><dt>Inbox scope</dt><dd id="access-scope">Read and acknowledge messages across all pinned rooms. Send to any room you can access.</dd></div>
+          <div><dt>Session</dt><dd id="access-session">Up to 1 hour from opening this link. Locks after 10 minutes of inactivity.</dd></div>
         </dl>
         <div class="gate-actions">
           <button type="button" id="confirm-lock" class="subtle-button">Lock inbox</button>
