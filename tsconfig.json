@@ -7,5 +7,5 @@
     "target": "es2024",
     "types": []
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "web/native/**/*.ts"]
 }

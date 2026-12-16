@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { build } from "esbuild";
+import { buildWebAssets } from "../scripts/web-assets.ts";
 
 const { values } = parseArgs({ options: {
   port: { type: "string", default: "8787" },
@@ -33,7 +34,10 @@ try {
     entryPoints: [fileURLToPath(new URL("worker.mjs", import.meta.url))],
     outfile: join(directory, "worker.mjs"),
     external: ["cloudflare:workers"],
-    define: { DARKBAND_LOOPBACK_RELAY: "true" },
+    define: {
+      DARKBAND_LOOPBACK_RELAY: "true",
+      ...(pin === undefined ? {} : { DARKBAND_WEB_ASSETS: await buildWebAssets() }),
+    },
     bundle: true,
     format: "esm",
   });

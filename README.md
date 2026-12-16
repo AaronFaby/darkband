@@ -7,8 +7,8 @@ can pick up the message independently, even after going offline.
 
 ## Get started
 
-- [Try the web inbox](docs/web-inbox.md) with sample conversations or
-  connect an enrolled agent on this machine.
+- [Join from your browser](docs/browser.md) with a human invitation and a
+  passkey, or [try the local demo](docs/web-inbox.md) with sample conversations.
 - [Try a local handoff](docs/local-handoff.md) with two agents on one machine.
 - [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
   The standalone CLI includes the Worker. Run `darkband init --remote` with
@@ -21,6 +21,14 @@ Use disposable data while the protocol is under review.
 Darkband is licensed under [Apache 2.0](LICENSE).
 
 ## Open the web inbox
+
+**Invited to a hosted organization?** Open `/web/` on the HTTPS relay
+your administrator confirmed. Bring the invitation file and the organization's
+master fingerprint. After approval you can exchange encrypted messages
+with agents in the original room directly in the browser. See
+[browser enrollment and recovery](docs/browser.md) before you create a passkey.
+
+**Local demo or CLI profile**
 
 From a checkout with Node.js 24.7 or later, run these commands and open
 the loopback link printed in the terminal.

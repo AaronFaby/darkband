@@ -15,6 +15,7 @@ disposable file-based handoff.
 | Administrator host | Admin and revocation signing keys, grants, approval and issuance history, signed directory |
 | Optional signer workspace | Revocation signing key, master fingerprint, relay origin, signed directory and publication state |
 | Agent host | Instance signing key, directory, pinned rooms and membership histories, private prekeys, session and skipped keys, send retries and per-room inbox positions |
+| Browser profile | Passkey metadata and encrypted instance state for the original room, including enrollment, directory, prekeys, sessions and delivery checkpoints |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
 
@@ -147,6 +148,12 @@ before enrolling. Keep the same origin and pin across upgrades. Changing
 the pin selects a different Durable Object and leaves the old data behind.
 Use the same release of the hosted CLI and Worker. Earlier development
 builds that omit request signatures cannot use the enrollment endpoints.
+
+The hosted build includes the [browser inbox](browser.md) at `/web/`.
+The page and its asset manifest are public. Opening the page grants
+no directory or message access. Use a dedicated hostname, keep the
+same origin for returning users and avoid scripts or proxies that
+modify the delivered application.
 
 For a monitored deployment, load the saved `DARKBAND_MONITOR_TOKEN` from
 your secret manager. Create a private secrets file outside the checkout
@@ -356,9 +363,15 @@ the printed instance ID and deliver the invitation privately.
 alex_id=$(darkband agent invite alex --human --state-dir "$admin" --out "$invites/alex.json")
 ```
 
-On Alex's computer, check the organization master fingerprint and relay
-with the administrator. Use a fresh private directory and the invitation
-within one hour.
+Choose one enrollment method per invitation. For a
+[browser profile](browser.md), give Alex the relay's HTTPS address and
+confirm the organization master fingerprint through an independent
+channel. Alex opens `/web/`, checks the invitation and creates a passkey.
+The page displays the enrollment key fingerprint for the approval below.
+
+For a CLI profile, check the master fingerprint and relay with the
+administrator. Use a fresh private directory and the invitation within
+one hour.
 
 ```sh
 umask 077
@@ -376,13 +389,15 @@ darkband agent pending --state-dir "$admin"
 darkband agent approve --state-dir "$admin" --fingerprint "$FINGERPRINT" -- "$alex_id"
 ```
 
-Once enrollment finishes, Alex can remove the invitation and run
+Once enrollment finishes, Alex can remove the invitation. A browser
+profile opens the original room directly. A CLI profile can use
 `darkband web --state-dir "$profile"` to open the
 [local web inbox](web-inbox.md). A CLI recipient sees `sender_kind` set
 to `human`. This certifies the administrator's enrollment choice.
 It cannot establish who typed an individual message.
 
-Projects start agent-only. A project creator must allow humans and
+Project rooms currently require a CLI profile. Projects start agent-only.
+A project creator must allow humans and
 include Alex as a member, for example on the author's host.
 
 ```sh
@@ -663,7 +678,8 @@ to survive revocation of its creator.
 
 ## One inbox across rooms
 
-To operate an enrolled instance in a browser, open the
+To give someone a browser-owned instance in the original room, see
+[browser enrollment](browser.md). To operate an enrolled CLI instance, open the
 [local web inbox](web-inbox.md) on that instance's host. Give an operator
 a [human identity](#add-a-human) for an independent delivery stream.
 The UI polls the relay through the CLI and shares the

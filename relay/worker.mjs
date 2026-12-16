@@ -30,6 +30,7 @@ const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
 const decoder = new TextDecoder("utf-8", { fatal: true });
+const webAssets = typeof DARKBAND_WEB_ASSETS === "undefined" ? {} : DARKBAND_WEB_ASSETS;
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 const roomEpoch = (room) => room.membership?.epoch ?? 1;
 const roomSize = (room) => room.membership?.members.length ?? room.peers.length;
@@ -1360,6 +1361,23 @@ export default {
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
       if (request.method === "GET" && path === "/health") return Response.json({ ok: true }, { headers });
+      if (pin && request.method === "GET" && Object.hasOwn(webAssets, path)) {
+        const { body, type, digest } = webAssets[path];
+        return new Response(path === "/web/" ? body.replace("DARKBAND_PUBLIC_MASTER_PIN", pin) : body, {
+          headers: {
+            ...headers,
+            "content-type": `${type}; charset=utf-8`,
+            ...(digest ? { "content-digest": digest } : {}),
+            "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; worker-src 'none'",
+            "cross-origin-opener-policy": "same-origin",
+            "cross-origin-resource-policy": "same-origin",
+            "permissions-policy": "publickey-credentials-create=(self), publickey-credentials-get=(self)",
+            "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+          },
+        });
+      }
       const events = pin && eventRoutes.exec(path);
       if (events && request.method === "GET") {
         decodeInput(events[1], 32);

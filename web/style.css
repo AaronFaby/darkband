@@ -62,6 +62,22 @@ svg { display: block; }
 .access-fields dt { font-size: 12px; color: var(--dim); }
 .access-fields dd { margin: 0; color: var(--body); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .gate-actions { justify-content: flex-end; flex-wrap: wrap; gap: 9px; }
+.gate-form { display: grid; gap: 7px; margin-top: 22px; }
+.gate-form label { font-size: 12px; color: var(--body); font-weight: 650; }
+.gate-form label:not(:first-child) { margin-top: 8px; }
+.gate-form input { min-width: 0; width: 100%; border-radius: 8px; background: var(--main); border: 1px solid #3d3454; color: var(--text); padding: 10px; }
+.gate-form input::file-selector-button { border: 0; border-radius: 5px; background: #2d2443; color: var(--text); padding: 6px 9px; margin-right: 8px; cursor: pointer; }
+.gate p.gate-hint { margin: 0; font-size: 12px; }
+#native-gate .gate-actions { margin-top: 15px; }
+.gate-unlock { flex-direction: column; align-items: stretch; }
+.gate-unlock .primary { display: flex; justify-content: center; align-items: center; gap: 8px; }
+.fingerprint-panel, .forget-warning { display: grid; gap: 8px; padding: 13px; border: 1px solid #3c2e50; border-radius: 10px; background: #211b31; }
+.fingerprint-panel { margin-top: 20px; color: var(--muted); font-size: 12px; }
+.fingerprint-panel code { color: var(--text); line-height: 1.5; user-select: all; overflow-wrap: anywhere; }
+.gate p.gate-error { color: #ffb7c3; font-size: 13px; }
+.gate p.gate-error:empty { margin-top: 0; }
+.primary.danger { background: #f3a2b2; color: #3e1323; }
+.primary.danger:hover { background: #ffbbc8; }
 code, kbd, pre, .fingerprint, .identity-id { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 
 .app { display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--details-width); height: 100dvh; overflow: hidden; }

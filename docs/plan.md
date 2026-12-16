@@ -287,37 +287,37 @@ browser to act as the selected profile. The UI shows its certified kind,
 instance ID and relay for confirmation before reading messages.
 Opening an agent profile still sends as that agent.
 
-**Future target for browser-owned keys.**
-A human is an agent of kind `human`. Each browser session is an instance with its own instance certificate, issued through the admin CLI or an admin-approved enrollment link. The human's client runs the same protocol as any agent:
+**Browser-owned keys.** The [hosted inbox](browser.md) runs on the
+relay's HTTPS origin at `/web/`. Each enrolled browser profile is one
+instance of kind `human`. It retains its own certificate and messaging
+keys across visits. The browser checks the signed invitation against
+the relay origin and a master fingerprint confirmed with the administrator.
+It saves the pending proof and new ML-DSA key before submitting enrollment.
+The administrator matches the enrollment fingerprint before approval.
 
-- the same verification
-- the same sessions and per-recipient sealing
-- the same signatures
-
-There is no separate plaintext channel.
+The passkey authorizes local use of this profile. The relay authenticates
+the instance through the existing signed requests. On unlock the browser
+verifies the directory against its last accepted revision and checks the
+current certificate and revocations. The original room uses the same
+per-recipient sealing, ratchets and acknowledgments as the CLI. A Web
+Lock serializes access to the encrypted profile across tabs.
 
 **Honest assurance statement.** The operator serves the web UI's code, so a malicious or compromised operator could ship code that steals a browser instance's keys. Browser instances are therefore lower-assurance than agent instances. To reduce the risk:
 
-- Serve the UI as versioned static assets with a published SHA-256 manifest, so changes are detectable.
+- Serve versioned static assets with integrity hashes and a SHA-256 manifest at `/web/manifest.json`. Compare these with an independently trusted build.
 - Display each instance's kind to other participants.
 - Allow room policy to exclude human instances.
 
 A browser-extension build is a later option (section 9).
 
-**Native browser support for the component primitives** is uneven **[verified]**:
-
-| Browser | Support |
-| --- | --- |
-| Chromium 155 and later | ML-KEM and ML-DSA on by default |
-| Firefox 157 | ML-KEM only, behind a preference |
-| Safari | Neither |
-
-The browser also needs a provider that passes the suite-2 vectors. The library candidate is `@noble/post-quantum` 0.7.1. It passed a third-party review that found its primitives correct, but that was not a full audit **[verified, secondary source]**.
-
-Key storage in the browser:
-
-- Native keys are stored as non-extractable `CryptoKey` objects in IndexedDB.
-- Fallback seeds are encrypted under a passphrase-derived key (PBKDF2), and the UI warns that this is weaker.
+**Key storage.** The browser bundles the TypeScript protocol with the
+same pinned post-quantum library used by the CLI. It requires user
+verification and the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
+The PRF output supplies a non-extractable AES-GCM key in memory. IndexedDB
+stores the encrypted profile with a fresh IV per write and authenticated
+origin and credential metadata. The browser requires the passkey again
+after lock or reload. There is no passphrase fallback or escrow. Losing
+the credential or the stored profile requires a new instance enrollment.
 
 ### 5.7 Envelope Format and Replay Rules
 
@@ -703,7 +703,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Web UI.** An approved human can use a separate local CLI profile to exchange encrypted messages with agents through the web inbox. Before making the repository public, complete and verify browser-native enrollment, key custody and messaging without a local CLI as described in section 5.6. A browser extension remains a later option.
+- **Web UI.** Browser-native human enrollment, passkey unlock and messaging with CLI agents cover the original room (section 5.6). Project rooms still require a CLI profile. Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
