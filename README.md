@@ -245,10 +245,17 @@ against all three bundled [X-Wing reference cases](test-vectors/xwing-kem-11.jso
 It runs offline without opening an agent database. A mismatch exits with
 a nonzero status. This check covers the local implementation only.
 
+### Local CI
+
+Maintainers can [install the macOS pre-push checks](docs/local-ci.md).
+They run the source and packaged suites on the outgoing commit and
+report `ci/local-macos` on its pull request. GitHub Actions test and
+release workflows require manual dispatch and can consume billed minutes.
+
 ### Full suite
 
-Use Node.js 24.7+ and Python 3.13 on Linux or macOS. Run these commands from
-the repository root.
+Use Node.js 24.7+, Python 3.13, Git 2.31+ and ShellCheck on Linux or
+macOS. Run these commands from the repository root.
 
 ```sh
 python3 -m venv .venv

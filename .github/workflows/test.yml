@@ -1,9 +1,7 @@
 name: Tests
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,6 +23,12 @@ jobs:
       - run: npm ci
       - run: python -m pip install -r python/requirements.txt
       - run: npm run typecheck
+      - name: Install ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
       - run: npm test
       - run: ./node_modules/.bin/playwright-core install --with-deps chromium --only-shell
       - run: npm run test:web
@@ -151,7 +155,7 @@ jobs:
             test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs | tee "$out"
           test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
 
-  # Same check name as the old monolithic job for branch protection.
+  # Summarize the manually dispatched matrix.
   test:
     needs: [unit, local, packaged]
     if: always()
