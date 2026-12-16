@@ -8,7 +8,7 @@ import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
 import { buildWorkerOutput } from '../scripts/worker-output.ts';
 import { base64url, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
-import { eventually, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
+import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { alias, fixture } from './fixtures/send.mjs';
 
 let browser;
@@ -34,10 +34,9 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
   const role = (name) => ['--state-dir', name];
   const admin = role('admin');
   const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans']);
-  const [{ bundle }, [, pin]] = await Promise.all([
-    buildWorkerOutput().then(JSON.parse), init.match('stderr', /Organization master key SHA-256 ([a-f0-9]{64})/),
+  const [{ bundle }, pin] = await Promise.all([
+    buildWorkerOutput().then(JSON.parse), initializedMasterPin(init),
   ]);
-  assert.equal((await init.done).status, 0);
   await startWorkerd(harness, bundle, pin);
   const agents = ['author', 'reviewer'].map((name) => launch([
     ...role(name), 'enroll', '--from', `grants/${name}.json`, '--as', 'review',
@@ -58,7 +57,6 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
   t.after(() => context.close());
   const page = await context.newPage();
   page.setDefaultTimeout(20_000);
-  await page.clock.install();
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   const authenticator = (hasPrf) => cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
@@ -255,6 +253,7 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
     assert.ok(!request.postData()?.includes(secondReply));
   }
 
+  await page.clock.install();
   const expire = async (active, reason) => {
     await page.locator('#message-input').fill('Draft to clear at expiration');
     await page.route('**/pull', () => {});

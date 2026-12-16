@@ -44,6 +44,15 @@ export function childProcess(command, args, options, input, stdout = 'pipe') {
   };
 }
 
+export async function initializedMasterPin({ done }) {
+  const { status, signal, stdout, stderr } = await done;
+  const output = `${stdout}\n${stderr}`;
+  assert.equal(status, 0, `Remote init exited with ${status ?? signal}\n${output}`);
+  const match = stderr.match(/^Organization master key SHA-256 ([a-f0-9]{64})\r?$/m);
+  assert.ok(match, `Remote init did not print a valid organization master fingerprint\n${output}`);
+  return match[1];
+}
+
 export async function workspace(t, { binary, tls = false, hostname = '127.0.0.1' } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-hosted-cli-'));
   const command = binary ? join(cwd, 'darkband') : process.execPath;

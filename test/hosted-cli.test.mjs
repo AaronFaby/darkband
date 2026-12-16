@@ -24,7 +24,7 @@ import { createDirectory, directoryAdmin, directoryBaseline, directoryCertificat
 import { invite } from '../src/enrollment.ts';
 import { authenticate, decode, encode, issueWithAdmin, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
-import { childProcess, eventually, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
+import { childProcess, eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
 const seconds = () => Math.floor(Date.now() / 1000);
@@ -32,7 +32,6 @@ const admin = ['--state-dir', 'admin'];
 const author = ['--state-dir', 'author'];
 const reviewer = ['--state-dir', 'reviewer'];
 const fingerprint = /Enrollment key SHA-256 ([a-f0-9]{64})/;
-const masterPin = /Organization master key SHA-256 ([a-f0-9]{64})/;
 const send = (state, id) => [...state, 'send', 'review', '--request-id', id, '--json'];
 const jsonType = ['--type', 'application/json'];
 const inbox = (state) => [...state, 'inbox', '--json'];
@@ -65,10 +64,8 @@ async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans } = 
   setTime(now);
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
-  const init = start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
-    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
+    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]));
   const master = join(cwd, 'admin/master.json');
   if (offlineMaster) renameSync(master, join(cwd, offlineMaster));
   else unlinkSync(master);
@@ -781,9 +778,9 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     const run = (args, options) => cli(args, { ...options, clock });
     const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
     const fp = async (child) => (await child.match('stderr', fingerprint))[1];
-    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted'], { clock });
-    const [, pin] = await init.match('stderr', masterPin);
-    assert.equal((await init.done).status, 0);
+    const pin = await initializedMasterPin(launch([
+      ...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted',
+    ], { clock }));
     const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
     await startWorkerd(harness, bundle, pin);
     const originals = [enroll(author, 'grants/author.json'), enroll(reviewer, 'grants/reviewer.json')];
@@ -951,9 +948,7 @@ test('hosted CLI registers named agents, grants project access explicitly and re
     const agentList = async () => JSON.parse(await run([...admin, 'agent', 'list', '--json']));
     const instanceList = async () => JSON.parse(await run([...admin, 'instance', 'list', '--json']));
     const roomList = async (state) => JSON.parse(await run([...state, 'room', 'list', '--json']));
-    const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock });
-    const [, pin] = await init.match('stderr', masterPin);
-    assert.equal((await init.done).status, 0);
+    const pin = await initializedMasterPin(launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'], { clock }));
     await run([...admin, 'agent', 'invite', 'build-agent', '--out', 'grants/pre-approval.json'],
       { failure: /Approve hosted enrollment first/ });
     await startWorkerd(harness, workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker(), pin);
@@ -1196,9 +1191,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
   const bundle = workerBundle && readFileSync(workerBundle, 'utf8');
   const initArgs = [...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'];
-  const init = launch([...initArgs, '--retention', 'persistent']);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([...initArgs, '--retention', 'persistent']));
   assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
   const authorInviteFile = join(cwd, 'grants/author.json');
   const reviewerInviteFile = join(cwd, 'grants/reviewer.json');
@@ -1466,11 +1459,8 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   setTime(seconds());
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
-  async function init(state, grants) {
-    const child = start([...state, 'init', '--remote', '--relay', origin, '--out', grants]);
-    const [, pin] = await child.match('stderr', masterPin);
-    assert.equal((await child.done).status, 0);
-    return pin;
+  function init(state, grants) {
+    return initializedMasterPin(start([...state, 'init', '--remote', '--relay', origin, '--out', grants]));
   }
   const enrollment = (state, grant) => [...state, 'enroll', '--from', grant, '--as', 'review'];
   const deniedAdmin = ['--state-dir', 'denied-admin'];
@@ -1623,9 +1613,9 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   const { cwd, origin, launch, cli, meta } = harness;
   const roles = ['author', 'reviewer', 'tester'];
   const states = roles.map((role) => ['--state-dir', role]);
-  const init = launch([...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants']);
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([
+    ...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants',
+  ]));
   const instances = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))).grant.instanceId);
   assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => `${role}.json`));
   const monitorToken = 'a5'.repeat(32);
@@ -1851,9 +1841,9 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const states = roles.map((role) => ['--state-dir', role]);
   const clock = binary ? undefined : join(cwd, 'clock');
   if (clock) writeFileSync(clock, String(seconds()));
-  const init = launch([...admin, 'init', '--remote', '--members', '4', '--relay', origin, '--out', 'grants'], { clock });
-  const [, pin] = await init.match('stderr', masterPin);
-  assert.equal((await init.done).status, 0);
+  const pin = await initializedMasterPin(launch([
+    ...admin, 'init', '--remote', '--members', '4', '--relay', origin, '--out', 'grants',
+  ], { clock }));
   const invites = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))));
   const instances = invites.map(({ grant }) => grant.instanceId);
   const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
