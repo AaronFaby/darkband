@@ -13,6 +13,7 @@
     "build:cli": "node scripts/build-cli.mjs",
     "test": "npm run test:node",
     "test:node": "node --test --test-concurrency=8 test/*.test.ts",
+    "test:web": "node --test test/web-browser.test.mjs",
     "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
     "test:interop": "node --test --test-concurrency=4 test/interop.test.mjs test/cli-interop.test.mjs",
     "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
@@ -26,6 +27,7 @@
     "@types/node": "24.19.5",
     "cf": "1.1.0",
     "esbuild": "0.28.2",
+    "playwright-core": "1.62.1",
     "typescript": "6.0.3",
     "vite": "8.4.2",
     "workerd": "1.20261210.1"

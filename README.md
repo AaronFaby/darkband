@@ -251,10 +251,16 @@ python -m pip install -r python/requirements.txt
 npm ci
 npm run typecheck
 npm test
+./node_modules/.bin/playwright-core install chromium --only-shell
+npm run test:web
 PYTHONPATH=python python -m unittest discover -s python/tests -v
 npm run test:interop
 npm run test:local
 ```
+
+The web tests use headless Chromium with disposable local state.
+Run the browser install step once per Playwright version. On a Linux
+host missing browser libraries, add `--with-deps` to the install command.
 
 The [enrollment and room records](docs/identity.md#enrollment-and-original-room-bytes)
 include fixed signatures and expected room IDs. The [session records](docs/pairwise.md#test-vectors)

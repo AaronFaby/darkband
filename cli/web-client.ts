@@ -9,7 +9,7 @@ import { nowSeconds, randomId, requireAlias, type Enrollment, type PinnedRoom } 
 import { ProjectUnavailableError, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   type RoomCache } from './relay.ts';
 import { MAX_MESSAGE_TTL, messageStatus, sendPayload, SendInputError } from './send.ts';
-import { lockInbox, pruneSecrets } from './state.ts';
+import { pruneSecrets } from './state.ts';
 
 export class WebClientError extends Error {
   readonly status: number;
@@ -74,7 +74,7 @@ async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrol
   return { id, alias: room.alias, epoch: membership?.epoch ?? 1, retention, cutoff, members };
 }
 
-export function createWebClient(db: DatabaseSync, workspace: string, enrollment: Enrollment) {
+export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
   const list = db.prepare('SELECT * FROM rooms ORDER BY id');
   const rooms = () => list.all() as unknown as PinnedRoom[];
   const pollState = new Map<string, InboxPollState>();
@@ -83,65 +83,52 @@ export function createWebClient(db: DatabaseSync, workspace: string, enrollment:
 
   const poll = async (ack: unknown) => {
     if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) invalidInput();
-    let lock;
-    try {
-      lock = lockInbox(workspace);
-    } catch (error) {
-      if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
-        throw new WebClientError('Another inbox is running for this state directory', 409);
-      }
-      throw error;
+    pruneSecrets(db, nowSeconds());
+    const pins = rooms();
+    for (const id of pollState.keys()) {
+      if (!pins.some((room) => room.id === id)) pollState.delete(id);
     }
-    try {
-      pruneSecrets(db, nowSeconds());
-      const pins = rooms();
-      for (const id of pollState.keys()) {
-        if (!pins.some((room) => room.id === id)) pollState.delete(id);
-      }
-      const cache: RoomCache = {};
-      const read = async (room: PinnedRoom, confirmation?: StagedReceipt) => {
-        const state = pollState.get(room.id) ?? {};
-        pollState.set(room.id, state);
-        const pending = await pollInboxRoom(db, enrollment, room, cache, state, confirmation);
-        if (!pending) return;
-        const { receipt, record } = pending;
-        const previous = handed?.room === room.id ? handed.receipt : undefined;
-        const token = previous?.seq === receipt.seq && previous.joined === receipt.joined && previous.digest === receipt.digest
-          ? handed!.ack : randomId();
-        handed = { room: room.id, ack: token, receipt };
-        return { record, ack: token };
-      };
+    const cache: RoomCache = {};
+    const read = async (room: PinnedRoom, confirmation?: StagedReceipt) => {
+      const state = pollState.get(room.id) ?? {};
+      pollState.set(room.id, state);
+      const pending = await pollInboxRoom(db, enrollment, room, cache, state, confirmation);
+      if (!pending) return;
+      const { receipt, record } = pending;
+      const previous = handed?.room === room.id ? handed.receipt : undefined;
+      const token = previous?.seq === receipt.seq && previous.joined === receipt.joined && previous.digest === receipt.digest
+        ? handed!.ack : randomId();
+      handed = { room: room.id, ack: token, receipt };
+      return { record, ack: token };
+    };
 
-      const previous = handed && pins.find(({ id }) => id === handed?.room);
-      if (previous && handed) {
-        try {
-          const pending = await read(previous, ack === handed.ack ? handed.receipt : undefined);
-          if (pending) return pending;
-        } catch (error) {
-          if (!unavailableRoom(error)) throw error;
-        }
+    const previous = handed && pins.find(({ id }) => id === handed?.room);
+    if (previous && handed) {
+      try {
+        const pending = await read(previous, ack === handed.ack ? handed.receipt : undefined);
+        if (pending) return pending;
+      } catch (error) {
+        if (!unavailableRoom(error)) throw error;
       }
-      handed = undefined;
-
-      // Keep each poll bounded and rotate through larger groups of pinned rooms.
-      const start = Math.max(0, pins.findIndex(({ id }) => id > nextRoom));
-      let available = false;
-      for (let i = 0; i < Math.min(pins.length, 4); i++) {
-        const room = pins[(start + i) % pins.length];
-        nextRoom = room.id;
-        try {
-          const pending = await read(room);
-          if (pending) return pending;
-          available = true;
-        } catch (error) {
-          if (!unavailableRoom(error)) throw error;
-        }
-      }
-      if (!available) throw new WebClientError('No verified pinned inboxes are available', 503);
-      return { record: null };
-    } finally {
-      lock.close();
     }
+    handed = undefined;
+
+    // shortcut: rotate through up to four pins per scan, revisit if larger deployments need faster polling.
+    const start = Math.max(0, pins.findIndex(({ id }) => id > nextRoom));
+    let available = false;
+    for (let i = 0; i < Math.min(pins.length, 4); i++) {
+      const room = pins[(start + i) % pins.length];
+      nextRoom = room.id;
+      try {
+        const pending = await read(room);
+        if (pending) return pending;
+        available = true;
+      } catch (error) {
+        if (!unavailableRoom(error)) throw error;
+      }
+    }
+    if (!available) throw new WebClientError('No verified pinned inboxes are available', 503);
+    return { record: null };
   };
 
   return async (action: string, input: unknown): Promise<unknown> => {

@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireEnrollment } from './provision.ts';
-import { directory, metadata, openExistingState, openState } from './state.ts';
+import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
 import { createWebClient, WebClientError } from './web-client.ts';
 
 const assets = new Map([
@@ -74,6 +74,7 @@ export async function startWeb(path?: string) {
   let sessionToken: string | undefined;
   let expiresAt = 0;
   let expiry: NodeJS.Timeout | undefined;
+  let inboxLock: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
   let client: ReturnType<typeof createWebClient> | undefined;
   let busy = false;
@@ -81,8 +82,12 @@ export async function startWeb(path?: string) {
 
   function closeState() {
     client = undefined;
-    db?.close();
-    db = undefined;
+    try { db?.close(); }
+    finally {
+      db = undefined;
+      inboxLock?.close();
+      inboxLock = undefined;
+    }
   }
 
   function lock() {
@@ -163,9 +168,21 @@ export async function startWeb(path?: string) {
         return reply(response, 200, { ok: true });
       }
       checkState(workspace);
-      db = openState(workspace);
-      try { client = createWebClient(db, workspace, webEnrollment(db)); }
-      catch (error) { closeState(); throw error; }
+      try {
+        inboxLock = lockInbox(workspace);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
+          return failure(response, 409, 'Another inbox is running for this state directory.');
+        }
+        throw error;
+      }
+      try {
+        db = openState(workspace);
+        client = createWebClient(db, webEnrollment(db));
+      } catch (error) {
+        closeState();
+        throw error;
+      }
       launchToken = undefined;
       sessionToken = randomBytes(32).toString('base64url');
       startExpiry(sessionLifetime);

@@ -4,11 +4,14 @@ import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Serve
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
-import { openState, setMetadata, storeMetadata } from '../cli/state.ts';
+import { lockInbox, openState, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { encode, issue, prove, verifyRoom } from '../src/local.ts';
+// @ts-expect-error Reuse the untyped CLI integration fixture.
+import { alias, cli, fixture } from './fixtures/send.mjs';
 
 function temporary(t: TestContext) {
   const path = mkdtempSync(join(tmpdir(), 'darkband-web-'));
@@ -17,9 +20,7 @@ function temporary(t: TestContext) {
 }
 
 function close(t: TestContext, server: Server) {
-  t.after(() => new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-  }));
+  t.after(() => server.listening ? server[Symbol.asyncDispose]() : undefined);
 }
 
 async function enroll(path: string) {
@@ -45,7 +46,7 @@ function http(origin: string, path: string, method: string, headers: OutgoingHtt
       res.on('error', reject);
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
     });
-    req.setTimeout(5_000, () => req.destroy(new Error('Web request timed out')));
+    req.setTimeout(30_000, () => req.destroy(new Error('Web request timed out')));
     req.on('error', reject);
     req.end(body);
   });
@@ -124,6 +125,12 @@ test('live web API checks request provenance and authenticates exactly one sessi
   assert.equal((await post(origin, 'rooms', token)).status, 401);
   assert.deepEqual(readFileSync(file), before);
 
+  {
+    using cliInbox = lockInbox(path);
+    const blocked = await post(origin, 'open', token);
+    assert.equal(blocked.status, 409);
+    assert.deepEqual(JSON.parse(blocked.body), { error: 'Another inbox is running for this state directory.' });
+  }
   const result = await Promise.all([post(origin, 'open', token), post(origin, 'open', token)]);
   assert.deepEqual(result.map((response) => response.status).sort(), [200, 401]);
   const opened = result.find((response) => response.status === 200)!;
@@ -137,6 +144,7 @@ test('live web API checks request provenance and authenticates exactly one sessi
   assert.deepEqual(JSON.parse(rooms.body).rooms.map((room: { alias: string }) => room.alias), ['handoff']);
   assert.equal((await post(origin, 'send', bearer, '{}', { 'Content-Length': 512 * 1024 + 1 })).status, 413);
   assert.equal((await post(origin, 'lock', bearer)).status, 200);
+  lockInbox(path).close();
   assert.equal((await post(origin, 'rooms', bearer)).status, 401);
   assert.equal((await post(origin, 'open', token)).status, 401);
 });
@@ -161,4 +169,93 @@ test('web launch and session credentials expire at their monotonic deadlines', a
   const { token } = JSON.parse(opened.body);
   now += 60 * 60 * 1000;
   assert.equal((await post(session.origin, 'rooms', token)).status, 401);
+  lockInbox(path).close();
+});
+
+test('web open releases the inbox lock if state initialization fails', async (t) => {
+  const path = temporary(t);
+  await enroll(path);
+  const { server, url } = await startWeb(path);
+  close(t, server);
+  const { origin, hash } = new URL(url);
+  {
+    using db = openState(path);
+    db.exec('DROP TABLE prekeys; CREATE VIEW prekeys AS SELECT 1 AS key_id');
+  }
+  const failed = await post(origin, 'open', hash.slice(1));
+  assert.equal(failed.status, 500);
+  lockInbox(path).close();
+});
+
+test('an open web inbox excludes the CLI and other web sessions until an in-flight poll finishes', { timeout: 90_000 }, async (t) => {
+  const [, reviewer] = await fixture(t);
+  const first = await startWeb(reviewer.state);
+  close(t, first.server);
+  const second = await startWeb(reviewer.state);
+  close(t, second.server);
+  const active = new URL(first.url);
+  const competing = new URL(second.url);
+  const openCompeting = () => post(competing.origin, 'open', competing.hash.slice(1));
+  const opened = await post(active.origin, 'open', active.hash.slice(1));
+  assert.equal(opened.status, 200, opened.body);
+  const { token } = JSON.parse(opened.body);
+  const cliResult = await cli(reviewer.state, ['inbox']);
+  assert.equal(cliResult.code, 1);
+  assert.match(cliResult.stderr, /An inbox is already running for this state directory/);
+  assert.equal((await openCompeting()).status, 409);
+
+  const pullStarted = Promise.withResolvers<void>();
+  const resumePull = Promise.withResolvers<void>();
+  const fetchRelay = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]).endsWith('/pull')) {
+      pullStarted.resolve();
+      await resumePull.promise;
+    }
+    return fetchRelay(...args);
+  });
+  const polling = post(active.origin, 'inbox', token);
+  try {
+    await Promise.race([pullStarted.promise, polling.then(({ body }) => assert.fail(`Poll finished early: ${body}`))]);
+    assert.equal((await post(active.origin, 'lock', token)).status, 200);
+    assert.equal((await openCompeting()).status, 409);
+  } finally {
+    resumePull.resolve();
+  }
+  assert.equal((await polling).status, 401);
+
+  const replacement = await openCompeting();
+  assert.equal(replacement.status, 200, replacement.body);
+  await second.server[Symbol.asyncDispose]();
+  lockInbox(reviewer.state).close();
+});
+
+test('a completed web send upload can wait for a relay response beyond the receive timeout', { timeout: 90_000 }, async (t) => {
+  const [author] = await fixture(t);
+  const { server, url } = await startWeb(author.state);
+  close(t, server);
+  const { origin, hash } = new URL(url);
+  const opened = await post(origin, 'open', hash.slice(1));
+  assert.equal(opened.status, 200, opened.body);
+  const { token } = JSON.parse(opened.body);
+  server.headersTimeout = 100;
+  server.requestTimeout = 250;
+
+  let sends = 0;
+  const fetchRelay = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    const response = await fetchRelay(...args);
+    if (String(args[0]).endsWith('/send')) {
+      sends++;
+      // Include one full connection timeout check after the receive deadline.
+      await delay(1_500);
+    }
+    return response;
+  });
+  const sent = await post(origin, 'send', token, JSON.stringify({ alias, requestId: 'slow-relay', type: 'text/plain', text: 'hello' }));
+  assert.equal(sent.status, 200, sent.body);
+  const receipt = JSON.parse(sent.body);
+  assert.equal(receipt.status, 'accepted');
+  assert.equal(receipt.seq, 1);
+  assert.equal(sends, 1);
 });

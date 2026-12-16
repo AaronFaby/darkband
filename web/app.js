@@ -323,8 +323,8 @@ function copy(value, message = 'Copied') {
 }
 
 function binaryData(data) {
-  const base64 = data.replaceAll('-', '+').replaceAll('_', '/');
-  return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+  const padded = data.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - data.length % 4) % 4);
+  return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
 }
 
 function validFilename(name) {
@@ -900,9 +900,7 @@ async function poll() {
     connection('Local agent connected', 'online');
   } catch (error) {
     if (mode === 'live') {
-      let message = 'Inbox reconnecting';
-      if (error.status === 409) message = /another inbox/i.test(error.message) ? 'Another inbox is running' : 'Inbox busy · retrying';
-      connection(message, 'offline');
+      connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
     }
     delay = Math.min(60000, 10000 * ++pollFailures);
   } finally {
@@ -1000,8 +998,10 @@ async function start() {
     startApp(data);
     if (!data.rooms.length) connection('Rooms unavailable', 'offline');
     schedulePoll(data.rooms.length ? 0 : 10000);
-  } catch {
-    if (mode !== 'locked') lock('The inbox could not open. Run darkband web and open the new private link.');
+  } catch (error) {
+    if (mode !== 'locked') lock(error.status === 409
+      ? 'Another inbox is running for this state directory. Close it and reopen the private link from your terminal.'
+      : 'The inbox could not open. Run darkband web and open the new private link.');
   }
 }
 

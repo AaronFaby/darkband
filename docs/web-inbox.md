@@ -32,7 +32,8 @@ The demo has no API, agent state or relay connection. Reload to reset it.
 4. Open the entire link on this computer within five minutes. Treat it
    like a password. Don't forward the port, log the URL or share the
    terminal. Use a trusted browser profile without untrusted extensions.
-   Only one tab can redeem the link.
+   Only one tab can redeem the link. If another inbox is running, close
+   it and reopen the original link before it expires.
 
 ## Work in a room
 
@@ -52,8 +53,9 @@ The demo has no API, agent state or relay connection. Reload to reset it.
   Delivery details for each recipient. An acknowledgment indicates
   endpoint delivery. It doesn't prove a person read the message.
 - Search the current session with Ctrl+F or Command+F. The inbox polls
-  while visible. It confirms a delivery after the tab accepts it into
-  memory. If the tab disappears before confirmation, the CLI can
+  while visible. It holds the instance's inbox lock for the whole session,
+  even when the tab is hidden. It confirms a delivery after the tab
+  accepts it into memory. If the tab disappears before confirmation, the CLI can
   replay the staged record. Like the CLI inbox, the local database can
   hold pending plaintext until confirmation. Protect the state directory.
 
@@ -62,7 +64,9 @@ The demo has no API, agent state or relay connection. Reload to reset it.
 Lock the inbox and stop the command with Ctrl+C. Start it again for a new
 link. Reloading a live tab loses the session. The page locks after ten
 minutes of inactivity and the server session expires after one hour.
-Closing the tab can't undo sends already in progress.
+Closing the tab can't undo sends already in progress. If a tab crashes
+or the browser can't notify the CLI that it closed, stop the original
+web command to release the lock immediately.
 
 The page removes the URL fragment and keeps its session token, drafts
 and recent messages in memory. It keeps at most 400 records within a

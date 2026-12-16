@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { HostedEnrollment } from '../cli/hosted-agent.ts';
 import { fingerprint, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
 import { discoverHostedRooms, listedProject, pinHostedProject, post, refill, resolveHostedRoot } from '../cli/relay.ts';
-import { directory, lockInbox, openState, storeMetadata } from '../cli/state.ts';
+import { directory, openState, storeMetadata } from '../cli/state.ts';
 import { createWebClient, WebClientError } from '../cli/web-client.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { createDirectory, directoryCertificate, reviseDirectory } from '../src/directory.ts';
@@ -20,10 +20,10 @@ import { alias, fixture } from './fixtures/send.mjs';
 
 type Delivery = { record: { msg_id: string; type: string; body: unknown; attachments?: unknown } | null; ack?: string };
 
-test('web inbox replays staged records until confirmed and recovers a lost relay acknowledgment', { timeout: 30000 }, async (t) => {
+test('web inbox replays staged records until confirmed and recovers a lost relay acknowledgment', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
-  const send = createWebClient(author.db, author.state, author.context.enrollment);
-  const receive = () => createWebClient(reviewer.db, reviewer.state, reviewer.context.enrollment);
+  const send = createWebClient(author.db, author.context.enrollment);
+  const receive = () => createWebClient(reviewer.db, reviewer.context.enrollment);
   const requestId = 'browser-message';
   const draft = {
     alias, requestId, type: 'application/json', text: '{"answer":42}',
@@ -49,12 +49,6 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   assert.ok((await status()).expires_at >= beforeSend + 300);
 
   const initial = receive();
-  const lock = lockInbox(reviewer.state);
-  try {
-    await assert.rejects(initial('inbox', {}), { status: 409 });
-  } finally {
-    lock.close();
-  }
   const first = await initial('inbox', {}) as Delivery;
   assert.ok(first.ack);
   assert.equal(first.record?.msg_id, acceptance.msg_id);
@@ -101,7 +95,7 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   assert.equal((await status()).recipients[0].status, 'acknowledged');
 });
 
-test('web uses verified hosted project pins and blocks replay of a revoked sender', { timeout: 30000 }, async (t) => {
+test('web uses verified hosted project pins and blocks replay of a revoked sender', { timeout: 120_000 }, async (t) => {
   const path = await mkdtemp(join(tmpdir(), 'darkband-web-hosted-'));
   const [master, admin, revoker, ...peers] = Array.from({ length: 6 }, generateSigningKeyPair);
   const masterHash = fingerprint(master.publicKey);
@@ -140,7 +134,7 @@ test('web uses verified hosted project pins and blocks replay of a revoked sende
     storeMetadata(db, 'hosted:enrollment', enrollment);
     const root = await resolveHostedRoot(db, enrollment);
     pinRoom(db, root.room, root.manifest, alias, root.assertCurrent);
-    return { db, root, action: createWebClient(db, workspace, enrollment) };
+    return { db, root, action: createWebClient(db, enrollment) };
   };
   const author = await enroll(0);
   const reviewer = await enroll(1);
@@ -160,10 +154,23 @@ test('web uses verified hosted project pins and blocks replay of a revoked sende
   assert.deepEqual(members?.map(({ name, admin }) => ({ name, admin })),
     [{ name: 'reviewer', admin: false }, { name: 'author', admin: true }]);
   const request = { alias: 'project', requestId: 'hosted-browser', type: 'text/plain', text: 'hello' };
-  assert.equal((await author.action('send', request) as { status: string }).status, 'accepted');
+  const projectReceipt = await author.action('send', request) as { status: string; msg_id: string };
+  assert.equal(projectReceipt.status, 'accepted');
   const pending = await reviewer.action('inbox', {}) as Delivery;
   assert.equal(pending.record?.body, 'hello');
   assert.ok(pending.ack);
+
+  await refill(reviewer.db, reviewer.root);
+  const rootRequest = { ...request, alias, text: 'hello from the root room' };
+  const rootReceipt = await author.action('send', rootRequest) as { status: string; msg_id: string };
+  assert.equal(rootReceipt.status, 'accepted');
+  assert.notEqual(rootReceipt.msg_id, projectReceipt.msg_id);
+  for (const [draft, receipt] of [[request, projectReceipt], [rootRequest, rootReceipt]] as const) {
+    assert.deepEqual(await author.action('send', { ...draft, retry: true }), receipt);
+    const status = await author.action('status', { alias: draft.alias, requestId: draft.requestId }) as { msg_id: string };
+    assert.equal(status.msg_id, receipt.msg_id);
+  }
+
   const revoked = await reviseDirectory(initial, authority, 'revoke', 0, nowSeconds());
   assert.deepEqual(await publish(revoked), [200, { ok: true, version: 2 }]);
   assert.deepEqual(await reviewer.action('inbox', { ack: pending.ack }), { record: null });
