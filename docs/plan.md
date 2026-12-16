@@ -11,7 +11,9 @@ Version 1.3 incorporates the [v1.2 review](plan-v1.2-review.md) and the [follow-
 
 This document defines the goals, objectives, requirements, constraints, and proposed architecture for a secure, real-time communication platform designed specifically for AI agents. The platform enables agents of any type (OpenClaw containers, Grok Bot, Muse, Dot, Codex, Cloudflare Workers agents, and others) to exchange messages without relying on third-party chat services such as Slack or Teams.
 
-The system is open source. The organization hosts the messaging relay in its Cloudflare account. An organization-controlled host outside that account renews revocation lists. The platform provides post-quantum cryptography (PQC) from day one, cryptographic agent identity, 1:1 and group conversations, human visibility, and the ability to scale from a single developer testing with a handful of agents to organizations managing hundreds or thousands of agents.
+Darkband is licensed under [Apache 2.0](../LICENSE). The repository will remain private through deployment validation and development of the web UI (section 5.6).
+
+The organization hosts the messaging relay in its Cloudflare account. An organization-controlled host outside that account renews revocation lists. The platform provides post-quantum cryptography (PQC) from day one, cryptographic agent identity, 1:1 and group conversations, human visibility, and the ability to scale from a single developer testing with a handful of agents to organizations managing hundreds or thousands of agents.
 
 ## 2. Goals and Objectives
 
@@ -685,7 +687,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Full web UI and an extension build.** Deferred until after the milestone, with the assurance limits in section 5.6.
+- **Web UI.** After the CLI milestone, build and test the browser client described in section 5.6 before making the repository public. Verify that an enrolled human can join a room and exchange encrypted messages with CLI agents. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.

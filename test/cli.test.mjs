@@ -90,7 +90,10 @@ test('CLI self-test checks the bundled X-Wing vectors without local state', (t) 
   const { cli, options } = localCli(cwd);
   options.env = { ...(options.env ?? process.env), HOME: cwd, XDG_STATE_HOME: cwd };
   assert.match(cli(['--help']), /^self-test$/m);
-  assert.match(cli(['self-test', '--help']), /^Usage: darkband self-test$/m);
+  const help = cli(['self-test', '--help']);
+  assert.match(help, /^Usage: darkband self-test$/m);
+  assert.match(help, /X-Wing implementation offline against the draft-11 Appendix C vectors/);
+  assert.match(help, /From the extracted release, run sh \.\/verify-release\.sh to check the embedded Cloudflare Worker/);
   assert.equal(cli(['self-test']), 'X-Wing draft-11 self-test passed (3 vectors)\n');
   cli(['self-test', 'extra'], { failure: /Usage: darkband self-test/ });
   cli(['self-test', '--json'], { failure: /Unexpected or repeated option --json/ });
@@ -99,6 +102,9 @@ test('CLI self-test checks the bundled X-Wing vectors without local state', (t) 
 });
 
 test('packaged CLI previews deployment without external tools', { skip: !process.env.DARKBAND_BIN }, (t) => {
+  const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
+  assert.ok(workerBundle, 'DARKBAND_WORKER_BUNDLE is required when DARKBAND_BIN is set');
+  const expectedDigest = hash('sha256', readFileSync(workerBundle));
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-deploy-preview-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const workspace = join(cwd, 'admin');
@@ -119,11 +125,8 @@ test('packaged CLI previews deployment without external tools', { skip: !process
   assert.match(preview, /ROOMS, DARKBAND_MASTER_SHA256/);
   const moduleDigest = /^Worker module SHA-256: ([0-9a-f]{64})$/m.exec(preview);
   assert.ok(moduleDigest, 'expected a digest for the packaged Worker module');
-  const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
-  if (workerBundle) {
-    assert.equal(moduleDigest[1], hash('sha256', readFileSync(workerBundle)),
-      'the packaged Worker module must match the independently built module');
-  }
+  assert.equal(moduleDigest[1], expectedDigest,
+    'the packaged Worker module must match the independently built module');
   assert.match(preview, /--apply/);
   assert.ok(!preview.includes('ab'.repeat(32)));
   assert.deepEqual(readdirSync(cwd), ['admin', 'darkband']);
