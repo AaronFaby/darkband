@@ -198,7 +198,10 @@ function help(command?: string) {
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
     console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
   }
-  if (command === 'self-test') console.log('\nCheck the X-Wing draft-11 Appendix C vectors offline.');
+  if (command === 'self-test') {
+    console.log('\nCheck the X-Wing implementation offline against the draft-11 Appendix C vectors.');
+    console.log('From the extracted release, run sh ./verify-release.sh to check the embedded Cloudflare Worker with an offline deployment preview.');
+  }
 }
 
 function required(value: string | undefined, option: string): string {
