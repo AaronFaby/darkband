@@ -108,30 +108,25 @@ for file in test/hosted-*.test.mjs; do
 done
 
 run_check unit unit_checks &
-unit_pid=$!
-run_check local test_shard local "${local_files[@]}" &
 workers=("$!")
+run_check local test_shard local "${local_files[@]}" &
+workers+=("$!")
 for i in "${!patterns[@]}"; do
   run_check "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
 done
 
 status=0
-wait "$unit_pid" || status=1
+# Packaged CLI previews have a short deadline and can time out under source test load.
+for pid in "${workers[@]}"; do wait "$pid" || status=1; done
 export PATH="$node26:$PATH" CF_SEND_TELEMETRY=false
 if run_check packaged-build packaged_build; then
   export DARKBAND_BIN="$PWD/dist/darkband"
   export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
-  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs test/cli-interop.test.mjs &
-  workers+=("$!")
-  for i in "${!patterns[@]}"; do
-    run_check "packaged-hosted-cli-$i" test_shard "packaged-hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
-    workers+=("$!")
-  done
+  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/cli-interop.test.mjs || status=1
 else
   status=1
 fi
 
-for pid in "${workers[@]}"; do wait "$pid" || status=1; done
 [[ $status -eq 0 ]] || fail 'One or more checks failed'
 printf 'Darkband CI: all checks passed\n'
