@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Darkband</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="logo" viewBox="0 0 40 40">
+      <rect x="1" y="1" width="38" height="38" rx="12" fill="#231c42" stroke="#52407f"/>
+      <ellipse cx="20" cy="20" rx="12.9" ry="6.8" transform="rotate(-43 20 20)" fill="none" stroke="#ab8cff" stroke-width="1.75"/>
+      <path d="M11.7 11.5c2-2.1 7.9 0 12.4 4.5 4.6 4.6 6.8 10.5 4.5 12.7-2.2 2.2-8-.1-12.6-4.7-4.5-4.5-6.5-10.5-4.3-12.5Z" fill="none" stroke="#7757cc" stroke-width="1.3"/>
+      <circle cx="20" cy="20" r="3.35" fill="#dbc9ff"/>
+      <circle cx="29.1" cy="12.3" r="2.4" fill="#c6adff"/>
+      <circle cx="11.1" cy="27.8" r="1.4" fill="#ab8cff"/>
+    </symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="hash" viewBox="0 0 24 24"><path d="M10 4 7 20m10-16-3 16M5 9h15M4 15h15"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="10" rx="2"/><path d="M8.5 10.5V7a3.5 3.5 0 0 1 7 0v3.5M12 14.5v2"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6v5.5c0 4.3 2.7 7 7 9 4.3-2 7-4.7 7-9V6l-7-2.5Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="side" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14.5 5v14"/></symbol>
+    <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="m8 13.5 6.7-6.7a2.1 2.1 0 0 1 3 3l-8 8a4 4 0 1 1-5.6-5.7l8.1-8.2"/></symbol>
+    <symbol id="send-icon" viewBox="0 0 24 24"><path d="m4 4 16 8-16 8 3.5-8L4 4Zm3.5 8H20"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-2-13-4 16"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M7 3.5h6l5 5v10.8a1.2 1.2 0 0 1-1.2 1.2H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z"/><path d="M13 3.5v5h5M9.5 13h5M9.5 16h5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 4 4L19 5"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M19.5 9a8 8 0 1 0 0 6m0-10v4h-4"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="9" r="4"/><path d="m11 12 8 8m-4-4 2-2m0 4 2-2"/></symbol>
+    <symbol id="users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m2 2a4 4 0 0 1 3 4v2"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+  </svg>
+
+  <section class="gate" id="gate">
+    <div class="gate-card">
+      <svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg>
+      <h1>Darkband</h1>
+      <p id="gate-message" role="status">Opening your private inbox…</p>
+    </div>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <aside id="sidebar" class="sidebar" aria-label="Rooms">
+      <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg><span>Darkband</span></div>
+      <div class="workspace-label"><span class="workspace-dot"></span><span id="workspace-name">Private workspace</span></div>
+      <label class="search-field room-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-query" type="search" aria-label="Find a room" placeholder="Find a room" autocomplete="off"><kbd id="room-shortcut">⌘ K</kbd></label>
+      <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
+      <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
+      <div class="sidebar-bottom">
+        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div>
+        <div class="profile">
+          <div id="profile-avatar"></div>
+          <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span></div>
+          <button type="button" id="lock-app" class="icon-button" aria-label="Lock inbox" title="Lock inbox"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg></button>
+        </div>
+      </div>
+    </aside>
+    <button type="button" id="scrim" class="scrim" aria-label="Close sidebar" hidden></button>
+    <main id="main" class="main">
+      <header class="thread-header">
+        <button id="show-rooms" type="button" class="icon-button mobile-rooms" aria-label="Show rooms" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#menu"></use></svg></button>
+        <div id="room-mark" class="room-mark"><svg class="icon" aria-hidden="true"><use href="#hash"></use></svg></div>
+        <div class="thread-label"><h1 id="room-title">Inbox</h1><span id="room-security"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span>End-to-end encrypted</span></span></div>
+        <div class="thread-actions">
+          <button id="member-stack" type="button" class="member-stack" title="Room members" aria-label="Room members"></button>
+          <span class="header-divider"></span>
+          <button id="message-search-toggle" class="icon-button" type="button" aria-label="Search messages" aria-controls="message-search" aria-expanded="false" title="Search messages (Control or Command + F)"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg></button>
+          <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="true" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
+        </div>
+      </header>
+      <div id="message-search" class="message-search" hidden>
+        <label class="search-field"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="message-query" type="search" aria-label="Search messages in this room" placeholder="Search this room" autocomplete="off"></label>
+        <span id="search-count" role="status"></span>
+        <button id="close-search" class="icon-button" type="button" aria-label="Close message search"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+      </div>
+      <div id="thread" class="thread" tabindex="0" aria-label="Messages">
+        <div id="thread-content" class="thread-content"></div>
+      </div>
+      <div class="composer-area" id="composer-area" hidden>
+        <form id="composer" class="composer">
+          <div id="chips" class="chips" hidden></div>
+          <textarea id="message-input" aria-label="Message" placeholder="Write a message…" rows="2" autocomplete="off" spellcheck="false"></textarea>
+          <div class="composer-controls">
+            <input type="file" id="file-input" multiple hidden aria-label="Choose files to attach">
+            <button id="attach" class="icon-button" type="button" aria-label="Attach files" title="Attach files"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg></button>
+            <button id="format" class="icon-button format-button" type="button" aria-pressed="false" aria-label="Compose JSON" title="Compose JSON"><svg class="icon" aria-hidden="true"><use href="#code"></use></svg></button>
+            <span class="composer-divider"></span>
+            <label class="ttl" title="Message expiration"><svg class="icon" aria-hidden="true"><use href="#clock"></use></svg><select id="ttl" aria-label="Message expiration"><option value="3600">1 hour</option><option value="86400">24 hours</option><option value="604800" selected>7 days</option><option value="2592000">30 days</option></select><svg class="icon ttl-chevron" aria-hidden="true"><use href="#chevron"></use></svg></label>
+            <span id="composer-error" class="composer-error" role="alert"></span>
+            <button class="send-button" id="send" type="submit" aria-label="Send message" title="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg></button>
+          </div>
+        </form>
+        <div class="composer-note"><span><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span id="composer-privacy">Sealed by your local Darkband agent</span></span><span class="keyboard-note"><kbd>↵</kbd> to send <span class="note-dot">·</span> <kbd>⇧ ↵</kbd> new line</span></div>
+      </div>
+    </main>
+
+    <aside id="details" class="details" aria-label="Room details">
+      <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
+      <div id="details-content" class="details-content"></div>
+    </aside>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </div>
+
+  <dialog id="rooms-dialog">
+    <div class="dialog-header"><h2>Manage rooms</h2><button id="close-room-guide" type="button" class="icon-button" aria-label="Close room guide"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+    <p id="room-guide"></p>
+    <p id="room-guide-error" class="guide-error" role="alert"></p>
+    <div class="dialog-actions"><button id="refresh-rooms" class="primary" type="button">Refresh rooms</button></div>
+  </dialog>
+  <dialog id="delivery-dialog">
+    <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+    <div id="delivery-content"></div>
+    <div class="dialog-actions"><button id="refresh-delivery" class="primary" type="button">Refresh status</button></div>
+  </dialog>
+</body>
+</html>

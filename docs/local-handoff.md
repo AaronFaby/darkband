@@ -30,7 +30,7 @@ npm run build:cli
 ```
 
 The [single executable](https://nodejs.org/api/single-executable-applications.html)
-includes the client, its runtime and the Worker for
+includes the client, its runtime, the [web inbox](web-inbox.md) and the Worker for
 [Cloudflare deployment](hosted-relay.md#create-a-worker-with-the-cli).
 Copy `dist/darkband` to the agent's
 environment on the same operating system and architecture. This local
@@ -111,6 +111,12 @@ and operator each receive both the original request and the reply. Run
 `"$db" inbox --state-dir "$run/tester" --json` to read the tester's copy.
 
 ## Send, go offline and reply
+
+To try this exchange in the [web inbox](web-inbox.md), run the author's
+first send below, then run `"$db" web --state-dir "$run/reviewer"` in
+place of the reviewer's inbox and send commands. Open the private link,
+reply in `code-review`, then stop the web process with Ctrl+C and
+continue with the author's inbox commands.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |

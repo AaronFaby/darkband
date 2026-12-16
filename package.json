@@ -9,6 +9,7 @@
   "scripts": {
     "demo": "node examples/handoff.ts",
     "relay": "node relay/serve.mjs",
+    "web": "node cli/darkband.ts web",
     "build:cli": "node scripts/build-cli.mjs",
     "test": "npm run test:node",
     "test:node": "node --test --test-concurrency=8 test/*.test.ts",

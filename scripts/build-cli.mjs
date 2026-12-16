@@ -38,7 +38,8 @@ try {
   });
   await writeFile(config, JSON.stringify({
     main, mainFormat: 'module', output, disableExperimentalSEAWarning: true,
-    assets: { 'worker-output': workerOutput },
+    assets: { 'worker-output': workerOutput, ...Object.fromEntries(['index.html', 'app.js', 'style.css'].map((file) =>
+      [`web/${file}`, fileURLToPath(new URL(`../web/${file}`, import.meta.url))])) },
   }));
   execFileSync(process.execPath, ['--build-sea', config], { stdio: 'inherit' });
   if (macOS) execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', output], { stdio: 'inherit' });

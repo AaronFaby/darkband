@@ -116,14 +116,16 @@ function openDatabase(file: string) {
   return new DatabaseSync(file);
 }
 
-export function openExistingState(workspace: string): DatabaseSync {
+export function openExistingState(
+  workspace: string, missingStateMessage = 'Initialize hosted administrator state with init --remote first',
+): DatabaseSync {
   try {
     const file = join(directory(workspace, false, true), 'state.sqlite');
     requireDatabase(file, constants.O_RDONLY);
     return new DatabaseSync(file, { readOnly: true, timeout: 5000 });
   } catch (error) {
     if (!hasCode(error, 'ENOENT')) throw error;
-    throw new Error('Initialize hosted administrator state with init --remote first');
+    throw new Error(missingStateMessage);
   }
 }
 

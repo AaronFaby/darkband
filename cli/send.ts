@@ -3,7 +3,8 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { basename } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdin } from 'node:process';
-import { encodePlaintext, MAX_RECIPIENTS, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody, type Payload } from '../src/crypto/pairwise-wire.ts';
+import { encodePlaintext, MAX_RECIPIENTS, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody,
+  type Attachment, type Payload } from '../src/crypto/pairwise-wire.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { sealSessions, type SendState } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
@@ -31,12 +32,15 @@ type Recipient = { instance_id: string; status: 'queued' }
   | { instance_id: string; status: 'skipped'; reason: 'revoked' | 'expired' | 'no_prekey' };
 type Receipt = { request_id: string; msg_id: string; seq: number; status: 'accepted';
   recipients: Recipient[] };
+type PendingSend = { status: 'pending'; request_id: string; msg_id: string };
+type SendInput = { payload: Payload; digest: string };
 type DeliveryStatus = 'queued' | 'pulled' | 'acknowledged';
 type SavedSession = { state: SendState; acknowledged: boolean; opening: boolean };
 type SessionRow = { recipient_id: string; session_id: string | null; state: string; acknowledged: number; send_expires_at: number | null };
 type SessionOffer = { instance: string; session_id: string; next: number | null; acknowledged?: true };
 
 class ClaimedRecipientsChangedError extends Error {}
+export class SendInputError extends Error {}
 
 export const MAX_MESSAGE_TTL = 30 * 86400;
 const DEFAULT_MESSAGE_TTL = 7 * 86400;
@@ -77,6 +81,7 @@ function readAttachment(path: string, bytes: Buffer, limit: number): number | un
 }
 
 function readAttachments(paths: readonly string[]): NonNullable<Payload['attachments']> {
+  if (paths.length === 0) return [];
   const bytes = Buffer.alloc(Math.floor(MAX_WIRE_BYTES * 3 / 4) + 1);
   const attachments = [];
   let remaining = MAX_WIRE_BYTES;
@@ -100,7 +105,21 @@ function readAttachments(paths: readonly string[]): NonNullable<Payload['attachm
   }
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[]): Promise<{ payload: Payload; digest: string }> {
+function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[]): SendInput {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
+  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
+  const attachments = loadAttachments();
+  if (attachments.length > 0) payload.attachments = attachments;
+  encodePlaintext(payload).fill(0);
+  let digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
+  if (payload.attachments) {
+    digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
+      .update(JSON.stringify(payload.attachments)).digest('hex');
+  }
+  return { payload, digest };
+}
+
+async function readInput(type: Payload['type'], paths: readonly string[]): Promise<SendInput> {
   const chunks: Buffer[] = [];
   let length = 0;
   try {
@@ -112,16 +131,7 @@ async function readInput(type: Payload['type'], paths: readonly string[]): Promi
     }
     const input = Buffer.concat(chunks);
     try {
-      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
-      const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
-      if (paths.length > 0) payload.attachments = readAttachments(paths);
-      encodePlaintext(payload).fill(0);
-      let digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
-      if (payload.attachments) {
-        digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
-          .update(JSON.stringify(payload.attachments)).digest('hex');
-      }
-      return { payload, digest };
+      return prepareInput(type, input, () => readAttachments(paths));
     } finally {
       input.fill(0);
     }
@@ -386,19 +396,39 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
   return previous;
 }
 
-function writePending(record: SendRecord, json: boolean, strict: boolean): false {
-  console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${record.request_id}`);
-  if (json) console.log(JSON.stringify({ status: 'pending', request_id: record.request_id, msg_id: record.message_id }));
-  return false;
-}
-
-function writeReceipt(receipt: Receipt, json: boolean): void {
-  console.log(json ? JSON.stringify(receipt) : `Accepted ${receipt.msg_id} at sequence ${receipt.seq}`);
-}
-
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = [],
   ttl?: number): Promise<boolean> {
+  const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, () => readInput(type, paths), ttl,
+    (id) => console.error(`Request ID ${id}`));
+  if (result.status === 'pending') {
+    console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${result.request_id}`);
+    if (json) console.log(JSON.stringify(result));
+    return false;
+  }
+  console.log(json ? JSON.stringify(result) : `Accepted ${result.msg_id} at sequence ${result.seq}`);
+  return true;
+}
+
+export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string,
+  retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number) {
+  const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
+    if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
+    const buffer = Buffer.from(text, 'utf8');
+    try {
+      return prepareInput(type, buffer, () => attachments);
+    } catch (error) {
+      throw new SendInputError('Check the message format and attachment names, encoding, and total size', { cause: error });
+    } finally {
+      buffer.fill(0);
+    }
+  }, ttl);
+  return result;
+}
+
+async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
+  retry: string | undefined, read: () => SendInput | Promise<SendInput>, ttl?: number,
+  announce?: (id: string) => void): Promise<{ result: Receipt | PendingSend; strict?: boolean }> {
   if (ttl !== undefined) {
     if (retry !== undefined) throw new Error('--ttl is only for new sends. Retries keep the original expiry');
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > MAX_MESSAGE_TTL) {
@@ -409,7 +439,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
   const row = pinnedRoom(db, alias);
   const id = retry ?? requestId ?? randomId();
   requireRequestId(id);
-  const input = await readInput(type, paths);
+  const input = await read();
   const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
     db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
@@ -431,11 +461,8 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     return created;
   });
   if (!record) throw new Error('Retry request ID is missing or expired');
-  if (requestId === undefined && retry === undefined) console.error(`Request ID ${id}`);
-  if (record.receipt) {
-    writeReceipt(JSON.parse(record.receipt) as Receipt, json);
-    return true;
-  }
+  if (requestId === undefined && retry === undefined) announce?.(id);
+  if (record.receipt) return { result: JSON.parse(record.receipt) as Receipt };
   let context = await resolveRoom(db, row, enrollment);
   let wire = record.wire ?? undefined;
   let replacing: string | null = null;
@@ -449,7 +476,9 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
         if (context.directory) context = await resolveRoom(db, row, enrollment);
         continue;
       }
-      if (wire === undefined) return writePending(record, json, context.room.strict);
+      if (wire === undefined) return {
+        result: { status: 'pending', request_id: record.request_id, msg_id: record.message_id }, strict: context.room.strict,
+      };
       replacing = null;
     }
     try {
@@ -492,8 +521,7 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
     db.prepare('UPDATE sends SET receipt = ? WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
     return receipt;
   });
-  writeReceipt(receipt, json);
-  return true;
+  return { result: receipt };
 }
 
 function deliveryStatuses(response: unknown, receipt: Receipt, expiry: number, addressed: string[]): Map<string, DeliveryStatus> {
@@ -514,6 +542,17 @@ function deliveryStatuses(response: unknown, receipt: Receipt, expiry: number, a
 }
 
 export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string, json: boolean): Promise<void> {
+  const status = await messageStatus(db, enrollment, alias, id);
+  if (json) console.log(JSON.stringify(status));
+  else {
+    console.log(`${status.msg_id} at sequence ${status.seq}, expires ${new Date(status.expires_at * 1000).toISOString()}`);
+    for (const entry of status.recipients) {
+      console.log(`${entry.instance_id} ${entry.status}${'reason' in entry ? ` (${entry.reason})` : ''}`);
+    }
+  }
+}
+
+export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string) {
   requireRequestId(id);
   pruneSecrets(db, nowSeconds());
   const row = pinnedRoom(db, alias);
@@ -541,11 +580,5 @@ export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias
     instance_id: entry.instance_id, status: statuses.get(entry.instance_id)!,
   });
   const { msg_id, seq } = receipt;
-  if (json) console.log(JSON.stringify({ request_id: id, msg_id, seq, expires_at: record.expires_at, recipients }));
-  else {
-    console.log(`${msg_id} at sequence ${seq}, expires ${new Date(record.expires_at * 1000).toISOString()}`);
-    for (const entry of recipients) {
-      console.log(`${entry.instance_id} ${entry.status}${'reason' in entry ? ` (${entry.reason})` : ''}`);
-    }
-  }
+  return { request_id: id, msg_id, seq, expires_at: record.expires_at, recipients };
 }

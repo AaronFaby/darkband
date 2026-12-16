@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -17,6 +18,8 @@ import { lockInbox, pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 
 type Delivery = { seq: number; wire: string } | { seq: number; expired: true };
 type PendingOutput = { seq: number; line: string };
+export type StagedReceipt = { seq: number; digest: string; joined?: number };
+export type InboxPollState = { cursor?: number; joined?: number; refilledAt?: number };
 type RefreshRoom = (context: PreparedRoom) => Promise<PreparedRoom | undefined>;
 type Consumed = {
   state: ReceiveState; prekey?: { id: string; kind: PrekeyKind }; senderId: string; messageId: string;
@@ -67,7 +70,7 @@ async function acknowledge(db: DatabaseSync, context: PreparedRoom, seq: number,
   }
 }
 
-async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRoom, replayAck: boolean): Promise<PreparedRoom> {
+async function verifiedPending(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRoom) {
   requireOperational(context);
   const roomId = context.room.id;
   const readPending = () => db.prepare('SELECT seq, line FROM pending_output WHERE room_id = ?')
@@ -105,18 +108,32 @@ async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRo
     }
     break;
   }
+  if (pending && pending.seq <= cursor) throw new Error('Pending output is behind the inbox cursor');
+  return { context, pending, cursor };
+}
+
+function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pending: PendingOutput): void {
+  transaction(db, () => {
+    requireOperational(context);
+    const roomId = context.room.id;
+    const deleted = db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ? AND line = ?')
+      .run(roomId, pending.seq, pending.line);
+    if (deleted.changes !== 1) throw new Error('Pending inbox output changed');
+    advance(db, roomId, cursor, pending.seq);
+  });
+}
+
+async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRoom, replayAck: boolean): Promise<PreparedRoom> {
+  const verified = await verifiedPending(db, context, refresh);
+  const { pending, cursor } = verified;
+  context = verified.context;
   await postSessionAcks(db, context);
   if (pending) {
-    if (pending.seq <= cursor) throw new Error('Pending output is behind the inbox cursor');
     requireOperational(context);
     await new Promise<void>((resolve, reject) => {
       stdout.write(pending.line + '\n', (error) => error ? reject(error) : resolve());
     });
-    transaction(db, () => {
-      requireOperational(context);
-      advance(db, roomId, cursor, pending.seq);
-      db.prepare('DELETE FROM pending_output WHERE room_id = ?').run(roomId);
-    });
+    checkpoint(db, context, cursor, pending);
   }
   const ack = pending?.seq ?? cursor;
   if ((pending || replayAck) && ack > 0) return (await acknowledge(db, context, ack, refresh)) ?? context;
@@ -336,6 +353,73 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   if (usedPrekey?.kind === 'fallback') await refillFallback(db, context);
 }
 
+function roomResolution(db: DatabaseSync, room: PinnedRoom, enrollment: Enrollment, cache: RoomCache) {
+  const resolveFresh = () => {
+    delete cache.root;
+    delete cache.rooms;
+    return resolveRoom(db, room, enrollment, cache);
+  };
+  const refresh: RefreshRoom = async (previous) => {
+    const refreshed = await resolveFresh();
+    if (refreshed.directory?.body !== previous.directory?.body
+      || refreshed.room.membership?.head !== previous.room.membership?.head) return refreshed;
+  };
+  return { refresh, resolveFresh };
+}
+
+function stagedReceipt(context: PreparedRoom, pending: PendingOutput): StagedReceipt {
+  return { seq: pending.seq, joined: joinedAt(context), digest: createHash('sha256').update(pending.line).digest('hex') };
+}
+
+export async function pollInboxRoom(db: DatabaseSync, enrollment: Enrollment, room: PinnedRoom, cache: RoomCache,
+  state: InboxPollState, confirmation?: StagedReceipt) {
+  const { refresh } = roomResolution(db, room, enrollment, cache);
+  let { context, pending, cursor } = await verifiedPending(db, await resolveRoom(db, room, enrollment, cache), refresh);
+  if (state.joined !== joinedAt(context)) {
+    state.joined = joinedAt(context);
+    state.cursor = undefined;
+    state.refilledAt = undefined;
+  }
+  if (pending && confirmation) {
+    const receipt = stagedReceipt(context, pending);
+    if (receipt.seq === confirmation.seq && receipt.joined === confirmation.joined && receipt.digest === confirmation.digest) {
+      await postSessionAcks(db, context);
+      checkpoint(db, context, cursor, pending);
+      cursor = pending.seq;
+      pending = undefined;
+    }
+  }
+  if (cursor !== state.cursor) {
+    if (cursor > 0) {
+      const refreshed = await acknowledge(db, context, cursor, refresh);
+      if (refreshed) {
+        state.cursor = undefined;
+        state.refilledAt = undefined;
+        return;
+      }
+    }
+    state.cursor = cursor;
+  }
+  if (pending) {
+    requireOperational(context);
+    return { record: JSON.parse(pending.line) as unknown, receipt: stagedReceipt(context, pending) };
+  }
+  if (confirmation) return;
+  if (state.refilledAt === undefined || nowSeconds() - state.refilledAt >= 60) {
+    await postSessionAcks(db, context);
+    await refill(db, context);
+    state.refilledAt = nowSeconds();
+  }
+  const delivery = await pull(context, cursor);
+  if (!delivery) return;
+  if (await recordDelivery(db, context, cursor, delivery, refresh)) return;
+  ({ context, pending } = await verifiedPending(db, context, refresh));
+  if (pending) {
+    requireOperational(context);
+    return { record: JSON.parse(pending.line) as unknown, receipt: stagedReceipt(context, pending) };
+  }
+}
+
 export async function resetSession(db: DatabaseSync, enrollment: Enrollment, alias: string, sender: string, sessionId: string) {
   decode(sender, 16);
   decode(sessionId, 32);
@@ -371,16 +455,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
         let project = enrollment.hosted && room.alias !== enrollment.alias;
         try {
           let context = await resolveRoom(db, room, enrollment, cache);
-          const resolveFresh = () => {
-            delete cache.root;
-            delete cache.rooms;
-            return resolveRoom(db, room, enrollment, cache);
-          };
-          const refresh: RefreshRoom = async (previous) => {
-            const refreshed = await resolveFresh();
-            if (refreshed.directory?.body !== previous.directory?.body
-              || refreshed.room.membership?.head !== previous.room.membership?.head) return refreshed;
-          };
+          const { refresh, resolveFresh } = roomResolution(db, room, enrollment, cache);
           project = context.room.membership !== undefined;
           unavailable.delete(room.id);
           // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
