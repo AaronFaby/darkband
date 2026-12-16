@@ -11,7 +11,7 @@ import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
-  type Receipt, type Recipient, sealClaimedSend, sendSubmission } from '../src/room-send.ts';
+  type Receipt, type Recipient, sealClaimedSend, sendSubmission, wireDigest } from '../src/room-send.ts';
 import { HostedDirectoryChangedError } from './hosted-agent.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
@@ -146,7 +146,6 @@ function requireRequestId(id: string): void {
   if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) throw new Error('Invalid request ID');
 }
 
-const wireDigest = (wire: string) => createHash('sha256').update(wire).digest('base64url');
 const expiredSend = () => new Error('Send expired');
 
 function currentSend(db: DatabaseSync, record: SendRecord): SendRecord {
@@ -443,7 +442,7 @@ export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, al
     throw new Error('Invalid saved send receipt or envelope');
   }
   const context = await resolveRoom(db, row, enrollment);
-  const response = await post(context, 'status', { id: record.message_id, digest: wireDigest(record.wire) });
+  const response = await post(context, 'status', { id: record.message_id, digest: await wireDigest(record.wire) });
   const current = currentSend(db, record);
   if (current.wire !== record.wire || current.receipt !== record.receipt || current.expires_at !== record.expires_at
     || current.room_id !== row.id) throw new Error('Saved send changed');

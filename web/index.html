@@ -49,7 +49,7 @@
       <h1 id="gate-title" tabindex="-1">Darkband</h1>
       <p id="gate-message" role="status">Opening your private inbox…</p>
       <div id="native-gate" hidden>
-        <form id="import-invitation" class="gate-form" hidden>
+        <form id="import-invitation" class="invite-form" hidden>
           <label for="invite-file">Signed invitation</label>
           <input type="file" id="invite-file" accept=".json,application/json" required>
           <label for="org-fingerprint">Organization fingerprint</label>
@@ -174,11 +174,37 @@
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
 
-  <dialog id="rooms-dialog">
-    <div class="dialog-header"><h2>Manage rooms</h2><button id="close-room-guide" type="button" class="icon-button" aria-label="Close room guide"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+  <dialog id="rooms-dialog" aria-labelledby="rooms-dialog-title">
+    <div class="dialog-header"><h2 id="rooms-dialog-title">Manage rooms</h2><button id="close-room-guide" type="button" class="icon-button" aria-label="Close room guide"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <p id="room-guide"></p>
+    <form id="project-invite-form" class="invite-form" hidden>
+      <label for="project-invite-file">Signed project invitation</label>
+      <input type="file" id="project-invite-file" accept=".invite,.json,application/json" required>
+      <div class="dialog-actions"><button type="submit" id="review-project" class="primary">Review invitation</button></div>
+    </form>
+    <section id="project-preview" aria-labelledby="project-preview-title" hidden>
+      <h3 id="project-preview-title" class="access-label" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="#shield"></use></svg> Verified project invitation</h3>
+      <p>Compare this room ID, membership epoch, roster and policy with a room administrator through a trusted channel.</p>
+      <dl class="access-fields">
+        <div><dt>Room ID</dt><dd id="project-id" class="identity-id"></dd></div>
+        <div><dt>Membership epoch</dt><dd id="project-epoch"></dd></div>
+        <div><dt>Participants</dt><dd id="project-participants"></dd></div>
+        <div><dt>Co-hosted instances</dt><dd id="project-hosting"></dd></div>
+      </dl>
+      <h3>Current members</h3>
+      <ul id="project-members" class="project-members"></ul>
+      <form id="join-project-form" class="invite-form">
+        <label for="project-alias">Room name in this browser</label>
+        <input type="text" id="project-alias" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" aria-describedby="project-alias-hint" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <p id="project-alias-hint">Start with a letter or number. You can also use dots, underscores and hyphens.</p>
+        <div class="gate-actions">
+          <button id="back-project" type="button" class="subtle-button">Back</button>
+          <button id="join-project" type="submit" class="primary">Confirm and join</button>
+        </div>
+      </form>
+    </section>
     <p id="room-guide-error" class="guide-error" role="alert"></p>
-    <div class="dialog-actions"><button id="refresh-rooms" class="primary" type="button">Refresh rooms</button></div>
+    <div id="room-refresh-actions" class="dialog-actions"><button id="refresh-rooms" class="primary" type="button">Refresh rooms</button></div>
   </dialog>
   <dialog id="delivery-dialog">
     <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>

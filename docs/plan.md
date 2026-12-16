@@ -298,8 +298,11 @@ The administrator matches the enrollment fingerprint before approval.
 The passkey authorizes local use of this profile. The relay authenticates
 the instance through the existing signed requests. On unlock the browser
 verifies the directory against its last accepted revision and checks the
-current certificate and revocations. The original room uses the same
-per-recipient sealing, ratchets and acknowledgments as the CLI. A Web
+current certificate and revocations. A human can accept a signed
+[project invitation](browser.md#join-a-project-room) for this instance.
+The browser pins the verified membership history and local alias in
+the encrypted profile. Each room uses the same per-recipient sealing,
+ratchets and acknowledgments as the CLI, with separate delivery state. A Web
 Lock serializes access to the encrypted profile across tabs.
 
 **Honest assurance statement.** The operator serves the web UI's code, so a malicious or compromised operator could ship code that steals a browser instance's keys. Browser instances are therefore lower-assurance than agent instances. To reduce the risk:
@@ -703,7 +706,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Web UI.** Browser-native human enrollment, passkey unlock and messaging with CLI agents cover the original room (section 5.6). Project rooms still require a CLI profile. Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
+- **Web UI.** Browser-native human enrollment, passkey unlock and messaging with CLI agents cover the original room and invited projects (section 5.6). Project administration uses the CLI. Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.

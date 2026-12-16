@@ -39,7 +39,7 @@ export async function verifyPendingSender(room: Room, own: number, senderId: str
 }
 
 type Rejected = { status: 'rejected'; diagnostic?: 'unaddressed' | 'silent' };
-type Refresh = { status: 'refresh'; error?: EnvelopeError | CertificateValidityError };
+type Refresh = { status: 'refresh'; error?: EnvelopeError | CertificateValidityError; epoch?: number };
 type Addressed = {
   status: 'addressed'; verifiedRoom: Room; parsed: Envelope; senderIndex: number; senderId: string;
   senderAgent: string; messageId: string; sessionId: string; now: number;
@@ -66,7 +66,7 @@ export async function prepareDelivery({ room, own, directory }: { room: Room; ow
   if (senderIndex < 0 && directory) return { status: 'refresh' };
   if (senderIndex < 0 || !verify('asm/v1/envelope', envelopeSignatureInput(header.headerBytes, header.ciphertext),
     header.signature, room.keys[senderIndex])) return { status: 'rejected' };
-  if (room.membership && header.epoch > room.membership.epoch) return { status: 'refresh' };
+  if (room.membership && header.epoch > room.membership.epoch) return { status: 'refresh', epoch: header.epoch };
   const view = membershipAt(room, header.epoch);
   if (!view?.members.includes(senderIndex) || !view.members.includes(own)) return { status: 'rejected' };
 
