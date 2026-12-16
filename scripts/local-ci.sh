@@ -1,0 +1,137 @@
+#!/bin/bash
+# darkband local CI
+set -euo pipefail
+
+fail() {
+  printf 'Darkband CI: %s\n' "$*" >&2
+  exit 1
+}
+
+case ${DARKBAND_CI_HOME:-} in
+  /*) ;;
+  *) fail 'DARKBAND_CI_HOME must be an absolute path' ;;
+esac
+node24="$DARKBAND_CI_HOME/node24/bin"
+node26="$DARKBAND_CI_HOME/node26/bin"
+npm="$node26/npm"
+export PYTHON="$DARKBAND_CI_HOME/python/bin/python"
+export PATH="$node24:$node26:$PATH" CI=true
+unset DARKBAND_BIN DARKBAND_WORKER_BUNDLE
+[[ $("$node24/node" -p 'process.versions.node.split(".")[0]') == 24 ]] || fail 'Node.js 24 is required'
+[[ $("$node26/node" -p 'process.versions.node.split(".")[0]') == 26 ]] || fail 'Node.js 26 is required'
+"$PYTHON" -I - <<'PY'
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+if sys.version_info[:2] != (3, 13):
+    sys.exit("Darkband CI requires Python 3.13")
+for line in Path("python/requirements.txt").read_text().splitlines():
+    requirement = line.partition("#")[0].strip()
+    if not requirement:
+        continue
+    package, separator, pin = requirement.partition("==")
+    if not (package and separator and pin):
+        sys.exit(f"Darkband CI expected an exact Python dependency pin: {requirement}")
+    try:
+        installed = version(package)
+    except PackageNotFoundError:
+        sys.exit(f"Darkband CI requires {requirement}")
+    if installed != pin:
+        sys.exit(f"Darkband CI requires {requirement}, found {package}=={installed}")
+PY
+
+logs=$(mktemp -d "${TMPDIR:-/tmp}/darkband-local-ci.XXXXXX")
+trap 'rm -rf "$logs"' EXIT
+
+run_check() {
+  local label=$1 status=0
+  shift
+  printf 'Darkband CI: %s started\n' "$label"
+  "$@" >"$logs/$label.log" 2>&1 || status=$?
+  if [[ $status -ne 0 ]]; then
+    printf 'Darkband CI: %s failed (%s)\n' "$label" "$status" >&2
+    cat "$logs/$label.log" >&2
+  else
+    printf 'Darkband CI: %s passed\n' "$label"
+  fi
+  return "$status"
+}
+
+test_shard() {
+  local label=$1
+  shift
+  node --test --test-reporter=tap "$@" | tee "$logs/$label.tap" || return
+  if ! awk '/^# tests / { count = $3 } END { exit !(count > 0) }' "$logs/$label.tap"; then
+    printf '%s ran no tests\n' "$label" >&2
+    return 1
+  fi
+}
+
+unit_checks() {
+  "$npm" run typecheck &&
+    "$npm" test &&
+    "$npm" run test:web &&
+    "$npm" run demo &&
+    PYTHONPATH=python "$PYTHON" -m unittest discover -s python/tests -v &&
+    "$npm" run test:interop
+}
+
+packaged_build() (
+  export DARKBAND_MASTER_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+  local isolated="$logs/self-test"
+  ./node_modules/.bin/vite build --configLoader native --sourcemap false --minify oxc &&
+    ./node_modules/.bin/cf deploy --prebuilt --dry-run &&
+    ./node_modules/.bin/cf workers check --prebuilt --outfile "$logs/darkband-worker-startup.cpuprofile" &&
+    "$npm" run build:cli &&
+    mkdir "$isolated" &&
+    cp dist/darkband "$isolated/" &&
+    cd "$isolated" &&
+    PATH="$isolated" NODE_PATH='' NODE_OPTIONS='' HOME="$isolated" XDG_STATE_HOME="$isolated" ./darkband self-test
+)
+
+run_check install "$npm" ci --prefer-offline --no-audit --no-fund
+
+# ci-workflow.test.ts checks that these patterns cover the hosted CLI cases exactly once.
+patterns=()
+while IFS= read -r pattern; do patterns+=("$pattern"); done < <(awk '
+  /^  local:$/ { local_job = 1; next }
+  local_job && /^  [a-z-]+:$/ { exit }
+  local_job && /^ +pattern: / { sub(/^ +pattern: /, ""); print }
+' .github/workflows/test.yml)
+[[ ${#patterns[@]} -eq 3 ]] || fail 'Expected three hosted CLI shards in .github/workflows/test.yml'
+
+hosted_cli=test/hosted-cli.test.mjs
+local_files=(test/relay.test.mjs test/cli.test.mjs test/send.test.mjs)
+for file in test/hosted-*.test.mjs; do
+  if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
+done
+
+run_check unit unit_checks &
+unit_pid=$!
+run_check local test_shard local "${local_files[@]}" &
+workers=("$!")
+for i in "${!patterns[@]}"; do
+  run_check "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
+  workers+=("$!")
+done
+
+status=0
+wait "$unit_pid" || status=1
+export PATH="$node26:$PATH" CF_SEND_TELEMETRY=false
+if run_check packaged-build packaged_build; then
+  export DARKBAND_BIN="$PWD/dist/darkband"
+  export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
+  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs test/cli-interop.test.mjs &
+  workers+=("$!")
+  for i in "${!patterns[@]}"; do
+    run_check "packaged-hosted-cli-$i" test_shard "packaged-hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
+    workers+=("$!")
+  done
+else
+  status=1
+fi
+
+for pid in "${workers[@]}"; do wait "$pid" || status=1; done
+[[ $status -eq 0 ]] || fail 'One or more checks failed'
+printf 'Darkband CI: all checks passed\n'

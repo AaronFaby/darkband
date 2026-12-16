@@ -1,0 +1,4 @@
+#!/bin/bash
+# darkband local CI
+[[ $1 == committed ]] || exit 0
+exec /bin/bash "${0%/*}/darkband-ci" committed

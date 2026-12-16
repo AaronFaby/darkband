@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+test('local CI gates committed branch tips and reports only verified GitHub updates', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-hooks-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = join(cwd, 'bin');
+  mkdirSync(bin);
+  const env = {
+    PATH: `${bin}:${process.env.PATH}`,
+    HOME: cwd,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GH_TOKEN: 'test-token',
+    MOCK_CI: join(cwd, '.git/darkband-ci'),
+  };
+  function run(command: string, args: string[], input = '', succeeds = true) {
+    const result = spawnSync(command, args, { cwd, env, input, encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, succeeds, `${command} ${args.join(' ')}\n${result.stderr}`);
+    return result;
+  }
+  function git(...args: string[]) {
+    return run('git', args).stdout.trim();
+  }
+  const url = 'https://github.com/AaronFaby/darkband.git';
+  git('init', '-q', '--object-format=sha1');
+  git('config', 'user.name', 'Local CI test');
+  git('config', 'user.email', 'test@example.invalid');
+  git('remote', 'add', 'origin', url);
+  writeFileSync(join(cwd, 'snapshot'), 'first\n');
+  git('add', 'snapshot');
+  git('commit', '-qm', 'First');
+  const first = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'snapshot'), 'second\n');
+  git('commit', '-qam', 'Second');
+  const second = git('rev-parse', 'HEAD');
+  writeFileSync(join(cwd, 'snapshot'), 'uncommitted\n');
+
+  mkdirSync(env.MOCK_CI);
+  const mock = (name: string, body: string) => writeFileSync(join(env.MOCK_CI, name), body);
+  const log = (name: string) => readFileSync(join(env.MOCK_CI, name), 'utf8').trim().split('\n').filter(Boolean);
+  mock('suite-log', '');
+  mock('gh-log', '');
+  mock('local-ci.sh', `set -eu
+[[ ! -d .git && -z \${GH_TOKEN:-} && -z \${GIT_CONFIG_GLOBAL:-} ]] || exit 1
+[[ $HOME != "$DARKBAND_CI_HOME" && -d $HOME && -d $TMPDIR ]]
+if read -r unexpected; then exit 1; fi
+cat snapshot >> "$DARKBAND_CI_HOME/suite-log"
+[[ ! -f $DARKBAND_CI_HOME/fail-suite ]]
+`);
+  writeFileSync(join(bin, 'gh'), `#!/bin/bash
+set -eu
+[[ $1 == api && $GH_TOKEN == test-token ]]
+if [[ $2 == graphql ]]; then
+  [[ $3 == --hostname && $4 == github.com && $6 == *AaronFaby*darkband* ]]
+  printf '%s\n' "$8" >> "$MOCK_CI/gh-log"
+  cat "$MOCK_CI/tip"
+else
+  [[ $2 == --hostname && $3 == github.com && $4 == --method && $5 == POST ]]
+  [[ $* == *'state=success'* && $* == *'context=ci/local-macos'* ]]
+  [[ ! -f $MOCK_CI/fail-gh ]] || exit 1
+  printf '%s\n' "$6" >> "$MOCK_CI/gh-log"
+fi
+`, { mode: 0o755 });
+  for (const name of ['pre-push', 'reference-transaction', 'darkband-ci']) {
+    const hook = join(cwd, '.git/hooks', name);
+    copyFileSync(join(import.meta.dirname, '..', 'scripts/ci-hooks', name), hook);
+    chmodSync(hook, 0o755);
+  }
+  const prePush = '.git/hooks/pre-push';
+  const helper = '.git/hooks/darkband-ci';
+  const zero = '0'.repeat(40);
+  const feature = `refs/heads/main ${first} refs/heads/feature ${zero}\n`;
+  const secondBranch = `refs/heads/main ${second} refs/heads/second ${zero}\n`;
+  run(prePush, ['origin', url], feature + secondBranch + feature.replace('feature', 'duplicate') +
+    `(delete) ${zero} refs/heads/delete ${first}\nrefs/tags/test ${second} refs/tags/test ${zero}\n`);
+  assert.deepEqual(log('suite-log'), ['first', 'second']);
+  assert.deepEqual(log('gh-log'), []);
+  assert.equal(readFileSync(join(cwd, 'snapshot'), 'utf8'), 'uncommitted\n');
+
+  // The real committed hook runs for local ref updates. The mock models GitHub's independent view.
+  git('update-ref', 'refs/remotes/upstream/feature', first);
+  git('update-ref', 'refs/remotes/origin/unrelated', first);
+  assert.deepEqual(log('gh-log'), []);
+  mock('tip', second);
+  git('update-ref', 'refs/remotes/origin/feature', first);
+  assert.deepEqual(log('gh-log'), ['ref=refs/heads/feature']);
+  mock('tip', first);
+  mock('fail-gh', '');
+  run(helper, ['report', 'origin', 'feature', first], '', false);
+  rmSync(join(env.MOCK_CI, 'fail-gh'));
+  run(helper, ['report', 'origin', 'feature', first]);
+  assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${first}`);
+  mock('tip', second);
+  git('update-ref', 'refs/remotes/origin/second', second);
+  assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${second}`);
+  run(helper, ['report', 'origin', 'second', second], '', false);
+  run(helper, ['verify', 'origin', 'second', second]);
+  assert.deepEqual(log('suite-log'), ['first', 'second', 'second']);
+
+  // Exercise an actual rejected push with the trusted hook and a disposable local remote.
+  const remote = join(cwd, 'upstream');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'upstream', remote);
+  mock('fail-suite', '');
+  assert.match(run('git', ['push', 'upstream', 'HEAD:refs/heads/feature'], '', false).stderr, /Checks failed/);
+  assert.equal(git('ls-remote', 'upstream'), '');
+  rmSync(join(env.MOCK_CI, 'fail-suite'));
+  git('push', 'upstream', 'HEAD:refs/heads/feature');
+  assert.equal(git('ls-remote', 'upstream'), `${second}\trefs/heads/feature`);
+});

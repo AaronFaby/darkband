@@ -1,0 +1,85 @@
+# Local CI on macOS
+
+Push a branch with `git push` from a configured clone. Git runs the
+checks before sending the branch. Each distinct outgoing branch tip
+gets its own temporary checkout from `git archive`, home directory and
+test state. Uncommitted edits stay out of the run. A failing command
+blocks the push and prints its output in the terminal. Fix the problem,
+commit the fix and push again.
+
+After a successful push to `origin`, the local tracking ref changes.
+The installed hook checks that GitHub has the same branch tip and posts
+`ci/local-macos` to that commit in `AaronFaby/darkband`. The PR shows
+the result even when it was opened after the push. Only the status and
+a short description go to GitHub. A failed pre-push run has no new
+remote commit to annotate.
+
+The suite includes TypeScript checks, Node and Python tests, headless
+Chromium, the demo, SDK interoperability, local and hosted relay tests,
+a Worker build, dry run and startup check, the standalone CLI build,
+isolated self-test and packaged CLI tests. Allow several minutes per
+branch. The Worker runs locally. No Cloudflare deployment is needed.
+
+## Scope
+
+Use this only for **trusted commits**. A push runs the commit's code
+and dependencies with the local user's privileges. The temporary
+directory and filtered environment keep routine tests separate from
+the checkout but provide no security sandbox. Review changes to the
+runner and hooks before installing them. Fetching a PR never starts
+the suite.
+
+The check covers the outgoing commit on this Mac. Linux builds and
+the proposed merge result are separate checks. The hooks apply to one
+clone and its linked worktrees. They cannot enforce checks on GitHub
+edits, other clones, or clients that skip Git hooks. Tag pushes and
+branch deletions skip the suite. The Tests and [release](releases.md)
+workflows are manual and may incur GitHub charges. Leave Tests disabled
+unless you explicitly want to run the hosted matrix.
+
+## Install or update
+
+Use an Apple Silicon Mac with Git, GitHub CLI authenticated for commit
+statuses, OpenSSL with `-addext`, Python 3.13 and official Node.js 24
+and 26 distributions. The examples use `uv` for Python. From a trusted
+checkout, set `NODE24` and `NODE26` to the absolute directories of
+the extracted macOS arm64 Node releases, each containing `bin/node`.
+Use a standalone Node 26 build with its bundled npm for packaging.
+
+```sh
+ci_home="$(git rev-parse --path-format=absolute --git-common-dir)/darkband-ci"
+mkdir -p "$ci_home"
+ln -s "${NODE24:?set NODE24}" "$ci_home/node24"
+ln -s "${NODE26:?set NODE26}" "$ci_home/node26"
+uv venv --python 3.13 "$ci_home/python"
+uv pip install --python "$ci_home/python/bin/python" -r python/requirements.txt
+export PATH="$ci_home/node24/bin:$ci_home/node26/bin:$PATH"
+npm ci
+./node_modules/.bin/playwright-core install chromium --only-shell
+gh auth status --hostname github.com
+bash scripts/install-local-ci.sh
+```
+
+The installer copies the reviewed scripts into the common Git directory.
+It refuses to replace unrelated hooks or override `core.hooksPath`.
+Rerun the installer after reviewing changes to `scripts/ci-hooks/` or
+`scripts/local-ci.sh`. Refresh the Python packages or Chromium when
+their pinned versions change.
+
+## Verify a published commit or retry reporting
+
+For an existing trusted PR branch or a release candidate on `main`,
+confirm the exact commit before running the suite. For example, with
+the published branch checked out at its current tip, run
+
+```sh
+helper="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/darkband-ci"
+branch=$(git branch --show-current)
+sha=$(git rev-parse HEAD)
+"$helper" verify origin "$branch" "$sha"
+```
+
+If the suite passed but reporting failed, check GitHub authentication
+and retry with `"$helper" report origin "$branch" "$sha"`. This requires
+a saved success for that branch and commit and a matching tip on GitHub.
+It consumes the saved result on success.

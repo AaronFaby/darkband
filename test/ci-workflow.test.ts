@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 const root = join(import.meta.dirname, '..');
-const workflow = readFileSync(join(root, '.github/workflows/test.yml'), 'utf8');
+const workflowsDir = join(root, '.github/workflows');
+const workflow = readFileSync(join(workflowsDir, 'test.yml'), 'utf8');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
 
 function expand(token: string): string[] {
@@ -27,6 +28,19 @@ function topLevelHostedCliNames(): string[] {
   const source = readFileSync(join(root, 'test/hosted-cli.test.mjs'), 'utf8');
   return [...source.matchAll(/^test\(\s*(['"])([^'"]+)\1(?:\s*\+\s*transport)?/gm)].map((match) => match[2]);
 }
+
+test('GitHub Actions workflows run only on manual dispatch', () => {
+  for (const name of readdirSync(workflowsDir).filter((name) => /\.ya?ml$/.test(name))) {
+    const lines = readFileSync(join(workflowsDir, name), 'utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.trim() && !line.trimStart().startsWith('#'));
+    const index = lines.findIndex((line) => /^on:/.test(line));
+    assert.ok(index >= 0, `${name} must declare manual dispatch`);
+    assert.equal(lines[index].trimEnd(), 'on:', name);
+    assert.equal(lines[index + 1]?.trimEnd(), '  workflow_dispatch:', name);
+    assert.doesNotMatch(lines[index + 2] ?? '', /^\s/, `${name} must not add other triggers`);
+  }
+});
 
 test('CI local matrix covers every npm run test:local file', () => {
   const script = pkg.scripts['test:local'];

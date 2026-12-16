@@ -1,0 +1,3 @@
+#!/bin/bash
+# darkband local CI
+exec /bin/bash "${0%/*}/darkband-ci" pre-push "$@"
