@@ -20,8 +20,13 @@ export interface Access {
 export class AccessDenied extends Error {}
 
 export class BrowserResponseError extends Error {
-  constructor(readonly status: number, readonly code: unknown) {
+  readonly status: number;
+  readonly code: unknown;
+
+  constructor(status: number, code: unknown) {
     super(`Relay request failed (HTTP ${status})`);
+    this.status = status;
+    this.code = code;
   }
 }
 

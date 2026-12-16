@@ -1,13 +1,15 @@
 import { certificateMetadata, CLOCK_SKEW } from '../../src/crypto/identity.ts';
+import { SESSION_AGE } from '../../src/crypto/pairwise-wire.ts';
 import type { Pair, Payload, ReceiveState, SendState } from '../../src/crypto/pairwise.ts';
 import { signPrekey } from '../../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../../src/crypto/xwing.ts';
-import { authenticate, decode, encode, type Room } from '../../src/local.ts';
+import { authenticate, decode, encode, roomPair, type Room } from '../../src/local.ts';
+import type { Receipt, Recipient } from '../../src/room-send.ts';
 import type { SessionControl } from '../../src/session-control.ts';
 import { AccessDenied, browserPost, BrowserResponseError, type Access } from './access.ts';
 
 export const DAY = 86400;
-export const SESSION_AGE = 30 * DAY;
+export { SESSION_AGE };
 export const nowSeconds = () => Math.floor(Date.now() / 1000);
 export const randomId = () => encode(crypto.getRandomValues(new Uint8Array(16)));
 export const positiveSequence = (value: unknown): value is number =>
@@ -23,9 +25,7 @@ export class MessageError extends Error {
   }
 }
 
-export type Recipient = { instance_id: string; status: 'queued' }
-  | { instance_id: string; status: 'skipped'; reason: 'revoked' | 'expired' | 'no_prekey' };
-export type Receipt = { request_id: string; msg_id: string; seq: number; status: 'accepted'; recipients: Recipient[] };
+export type { Receipt, Recipient };
 export type SendRecord = {
   digest: string; id: string; expires: number; wire?: string; recipients?: Recipient[]; receipt?: Receipt;
 };
@@ -75,11 +75,7 @@ export async function expectOK(context: Context, operation: 'ack' | 'session-ack
 }
 
 export function pairFor(room: Room, sender: number, recipient: number, record: string): Pair {
-  return {
-    room: decode(room.id, 32), epoch: 1, strict: room.strict,
-    allowCoHosted: room.allowCoHosted === true, allowHumans: room.allowHumans === true,
-    sender: room.peers[sender], recipient: room.peers[recipient], prekey: decode(record, 4575),
-  };
+  return roomPair(room, sender, recipient, decode(record, 4575), 1);
 }
 
 export async function prune({ state, save }: Context, now = nowSeconds()) {

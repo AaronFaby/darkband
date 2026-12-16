@@ -3,6 +3,7 @@ import { concatBytes } from '@noble/post-quantum/utils.js';
 export const MAX_WIRE_BYTES = 262144;
 export const MAX_RECIPIENTS = 31;
 export const MAX_SESSION_MESSAGES = 1000;
+export const SESSION_AGE = 30 * 86400;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
 // The header and signature leave 186 padded blocks, minus two per additional fixed-size wrap.

@@ -2,21 +2,21 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { envelopeSignatureInput, parseEnvelopes, type Payload } from '../src/crypto/pairwise-wire.ts';
-import { EnvelopeError, FutureEnvelopeError, PayloadError, Receiver, type ReceiveState } from '../src/crypto/pairwise.ts';
-import { certificateMetadata, CertificateValidityError, CLOCK_SKEW, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
-import { ML_DSA_SEED_BYTES, verify } from '../src/crypto/mldsa.ts';
+import { FutureEnvelopeError, Receiver, type ReceiveState } from '../src/crypto/pairwise.ts';
+import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
+import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { verifyPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
-import { deliveryRoom, recipientEligibility } from '../src/directory.ts';
+import { recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
-import { memberSince, membershipAt } from '../src/membership.ts';
+import { memberSince } from '../src/membership.ts';
+import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
+  sessionAckSenders, verifyPendingSender, type Delivery, type WireDelivery } from '../src/room-inbox.ts';
 import { makeControl, type SessionControl } from '../src/session-control.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { expectOK, pairFor, positiveSequence, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
+import { expectOK, pairFor, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
   requireOperational, resolveRoom, subscribeRoom, type Prekey, type PreparedRoom, type RoomCache, type RoomEvents } from './relay.ts';
 import { lockInbox, pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 
-type Delivery = { seq: number; wire: string } | { seq: number; expired: true };
 type PendingOutput = { seq: number; line: string };
 export type StagedReceipt = { seq: number; digest: string; joined?: number };
 export type InboxPollState = { cursor?: number; joined?: number; refilledAt?: number };
@@ -27,14 +27,7 @@ type Consumed = {
 };
 
 async function pull(context: PreparedRoom, after: number): Promise<Delivery | undefined> {
-  const next = await post(context, 'pull', { after });
-  if (next && Object.keys(next).length === 0) return undefined;
-  if (!next || Object.keys(next).length !== 2 || !positiveSequence(next.seq) || next.seq <= after) {
-    throw new Error('Invalid relay delivery sequence');
-  }
-  if (next.expired === true && next.wire === undefined) return { seq: next.seq, expired: true };
-  if (typeof next.wire !== 'string' || next.expired !== undefined) throw new Error('Invalid relay delivery');
-  return { seq: next.seq, wire: next.wire };
+  return readDelivery(await post(context, 'pull', { after }), after);
 }
 
 function currentCursor(db: DatabaseSync, roomId: string): number {
@@ -80,16 +73,10 @@ async function verifiedPending(db: DatabaseSync, context: PreparedRoom, refresh:
   for (let canRefresh = true; pending && context.directory; canRefresh = false) {
     const record = JSON.parse(pending.line) as { record_type: string; sender_instance?: string };
     if (record.record_type !== 'message') break;
-    const sender = context.room.peers.find((peer, index) =>
-      index !== context.own && record.sender_instance === encode(peer.instanceId));
-    if (!sender) throw new Error('Pending sender does not match the hosted room');
     const now = nowSeconds();
     requireOperational(context);
     try {
-      const { expiresAt } = certificateMetadata(sender.chain.instance);
-      // Check revocation even when the cached certificate has already expired.
-      await context.room.trust.verifyHistorical(sender.chain, sender.agentId, sender.instanceId, now, Math.min(now, expiresAt - 1));
-      if (now >= expiresAt) throw new CertificateValidityError();
+      await verifyPendingSender(context.room, context.own, record.sender_instance, now);
     } catch (error) {
       if (error instanceof CertificateValidityError) {
         const refreshed = canRefresh ? await refresh(context) : undefined;
@@ -177,8 +164,7 @@ async function postSessionAcks(db: DatabaseSync, context: PreparedRoom): Promise
   const { room, own } = context;
   const pending = db.prepare('SELECT statement FROM session_acks WHERE room_id = ? AND posted = 0').all(room.id);
   if (pending.length === 0) return;
-  const { eligible } = await recipientEligibility(room, own, nowSeconds());
-  const allowed = new Set(eligible.map((index) => encode(room.peers[index].instanceId)));
+  const allowed = await sessionAckSenders(room, own, nowSeconds());
   for (const entry of pending) {
     const saved = String(entry.statement);
     const statement = JSON.parse(saved) as SessionControl;
@@ -193,9 +179,7 @@ async function postSessionAcks(db: DatabaseSync, context: PreparedRoom): Promise
     } catch (error) {
       if (!(error instanceof RelayResponseError)) throw error;
       const now = nowSeconds();
-      const invalidParties = error.status === 403 && (error.code === 'invalid_recipient' || error.code === 'invalid_session_parties');
-      const expiredAtRelay = error.status === 400 && error.code === 'invalid_session_control' && statement.exp <= now + CLOCK_SKEW;
-      if (now < statement.exp && !invalidParties && !expiredAtRelay) throw error;
+      if (now < statement.exp && !discardSessionAck(statement, error, now)) throw error;
       remove();
       continue;
     }
@@ -204,10 +188,9 @@ async function postSessionAcks(db: DatabaseSync, context: PreparedRoom): Promise
   }
 }
 
-async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: number, delivery: { seq: number; wire: string },
+async function skipConfirmed(db: DatabaseSync, context: PreparedRoom, after: number, delivery: WireDelivery,
   refresh: RefreshRoom, consumed?: Consumed, diagnostic: 'invalid' | 'unaddressed' | 'silent' = 'invalid'): Promise<PreparedRoom | undefined> {
-  const confirmed = await pull(context, after);
-  if (confirmed?.seq !== delivery.seq || !('wire' in confirmed) || confirmed.wire !== delivery.wire) {
+  if (!sameDelivery(delivery, await pull(context, after))) {
     const refreshed = await refreshAfterRejoin(db, context, refresh);
     if (refreshed) return refreshed;
     throw new Error('Unable to confirm the rejected relay sequence');
@@ -239,64 +222,24 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   refresh: RefreshRoom): Promise<PreparedRoom | undefined> {
   const { room } = context;
   if ('expired' in delivery) {
-    const line = JSON.stringify({ record_type: 'expired_gap', room_id: room.id, from_seq: delivery.seq, to_seq: delivery.seq });
+    const line = JSON.stringify(expiredGap(room.id, delivery.seq));
     stage(db, context, after, { seq: delivery.seq, line });
     return;
   }
   const now = nowSeconds();
-  let envelopes: ReturnType<typeof parseEnvelopes>;
-  try {
-    envelopes = parseEnvelopes(delivery.wire);
-  } catch (error) {
-    if (!(error instanceof SyntaxError || error instanceof TypeError || error instanceof RangeError)) throw error;
-    return skipConfirmed(db, context, after, delivery, refresh);
-  }
-  const [header] = envelopes;
-  const senderIndex = room.peers.findIndex((peer) => encode(peer.instanceId) === encode(header.senderInstance)
-    && encode(peer.agentId) === encode(header.senderAgent));
-  if (encode(header.room) !== room.id) return skipConfirmed(db, context, after, delivery, refresh);
-  if (senderIndex < 0 && context.directory) {
+  const prepared = await prepareDelivery(context, delivery.wire, () => now, (senderId, messageId) =>
+    !!db.prepare('SELECT 1 FROM seen WHERE room_id = ? AND sender_id = ? AND message_id = ?').get(room.id, senderId, messageId));
+  if (prepared.status === 'refresh') {
+    if (prepared.error) requireOperational(context);
     const refreshed = await refresh(context);
     if (refreshed) return refreshed;
-  }
-  if (senderIndex < 0 || !verify('asm/v1/envelope', envelopeSignatureInput(header.headerBytes, header.ciphertext), header.signature,
-      room.keys[senderIndex])) {
+    if (prepared.error instanceof CertificateValidityError) throw new RelayUnavailableError(prepared.error);
     return skipConfirmed(db, context, after, delivery, refresh);
   }
-  if (room.membership && header.epoch > room.membership.epoch) {
-    const refreshed = await refresh(context);
-    if (refreshed) return refreshed;
+  if (prepared.status === 'rejected') {
+    return skipConfirmed(db, context, after, delivery, refresh, undefined, prepared.diagnostic);
   }
-  const view = membershipAt(room, header.epoch);
-  if (room.membership ? !view?.members.includes(senderIndex) || !view.members.includes(context.own) : header.epoch !== 1) {
-    return skipConfirmed(db, context, after, delivery, refresh);
-  }
-
-  const parsed = envelopes.find(({ recipientInstance }) => encode(recipientInstance) === context.enrollment.proof.grant.instanceId);
-  if (!parsed) {
-    return skipConfirmed(db, context, after, delivery, refresh, undefined, senderIndex === context.own ? 'silent' : 'unaddressed');
-  }
-  const senderId = encode(parsed.senderInstance);
-  const sessionId = encode(parsed.sessionId);
-  const messageId = encode(parsed.msgId);
-  const seen = db.prepare('SELECT 1 FROM seen WHERE room_id = ? AND sender_id = ? AND message_id = ?')
-    .get(room.id, senderId, messageId);
-  if (seen || senderIndex === context.own) {
-    return skipConfirmed(db, context, after, delivery, refresh);
-  }
-  let verifiedRoom = room;
-  if (context.directory) {
-    try {
-      verifiedRoom = await deliveryRoom(context.directory, room, delivery.wire, now, context.own);
-    } catch (error) {
-      if (!(error instanceof EnvelopeError || error instanceof CertificateValidityError)) throw error;
-      requireOperational(context);
-      const refreshed = await refresh(context);
-      if (refreshed) return refreshed;
-      if (error instanceof CertificateValidityError) throw new RelayUnavailableError(error);
-      return skipConfirmed(db, context, after, delivery, refresh);
-    }
-  }
+  const { parsed, senderIndex, senderId, senderAgent, messageId, sessionId, verifiedRoom } = prepared;
   const saved = db.prepare('SELECT state FROM incoming_sessions WHERE room_id = ? AND sender_id = ? AND session_id = ?')
     .get(room.id, senderId, sessionId);
   const state = saved ? JSON.parse(String(saved.state)) as ReceiveState : undefined;
@@ -323,20 +266,12 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   } finally {
     prekey?.seed.fill(0);
   }
-  let payload: Payload | undefined;
-  try {
-    payload = await receiver.openPayload(delivery.wire, now);
-  } catch (error) {
-    if (!(error instanceof EnvelopeError)) throw error;
-    if (!(error instanceof PayloadError)) {
-      return skipConfirmed(db, context, after, delivery, refresh);
-    }
-  }
-  const snapshot = receiver.snapshot();
-  if (!snapshot) throw new Error('Missing authenticated receive state');
-  const ack = parsed.hasSetup && parsed.epoch === (room.membership?.epoch ?? 1) && !db.prepare(`SELECT 1 FROM session_acks
+  const opened = await openDelivery(receiver, delivery.wire, now);
+  if (!opened) return skipConfirmed(db, context, after, delivery, refresh);
+  const { payload, snapshot } = opened;
+  const ack = needsSessionAck(room, parsed, () => !!db.prepare(`SELECT 1 FROM session_acks
     WHERE room_id = ? AND sender_id = ? AND session_id = ? AND expires_at > ?`)
-    .get(room.id, senderId, sessionId, nowSeconds()) ? signControl(context, 'ack', senderId, sessionId) : undefined;
+    .get(room.id, senderId, sessionId, nowSeconds())) ? signControl(context, 'ack', senderId, sessionId) : undefined;
   const consumed = { state: snapshot, prekey: usedPrekey, senderId, messageId, expiresAt: parsed.exp, ack };
   if (!payload) {
     return skipConfirmed(db, context, after, delivery, refresh, consumed);
@@ -345,7 +280,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const certified = await room.trust.verify(sender.chain, sender.agentId, sender.instanceId, now);
   const line = JSON.stringify({
     record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
-    sender_agent: encode(parsed.senderAgent), sender_instance: senderId,
+    sender_agent: senderAgent, sender_instance: senderId,
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
     ...(payload.attachments && { attachments: payload.attachments }),
   });
