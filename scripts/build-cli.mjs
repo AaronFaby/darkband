@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { buildWorkerOutput } from './worker-output.ts';
 
 const macOS = process.platform === 'darwin' && process.arch === 'arm64';
 const linux = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch)
@@ -24,15 +25,21 @@ try {
   const main = join(temporary, 'cli.mjs');
   const output = join(temporary, 'darkband');
   const config = join(temporary, 'sea.json');
+  const workerOutput = join(temporary, 'worker-output.json');
+  await writeFile(workerOutput, await buildWorkerOutput());
   await build({
     entryPoints: [fileURLToPath(new URL('../cli/darkband.ts', import.meta.url))],
     outfile: main,
     bundle: true,
     platform: 'node',
     format: 'esm',
+    define: { DARKBAND_EMBED_WORKER: 'true' },
     logOverride: { 'import-is-undefined': 'error' },
   });
-  await writeFile(config, JSON.stringify({ main, mainFormat: 'module', output, disableExperimentalSEAWarning: true }));
+  await writeFile(config, JSON.stringify({
+    main, mainFormat: 'module', output, disableExperimentalSEAWarning: true,
+    assets: { 'worker-output': workerOutput },
+  }));
   execFileSync(process.execPath, ['--build-sea', config], { stdio: 'inherit' });
   if (macOS) execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', output], { stdio: 'inherit' });
   await rename(output, join(dist, 'darkband'));

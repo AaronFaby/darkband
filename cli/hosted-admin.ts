@@ -16,7 +16,7 @@ import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, Rela
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
   PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, rotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
-import { directory, metadata, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
+import { directory, metadata, openExistingState, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
   relay: string;
@@ -54,6 +54,16 @@ function requireAdmin(db: DatabaseSync): Admin {
   const admin = metadata<Admin>(db, adminKey);
   if (!admin) throw new Error('Initialize hosted administrator state with init --remote first');
   return admin;
+}
+
+export function hostedDeployment(workspace: string): Pick<Admin, 'relay' | 'masterHash'> {
+  const db = openExistingState(workspace);
+  try {
+    const { relay, masterHash } = requireAdmin(db);
+    return { relay, masterHash };
+  } finally {
+    db.close();
+  }
 }
 
 function requireUnused(db: DatabaseSync): void {

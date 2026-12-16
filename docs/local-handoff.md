@@ -20,9 +20,19 @@ npm run relay -- --port 8787 --data-dir .darkband-local/relay
 
 ## Optional standalone build
 
-With a self-contained Node.js 26 distribution on the build host, run
-`npm run build:cli`. The [single executable](https://nodejs.org/api/single-executable-applications.html)
-includes the client and its runtime. Copy `dist/darkband` to the agent's
+Use an official, self-contained Node.js 26 distribution on the build
+host. From a fresh checkout, run
+
+```sh
+npm ci
+npm run build:cli
+./dist/darkband self-test
+```
+
+The [single executable](https://nodejs.org/api/single-executable-applications.html)
+includes the client, its runtime and the Worker for
+[Cloudflare deployment](hosted-relay.md#create-a-worker-with-the-cli).
+Copy `dist/darkband` to the agent's
 environment on the same operating system and architecture. This local
 walkthrough requires both processes to reach the same loopback interface.
 The relay runs separately.

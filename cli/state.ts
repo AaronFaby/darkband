@@ -103,8 +103,8 @@ export function writeDocument(path: string, document: unknown, limit = readLimit
   }
 }
 
-function requireDatabase(file: string, create: boolean) {
-  closeSync(ownerFilePath(file, (create ? constants.O_CREAT : 0) | constants.O_RDWR, true));
+function requireDatabase(file: string, flags: number) {
+  closeSync(ownerFilePath(file, flags, true));
   for (const suffix of ['-journal', '-wal', '-shm']) {
     try { requireOwnerFile(lstatSync(file + suffix), true); }
     catch (error) { if (!hasCode(error, 'ENOENT')) throw error; }
@@ -112,13 +112,24 @@ function requireDatabase(file: string, create: boolean) {
 }
 
 function openDatabase(file: string) {
-  requireDatabase(file, true);
+  requireDatabase(file, constants.O_CREAT | constants.O_RDWR);
   return new DatabaseSync(file);
+}
+
+export function openExistingState(workspace: string): DatabaseSync {
+  try {
+    const file = join(directory(workspace, false, true), 'state.sqlite');
+    requireDatabase(file, constants.O_RDONLY);
+    return new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+    throw new Error('Initialize hosted administrator state with init --remote first');
+  }
 }
 
 export function attachSignerDatabase(db: DatabaseSync, workspace: string) {
   const file = join(directory(workspace, false, true), 'state.sqlite');
-  requireDatabase(file, false);
+  requireDatabase(file, constants.O_RDWR);
   db.prepare('ATTACH DATABASE ? AS signer').run(file);
   if (metadata<string>(db, 'state:role', 'signer') !== 'signer') throw new Error('Signer requires a dedicated state directory');
   db.exec('PRAGMA signer.journal_mode = DELETE; PRAGMA signer.synchronous = FULL; PRAGMA signer.secure_delete = ON');

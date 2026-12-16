@@ -23,7 +23,7 @@ export class RelayResponseError extends Error {
   }
 }
 
-async function responseJSON(response: Response, limit: number): Promise<Fields> {
+export async function responseJSON(response: Response, limit: number): Promise<Fields> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Relay response is missing its body');
   let length = 0;

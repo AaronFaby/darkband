@@ -93,16 +93,12 @@ jobs:
         with:
           node-version: '26'
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            .github/cf/package-lock.json
       - run: npm ci
-      - run: npm ci --prefix .github/cf
       - name: Check Worker build and startup
         run: |
           ./node_modules/.bin/vite build
-          ./.github/cf/node_modules/.bin/cf deploy --prebuilt --dry-run
-          ./.github/cf/node_modules/.bin/cf workers check --prebuilt --outfile "$RUNNER_TEMP/darkband-worker-startup.cpuprofile"
+          ./node_modules/.bin/cf deploy --prebuilt --dry-run
+          ./node_modules/.bin/cf workers check --prebuilt --outfile "$RUNNER_TEMP/darkband-worker-startup.cpuprofile"
         env:
           CF_SEND_TELEMETRY: 'false'
           DARKBAND_MASTER_SHA256: '0000000000000000000000000000000000000000000000000000000000000000'

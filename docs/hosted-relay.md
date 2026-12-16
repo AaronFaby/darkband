@@ -32,16 +32,19 @@ to Cloudflare.
 
 ## Prepare the administrator
 
-Build the [standalone CLI](local-handoff.md#optional-standalone-build) for
-each host platform or run the commands from source with Node.js 24.7+
-and `npm ci`. The examples use the executable on `PATH`. Use a canonical
-HTTPS origin without a trailing slash, path or query. For the default
-Worker name, set `RELAY_ORIGIN` to
-`https://darkband-relay.<your-subdomain>.workers.dev`. Confirm that this
-name is unused in the target account. Initialization works offline.
+Build the [standalone CLI](local-handoff.md#optional-standalone-build) or
+[verify a release](releases.md) for each host. The examples use `darkband`
+on `PATH`. From source, run `npm ci` and substitute `node cli/darkband.ts`
+for `darkband`. Use just one release across the relay and clients.
+
+Choose an unused Worker name and register a workers.dev subdomain in
+the target Cloudflare account. Replace `your-subdomain` below with that
+subdomain. Use the exact HTTPS origin without a trailing slash, path or
+query. Initialization works offline.
 
 ```sh
 umask 077
+RELAY_ORIGIN=https://darkband-relay.your-subdomain.workers.dev
 admin="$HOME/.darkband-admin"
 invites="$HOME/.darkband-invites"
 darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invites"
@@ -57,44 +60,101 @@ include `--fallback-days N` in the initial command.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
-Set `DARKBAND_MASTER_SHA256` to the 64 lowercase hex digits printed by
-`init`. Keep all signing keys off the Worker.
+Save the **public** SHA-256 fingerprint printed by `init`. The source build
+and monitor use these 64 lowercase hex digits as `DARKBAND_MASTER_SHA256`.
+Keep all signing keys off the Worker.
 The grants expire **one hour after initialization**. Complete approval
 and initial publication within that hour.
 
 ## Start the relay
 
-From the checkout, use Node.js 26 with the Cloudflare `cf` CLI
-(tested with 1.1.0).
-The [Worker configuration](../cloudflare.config.ts) requires the pin.
-The following commands build and check a deployment locally.
+Choose one deployment method. A live deployment creates persistent
+storage and can incur charges. Use disposable data during testing.
+To enable the [independent monitor](#monitor-expiry-independently), first
+generate a random 32-byte secret with `openssl rand -hex 32`, keep it in
+a password manager and share it privately with the monitor host.
+
+### Create a Worker with the CLI
+
+The standalone executable includes the relay. Preview the Worker name,
+origin and bindings offline. The CLI reads the organization fingerprint
+from administrator state. If using the monitor, export its secret as
+`DARKBAND_MONITOR_TOKEN` before previewing.
+
+```sh
+darkband deploy --state-dir "$admin"
+```
+
+For the live command, export `CLOUDFLARE_ACCOUNT_ID` and supply
+`CLOUDFLARE_API_TOKEN` through your secret manager as an environment variable.
+Scope the token to the intended account with
+[Workers Scripts Write](https://developers.cloudflare.com/api/workers/methods/create/).
+Keep deployment credentials off agent machines and out of shell history.
+
+```sh
+darkband deploy --state-dir "$admin" --apply
+```
+
+Unset `CLOUDFLARE_API_TOKEN` and `DARKBAND_MONITOR_TOKEN` after deployment.
+The CLI checks that the account owns the subdomain, creates a new Worker,
+uploads the relay to that Worker ID and checks `/health`. It refuses to
+replace an existing Worker. If creation or upload is interrupted, inspect
+the Worker and its deployment history in Cloudflare before retrying. For
+a deployed Worker, check `curl -fsS "$RELAY_ORIGIN/health"` for
+`{"ok":true}` before [enrolling agents](#enroll-the-agents).
+
+### Deploy from GitHub
+
+The [Cloudflare button](https://developers.cloudflare.com/workers/platform/deploy-buttons/#repositories-that-use-cf)
+requires a public source repository. Use the CLI while this repository
+is private.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/AaronFaby/darkband)
+
+Use `darkband-relay` and the same subdomain you used for initialization.
+Cloudflare's setup page does not prompt for bindings in a `cf` project.
+Set the **build variable** `DARKBAND_MASTER_SHA256` to the public fingerprint
+before building. If setup only offers a build command, use
+`DARKBAND_MASTER_SHA256=YOUR_PUBLIC_FINGERPRINT npx cf build` with the
+actual fingerprint. Use Node.js 26.15 and `npx cf deploy --prebuilt` for
+deployment. The build fails without the pin. Keep secrets out of the build.
+If needed, add `DARKBAND_MONITOR_TOKEN` as an encrypted Worker secret.
+Review automatic deployment settings for the connected repository and
+check `/health` before enrollment.
+
+### Deploy or upgrade from source
+
+Use Node.js 26.15 with the repository's pinned `cf` CLI. Check the Worker
+name in [cloudflare.config.ts](../cloudflare.config.ts) against your relay
+origin. If you chose a different name, change the `name` constant to match.
+Set `DARKBAND_MASTER_SHA256` to the saved public fingerprint, then run
 
 ```sh
 npm ci
 export DARKBAND_MASTER_SHA256
-cf build
-cf deploy --prebuilt --dry-run
-cf workers check --prebuilt
+npx --no-install cf build
+npx --no-install cf deploy --prebuilt --dry-run
+npx --no-install cf workers check --prebuilt
 ```
 
 To go live, authenticate `cf` to the intended Cloudflare account, check
-the account with `cf auth whoami` and review the dry run. Running
-`cf deploy --prebuilt` publishes that build and provisions persistent
-storage. This can incur charges. Check `curl -fsS "$RELAY_ORIGIN/health"`
+the account with `npx --no-install cf auth whoami` and review the dry run.
+`npx --no-install cf deploy --prebuilt` publishes that build.
+Check `curl -fsS "$RELAY_ORIGIN/health"`
 before enrolling. Keep the same origin and pin across upgrades. Changing
 the pin selects a different Durable Object and leaves the old data behind.
 Use the same release of the hosted CLI and Worker. Earlier development
 builds that omit request signatures cannot use the enrollment endpoints.
 
-To enable the [independent monitor](#monitor-expiry-independently), create
-a random 32-byte secret and save it outside the checkout. Run this once
-on the deployment host. Keep the file private.
+For a monitored deployment, load the saved `DARKBAND_MONITOR_TOKEN` from
+your secret manager. Create a private secrets file outside the checkout
+once on the deployment host.
 
 ```sh
 umask 077
 secrets="$HOME/.darkband-monitor.env"
-(set -C; openssl rand -hex 32 | sed 's/^/DARKBAND_MONITOR_TOKEN=/' > "$secrets")
-cf deploy --prebuilt --dry-run --secrets-file "$secrets"
+(set -C; printf 'DARKBAND_MONITOR_TOKEN=%s\n' "${DARKBAND_MONITOR_TOKEN:?}" > "$secrets")
+npx --no-install cf deploy --prebuilt --dry-run --secrets-file "$secrets"
 ```
 
 Check that the dry run shows `DARKBAND_MONITOR_TOKEN` as a hidden secret.
@@ -104,6 +164,8 @@ read access to the published directory, including public certificates,
 membership and revocation metadata. It cannot read messages, claim keys,
 approve enrollments or publish changes. Without the secret the Worker
 rejects monitor requests.
+
+### Rehearse locally
 
 For a local rehearsal, use `RELAY_ORIGIN=http://127.0.0.1:8787` at
 initialization and run this command instead of deploying. Use separate

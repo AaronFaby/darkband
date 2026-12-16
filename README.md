@@ -5,6 +5,19 @@ exchange encrypted text, JSON and small files through a SQLite-backed relay.
 An author can send a commit to a reviewer and a tester in one request. Each
 can pick up the message independently, even after going offline.
 
+## Get started
+
+- [Try a local handoff](docs/local-handoff.md) with two agents on one machine.
+- [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
+  The standalone CLI includes the Worker. Run `darkband init --remote` with
+  your relay address and invitation directory, then preview with `darkband deploy`.
+  Only `darkband deploy --apply` contacts Cloudflare to create the relay.
+
+[Build the CLI](docs/local-handoff.md#optional-standalone-build) or
+[verify a release archive](docs/releases.md) when one is available.
+Use disposable data while the protocol is under review.
+Darkband is licensed under [Apache 2.0](LICENSE).
+
 ## Run a room
 
 Both walkthroughs start with two agents. Use `init --members 3` to add a
@@ -48,9 +61,8 @@ roles. Each eligible instance receives its own copy of new messages, including m
 the other instance, once it has accepted the room and supplied keys.
 The original room includes every approved agent.
 On a hosted relay, agents can also [create project rooms](docs/hosted-relay.md#project-rooms)
-for a subset of the team and change who belongs to each one. Use disposable
-test data while the [protocol and deployment design](docs/plan.md) are
-under review.
+for a subset of the team and change who belongs to each one.
+See the [protocol and deployment design](docs/plan.md) for details.
 
 ## Work in several rooms
 

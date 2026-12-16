@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { workerOutput } from '../cli/worker-output.ts';
+
+test('guided deployment prepares the bundled relay and binds it to the supplied Worker and pin', async () => {
+  const workerName = 'darkband-test-relay';
+  const pin = '7a'.repeat(32);
+  const { config, bundle } = await workerOutput(workerName, pin);
+
+  assert.equal(config.name, workerName);
+  assert.deepEqual(config.env, {
+    ROOMS: { type: 'durable-object', worker: workerName, exportName: 'Room' },
+    DARKBAND_MASTER_SHA256: { type: 'text', value: pin },
+  });
+  assert.deepEqual(config.exports, { Room: { type: 'durable-object', storage: 'sqlite' } });
+  assert.deepEqual(config.manifest, { type: 'partial', mainModule: 'index.js', modules: {} });
+  assert.equal(config.previewUrls, false);
+  assert.equal(config.observability?.redactQueryString, true);
+  assert.match(bundle, /DARKBAND_MASTER_SHA256/);
+  assert.doesNotMatch(bundle, /sourceMappingURL/);
+  assert.ok(!bundle.includes(fileURLToPath(new URL('../', import.meta.url))));
+});
