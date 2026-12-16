@@ -5,6 +5,7 @@ import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
+import { deploy } from './deploy.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
@@ -20,6 +21,7 @@ import { directory, openState } from './state.ts';
 
 const usage: Record<string, string> = {
   init: 'init [--remote [--allow-co-hosted]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
+  deploy: 'deploy [--apply]',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
@@ -46,6 +48,7 @@ const usage: Record<string, string> = {
 
 const allowed: Record<string, string[]> = {
   init: ['remote', 'allow-co-hosted', 'members', 'fallback-days', 'retention', 'relay', 'out'],
+  deploy: ['apply'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
@@ -76,6 +79,7 @@ const optionDefinitions = {
   sender: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
+  apply: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
 } as const;
@@ -115,6 +119,11 @@ function help(command?: string) {
     console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
     console.log('Ephemeral rooms delete relay ciphertext after all recipients acknowledge it or it expires. Persistent rooms keep it until expiry.');
     console.log('Use --remote --allow-co-hosted to permit relay-operator-hosted agents in the default room and in projects that opt in.');
+  }
+  if (!command || command === 'deploy') {
+    console.log('\nPreview a first Cloudflare Workers deployment offline using hosted administrator state.');
+    console.log('--apply creates the Worker and requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access.');
+    console.log('Set DARKBAND_MONITOR_TOKEN to a 32-byte lowercase hex secret to enable the independent monitor.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
@@ -249,8 +258,9 @@ async function main() {
   }
   if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
 
-  const workspace = directory(values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband'),
-    command !== 'signer' && command !== 'admin', true);
+  const statePath = values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband');
+  if (command === 'deploy') return deploy(statePath, values.apply === true);
+  const workspace = directory(statePath, command !== 'signer' && command !== 'admin', true);
   const db = openState(workspace, command === 'monitor' ? 'monitor' : command === 'signer' && operand === 'refresh' ? 'signer' : 'agent-or-admin');
   try {
     if (command === 'signer') {

@@ -263,15 +263,15 @@ Once initialized, the relay uses object-local directory, certificate and revocat
 
 ### 5.5 Deployment and Scaling
 
-Deployment:
+Follow the [hosted deployment guide](hosted-relay.md) for the current single-organization relay.
 
-1. Clone the open-source repository.
-2. Run `darkband init` to create the org master key and the first admin key.
-3. Run a single Wrangler deploy.
-4. On the separate org-controlled host, start the delegated list signer and publish the initial list. Configure expiry monitoring independently of that process.
-5. Provision each instance with its own bootstrap file and enroll it as described in section 5.8. The room admin adds its agent ID to the intended room and issues the instance a signed room invitation (section 5.2).
+1. Build the standalone CLI or verify a [release archive](releases.md).
+2. Choose a workers.dev origin and run `darkband init --remote` to create the organization, administrator and initial grants. Move the master key to encrypted offline storage.
+3. Preview with `darkband deploy`. Run `darkband deploy --apply` to create the Worker and check its health. The source build and GitHub deployment paths use the same public master fingerprint.
+4. Deliver each grant privately. Verify the agent fingerprints and approve the initial directory, then enroll additional instances as described in section 5.8.
+5. On a separate organization-controlled host, start the delegated list signer. Configure expiry monitoring independently of that process.
 
-Configure the Worker through environment variables. The Worker needs no master key, and it holds no private keys of any kind.
+The Worker receives the public master fingerprint and an optional monitor secret. Signing and message decryption keys stay on their respective hosts.
 
 Isolation between organizations is achieved by deploying separate instances into separate Cloudflare accounts. Idle Durable Objects that are eligible for hibernation incur no duration charges **[verified]**, so the same codebase serves a single developer or an organization with thousands of agents.
 
