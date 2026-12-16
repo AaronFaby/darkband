@@ -5,6 +5,9 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { SESSION_AGE } from '../src/crypto/pairwise-wire.ts';
+
+export { SESSION_AGE };
 
 const owner = process.getuid?.();
 const mask = 0o7777;
@@ -253,8 +256,6 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
     throw error;
   }
 }
-
-export const SESSION_AGE = 30 * 86400;
 
 export function pruneSecrets(db: DatabaseSync, now: number): void {
   const cutoff = now - SESSION_AGE;

@@ -5,7 +5,7 @@ import { generateSigningKeyPair, sign, verify } from './mldsa.ts';
 import {
   base64url, decodeField, decodePayload, encodePlaintext, envelopeSignatureInput, MAX_RECIPIENTS,
   MAX_SESSION_MESSAGES as MAX_MESSAGES, parseEnvelopes, type Envelope, type Payload, requireInteger,
-  requireWireSize, uint32, uint64, utf8,
+  requireWireSize, SESSION_AGE as MAX_AGE, uint32, uint64, utf8,
 } from './pairwise-wire.ts';
 import { PrekeyValidityError, verifyPrekey } from './prekey.ts';
 import { decapsulate, encapsulate, generateKeyPair, XWING_SUITE } from './xwing.ts';
@@ -70,7 +70,6 @@ export type SendState = SetupState & { next: number; chainKey: string | null };
 export type ReceiveState = SendState & { skipped: [number, string][]; received: string[] };
 
 const CONTEXT = 'asm/v1/envelope';
-const MAX_AGE = 30 * 86400;
 const FUTURE_SKEW = 300;
 const ROOT_LABEL = utf8.encode('asm/v1/root');
 const MESSAGE_LABEL = utf8.encode('asm/v1/message');

@@ -6,7 +6,7 @@ import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import type { Directory } from '../src/directory.ts';
-import { authenticate, decode, encode, fields, relayOrigin, type Manifest, type Room } from '../src/local.ts';
+import { authenticate, decode, encode, fields, relayOrigin, roomPair, type Manifest, type Room } from '../src/local.ts';
 import { memberSince, membershipId, verifyMembership, verifyNewSigners, type RoomLog } from '../src/membership.ts';
 import { loadRoom, nowSeconds, pinRoom, type Enrollment, type PinnedRoom } from './provision.ts';
 import { metadata, pruneSecrets, SESSION_AGE, setMetadata, transaction } from './state.ts';
@@ -166,13 +166,8 @@ export async function resolveRoom(db: DatabaseSync, row: PinnedRoom, enrollment:
 }
 
 export function pairFor(context: PreparedRoom, sender: number, recipient: number, record: Uint8Array,
-  epoch = context.room.membership?.epoch ?? 1): Pair {
-  const { room } = context;
-  return {
-    room: decode(room.id, 32), epoch, strict: room.strict, allowCoHosted: room.allowCoHosted === true,
-    allowHumans: room.allowHumans === true,
-    sender: room.peers[sender], recipient: room.peers[recipient], prekey: record,
-  };
+  epoch?: number): Pair {
+  return roomPair(context.room, sender, recipient, record, epoch);
 }
 
 export async function signRoomRequest(context: PreparedRoom, path: string, body: string, at = nowSeconds()) {

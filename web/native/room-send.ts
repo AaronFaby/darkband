@@ -1,126 +1,52 @@
 import { CLOCK_SKEW } from '../../src/crypto/identity.ts';
-import { encodePlaintext, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody,
+import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody,
   type Attachment, type Payload } from '../../src/crypto/pairwise-wire.ts';
-import { sealSessions } from '../../src/crypto/pairwise.ts';
 import { recipientEligibility } from '../../src/directory.ts';
-import { decode, encode, fields } from '../../src/local.ts';
-import { MAX_SESSION_OFFERS, verifyControl } from '../../src/session-control.ts';
+import { encode, fields } from '../../src/local.ts';
+import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
+  type Receipt, sealClaimedSend, sendSubmission } from '../../src/room-send.ts';
 import { BrowserResponseError } from './access.ts';
-import { type Context, DAY, digest, MessageError, nowSeconds, pairFor, positiveSequence,
-  post, randomId, type Receipt, type Recipient, type SendRecord, SESSION_AGE } from './room-state.ts';
+import { type Context, DAY, digest, MessageError, nowSeconds, positiveSequence,
+  post, randomId, type SendRecord, SESSION_AGE } from './room-state.ts';
 
-type SessionOffer = { instance: string; session_id: string; next: number | null; acknowledged?: true };
 type SendInput = { requestId: string; type: unknown; text: unknown; attachments?: unknown; ttl?: unknown; retry?: unknown };
 const expired = () => new MessageError('Send expired');
 const changed = (error: unknown) => error instanceof BrowserResponseError &&
   (error.code === 'directory_changed' || error.code === 'recipients_changed' || error.code === 'session_changed');
 const requestKey = (id: string) => ':' + id;
 
-function activeClaims(value: unknown, instances: string[]): Map<string, string> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid active sessions');
-  return new Map(Object.entries(value).map(([instance, id]) => {
-    if (!instances.includes(instance) || typeof id !== 'string') throw new MessageError('The room members changed. Retry the original draft.', 503);
-    decode(id, 32);
-    return [instance, id];
-  }));
-}
-
 async function stageWire(context: Context, record: SendRecord, payload: Payload) {
   const { room, own, state } = context;
   const now = nowSeconds();
-  const { eligible, skipped } = await recipientEligibility(room, own, now);
+  const selection = await recipientEligibility(room, own, now);
+  const { eligible } = selection;
   if (!eligible.length) throw new MessageError('This room has no eligible recipients');
   encodePlaintext(payload, eligible.length).fill(0);
   const instances = eligible.map((index) => encode(room.peers[index].instanceId));
   const sessions = new Map(Object.entries(state.outgoing).filter(([, { state }]) =>
-    state.epoch === 1 && state.openedAt <= now && now - state.openedAt < SESSION_AGE && instances.includes(state.recipientInstance)));
-  const offers = new Map<string, SessionOffer>([...sessions].map(([session_id, { state, acknowledged }]) => [session_id, {
-    instance: state.recipientInstance, session_id, next: state.next, ...(acknowledged && { acknowledged: true }),
-  }]));
-  const claim = async (sessions: SessionOffer[]) => {
-    const at = nowSeconds();
-    if (record.expires <= at) throw expired();
-    const response = await post(context, 'claim', { id: record.id, exp: record.expires, reconcile: true, sessions }, at);
-    if (record.expires <= nowSeconds()) throw expired();
-    return { at, response };
-  };
-
-  let offered = offers.size <= MAX_SESSION_OFFERS ? [...offers.values()] : [];
-  let { at, response } = await claim(offered);
-  for (let round = 0; round < 2 && Object.hasOwn(response, 'unavailable'); round++) {
-    const active = activeClaims(response.active, instances);
-    const unavailable = activeClaims(response.unavailable, instances);
-    if (!unavailable.size || [...unavailable].some(([instance, id]) => active.get(instance) !== id)) {
-      throw new Error('Invalid unavailable sessions');
-    }
-    offered = [...active].flatMap<SessionOffer>(([instance, session_id]) => {
-      const saved = offers.get(session_id);
-      if (saved && saved.instance !== instance) throw new Error('Invalid active session');
-      const previous = offered.find((offer) => offer.session_id === session_id);
-      if (previous?.next === null || (unavailable.has(instance) && (!saved || previous))) {
-        return [{ instance, session_id, next: null }];
-      }
-      return saved ? [saved] : [];
+    currentSendSession(state, room.membership?.epoch ?? 1, now) && instances.includes(state.recipientInstance)));
+  const claimed = await claimSend({ id: record.id, exp: record.expires }, room.membership?.epoch, instances, sessions,
+    async (input, at) => {
+      if (record.expires <= at) throw expired();
+      const response = await post(context, 'claim', input, at);
+      if (record.expires <= nowSeconds()) throw expired();
+      return response;
     });
-    ({ at, response } = await claim(offered));
-  }
-  if (Object.hasOwn(response, 'unavailable')) throw new Error('Unable to reconcile active sessions');
-
-  const active = activeClaims(response.active, instances);
-  const { records } = response;
-  if (!Array.isArray(records) || records.length !== eligible.length) throw new Error('Invalid claimed recipients');
-  const pending = new Set<number>();
-  const targets = records.flatMap<Parameters<typeof sealSessions>[1][number]>((entry: unknown, position) => {
-    const index = eligible[position];
-    const instance = instances[position];
-    if (!entry || typeof entry !== 'object' || !('instance' in entry) || entry.instance !== instance) {
-      throw new MessageError('The room members changed. Retry the original draft.', 503);
-    }
-    if ('record' in entry) {
-      const { record } = fields(entry, 'instance', 'record');
-      if (typeof record !== 'string') throw new Error('Invalid claimed prekey');
-      return [{ pair: pairFor(room, own, index, record), acknowledged: false }];
-    }
-    if ('pending' in entry) {
-      if (fields(entry, 'instance', 'pending').pending !== true) throw new Error('Invalid pending prekey');
-      pending.add(index);
-      return [];
-    }
-    const { session_id, ack } = fields(entry, 'instance', 'session_id', ...('ack' in entry ? ['ack'] : []));
-    const saved = typeof session_id === 'string' ? sessions.get(session_id) : undefined;
-    if (typeof session_id !== 'string' || !saved || saved.state.recipientInstance !== instance ||
-        active.get(instance) !== session_id || saved.state.next >= MAX_SESSION_MESSAGES) {
-      throw new Error('Invalid claimed session');
-    }
-    const acknowledged = saved.acknowledged || (verifyControl('ack', ack, room.keys[index], nowSeconds())
-      && ack.room === room.id && ack.sender === context.access.instance && ack.recipient === instance
-      && ack.session_id === session_id && ack.iat >= saved.state.openedAt - CLOCK_SKEW);
-    if (!acknowledged && record.expires - saved.state.prekeyExpiry > SESSION_AGE) {
-      throw new MessageError('The recipient session changed. Retry the original draft.', 503);
-    }
-    return [{ pair: pairFor(room, own, index, saved.state.record), state: saved.state, acknowledged }];
-  });
-  if (!targets.length) throw new Error('Invalid claimed recipients');
-  const proposed = await sealSessions(room.trust, targets, context.access.seed, payload, at, record.expires, decode(record.id, 16));
-  const acknowledged = new Set(targets.filter(({ acknowledged }) => acknowledged).map(({ state }) => state?.sessionId));
+  if (claimed === 'pending' || claimed === 'unreconciled') throw new Error('Unable to reconcile active sessions');
+  const proposed = await sealClaimedSend(room, own, selection, sessions, claimed, payload, context.access.seed);
   for (const next of proposed.states) {
     const saved = sessions.get(next.sessionId);
     state.outgoing[next.sessionId] = {
-      ...(saved ?? { openingExpiry: record.expires }), state: next, acknowledged: acknowledged.has(next.sessionId),
+      ...(saved ?? { openingExpiry: record.expires }), state: next, acknowledged: proposed.acknowledged.has(next.sessionId),
     };
   }
   for (const [id, prior] of sessions) {
-    if (prior.openingExpiry !== undefined && prior.openingExpiry <= now - CLOCK_SKEW && active.get(prior.state.recipientInstance) !== id) {
+    if (prior.openingExpiry !== undefined && prior.openingExpiry <= now - CLOCK_SKEW && claimed.active.get(prior.state.recipientInstance) !== id) {
       delete state.outgoing[id];
     }
   }
   record.wire = proposed.wire;
-  record.recipients = room.peers.flatMap<Recipient>(({ instanceId }, index) => {
-    if (index === own) return [];
-    const instance_id = encode(instanceId);
-    const reason = skipped.find((entry) => entry.index === index)?.reason ?? (pending.has(index) ? 'no_prekey' : undefined);
-    return [reason ? { instance_id, status: 'skipped', reason } : { instance_id, status: 'queued' }];
-  });
+  record.recipients = proposed.recipients;
   await context.save();
 }
 
@@ -152,15 +78,7 @@ async function refresh(context: Context) {
 
 async function submit(context: Context, record: SendRecord) {
   if (record.expires <= nowSeconds()) throw expired();
-  const { room, own } = context;
-  const { eligible } = await recipientEligibility(room, own, nowSeconds());
-  const instances = new Set(eligible.map((index) => encode(room.peers[index].instanceId)));
-  const wire = record.wire!;
-  if (parseEnvelopes(wire).every(({ recipientInstance }) => instances.has(encode(recipientInstance)))) {
-    return post(context, 'send', { wire });
-  }
-  // Recover a lost acceptance without submitting a wrap for an ineligible peer.
-  return post(context, 'send', { id: record.id, digest: await digest(wire) });
+  return post(context, 'send', await sendSubmission(context.room, context.own, record.wire!, record.id));
 }
 
 export async function send(context: Context, { requestId, type, text, attachments, ttl, retry }: SendInput) {
@@ -208,6 +126,12 @@ export async function send(context: Context, { requestId, type, text, attachment
         if (error instanceof BrowserResponseError && error.status === 409 && error.code === 'pending') {
           return { status: 'pending', request_id: requestId, msg_id: record.id };
         }
+        if (error instanceof ClaimedRecipientsChangedError) {
+          throw new MessageError('The room members changed. Retry the original draft.', 503);
+        }
+        if (error instanceof ClaimedSessionChangedError) {
+          throw new MessageError('The recipient session changed. Retry the original draft.', 503);
+        }
         if (!changed(error) || attempt === 3) throw error;
         await refresh(context);
         continue;
@@ -246,17 +170,8 @@ export async function status(context: Context, id: string) {
   if (record.expires <= nowSeconds()) throw expired();
   if (!record.receipt || !record.wire) throw new MessageError('Send has no saved acceptance. Retry with the original draft.');
   const addressed = parseEnvelopes(record.wire).map(({ recipientInstance }) => encode(recipientInstance));
-  const { seq, msg_id, expires_at, recipients } = fields(await post(context, 'status',
-    { id: record.id, digest: await digest(record.wire) }), 'seq', 'msg_id', 'expires_at', 'recipients');
-  if (seq !== record.receipt.seq || msg_id !== record.id || expires_at !== record.expires ||
-      !Array.isArray(recipients) || recipients.length !== addressed.length) throw new Error('Invalid relay status response');
-  const delivered = new Map(recipients.map((entry: unknown, index) => {
-    const { instance_id, status } = fields(entry, 'instance_id', 'status');
-    if (instance_id !== addressed[index] || (status !== 'queued' && status !== 'pulled' && status !== 'acknowledged')) {
-      throw new Error('Invalid relay delivery status');
-    }
-    return [instance_id, status];
-  }));
-  return { request_id: id, msg_id, seq, expires_at, recipients: record.receipt.recipients.map((entry) =>
+  const response = await post(context, 'status', { id: record.id, digest: await digest(record.wire) });
+  const delivered = deliveryStatuses(response, record.receipt.seq, record.id, record.expires, addressed);
+  return { request_id: id, msg_id: record.id, seq: record.receipt.seq, expires_at: record.expires, recipients: record.receipt.recipients.map((entry) =>
     entry.status === 'skipped' ? entry : { instance_id: entry.instance_id, status: delivered.get(entry.instance_id) }) };
 }

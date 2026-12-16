@@ -2,7 +2,7 @@ import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
 import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
-import type { Peer } from './crypto/pairwise.ts';
+import type { Pair, Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 
 export type Grant = {
@@ -40,6 +40,14 @@ export function encode(bytes: Uint8Array): string {
 
 export function decode(value: string, length?: number): Uint8Array<ArrayBuffer> {
   return decodeField(value, length);
+}
+
+export function roomPair(room: Room, sender: number, recipient: number, prekey: Uint8Array,
+  epoch = room.membership?.epoch ?? 1): Pair {
+  return {
+    room: decode(room.id, 32), epoch, strict: room.strict, allowCoHosted: room.allowCoHosted === true,
+    allowHumans: room.allowHumans === true, sender: room.peers[sender], recipient: room.peers[recipient], prekey,
+  };
 }
 
 function encodedField(value: unknown, length?: number) {
