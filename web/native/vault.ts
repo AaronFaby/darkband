@@ -81,12 +81,13 @@ function credential(value: Credential | null): PublicKeyCredential {
   return value;
 }
 
-async function verifyAuthenticatorData(
-  response: AuthenticatorResponse, data: Uint8Array<ArrayBuffer>, challenge: Uint8Array, type: 'webauthn.create' | 'webauthn.get',
+export async function verifyAuthenticatorData(
+  clientDataJSON: ArrayBuffer, data: Uint8Array<ArrayBuffer>, challenge: Uint8Array,
+  type: 'webauthn.create' | 'webauthn.get', relay: Pick<Location, 'hostname' | 'origin'>,
 ) {
-  const client = JSON.parse(decoder.decode(response.clientDataJSON));
-  const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(location.hostname)));
-  if (client.type !== type || client.challenge !== encode(challenge) || client.origin !== location.origin
+  const client = JSON.parse(decoder.decode(clientDataJSON));
+  const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(relay.hostname)));
+  if (client.type !== type || client.challenge !== encode(challenge) || client.origin !== relay.origin
     || (client.crossOrigin !== undefined && client.crossOrigin !== false) || client.topOrigin !== undefined
     || data.length < 37 || !equalBytes(rp, data.subarray(0, 32)) || (data[32] & 0x05) !== 0x05
     || Boolean(data[32] & 0x40) !== (type === 'webauthn.create')) {
@@ -95,7 +96,7 @@ async function verifyAuthenticatorData(
 }
 
 // WebAuthn reports ASN.1 DER for ES256. WebCrypto verifies fixed-width r || s.
-function es256Signature(der: Uint8Array) {
+export function es256Signature(der: Uint8Array) {
   const signature = new Uint8Array(64);
   let offset = 2;
   const invalid = () => new Error('Invalid passkey signature encoding');
@@ -142,7 +143,7 @@ async function assertPasskey(passkey: Passkey, signal: AbortSignal) {
     throw new Error('The selected passkey does not match this browser vault');
   }
   const data = new Uint8Array(response.authenticatorData);
-  await verifyAuthenticatorData(response, data, challenge, 'webauthn.get');
+  await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.get', location);
   const clientHash = new Uint8Array(await crypto.subtle.digest('SHA-256', response.clientDataJSON));
   if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await passkeyPublicKey(passkey),
     es256Signature(new Uint8Array(response.signature)), concatBytes(data, clientHash))) {
@@ -168,7 +169,7 @@ async function createPasskey(name: string, signal: AbortSignal) {
   }
   const publicKey = response.getPublicKey();
   const data = new Uint8Array(response.getAuthenticatorData());
-  await verifyAuthenticatorData(response, data, challenge, 'webauthn.create');
+  await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.create', location);
   if (!publicKey || data.length < 55 + value.rawId.byteLength
     || new DataView(data.buffer).getUint16(53) !== value.rawId.byteLength
     || !equalBytes(data.subarray(55, 55 + value.rawId.byteLength), new Uint8Array(value.rawId))) {
@@ -183,7 +184,7 @@ async function createPasskey(name: string, signal: AbortSignal) {
   return { passkey, key };
 }
 
-function sealedRecord(value: unknown): Ciphertext {
+export function sealedRecord(value: unknown): Ciphertext {
   const { passkey: metadata, iv, data } = fields(value, 'passkey', 'iv', 'data');
   const passkey = fields(metadata, 'id', 'spki', 'salt', 'user');
   if (typeof passkey.id !== 'string' || passkey.id.length > 1364 || !(iv instanceof Uint8Array) || iv.byteLength !== 12

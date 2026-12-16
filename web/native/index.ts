@@ -102,7 +102,9 @@ export function setupNativeGate({ begin, check, review, lock }: {
         const context = await activeAccess.refresh();
         signal.throwIfAborted();
         if (!context) {
-          $('gate-message').textContent = 'Share this fingerprint and instance ID with your administrator for approval. You can lock this profile and check again later.';
+          show('approval-pending', 'Waiting for approval', 'Share this fingerprint and instance ID with your administrator for approval. You can lock this profile and check again later.');
+          $('enrollment-details').hidden = false;
+          button('check-approval').textContent = 'Check approval';
           return;
         }
         const client = createClient(activeAccess);
@@ -131,7 +133,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
     });
   }
 
-  function startApproval(saved: Access, signal: AbortSignal) {
+  function startApproval(saved: Access, signal: AbortSignal, enrolling = false) {
     signal.throwIfAborted();
     access = saved;
     signal.addEventListener('abort', () => queueMicrotask(() => {
@@ -140,7 +142,9 @@ export function setupNativeGate({ begin, check, review, lock }: {
     begin(controller);
     delay = 5000;
     clearInvitation();
-    show('approval-pending', 'Waiting for approval', 'Checking the relay for your enrollment…');
+    show('approval-pending', 'Checking access', 'Checking the relay for your enrollment…');
+    $('enrollment-details').hidden = !enrolling;
+    button('check-approval').textContent = 'Check access';
     $('enrollment-fingerprint').textContent = access.fingerprint;
     $('enrollment-instance').textContent = access.instance;
     $('gate-title').focus();
@@ -180,7 +184,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
   $('create-passkey').addEventListener('click', () => {
     const reviewed = invitation;
     if (reviewed) void run(['create-passkey', 'cancel-invitation'], async (signal) => {
-      startApproval(await register(reviewed.value, reviewed.pin, signal), signal);
+      startApproval(await register(reviewed.value, reviewed.pin, signal), signal, true);
     });
   });
   $('unlock-passkey').addEventListener('click', () => {

@@ -70,11 +70,13 @@
           </div>
         </div>
         <div id="approval-pending" hidden>
-          <div class="fingerprint-panel">
-            <span>Enrollment key fingerprint</span>
-            <code id="enrollment-fingerprint"></code>
+          <div id="enrollment-details" hidden>
+            <div class="fingerprint-panel">
+              <span>Enrollment key fingerprint</span>
+              <code id="enrollment-fingerprint"></code>
+            </div>
+            <dl class="access-fields"><div><dt>Instance ID</dt><dd id="enrollment-instance" class="identity-id"></dd></div></dl>
           </div>
-          <dl class="access-fields"><div><dt>Instance ID</dt><dd id="enrollment-instance" class="identity-id"></dd></div></dl>
           <div class="gate-actions">
             <button type="button" id="lock-pending" class="subtle-button">Lock profile</button>
             <button type="button" id="check-approval" class="primary">Check approval</button>
