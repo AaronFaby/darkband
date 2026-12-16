@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -23,15 +23,16 @@ test('local CI scripts pass ShellCheck', () => {
 test('installer protects unrelated hooks and installs or refreshes owned scripts', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-install-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = join(cwd, 'bin');
   const env = {
     HOME: cwd,
-    PATH: `${join(cwd, 'bin')}:${process.env.PATH}`,
+    PATH: `${bin}:${process.env.PATH}`,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
     PLAYWRIGHT_BROWSERS_PATH: join(cwd, 'chromium'),
   };
-  function run(command: string, args: string[], failure?: RegExp) {
-    const result = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 10_000 });
+  function run(command: string, args: string[], failure?: RegExp, path = env.PATH) {
+    const result = spawnSync(command, args, { cwd, env: { ...env, PATH: path }, encoding: 'utf8', timeout: 10_000 });
     assert.ifError(result.error);
     if (failure) {
       assert.equal(result.status, 1, result.stderr);
@@ -39,8 +40,9 @@ test('installer protects unrelated hooks and installs or refreshes owned scripts
     } else {
       assert.equal(result.status, 0, result.stderr);
     }
+    return result.stdout.trim();
   }
-  const install = (failure?: RegExp) => run('/bin/bash', [installer], failure);
+  const install = (failure?: RegExp, path?: string) => run('/bin/bash', [installer], failure, path);
   function put(path: string, text: string, mode = 0o644) {
     const file = join(cwd, path);
     mkdirSync(dirname(file), { recursive: true });
@@ -65,7 +67,13 @@ test('installer protects unrelated hooks and installs or refreshes owned scripts
   put(runner, '#!/bin/bash\nexit 0\n');
   install(/Missing local CI script or ownership marker: scripts\/local-ci.sh/);
   copy(runner);
-  for (const tool of ['gh', 'shellcheck']) put(`bin/${tool}`, '#!/bin/bash\nexit 0\n', 0o755);
+  put('bin/gh', '#!/bin/bash\nexit 0\n', 0o755);
+  for (const tool of ['dirname', 'git', 'sed']) {
+    const executable = run('/bin/bash', ['-c', 'type -P "$1"', 'bash', tool]);
+    symlinkSync(executable, join(bin, tool));
+  }
+  install(/Install ShellCheck/, bin);
+  put('bin/shellcheck', '#!/bin/bash\nexit 0\n', 0o755);
   const node24 = '.git/darkband-ci/node24/bin/node';
   put(node24, '#!/bin/bash\necho v23.0.0\n', 0o755);
   install(/Provision Node 24/);
