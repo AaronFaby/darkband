@@ -64,10 +64,12 @@ export function fields(value: unknown, ...names: string[]): Record<string, unkno
   return value as Record<string, unknown>;
 }
 
+export function isHttpsRelayOrigin(input: unknown): boolean {
+  return typeof input === 'string' && input.startsWith('https://') && URL.canParse(input) && new URL(input).origin === input;
+}
+
 export function relayOrigin(input: string): string {
-  if (typeof input === 'string' && input.startsWith('https://') && URL.canParse(input) && new URL(input).origin === input) {
-    return input;
-  }
+  if (isHttpsRelayOrigin(input)) return input;
   const match = typeof input === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(input);
   if (!match || match[0] !== input || Number(match[1]) === 80 || Number(match[1]) > 65535) {
     throw new TypeError('Expected a canonical HTTPS relay origin or a loopback origin with a nondefault port');

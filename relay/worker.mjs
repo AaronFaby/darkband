@@ -8,7 +8,7 @@ import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
   directoryRotation, directoryVersion, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
-import { decode, encode, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
+import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership } from "../src/membership.ts";
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
@@ -1362,8 +1362,8 @@ export default {
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
       if (typeof DARKBAND_STANDALONE_RELAY !== "undefined" && DARKBAND_STANDALONE_RELAY) {
-        require(env.DARKBAND_RELAY_ORIGIN && (env.DARKBAND_MONITOR_TOKEN == null || hexSecret(env.DARKBAND_MONITOR_TOKEN)),
-          503, "unconfigured_relay");
+        require(isHttpsRelayOrigin(env.DARKBAND_RELAY_ORIGIN), 503, "unconfigured_relay");
+        require(env.DARKBAND_MONITOR_TOKEN == null || hexSecret(env.DARKBAND_MONITOR_TOKEN), 503, "unconfigured_relay");
         require(url.origin === env.DARKBAND_RELAY_ORIGIN, 403, "invalid_origin");
       }
       if (request.method === "GET" && path === "/health") {
