@@ -7,7 +7,7 @@ const views = ['import-invitation', 'invitation-review', 'approval-pending', 'un
 
 export function setupNativeGate({ begin, check, review, lock }: {
   begin: (controller: AbortController) => void;
-  check: () => void;
+  check: (signal: AbortSignal) => void;
   review: (data: unknown, request: ReturnType<typeof createClient>) => void;
   lock: (message?: string) => void;
 }) {
@@ -61,7 +61,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
     }
   }
 
-  function reset(message?: string) {
+  function reset(message?: string, suspended = false) {
     const previous = controller;
     controller = new AbortController();
     previous.abort();
@@ -70,7 +70,8 @@ export function setupNativeGate({ begin, check, review, lock }: {
     clearInvitation();
     clearEnrollment();
     for (const id of ['review-invitation', 'create-passkey', 'cancel-invitation', 'unlock-passkey', 'forget-profile', 'confirm-forget', 'cancel-forget', 'check-approval']) button(id).disabled = false;
-    void profile(message);
+    if (suspended) show('', 'Darkband is locked', 'Unlock this browser’s profile with your passkey.');
+    else void profile(message);
   }
 
   async function run(ids: string[], operation: (signal: AbortSignal) => Promise<void>) {
@@ -96,11 +97,9 @@ export function setupNativeGate({ begin, check, review, lock }: {
     const activeAccess = access;
     if (!activeAccess) return;
     await run(['check-approval'], async (signal) => {
-      check();
-      signal.throwIfAborted();
+      check(signal);
       try {
-        const context = await activeAccess.refresh();
-        signal.throwIfAborted();
+        const context = await activeAccess.refresh().finally(() => check(signal));
         if (!context) {
           show('approval-pending', 'Waiting for approval', 'Share this fingerprint and instance ID with your administrator for approval. You can lock this profile and check again later.');
           $('enrollment-details').hidden = false;
@@ -116,8 +115,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
             throw error;
           }
         };
-        const data = await request('rooms', {});
-        signal.throwIfAborted();
+        const data = await request('rooms', {}).finally(() => check(signal));
         if (!data || !('self' in data) || data.self !== activeAccess.instance || !data.rooms[0]?.members.some(({ id }) => id === data.self)) {
           throw new AccessDenied('Darkband could not verify this browser’s room access.');
         }
@@ -172,7 +170,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
       $('invitation-instance').textContent = inspected.instance;
       $('invitation-relay').textContent = location.origin;
       $('invitation-pin').textContent = pin;
-      show('invitation-review', 'Review invitation', 'Check these details before creating a passkey for this browser profile.');
+      show('invitation-review', 'Review invitation', 'Check these details before setting up this browser profile. You’ll create a passkey and verify it in a second prompt.');
       button('create-passkey').focus();
     });
   });
@@ -207,5 +205,5 @@ export function setupNativeGate({ begin, check, review, lock }: {
   });
 
   void profile();
-  return { lock: reset };
+  return { lock: reset, resume: () => void profile() };
 }

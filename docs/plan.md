@@ -321,7 +321,9 @@ A browser-extension build is a later option (section 9).
 **Key storage.** The browser bundles the TypeScript protocol with the
 same pinned post-quantum library used by the CLI. It requires user
 verification and the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
-The PRF output supplies a non-extractable AES-GCM key in memory. IndexedDB
+Before generating the Darkband signing seed, the browser requires a
+fresh verified assertion from the newly registered passkey. The PRF
+output supplies a non-extractable AES-GCM key in memory. IndexedDB
 stores the encrypted profile with a fresh IV per write and authenticated
 origin and credential metadata. The browser requires the passkey again
 after lock or reload. There is no passphrase fallback or escrow. Losing
@@ -712,7 +714,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
+- **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). The [browser key custody review](browser-key-custody.md) records a successful physical test with Apple Passwords in Brave on macOS. Verify additional providers before listing them as supported. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.

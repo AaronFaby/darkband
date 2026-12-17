@@ -58,6 +58,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   t.after(() => context.close());
   const page = await context.newPage();
   page.setDefaultTimeout(20_000);
+  await page.clock.install();
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   const authenticator = (hasPrf) => cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
@@ -153,14 +154,63 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.getByText('This passkey does not support WebAuthn PRF').waitFor();
   assert.deepEqual(posts, []);
   await cdp.send('WebAuthn.removeVirtualAuthenticator', unsupported);
-  const { authenticatorId } = await authenticator(true);
   await page.reload();
+
+  const observeAssertion = (failure) => page.evaluate((failure) => {
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    const prfBuffers = [];
+    let assertions = 0;
+    navigator.credentials.get = async (options) => {
+      assertions++;
+      if (failure === 'cancel') throw new DOMException('Canceled by user', 'NotAllowedError');
+      if (failure === 'challenge') {
+        options = { ...options, publicKey: { ...options.publicKey, challenge: new Uint8Array(32) } };
+      }
+      const value = await get(options);
+      const extensions = value.getClientExtensionResults.bind(value);
+      value.getClientExtensionResults = () => {
+        const result = extensions();
+        if (result.prf?.results?.first) {
+          result.prf.results.second = new Uint8Array(32).fill(19).buffer;
+          for (const output of [result.prf.results.first, result.prf.results.second]) {
+            prfBuffers.push(new Uint8Array(output));
+          }
+        }
+        return result;
+      };
+      return value;
+    };
+    window.assertionResult = () => ({ assertions, prf: prfBuffers.length,
+      wiped: prfBuffers.every((bytes) => bytes.every((byte) => byte === 0)) });
+  }, failure);
+  for (const [failure, message] of [
+    ['cancel', 'Passkey verification was canceled or timed out'],
+    ['challenge', 'The passkey response did not verify for this relay and device user'],
+  ]) {
+    const rejected = await authenticator(true);
+    await observeAssertion(failure);
+    await invite(pin);
+    await page.locator('#create-passkey').click();
+    await page.getByText(message).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.assertionResult()),
+      { assertions: 1, prf: failure === 'challenge' ? 2 : 0, wiped: true });
+    assert.equal((await cdp.send('WebAuthn.getCredentials', rejected)).credentials.length, 1);
+    assert.deepEqual(posts, []);
+    await cdp.send('WebAuthn.removeVirtualAuthenticator', rejected);
+    await page.reload();
+    await page.locator('#import-invitation').waitFor();
+    assert.equal(await page.locator('#unlock-passkey').isVisible(), false);
+  }
+
+  const { authenticatorId } = await authenticator(true);
+  await observeAssertion('');
   await invite(pin);
   await page.locator('#create-passkey').click();
   const fingerprintLabel = page.locator('#enrollment-fingerprint');
   await fingerprintLabel.waitFor();
   const fingerprint = await fingerprintLabel.textContent();
   assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  assert.deepEqual(await page.evaluate(() => window.assertionResult()), { assertions: 1, prf: 2, wiped: true });
   await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending']))
     .some((entry) => entry.instance_id === instance && entry.fingerprint === fingerprint && entry.kind === 'human'),
   'The browser did not submit its human enrollment proof');
@@ -540,7 +590,78 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.equal(await page.locator('#thread-content').getByText(disappearingDraft, { exact: true }).count(), 0);
   assert.ok(posts.slice(beforeLoss).every((request) => !new URL(request.url()).pathname.endsWith('/send')));
 
-  await page.clock.install();
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ ...viewport, width: 390 });
+  try {
+    await page.locator('#show-rooms').click();
+    await planning.click();
+    await page.locator('#show-rooms').click();
+    await planning.focus();
+    assert.equal(await planning.evaluate((room) => room === document.activeElement), true);
+    await page.route(listing, (route) => omitProject(route, projectId));
+    try {
+      await planning.waitFor({ state: 'detached' });
+      await page.locator('#room-query:focus').waitFor();
+      assert.equal(await page.locator('#show-rooms').getAttribute('aria-expanded'), 'true');
+      await page.keyboard.press('Escape');
+      await noActiveRoom();
+    } finally {
+      await page.unroute(listing);
+    }
+  } finally {
+    await page.setViewportSize(viewport);
+  }
+  await refreshRooms();
+
+  await browserProject.click();
+  await projectDraft.fill('Private draft at freeze');
+  await page.locator('#file-input').setInputFiles({
+    name: 'private-at-freeze.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([1]),
+  });
+  await openProjectControls();
+  assert.ok((await page.locator('#managed-project-name').textContent()).includes(browserAlias));
+  await page.route('**/pull', () => {});
+  try {
+    const pending = page.waitForRequest('**/pull');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    const request = await pending;
+    const aborted = page.waitForEvent('requestfailed', (failed) => failed === request);
+    await page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+    assert.equal((await aborted).failure().errorText, 'net::ERR_ABORTED');
+    assert.equal(await page.locator('#app').isVisible(), false);
+    assert.equal(await page.locator('dialog[open]').count(), 0);
+    for (const id of ['managed-project-name', 'project-member-actions', 'access-instance', 'chips', 'rooms']) {
+      assert.equal(await page.locator(`#${id}`).textContent(), '');
+    }
+    assert.equal(await projectDraft.inputValue(), '');
+    assert.equal(await page.locator('#unlock-passkey').isVisible(), false);
+    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+    await assertLocked();
+  } finally {
+    await page.unroute('**/pull');
+  }
+  await unlock();
+  await confirm();
+
+  await projectDraft.fill('Draft from a session whose clock rolled back');
+  const beforeRollback = posts.length;
+  try {
+    await sendWithStalledAttachment('before-clock-rollback.bin');
+    await page.evaluate(() => {
+      const now = Date.now;
+      window.restoreClock = () => { Date.now = now; };
+      Date.now = () => now() - 60_000;
+      window.finishAttachmentRead();
+    });
+    await assertLocked(/This session has expired/);
+    assert.ok(posts.slice(beforeRollback).every((request) => !new URL(request.url()).pathname.endsWith('/send')));
+  } finally {
+    await page.evaluate(() => window.restoreClock?.());
+    await finishAttachment();
+  }
+  await unlock();
+  await confirm();
+
   const expire = async (active, reason) => {
     await page.locator('#message-input').fill('Draft to clear at expiration');
     await page.route('**/pull', () => {});
