@@ -19,15 +19,21 @@ repo=AaronFaby/darkband
 tag=v0.1.0-alpha.1
 archive="darkband-$tag-macos-arm64.tar.gz"
 
+commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha) &&
+test -n "$commit" &&
 gh release download "$tag" --repo "$repo" --pattern "$archive" --pattern SHA256SUMS &&
 gh attestation verify "$archive" --repo "$repo" \
   --signer-workflow "$repo/.github/workflows/release.yml" \
-  --source-ref "refs/tags/$tag" --deny-self-hosted-runners &&
-shasum -a 256 --ignore-missing -c SHA256SUMS &&
+  --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners &&
+checksum=$(shasum -a 256 "$archive") &&
+grep -Fxq -- "$checksum" SHA256SUMS &&
 tar -xzf "$archive" &&
 sh ./verify-release.sh
 ```
 
+Stop if any command fails. The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
+binds the archive to the release workflow, tag and source commit. If you
+reviewed a specific commit, compare it with `$commit` before installation.
 The signed GitHub attestation covers the entire archive, including the
 executable, verification script and license notices. The script runs the
 X-Wing self-test and previews deployment of the bundled Cloudflare Worker
@@ -72,6 +78,33 @@ available. It only affects the local executable.
 Coordinate any [relay rollback](hosted-relay.md#roll-back-a-relay-upgrade)
 separately.
 
+## Before opening the repository
+
+Publishing the source and publishing binaries are separate decisions.
+The package is marked `private` to prevent accidental npm publication.
+
+1. Review the files, reachable history (including old PR branches), commit
+   identities, discussions, wiki, Actions logs and retained artifacts for
+   credentials, personal details or private deployment data. GitHub
+   [exposes historical Actions logs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility)
+   when visibility changes. Revoke exposed credentials before cleanup.
+   The fixed seeds in `test-vectors/` are public test data. Never use
+   them to provision an identity.
+2. Check the [security policy](../SECURITY.md), contributor instructions
+   and license notices from a clean checkout. Run the
+   [offline demo](../README.md#try-the-in-memory-example) and the
+   [local suite](local-ci.md) on the exact revision you plan to share.
+3. Check write access, branch and tag rules, Actions permissions and
+   integrations. Keep workflows manual. Review outside contributions
+   before running them in an isolated environment without credentials.
+   The maintainer's local CI hooks execute trusted code with local privileges.
+4. After the owner makes the repository public, enable and check
+   [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)
+   and [push protection](https://docs.github.com/en/code-security/how-tos/secure-your-secrets/prevent-future-leaks/enable-push-protection).
+   Check that a contributor can reach the report form and clone the
+   repository without write access. Confirm protections on `main` and
+   release tags before accepting changes or publishing a binary.
+
 ## Prepare a draft
 
 The workflow must be on `main` before the first dispatch. Public repositories
@@ -100,3 +133,14 @@ assets before publishing the draft in GitHub.
 If an upload fails after draft creation, inspect the existing draft before
 retrying. The workflow stops when a draft or release already uses the tag.
 When adding bundled dependencies, update the archive's license notices.
+
+## Verify the first update
+
+Once two compatible releases are available, install the older verified
+binary in a disposable directory. The newer release must be the latest
+published stable release. A draft or prerelease won't be selected by
+`darkband update`. Record the old binary's version and SHA-256, run
+[`update --check` and `update`](#update-the-cli) using that exact path,
+and check the new version against the verified release. Run
+`update --rollback` and compare the restored version and SHA-256 with
+the original. Keep both archives available throughout the test.

@@ -309,7 +309,7 @@ for (const [label, response, message] of [
   ['malformed versions', { versions: null }, /100% of traffic/],
   ['split traffic', { versions: [{ version_id: newVersion, percentage: 50 },
     { version_id: oldVersion, percentage: 50 }] }, /100% of traffic/],
-  ['wrong version', { versions: [{ version_id: oldVersion, percentage: 100 }] }, /web inbox could not be verified/],
+  ['wrong version', { versions: [{ version_id: oldVersion, percentage: 100 }] }, /Cloudflare reported 100% of traffic for a different Worker version/],
 ] as const) {
   test(`traffic switch rejects a response with ${label}`, async (t) => {
     const { state, scenario } = existingRelay(t);
@@ -324,7 +324,7 @@ for (const [label, response, message] of [
 }
 
 for (const [label, field, value, message] of [
-  ['web pin', 'deployedWebPin', 'f'.repeat(64), /web inbox could not be verified/],
+  ['web pin', 'deployedWebPin', 'f'.repeat(64), /The requested Worker version or web inbox could not be verified at the live origin/],
   ['Room namespace', 'deployedNamespace', 'f'.repeat(32), /version configuration changed during the traffic switch/],
 ] as const) {
   test(`a wrong ${label} after the traffic switch reports both version IDs and leaves the new version active`, async (t) => {
