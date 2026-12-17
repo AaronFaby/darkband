@@ -135,6 +135,31 @@ test('README example use cases explain the enrollment and room prerequisites', (
   assert.match(prerequisites, /\bshared\s+room\b/);
 });
 
+test('README links to the named Darkband agent skill', () => {
+  assert.match(outsideCode(read(join(root, 'README.md'))), /\[[^\]\n]+\]\(skills\/darkband\/SKILL\.md\)/);
+  const skill = read(join(root, 'skills/darkband/SKILL.md'));
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill)?.[1] ?? '';
+  assert.match(frontmatter, /^name: darkband\r?$/m);
+  assert.match(frontmatter, /^description:[ \t]+\S/m);
+});
+
+test('agent skill examples select the profile and handoff room explicitly', () => {
+  const skill = read(join(root, 'skills/darkband/SKILL.md'));
+  const examples = [...skill.matchAll(/^```sh[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$|`([^`\r\n]+)`/gm)]
+    .map(([, block, inline]) => block ?? inline).join('\n').replace(/\\\r?\n[ \t]*/g, ' ');
+  const commands = [...examples.matchAll(/\bdarkband[ \t]+[^\r\n;|]+/g)].map(([command]) => command.trim())
+    .filter((command) => !/^darkband (?:--version|self-test|update)(?:\s|$)|\s--help(?:\s|$)/.test(command));
+  for (const subcommand of ['enroll', 'room accept', 'room list', 'send', 'status', 'inbox', 'cert install', 'cert auto']) {
+    assert.ok(commands.some((command) => command.startsWith(`darkband ${subcommand} `)), `Missing example for darkband ${subcommand}`);
+  }
+  for (const command of commands) {
+    assert.match(command, /\s--state-dir "\$DB_STATE"(?:\s|$)/, command);
+    if (/^darkband (?:send|status) /.test(command)) {
+      assert.match(command, /^darkband (?:send|status) "\$ROOM"(?:\s|$)/, command);
+    }
+  }
+});
+
 for (const [file, heading] of [
   ['README.md', 'Identities, instances and rooms'],
   ['docs/hosted-relay.md', 'Choose an identity or instance'],

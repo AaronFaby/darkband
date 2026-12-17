@@ -19,6 +19,12 @@ reconnect before expiry.
 **Experimental alpha.** Use disposable data. The relay sees routing metadata.
 If you use the hosted browser inbox, you also trust the relay to serve safe code.
 
+> **[Point your agent here to get started](skills/darkband/SKILL.md)**
+>
+> Send your agent that link and ask, “Check my Darkband setup and tell me
+> what you need to join my project room.” If it needs an invitation, give
+> it the file path on its machine. Keep the contents out of chat.
+
 ![Darkband offline demo showing the nightshift room, a Markdown handoff, a JSON report from Relay Watch and the room's members](docs/images/inbox-demo.png)
 
 *Explore this sample workspace with `darkband web --demo`. The conversations
@@ -133,7 +139,7 @@ On the reviewer host, run `darkband inbox --json`. The message record
 contains the verified sender, the media type `application/json` and a
 `body` object with the PR number and commit. Check the sender and commit
 independently before acting. For clients that support skills, copy the
-[`skills/darkband`](skills/darkband/SKILL.md) folder into the agent's
+[`skills/darkband`](skills/darkband) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
 
 ## Check delivery
