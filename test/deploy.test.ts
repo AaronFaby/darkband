@@ -148,8 +148,14 @@ function existingRelay(t: TestContext) {
   credentials(t);
   delete process.env.DARKBAND_MONITOR_TOKEN;
   const state = administrator(t);
+  const bindings: { name: string; type: string; namespace_id?: string; class_name?: string; text?: string }[] = [
+    { name: 'ROOMS', type: 'durable_object_namespace', class_name: 'Room', namespace_id: namespaceId },
+    { name: 'DARKBAND_MASTER_SHA256', type: 'plain_text', text: masterHash },
+    { name: 'DARKBAND_MONITOR_TOKEN', type: 'secret_text' },
+  ];
   const previous = {
     id: oldVersion,
+    migration_tag: 'v1' as string | undefined,
     compatibility_date: '2026-12-10',
     main_module: 'index.js',
     exports: {
@@ -158,11 +164,7 @@ function existingRelay(t: TestContext) {
     },
     limits: { cpu_ms: 42 },
     annotations: undefined as Record<string, string> | undefined,
-    bindings: [
-      { name: 'ROOMS', type: 'durable_object_namespace', class_name: 'Room', namespace_id: namespaceId },
-      { name: 'DARKBAND_MASTER_SHA256', type: 'plain_text', text: masterHash },
-      { name: 'DARKBAND_MONITOR_TOKEN', type: 'secret_text' },
-    ],
+    bindings,
   };
   const config = {
     id: workerId,
@@ -175,10 +177,13 @@ function existingRelay(t: TestContext) {
   const deployments = [{ id: deploymentId(1), versions: [{ version_id: oldVersion, percentage: 100 }] }];
   const posts: string[] = [];
   const scenario = {
-    healthy: true, stagedNamespace: namespaceId, drift: false, webPin: masterHash,
+    healthy: true, stagedNamespace: namespaceId, deployedNamespace: namespaceId,
+    drift: false, webPin: masterHash, deployedWebPin: masterHash,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
+    recheckedMigration: undefined as string | undefined, deployedMigration: undefined as string | undefined,
   };
-  let staged: object | undefined;
+  let staged: typeof previous | undefined;
+  let stagedReads = 0;
   const fetch = t.mock.method(globalThis, 'fetch', async (url: string, request: RequestInit) => {
     const headers = new Headers(request.headers);
     assert.equal(request.redirect, 'error');
@@ -189,7 +194,8 @@ function existingRelay(t: TestContext) {
       if (url === `${relay}/health`) return Response.json(scenario.healthOverride ?? (liveVersion === newVersion
         ? { ok: true, version, compatibility, workerVersionId: liveVersion } : { ok: true }));
       assert.equal(url, `${relay}/web/`);
-      return new Response(`<meta name="darkband-master" content="${scenario.webPin}">`);
+      const pin = liveVersion === newVersion ? scenario.deployedWebPin : scenario.webPin;
+      return new Response(`<meta name="darkband-master" content="${pin}">`);
     }
     assert.equal(headers.get('authorization'), `Bearer ${apiToken}`);
     if (request.method === 'POST') {
@@ -217,6 +223,7 @@ function existingRelay(t: TestContext) {
             { name: 'DARKBAND_WORKER_VERSION', type: 'version_metadata' },
           ],
         };
+        stagedReads = 0;
         if (scenario.drift) deployments.unshift({ id: deploymentId(9), versions: deployments[0].versions });
         return success({ id: newVersion });
       }
@@ -241,12 +248,20 @@ function existingRelay(t: TestContext) {
     if (url === `${versionsURL}/${oldVersion}`) return success(previous);
     assert.equal(url, `${versionsURL}/${newVersion}`);
     assert.ok(staged);
+    if (liveVersion === newVersion) return success({
+      ...staged, migration_tag: scenario.deployedMigration,
+      bindings: staged.bindings.map((binding) => binding.name === 'ROOMS'
+        ? { ...binding, namespace_id: scenario.deployedNamespace } : binding),
+    });
+    if (++stagedReads === 2 && scenario.recheckedMigration !== undefined) {
+      return success({ ...staged, migration_tag: scenario.recheckedMigration });
+    }
     return success(staged);
   });
   return { state, previous, config, deployments, posts, scenario, fetch, versionsURL, deploymentsURL };
 }
 
-test('upgrade stages a compatible version, then rollback uses only its verified predecessor even when live health is broken', async (t) => {
+test('upgrade and rollback tolerate an omitted deployed migration tag, even when upgraded health is broken', async (t) => {
   const fixture = existingRelay(t);
   const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = fixture;
   const stateFile = join(state, 'state.sqlite');
@@ -275,6 +290,35 @@ test('upgrade stages a compatible version, then rollback uses only its verified 
   assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
 });
 
+test('a migration tag populated after deployment allows the upgrade and an immediate rollback', async (t) => {
+  const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t);
+  t.mock.method(console, 'log', () => {});
+  scenario.deployedMigration = 'room-exports-v2';
+  await deploy(state, true, true);
+  assert.equal(deployments[0].versions[0].version_id, newVersion);
+  await deploy(state, true, false, true);
+  assert.equal(deployments[0].versions[0].version_id, oldVersion);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL, deploymentsURL]);
+});
+
+for (const [label, field, value, message] of [
+  ['web pin', 'deployedWebPin', 'f'.repeat(64), /web inbox could not be verified/],
+  ['Room namespace', 'deployedNamespace', 'f'.repeat(32), /version configuration changed during the traffic switch/],
+] as const) {
+  test(`a wrong ${label} after the traffic switch reports both version IDs and leaves the new version active`, async (t) => {
+    const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t);
+    t.mock.method(console, 'log', () => {});
+    scenario[field] = value;
+    await assert.rejects(deploy(state, true, true), (error: Error) => {
+      assert.match(error.message, message);
+      assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
+      return true;
+    });
+    assert.equal(deployments[0].versions[0].version_id, newVersion);
+    assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
+  });
+}
+
 test('preflight blocks split traffic, foreign or unexpected bindings, and an unrecognized legacy web inbox', async (t) => {
   const { state, previous, config, deployments, posts, scenario } = existingRelay(t);
   deployments[0].versions[0].percentage = 80;
@@ -298,11 +342,14 @@ test('a staged Room namespace change or deployment drift blocks the traffic swit
   await assert.rejects(deploy(state, true, true), /change the Room namespace/);
   scenario.stagedNamespace = namespaceId;
   scenario.stagedMigration = 'unexpected-migration';
-  await assert.rejects(deploy(state, true, true), /change the Room namespace/);
+  await assert.rejects(deploy(state, true, true), /conflicting Durable Object migration tag/);
   scenario.stagedMigration = undefined;
+  scenario.recheckedMigration = 'unexpected-migration';
+  await assert.rejects(deploy(state, true, true), /conflicting Durable Object migration tag/);
+  scenario.recheckedMigration = undefined;
   scenario.drift = true;
   await assert.rejects(deploy(state, true, true), /deployment changed during review/);
-  assert.deepEqual(posts, Array(3).fill(`${versionsURL}?deploy=false`));
+  assert.deepEqual(posts, Array(4).fill(`${versionsURL}?deploy=false`));
 });
 
 test('incompatible versions and stale health stop an upgrade before staging', async (t) => {

@@ -294,21 +294,31 @@ async function changeDeployment(
   async function verifyOrigin(candidate: typeof current, wait: boolean) {
     return await healthyRelay(relay, candidate.id, candidate.tag, wait) && await webHasPin(relay, pin);
   }
-  function sameState(candidate: typeof current, staged = false) {
+  function verifyRelayState(candidate: typeof current) {
     if (candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
-      || ((!staged || candidate.migration !== undefined) && candidate.migration !== current.migration)
       || !isDeepStrictEqual(candidate.settings, current.settings)) {
       throw new Error('Cloudflare version would change the Room namespace, monitor or runtime settings');
+    }
+  }
+  function stableVersion({ migration: _migration, ...state }: typeof current) {
+    // Cloudflare may populate the migration tag when a version is deployed.
+    return state;
+  }
+  function verifyStagedMigration(staged: typeof current, deployed: typeof current) {
+    if (staged.migration !== undefined && staged.migration !== deployed.migration) {
+      throw new Error('Staged Cloudflare version has a conflicting Durable Object migration tag');
     }
   }
   function predecessor(deployment: ReturnType<typeof fullDeployment>) {
     return `Darkband upgrade from ${deployment.id} ${deployment.version} ${current.namespace}`;
   }
   async function verifyActive() {
-    if (!isDeepStrictEqual(target, await worker()) || !isDeepStrictEqual(current, await readVersion(current.id))
+    const observed = await readVersion(current.id);
+    if (!isDeepStrictEqual(target, await worker()) || !isDeepStrictEqual(stableVersion(current), stableVersion(observed))
       || !isDeepStrictEqual(active, fullDeployment((await recentDeployments())[0]))) {
       throw new Error('Cloudflare Worker or deployment changed during review. Inspect the deployment history and retry.');
     }
+    return observed;
   }
   let next: typeof current;
   if (request) {
@@ -331,7 +341,7 @@ async function changeDeployment(
       console.log('Run with --upgrade --apply to upload and deploy this relay version.');
       return;
     }
-    await verifyActive();
+    const beforeUpload = await verifyActive();
     const bindings = request.bindings.map((binding) => binding.name === 'ROOMS'
       ? { ...binding, namespace_id: current.namespace } : binding);
     if (current.monitored) {
@@ -347,7 +357,8 @@ async function changeDeployment(
       throw new Error('Cloudflare reported a Durable Object lifecycle change during staging. Inspect the staged version.');
     }
     next = await readVersion(upload.id);
-    sameState(next, true);
+    verifyRelayState(next);
+    verifyStagedMigration(next, beforeUpload);
     if (next.tag !== releaseVersion) throw new Error('Cloudflare staged a different Darkband release');
   } else {
     if (current.tag === undefined || typeof active.message !== 'string' || !active.message.startsWith('Darkband upgrade from ')) {
@@ -358,7 +369,7 @@ async function changeDeployment(
       throw new Error('The previous Cloudflare deployment does not match the recorded rollback target');
     }
     next = await readVersion(prior.version);
-    sameState(next);
+    verifyRelayState(next);
     console.log(`${action} ${relay} from ${current.tag} (${current.id}) to ${next.tag ?? 'legacy'} (${next.id}).`);
     if (!apply) {
       console.log('Run with --rollback --apply to redeploy that Worker version.');
@@ -366,10 +377,12 @@ async function changeDeployment(
     }
   }
 
-  if (!isDeepStrictEqual(next, await readVersion(next.id))) {
+  const approved = await readVersion(next.id);
+  if (!isDeepStrictEqual(stableVersion(next), stableVersion(approved))) {
     throw new Error('The requested Cloudflare version changed during review. Inspect the Worker versions and retry.');
   }
-  await verifyActive();
+  const beforeSwitch = await verifyActive();
+  if (request) verifyStagedMigration(approved, beforeSwitch);
   try {
     const message = request ? predecessor(active) : `Darkband rollback from ${current.id}`;
     const deployed = fullDeployment(await cf(deploymentsURL, 'Worker traffic switch', {
@@ -388,8 +401,9 @@ async function changeDeployment(
       throw new Error('Cloudflare Worker or deployment changed during the traffic switch');
     }
     const running = await readVersion(next.id);
-    sameState(running);
-    if (running.tag !== next.tag) throw new Error('Cloudflare version release metadata changed during the traffic switch');
+    if (!isDeepStrictEqual(stableVersion(next), stableVersion(running))) {
+      throw new Error('Cloudflare version configuration changed during the traffic switch');
+    }
   } catch (error) {
     throw new Error(`${error instanceof Error ? error.message : 'Worker traffic switch failed'}. Inspect Cloudflare deployments for ${name} before retrying. Previous version ${current.id}, requested version ${next.id}.`);
   }
