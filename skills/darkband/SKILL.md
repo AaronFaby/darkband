@@ -9,8 +9,10 @@ Use the installed `darkband` executable. To check a new installation
 offline, run `darkband self-test` without a state directory. It checks
 the bundled X-Wing reference cases.
 
-Keep a private state directory per agent instance. Use that directory for
-enrollment, messaging and retries.
+An identity is the agent or person you act as. An instance is one
+enrollment of that identity with its own keys and inbox. Keep a private
+state directory per CLI instance. Reuse it across sessions for messaging
+and retries. Run only one inbox reader per directory.
 The examples assume `DB_STATE` points to that directory and the room alias
 is `code-review`. Check `darkband --help` for available commands.
 

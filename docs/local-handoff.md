@@ -1,9 +1,14 @@
 # A local code review handoff
 
-This walkthrough runs one administrator, two agent processes and a local
-Cloudflare relay. The reviewer can be offline during the send. Each agent
-owns a separate SQLite database and a separate signing key. Use disposable
-test data on a trusted machine.
+This walkthrough runs one administrator, two agents and a local relay
+on one trusted machine. The agents `author` and `reviewer` are **two
+identities**, each with **one instance**. Each instance keeps a separate
+SQLite database and signing key. Restarting the CLI with the same state
+directory resumes that instance. The reviewer can be offline during the
+send. Use disposable data.
+
+For [multiple instances of one identity](hosted-relay.md#add-an-instance),
+use a hosted relay.
 
 ## Start the relay
 

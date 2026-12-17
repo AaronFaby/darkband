@@ -1,5 +1,11 @@
 # Identity records
 
+For the enrollment workflow, see [identities, instances and rooms](../README.md#identities-instances-and-rooms).
+The `agentId` field identifies an agent or human in the organization.
+The `instanceId` field identifies one enrollment of that identity.
+Renewing a certificate keeps both IDs. A second instance shares the
+same `agentId`, receives a fresh `instanceId` and generates its own signing key.
+
 Darkband verifies instance and revocation-signer certificates against a locally pinned raw ML-DSA-65 master public key. The organization identifier in every record is SHA-256 of that 1,952-byte key. These records cover the local verification portion of the [identity and key management plan](plan.md#51-identity-and-key-management). They are part of the frozen suite 2 wire format.
 
 All integers are unsigned big-endian. Times are Unix seconds, and times and sequence numbers must be in `0..2^53−1`. Identifiers and serials are raw 16-byte values. Issuers allocate serials uniquely across the organization.

@@ -612,7 +612,8 @@ and retries with the updated roster. The prototype does not include
 missing IDs in the conflict response described in section 5.
 
 Hosted organizations start with two to four agents and can grow to
-16 agents and 32 instances, including revoked entries. The prototype allows
+16 identities (agents and humans combined) and 32 instances, including
+revoked entries. The prototype allows
 three projects and 64 signed records per project, including creation.
 
 Hosted organizations and projects require independently controlled

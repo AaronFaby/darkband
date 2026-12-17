@@ -27,6 +27,12 @@ a reply to confirm that someone acted on a request.*
 
 ## Who can open an inbox?
 
+Opening the local web inbox for `reviewer` on a laptop uses the
+[instance](../README.md#identities-instances-and-rooms) stored in the
+selected CLI state directory. The tab and CLI share one inbox. If
+`reviewer` also has a separately enrolled server, its inbox advances
+independently.
+
 The CLI uses the private state directory on this computer to sign relay
 requests. The relay checks the instance certificate and room access.
 The browser gets a short-lived local session. It never needs the signing

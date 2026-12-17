@@ -1,5 +1,10 @@
 # Pairwise exchange
 
+A **session** here is the cryptographic state for sending from one
+[instance](../README.md#identities-instances-and-rooms) to another in a
+room. It can span many messages and CLI restarts. Sending to both of
+the reviewer's instances uses two sessions, one for each recipient.
+
 This local model covers one direction in a room with two authorized
 instances. The caller pins the org master key, updates a local trust store
 with a signed revocation list and supplies both members' expected identities,

@@ -27,12 +27,20 @@ function outsideCode(markdown: string): string {
 
 function headingIds(markdown: string): Set<string> {
   const ids = new Set<string>();
-  for (const [, heading] of outsideCode(markdown).matchAll(/^ {0,3}#{1,6}[ \t]+(.+)$/gm)) {
+  const prose = outsideCode(markdown);
+  for (const [, heading] of prose.matchAll(/^ {0,3}#{1,6}[ \t]+(.+)$/gm)) {
     const slug = heading.replace(/[ \t]+#+[ \t]*$/, '').trim().toLowerCase()
       .replace(/[^\p{L}\p{M}\p{N}_ -]/gu, '').replaceAll(' ', '-');
     let id = slug;
     for (let suffix = 1; ids.has(id); suffix++) id = `${slug}-${suffix}`;
     ids.add(id);
+  }
+  const anchorProse = prose.replace(/^(?: {4}|\t).*$/gm, '').replace(/(`+)[^\n]*?\1/g, '');
+  for (const [, attributes] of anchorProse.matchAll(/<a(?=\s)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+    for (const [, name, doubleQuoted, singleQuoted] of attributes.matchAll(/\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|[^\s>]+))?/g)) {
+      const id = doubleQuoted ?? singleQuoted;
+      if (id && /^(?:id|name)$/i.test(name)) ids.add(id);
+    }
   }
   return ids;
 }
@@ -88,6 +96,22 @@ test('the Markdown link check reports missing targets, missing headings, and out
     'README.md → #missing-heading: missing heading',
     'README.md → ../outside.md: target outside repository',
   ]);
+});
+
+test('HTML anchors resolve as Markdown link fragments outside code samples', () => {
+  const markdown = [
+    '<a name="legacy" id=\'current\'></a>',
+    '`<a id="inline-example"></a>`',
+    '',
+    '    <a name="indented-example"></a>',
+    '',
+    '```html',
+    '<a id="fenced-example"></a>',
+    '```',
+    '[Legacy](#legacy) and [Current](#current)',
+  ].join('\n');
+  assert.deepEqual(headingIds(markdown), new Set(['legacy', 'current']));
+  assert.deepEqual(brokenLinks(join(root, 'README.md'), markdown), []);
 });
 
 test('the public docs agree on who can see messages and relay data', () => {
