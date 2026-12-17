@@ -20,8 +20,8 @@ import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
-import { authenticate, encode, issue, prove, type Grant } from '../src/local.ts';
-import { changeRoom, createRoom, createRoomInvite, verifyMembership } from '../src/membership.ts';
+import { authenticate, encode, issue, prove, readRoomManifest, type Grant } from '../src/local.ts';
+import { changeRoom, createRoom, createRoomInvite, membershipId, verifyMembership, verifyRoomInvite, type RoomLog } from '../src/membership.ts';
 import { createClient } from '../web/native/messages.ts';
 import { type InboxRecord, MessageError, type MessageState, type Receipt } from '../web/native/room-state.ts';
 // @ts-expect-error Reuse the untyped SQLite Durable Object fixture.
@@ -42,12 +42,13 @@ type Client = {
   receive(observe: Observer): Promise<void>;
   reopen(): void;
 };
-type RoomOperation = { room: string; operation: string; payload: { wire?: string; seq?: number; after?: number } };
+type RoomOperation = { room: string; operation: string; payload: { wire?: string; seq?: number; after?: number; log?: RoomLog } };
 type Intercept = (request: RoomOperation, forward: () => Promise<Response>) => Promise<Response>;
-type Workspace = { rooms: { id: string; alias: string; epoch: number; joined: number; allowHumans: boolean }[] };
-type Delivery = { record: InboxRecord; ack: string } | { record: null };
+type Workspace = { rooms: { id: string; alias: string; epoch: number; joined: number; allowHumans: boolean; head?: string;
+  members: { id: string; agent: string; admin: boolean }[]; roster?: { agent: string; admin: boolean }[] }[]; unavailableProjects: string[] };
+type Delivery = ({ record: InboxRecord; ack: string } | { record: null }) & { unavailableProjects: string[] };
 
-async function hosted(t: TestContext, browser: boolean) {
+async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
   const hooks = registerHooks({ resolve(specifier, context, next) {
     if (specifier !== 'cloudflare:workers') return next(specifier, context);
     const mock = 'export class DurableObject { constructor(ctx) { this.ctx = ctx; } }';
@@ -99,7 +100,22 @@ async function hosted(t: TestContext, browser: boolean) {
     assert.deepEqual(await post('/v1/hosted/enroll', { auth, body }), { status: 'pending' });
   }
   assert.deepEqual(await post('/v1/hosted/publish', { directory: initial }), { ok: true, version: 1 });
-  const root = await verifyDirectory(initial, masterHash, now);
+  let author = 0;
+  if (enrollHuman) {
+    const human = generateSigningKeyPair();
+    const grant: Grant = { ...grants[0], agentId: randomId(), instanceId: randomId(), nonce: randomId(), name: 'casey', kind: 'human' };
+    const proof = prove(grant, human.privateSeed, now);
+    const invitation = invite(grant, admin.privateSeed, readRoomManifest(manifest).data.admin);
+    const body = JSON.stringify({ invite: invitation, proof });
+    const auth = await signHostedRequest('enroll', body, human.privateSeed, now);
+    assert.deepEqual(await post('/v1/hosted/enroll', { auth, body }), { status: 'pending' });
+    current = await reviseDirectory(current, authority, 'enroll', undefined, now, proof);
+    assert.deepEqual(await post('/v1/hosted/publish', { directory: current }), { ok: true, version: 2 });
+    author = peers.push(human) - 1;
+    grants.push(grant);
+    proofs.push(proof);
+  }
+  const root = await verifyDirectory(current, masterHash, now);
   const roomPost = async (room: string, actor: number, operation: string, input: object) => {
     const path = `/v1/${room}/${operation}`;
     const body = JSON.stringify(input);
@@ -113,8 +129,8 @@ async function hosted(t: TestContext, browser: boolean) {
     assert.deepEqual(await roomPost(room, 2, 'publish', { manifest, records: [record] }), { ok: true, available: 1 });
   };
   const revoke = async () => {
-    current = await reviseDirectory(initial, authority, 'revoke', 2, nowSeconds());
-    assert.deepEqual(await post('/v1/hosted/publish', { directory: current }), { ok: true, version: 2 });
+    current = await reviseDirectory(current, authority, 'revoke', 2, nowSeconds());
+    assert.deepEqual(await post('/v1/hosted/publish', { directory: current }), { ok: true, version: enrollHuman ? 3 : 2 });
   };
 
   function browserClient(index: number) {
@@ -166,6 +182,9 @@ async function hosted(t: TestContext, browser: boolean) {
       warm: async () => await action('rooms', {}) as Workspace,
       previewProject: (invite: unknown) => action('previewProject', { invite }),
       acceptProject: async (invite: unknown, alias: string) => await action('acceptProject', { invite, alias }) as Workspace,
+      createProject: async (input: unknown) => await action('createProject', input) as Workspace,
+      changeProject: async (input: unknown) => await action('changeProject', input) as Workspace,
+      inviteProject: (input: unknown) => action('inviteProject', input) as Promise<{ id: string; invite: unknown }>,
       dispatch, inbox,
     } satisfies Client & Record<string, unknown>;
   }
@@ -218,15 +237,15 @@ async function hosted(t: TestContext, browser: boolean) {
     } satisfies Client & { pinProject(id: string): Promise<void> };
   }
   const publishProject = async () => {
-    const seed = peers[0].privateSeed;
-    const opening = await createRoom(root, 0, [0, 1, 2], seed, false, browser);
-    const log = await changeRoom(root, opening, 0, 'promote', 1, seed);
+    const seed = peers[author].privateSeed;
+    const opening = await createRoom(root, author, [author, 1, 2], seed, false, browser);
+    const log = await changeRoom(root, opening, author, 'promote', 1, seed);
     const project = await verifyMembership(root, log);
-    assert.deepEqual(await roomPost(root.id, 0, 'membership', { log: opening }), { ok: true, id: project.id, epoch: 1 });
-    assert.deepEqual(await roomPost(root.id, 0, 'membership', { log }), { ok: true, id: project.id, epoch: 2 });
+    assert.deepEqual(await roomPost(root.id, author, 'membership', { log: opening }), { ok: true, id: project.id, epoch: 1 });
+    assert.deepEqual(await roomPost(root.id, author, 'membership', { log }), { ok: true, id: project.id, epoch: 2 });
     return { opening, log, project };
   };
-  return { root, peers, grants, browserClient, cliClient, publishProject, publishThirdPeer, revoke, roomPost, transport };
+  return { root, peers, grants, author, browserClient, cliClient, publishProject, publishThirdPeer, revoke, roomPost, transport };
 }
 
 async function deliveryScenarios(t: TestContext, fixture: Awaited<ReturnType<typeof hosted>>, sender: Client, receiver: Client,
@@ -481,7 +500,7 @@ test('native browser client verifies project invitations and scopes delivery acr
   assert.deepEqual([refreshed?.alias, refreshed?.epoch, refreshed?.joined], [projectAlias, 4, 4]);
   await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 1 }), { status: 412 });
   await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 4 }), MessageError);
-  assert.deepEqual(await reviewer.inbox(exposed.ack), { record: null });
+  assert.deepEqual(await reviewer.inbox(exposed.ack), { record: null, unavailableProjects: [] });
   const fresh = await author.send(projectAlias, 'after-rejoin', 'Delivered in the new membership epoch');
   assert.equal(parseEnvelopes(author.savedWire(projectAlias, 'after-rejoin')!)[0].epoch, 4);
   const next = await reviewer.inbox();
@@ -526,6 +545,144 @@ test('native browser client verifies project invitations and scopes delivery acr
   const verified = await reviewer.inbox();
   assert.ok(verified.record?.record_type === 'message');
   assert.deepEqual([verified.record.msg_id, verified.record.body], [raced.msg_id, racedText]);
+});
+
+test('native project management binds invitations and membership changes to the signed head and recovers creation', { timeout: 120_000 }, async (t) => {
+  Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const fixture = await hosted(t, true, true);
+  const { root, peers, grants, author: authorIndex, transport } = fixture;
+  const [, reviewerGrant, testerGrant, authorGrant] = grants;
+  const author = fixture.browserClient(authorIndex);
+  const reviewer = fixture.browserClient(1);
+  const other = await fixture.publishProject();
+  const otherInvite = { id: other.project.id,
+    invite: await createRoomInvite(other.project, authorIndex, authorIndex, nowSeconds(), peers[authorIndex].privateSeed) };
+  const alias = 'constructor';
+  const openingInput = { alias, agents: [reviewerGrant.agentId], allowCoHosted: false, allowHumans: true };
+  let opening: RoomLog | undefined;
+  let submissions = 0;
+  transport.intercept = async (request, forward) => {
+    if (request.operation === 'rooms' && submissions === 1 && opening) {
+      const entry = { log: opening, seq: 0 };
+      return Response.json({ rooms: [entry, entry] });
+    }
+    if (request.operation !== 'membership') return forward();
+    submissions++;
+    if (submissions === 1) {
+      opening = request.payload.log;
+      return Response.json({}, { status: 503 });
+    }
+    assert.deepEqual(request.payload.log, opening);
+    const response = await forward();
+    assert.equal(response.status, 200);
+    return Response.json({ ...await response.json(), epoch: 2 });
+  };
+  for (const input of [
+    { ...openingInput, allowHumans: false }, { ...openingInput, allowCoHosted: true },
+    { ...openingInput, agents: [authorGrant.agentId] }, { ...openingInput, agents: [reviewerGrant.agentId, reviewerGrant.agentId] },
+  ]) await assert.rejects(author.createProject(input), { status: 400 });
+  assert.equal(submissions, 0);
+  await assert.rejects(author.createProject(openingInput), { status: 503, message: /confirm project creation/ });
+  assert.ok(opening);
+  const id = await membershipId(opening);
+  author.reopen();
+  await assert.rejects(author.acceptProject(otherInvite, alias), { status: 400, message: /saved project creation/ });
+  await assert.rejects(author.createProject({ ...openingInput, agents: [testerGrant.agentId] }), { status: 400, message: /original identities/ });
+  await assert.rejects(author.createProject(openingInput), { status: 503, message: /confirm project creation/ });
+  author.reopen();
+  const room = (workspace: Workspace) => workspace.rooms.find((room) => room.id === id)!;
+  const created = room(await author.createProject(openingInput));
+  assert.deepEqual([submissions, created.alias, created.epoch, created.allowHumans], [2, alias, 1, true]);
+  assert.ok(created.head && created.members.find(({ id }) => id === authorGrant.instanceId)?.admin);
+  author.reopen();
+  await assert.rejects(author.createProject(openingInput), { status: 400, message: /alias is already pinned/ });
+  assert.equal(submissions, 2);
+  transport.intercept = undefined;
+
+  const expected = { id, head: created.head };
+  const invite = await author.inviteProject({ ...expected, instance: reviewerGrant.instanceId });
+  assert.deepEqual(Object.keys(invite), ['id', 'invite']);
+  assert.equal(invite.id, id);
+  await verifyRoomInvite(await verifyMembership(root, opening), invite.invite, 1, nowSeconds());
+  await reviewer.acceptProject(invite, 'created');
+  const add = { ...expected, action: 'add', agent: testerGrant.agentId };
+  await assert.rejects(reviewer.changeProject(add), { status: 403 });
+  await assert.rejects(reviewer.inviteProject({ ...expected, instance: authorGrant.instanceId }), { status: 403 });
+  await assert.rejects(author.changeProject({ ...add, action: 'remove', agent: authorGrant.agentId }), { status: 400 });
+  await assert.rejects(author.changeProject({ ...add, head: 'invalid' }), { status: 400 });
+
+  const competing = await changeRoom(root, opening, authorIndex, 'promote', 1, peers[authorIndex].privateSeed);
+  transport.intercept = async (request, forward) => {
+    if (request.operation === 'membership') {
+      transport.intercept = undefined;
+      assert.deepEqual(await fixture.roomPost(root.id, authorIndex, 'membership', { log: competing }), { ok: true, id, epoch: 2 });
+    }
+    return forward();
+  };
+  await assert.rejects(author.changeProject(add), { status: 412 });
+  await assert.rejects(author.inviteProject({ ...expected, instance: reviewerGrant.instanceId }), { status: 412 });
+  await assert.rejects(reviewer.previewProject(invite), { status: 400 });
+  const current = room(await author.warm());
+  assert.equal(current.epoch, 2);
+  assert.ok(current.roster?.find(({ agent }) => agent === reviewerGrant.agentId)?.admin);
+  transport.intercept = (request, forward) => request.operation === 'membership'
+    ? Promise.resolve(Response.json({ error: 'invalid_member' }, { status: 403 })) : forward();
+  await assert.rejects(author.changeProject({ ...add, head: current.head }), { status: 409, message: /no longer eligible/ });
+  transport.intercept = undefined;
+  const added = room(await author.changeProject({ ...add, head: current.head }));
+  assert.equal(added.epoch, 3);
+  const demoted = room(await author.changeProject({ id, head: added.head, action: 'demote', agent: reviewerGrant.agentId }));
+  assert.equal(demoted.roster?.find(({ agent }) => agent === reviewerGrant.agentId)?.admin, false);
+  await fixture.revoke();
+  const revoked = room(await author.warm());
+  assert.ok(revoked.roster?.some(({ agent }) => agent === testerGrant.agentId));
+  assert.ok(!revoked.members.some(({ id }) => id === testerGrant.instanceId));
+  await assert.rejects(author.inviteProject({ id, head: revoked.head, instance: testerGrant.instanceId }), { status: 503 });
+  const removed = room(await author.changeProject({ id, head: revoked.head, action: 'remove', agent: testerGrant.agentId }));
+  assert.equal(removed.epoch, 5);
+  assert.ok(!removed.roster?.some(({ agent }) => agent === testerGrant.agentId));
+
+  const unrelatedInput = { ...openingInput, alias: 'unrelated' };
+  const reusableInput = { ...openingInput, alias: 'reusable' };
+  let commit = false;
+  let committed: RoomLog | undefined;
+  transport.intercept = async (request, forward) => {
+    if (request.operation !== 'membership') return forward();
+    if (commit) {
+      committed = request.payload.log;
+      assert.equal((await forward()).status, 200);
+    }
+    return Response.json({}, { status: 503 });
+  };
+  await assert.rejects(author.createProject(unrelatedInput), { status: 503, message: /confirm project creation/ });
+  commit = true;
+  await assert.rejects(author.createProject(reusableInput), { status: 503, message: /confirm project creation/ });
+  assert.ok(committed);
+  transport.intercept = undefined;
+  const committedRoom = await verifyMembership(root, committed);
+  const selfInvite = await createRoomInvite(committedRoom, authorIndex, authorIndex, nowSeconds(), peers[authorIndex].privateSeed);
+  author.reopen();
+  const recovered = await author.acceptProject({ id: committedRoom.id, invite: selfInvite }, 'recovered');
+  assert.equal(recovered.rooms.find(({ id }) => id === committedRoom.id)?.alias, 'recovered');
+  author.reopen();
+  await assert.rejects(author.createProject({ ...unrelatedInput, agents: [grants[0].agentId] }),
+    { status: 400, message: /original identities/ });
+  const reused = await author.acceptProject(otherInvite, reusableInput.alias);
+  assert.equal(reused.rooms.find(({ id }) => id === other.project.id)?.alias, reusableInput.alias);
+
+  const { rooms } = await fixture.roomPost(root.id, authorIndex, 'rooms', {}) as { rooms: { log: RoomLog; seq: number }[] };
+  const listed = await Promise.all(rooms.map(async (entry) => [await membershipId(entry.log), entry] as const));
+  let omitted = [id];
+  transport.intercept = (request, forward) => request.operation === 'rooms'
+    ? Promise.resolve(Response.json({ rooms: listed.filter(([id]) => !omitted.includes(id)).map(([, entry]) => entry) })) : forward();
+  assert.deepEqual((await author.warm()).unavailableProjects, [id]);
+  omitted = [other.project.id];
+  assert.deepEqual((await author.inbox()).unavailableProjects, omitted);
+  omitted.push(id);
+  assert.deepEqual((await author.inbox()).unavailableProjects, [...omitted].sort());
+  omitted = [];
+  assert.deepEqual((await author.inbox()).unavailableProjects, []);
 });
 
 test('CLI preserves delivery behavior and scopes request IDs across original and project rooms', { timeout: 120_000 }, async (t) => {

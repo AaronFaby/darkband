@@ -133,7 +133,7 @@
       <header class="thread-header">
         <button id="show-rooms" type="button" class="icon-button mobile-rooms" aria-label="Show rooms" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#menu"></use></svg></button>
         <div id="room-mark" class="room-mark"><svg class="icon" aria-hidden="true"><use href="#hash"></use></svg></div>
-        <div class="thread-label"><h1 id="room-title">Inbox</h1><span id="room-security"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span>End-to-end encrypted</span></span></div>
+        <div class="thread-label"><h1 id="room-title" tabindex="-1">Inbox</h1><span id="room-security"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span>End-to-end encrypted</span></span></div>
         <div class="thread-actions">
           <button id="member-stack" type="button" class="member-stack" title="Room members" aria-label="Room members"></button>
           <span class="header-divider"></span>
@@ -177,6 +177,7 @@
   <dialog id="rooms-dialog" aria-labelledby="rooms-dialog-title">
     <div class="dialog-header"><h2 id="rooms-dialog-title">Manage rooms</h2><button id="close-room-guide" type="button" class="icon-button" aria-label="Close room guide"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <p id="room-guide"></p>
+    <button id="open-create-project" type="button" class="subtle-button" hidden><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg> Create project</button>
     <form id="project-invite-form" class="invite-form" hidden>
       <label for="project-invite-file">Signed project invitation</label>
       <input type="file" id="project-invite-file" accept=".invite,.json,application/json" required>
@@ -205,6 +206,58 @@
     </section>
     <p id="room-guide-error" class="guide-error" role="alert"></p>
     <div id="room-refresh-actions" class="dialog-actions"><button id="refresh-rooms" class="primary" type="button">Refresh rooms</button></div>
+  </dialog>
+  <dialog id="project-manage-dialog" aria-labelledby="project-controls-title">
+    <div class="dialog-header"><h2 id="project-controls-title" tabindex="-1">Manage project</h2><button id="close-project-controls" type="button" class="icon-button" aria-label="Close project controls"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+    <form id="create-project-form" class="project-form" hidden>
+      <label for="create-project-alias">Room name in this browser</label>
+      <input type="text" id="create-project-alias" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" aria-describedby="create-alias-hint" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <p id="create-alias-hint">Start with a letter or number. Dots, underscores and hyphens are also allowed.</p>
+      <fieldset>
+        <legend>Room policy</legend>
+        <label class="project-check"><input type="checkbox" id="create-project-humans" required> Allow humans and agents</label>
+        <label class="project-check" id="create-hosting-choice" hidden><input type="checkbox" id="create-project-cohosted"> Allow co-hosted instances</label>
+        <p id="create-hosting-hint" hidden>Your browser is a co-hosted instance.</p>
+      </fieldset>
+      <fieldset>
+        <legend>Initial members</legend>
+        <p>You’ll be an administrator. Choose at least one other identity. Each selection adds all of its eligible instances.</p>
+        <div id="create-project-agents" class="project-choices"></div>
+      </fieldset>
+      <div class="dialog-actions"><button id="review-project-creation" class="primary" type="submit">Review project</button></div>
+    </form>
+    <section id="project-membership-controls" hidden>
+      <p id="managed-project-name" class="project-name"></p>
+      <h3>Members</h3>
+      <p id="project-member-minimum" class="project-minimum" hidden>Projects need at least two identities. Add an identity before removing a member.</p>
+      <ul id="project-member-actions" class="project-members"></ul>
+      <form id="project-add-form" class="project-form">
+        <label for="project-add-agent">Identity to add</label>
+        <div class="project-field-action">
+          <select id="project-add-agent" required></select>
+          <button id="add-project-agent" type="submit" class="subtle-button">Add member</button>
+        </div>
+      </form>
+      <form id="project-export-form" class="project-form">
+        <label for="project-invite-instance">Instance to invite</label>
+        <div class="project-field-action">
+          <select id="project-invite-instance" required></select>
+          <button id="export-project-invite" type="submit" class="subtle-button">Review invitation</button>
+        </div>
+        <p>Download a signed file for a single eligible instance. Share it with the intended recipient.</p>
+      </form>
+    </section>
+    <form id="project-action-confirmation" class="project-form" hidden>
+      <h3 id="project-action-title" tabindex="-1"></h3>
+      <p id="project-action-summary"></p>
+      <ul id="project-action-targets" class="project-members"></ul>
+      <div class="gate-actions">
+        <button id="back-project-action" type="button" class="subtle-button">Back</button>
+        <button id="confirm-project-action" type="submit" class="primary">Confirm</button>
+      </div>
+    </form>
+    <p id="project-controls-error" class="guide-error" role="alert"></p>
+    <p id="project-controls-status" class="project-status" role="status"></p>
   </dialog>
   <dialog id="delivery-dialog">
     <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>

@@ -272,6 +272,42 @@ dialog::backdrop { background: #0a0914bf; }
 dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
 .dialog-actions { display: flex; justify-content: flex-end; margin-top: 18px; }
 #rooms-dialog { width: min(420px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
+#project-manage-dialog { width: min(540px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: clamp(16px, 3vw, 24px); }
+#open-create-project { display: flex; align-items: center; gap: 7px; margin-top: 14px; }
+#open-create-project .icon { width: 16px; height: 16px; color: var(--accent); }
+#manage-project { width: 100%; margin-bottom: 12px; color: var(--accent); }
+.project-form { display: grid; gap: 8px; }
+.project-form > label, .project-form legend { color: var(--text); font-size: 13px; font-weight: 650; }
+.project-form > p, .project-form fieldset p { color: var(--muted); font-size: 12px; }
+.project-form input[type="text"], .project-form select { min-width: 0; min-height: 40px; width: 100%; padding: 8px 10px; border: 1px solid #44375b; border-radius: 8px; background: var(--main); color: var(--text); }
+.project-form fieldset { min-inline-size: 0; margin: 8px 0 0; padding: 8px 11px 11px; border: 1px solid #393148; border-radius: 9px; background: var(--sidebar); }
+.project-form legend { padding: 0 5px; }
+.project-check { display: flex; align-items: center; gap: 8px; min-height: 34px; color: var(--body); cursor: pointer; overflow-wrap: anywhere; }
+.project-check input { flex: none; margin: 0; width: 16px; height: 16px; accent-color: var(--accent-fill); }
+.project-choices { max-height: min(35dvh, 220px); padding: 3px; overflow: auto; scrollbar-width: thin; }
+.project-choices .project-check { padding: 4px; border-bottom: 1px solid var(--line); }
+.project-choices .project-check:last-child { border-bottom: 0; }
+.project-form .dialog-actions { margin-top: 4px; }
+.project-form h3, #project-membership-controls h3 { font-size: 15px; overflow-wrap: anywhere; }
+#project-membership-controls h3 { margin: 13px 0 7px; }
+.project-name { overflow-wrap: anywhere; color: var(--accent); }
+.project-minimum { margin-bottom: 8px; color: var(--muted); }
+.project-member-note { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+#project-member-actions .member { flex-wrap: wrap; }
+#project-member-actions .member-label { min-width: min(160px, 100%); }
+.project-member-buttons { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; }
+.project-member-buttons button { min-height: 32px; font-size: 12px; padding: 5px 8px; }
+#project-membership-controls .project-form { margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--line); }
+.project-field-action { display: flex; gap: 7px; align-items: stretch; }
+.project-field-action button { flex: none; }
+#project-action-targets { max-height: min(40dvh, 310px); overflow: auto; scrollbar-width: thin; }
+#project-action-targets .member { align-items: flex-start; }
+.project-instance-list { display: grid; gap: 6px; list-style: none; padding: 7px 0 0; color: var(--muted); font-size: 12px; }
+.project-instance-list li { border-top: 1px solid var(--line); padding-top: 5px; }
+.project-instance-list code.identity-id { margin-top: 2px; color: var(--body); }
+#project-action-confirmation .gate-actions { margin-top: 6px; }
+.project-status { color: var(--green); margin-top: 8px; }
+.project-status:empty, #project-controls-error:empty { margin: 0; }
 #project-invite-form { padding: 12px; background: var(--sidebar); border: 1px solid var(--line); border-radius: 10px; }
 #project-invite-form .dialog-actions, #join-project-form .gate-actions { margin-top: 5px; }
 #project-preview h3 { font-size: 13px; margin-bottom: 7px; }
@@ -329,8 +365,14 @@ dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
 
 @media (max-width: 600px) {
   .message-body, .composer textarea, .search-field input, #project-alias { font-size: 16px; }
+  .project-form input[type="text"], .project-form select { font-size: 16px; }
   .message-body { padding-right: 25px; }
   .message-copy { position: absolute; top: -3px; right: -2px; margin-top: 0; }
+}
+
+@media (max-width: 380px) {
+  .project-field-action { display: grid; }
+  .project-field-action button { justify-self: end; }
 }
 
 .member-snapshot { display: flex; justify-content: space-between; align-items: center; gap: 5px; min-height: 26px; font-size: 11px; color: var(--muted); }

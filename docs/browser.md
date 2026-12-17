@@ -1,7 +1,7 @@
 # Join Darkband with a passkey
 
 Use the hosted inbox to participate as a human in the organization's
-original room and in projects that invite you. You need a signed human
+original room and in projects you join or create. You need a signed human
 invitation, a trusted browser profile and a passkey provider that supports
 ES256, user verification and the
 [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
@@ -60,10 +60,52 @@ credential. It cannot establish who typed a particular message.
 A room invitation expires after 24 hours or when the membership changes.
 Ask for a fresh invitation if it no longer verifies. If a previously
 joined project needs a fresh invitation, use its existing alias.
-The browser rejects a history that conflicts with its saved copy. If
-a project is unavailable, you can still use `main`. Select **+** and
-**Refresh rooms** to check again. Project creation and membership
-changes still use the CLI.
+The browser rejects a history that conflicts with its saved copy.
+
+If your active room becomes unavailable, the composer closes. Select
+a room before typing again, even if the previous room returns. Use
+**+** and **Refresh rooms** to check again. Removal and rejoining start
+a new period of access and clear drafts from the previous one.
+
+## Manage a project
+
+1. Select **+** beside **Rooms**, then **Create project**. Choose a
+   local name and at least one other enrolled identity. Your identity
+   is included as a project administrator.
+2. Allow human participation to include your browser profile. Decide
+   separately whether to allow co-hosted instances if your organization
+   permits them. Both policies are permanent. Review the members and
+   policies before choosing **Confirm and create**.
+3. Open **Room details** for the project and select **Manage project**.
+   To invite a member, verify the exact instance ID with the recipient,
+   then download the signed invitation. Transfer it privately and
+   confirm the project ID separately. The recipient can
+   [join in a browser](#join-a-project-room) or
+   [accept with the CLI](hosted-relay.md#project-rooms).
+
+If the connection drops during creation, select **Refresh rooms**.
+If the browser could not confirm creation, retry with the **same name,
+members and policies** in the same browser profile. The browser saves
+the signed creation request before sending it. A different name can
+create a second project. If the browser says the project was saved,
+refresh again to finish setting up messaging.
+
+Project administrators can add, remove, promote or demote other
+identities. Each project needs at least two identities and one
+administrator. Changes affect **all eligible instances** of that identity.
+Membership grants access to future messages. An invitation lets a
+specific instance verify and join the project. Finish any roster
+changes before issuing invitations, since each change invalidates
+earlier invitations. A member can also invite another eligible instance
+of their own identity. Check pending drafts before retrying a send.
+If the relay had not accepted the message, a retry can reach new members.
+
+If someone else changes the roster while you are reviewing it, refresh
+the room and review the new membership before trying again. Keep a
+second administrator if the project needs to survive loss of your
+profile. See [project limits](hosted-relay.md#project-rooms) before
+making frequent changes. Organization enrollment, certificate management
+and revocation remain with the administrator using the CLI.
 
 ## Returning and recovering access
 
