@@ -36,7 +36,10 @@ checksum=$(shasum -a 256 "$archive") &&
 grep -Fxq -- "$checksum" SHA256SUMS &&
 tar -xzf "$archive" &&
 case "$archive" in
-  darkband-relay-*) test -x dist/darkband-relay && test -f relay/darkband-relay.service ;;
+  darkband-relay-*)
+    test -f dist/darkband-relay && test -x dist/darkband-relay &&
+    test -f relay/darkband-relay.service &&
+    test -f LICENSE && test -f WORKERD-NOTICE.txt ;;
   *) sh ./verify-release.sh ;;
 esac
 ```
@@ -57,9 +60,10 @@ state when it exits.
 Use the [verification commands above](#verify-and-run) in a separate, empty
 directory. Set `archive` to `"darkband-relay-$tag-linux-x64.tar.gz"` for
 x86-64 Linux or `"darkband-relay-$tag-linux-arm64.tar.gz"` for ARM64 Linux.
-Use the same tag as your CLI. The relay archive includes the server and
-its systemd unit. Follow the [installation and health checks](standalone-relay.md#install-and-prepare-the-server)
-before accepting traffic. [Upgrade the server separately](standalone-relay.md#operate-and-upgrade).
+Use the same tag as your CLI. The commands check the extracted executable,
+systemd unit, license and workerd notice. After [installation](standalone-relay.md#install-and-prepare-the-server),
+use the [health checks](standalone-relay.md#start-and-verify) to confirm the
+running version before accepting traffic. [Upgrade the server separately](standalone-relay.md#operate-and-upgrade).
 
 ## Update the CLI
 

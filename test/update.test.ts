@@ -115,6 +115,41 @@ test('manual release verification rejects malformed commit IDs before download',
   }
 });
 
+test('manual relay download verifies before extraction and checks the installed files', { skip: !supported }, (t) => {
+  const guide = readFileSync(join(import.meta.dirname, '..', 'docs/releases.md'), 'utf8');
+  const recipe = guide.split('```sh\n')[1]?.split('\n```')[0];
+  assert.ok(recipe);
+  const script = recipe.replace(/^archive=.*$/m, 'archive="darkband-relay-$tag-linux-x64.tar.gz"');
+  const stub = `
+    gh() {
+      case "$1 $2" in
+        "api "*) echo '${commit}' ;;
+        "attestation verify") test "$failure" != attestation ;;
+        "release download")
+          mkdir -p package/dist package/relay
+          touch package/dist/darkband-relay package/relay/darkband-relay.service package/LICENSE package/WORKERD-NOTICE.txt
+          chmod +x package/dist/darkband-relay
+          if test "$failure" = permissions; then chmod -x package/dist/darkband-relay; fi
+          if test -f "package/$failure"; then rm "package/$failure"; fi
+          tar -czf "$archive" -C package .
+          shasum -a 256 "$archive" > SHA256SUMS
+          if test "$failure" = checksum; then echo invalid > SHA256SUMS; fi ;;
+        *) return 1 ;;
+      esac
+    }
+  `;
+  for (const failure of ['', 'attestation', 'checksum', 'permissions', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt']) {
+    const cwd = mkdtempSync(join(tmpdir(), 'darkband-download-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const result = spawnSync('/bin/sh', ['-c', stub + script], {
+      cwd, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', failure },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, failure ? 1 : 0, `${failure}: ${result.stderr}`);
+    assert.equal(existsSync(join(cwd, 'dist')), !['attestation', 'checksum'].includes(failure), failure);
+  }
+});
+
 test('development source rejects replacing Node', async () => {
   await assert.rejects(update('install'), /versioned standalone/);
   await assert.rejects(update('rollback'), /versioned standalone/);

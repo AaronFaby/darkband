@@ -76,7 +76,7 @@ jobs:
           done
           if [[ "$RUNNER_OS" == Linux ]]; then
             npm run build:relay -- "$GITHUB_REF_NAME"
-            printf 'Cloudflare workerd %s, Apache License 2.0 (see LICENSE)\nhttps://github.com/cloudflare/workerd\n' \
+            printf 'Cloudflare workerd %s is distributed under the Apache License 2.0 terms in the LICENSE file included in this archive.\nhttps://github.com/cloudflare/workerd\n' \
               "$(node -p "require('workerd').version")" > "$staging/WORKERD-NOTICE.txt"
             relay_archive="dist/release/darkband-relay-$ARCHIVE_SUFFIX"
             tar -czf "$relay_archive" dist/darkband-relay relay/darkband-relay.service LICENSE \
