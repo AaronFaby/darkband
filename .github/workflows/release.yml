@@ -1,4 +1,4 @@
-name: Draft CLI release
+name: Draft Darkband release
 
 on:
   workflow_dispatch:
@@ -53,7 +53,7 @@ jobs:
       attestations: write
       id-token: write
     env:
-      ARCHIVE: darkband-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+      ARCHIVE_SUFFIX: ${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,23 +64,40 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npm run build:cli -- "$GITHUB_REF_NAME"
-      - name: Package and test the executable
+      - name: Package and test the CLI and Linux relay
         shell: bash
         run: |
           staging=$(mktemp -d)
-          mkdir "$staging/licenses"
+          mkdir "$staging/licenses" dist/release
           install -m 755 dist/darkband "$staging/darkband"
           cp LICENSE "$staging/"
-          cp "$(dirname "$(node -p 'process.execPath')")/../LICENSE" "$staging/licenses/nodejs.txt"
           for package in ciphers curves hashes post-quantum; do
             cp "node_modules/@noble/$package/LICENSE" "$staging/licenses/noble-$package.txt"
           done
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            npm run build:relay -- "$GITHUB_REF_NAME"
+            printf 'Cloudflare workerd %s is distributed under the Apache License 2.0 terms in the LICENSE file included in this archive.\nhttps://github.com/cloudflare/workerd\n' \
+              "$(node -p "require('workerd').version")" > "$staging/WORKERD-NOTICE.txt"
+            relay_archive="dist/release/darkband-relay-$ARCHIVE_SUFFIX"
+            tar -czf "$relay_archive" dist/darkband-relay relay/darkband-relay.service LICENSE \
+              -C "$staging" licenses WORKERD-NOTICE.txt
+            relay_dir=$(mktemp -d)
+            tar -xzf "$relay_archive" -C "$relay_dir"
+            cmp relay/darkband-relay.service "$relay_dir/relay/darkband-relay.service"
+          fi
+
+          cp "$(dirname "$(node -p 'process.execPath')")/../LICENSE" "$staging/licenses/nodejs.txt"
           cp test-vectors/NOTICE "$staging/licenses/xwing.txt"
           cp scripts/verify-release.sh "$staging/"
-          COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE" -C "$staging" darkband LICENSE licenses verify-release.sh
+          archive="dist/release/darkband-$ARCHIVE_SUFFIX"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$staging" darkband LICENSE licenses verify-release.sh
 
           extracted=$(mktemp -d)
-          tar -xzf "dist/$ARCHIVE" -C "$extracted"
+          tar -xzf "$archive" -C "$extracted"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            DARKBAND_RELAY_RELEASE="$relay_dir" DARKBAND_BIN="$extracted/darkband" \
+              node --test test/hosted-standalone.test.mjs
+          fi
           cd "$extracted"
           test "$(./darkband --version)" = "$GITHUB_REF_NAME"
           ./darkband --version --json | node --input-type=module -e '
@@ -93,11 +110,11 @@ jobs:
           sh ./verify-release.sh
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/${{ env.ARCHIVE }}
+          subject-path: dist/release/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
-          path: dist/${{ env.ARCHIVE }}
+          path: dist/release/*.tar.gz
           compression-level: 0
           if-no-files-found: error
 
@@ -118,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           archives=(darkband-"$GITHUB_REF_NAME"-{linux-arm64,linux-x64,macos-arm64}.tar.gz)
+          archives+=(darkband-relay-"$GITHUB_REF_NAME"-{linux-arm64,linux-x64}.tar.gz)
           for archive in "${archives[@]}"; do
             gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \

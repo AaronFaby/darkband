@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 const root = join(import.meta.dirname, '..');
 const workflowsDir = join(root, '.github/workflows');
 const workflow = readFileSync(join(workflowsDir, 'test.yml'), 'utf8');
+const release = readFileSync(join(workflowsDir, 'release.yml'), 'utf8');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
 
 function expand(token: string): string[] {
@@ -40,6 +43,99 @@ test('GitHub Actions workflows run only on manual dispatch', () => {
     assert.equal(lines[index + 1]?.trimEnd(), '  workflow_dispatch:', name);
     assert.doesNotMatch(lines[index + 2] ?? '', /^\s/, `${name} must not add other triggers`);
   }
+});
+
+test('release packaging includes the standalone relay only on Linux', { skip: process.platform === 'win32' }, (t) => {
+  const script = release.split('  build:\n')[1]?.split('        run: |\n')[1]?.split('          cd "$extracted"')[0];
+  assert.ok(script);
+  assert.match(release, /^ +ARCHIVE_SUFFIX: \$\{\{ github.ref_name \}\}-\$\{\{ matrix.platform \}\}\.tar\.gz$/m);
+  assert.match(release, /^ +subject-path: dist\/release\/\*\.tar\.gz$/m);
+  assert.match(release, /^ +path: dist\/release\/\*\.tar\.gz$/m);
+  // Run the workflow's real tar commands with stand-ins for the toolchain and executables.
+  const setup = `
+    mkdir -p dist relay scripts test-vectors bin
+    touch dist/darkband LICENSE relay/darkband-relay.service scripts/verify-release.sh test-vectors/NOTICE
+    for package in ciphers curves hashes post-quantum; do
+      mkdir -p "node_modules/@noble/$package"
+      touch "node_modules/@noble/$package/LICENSE"
+    done
+    npm() { [[ "$*" == "run build:relay -- $GITHUB_REF_NAME" ]] && install -m 755 dist/darkband dist/darkband-relay; }
+    node() {
+      case "$2" in
+        process.execPath) echo "$PWD/bin/node" ;;
+        "require('workerd').version") echo 1.2.3 ;;
+        test/hosted-standalone.test.mjs) test -x "$DARKBAND_RELAY_RELEASE/dist/darkband-relay" && test -x "$DARKBAND_BIN" ;;
+        *) return 1 ;;
+      esac
+    }
+  `;
+  const platforms = [...release.matchAll(/^ +platform: (\S+)$/gm)].map(match => match[1]);
+  assert.deepEqual(platforms.sort(), ['linux-arm64', 'linux-x64', 'macos-arm64']);
+  for (const platform of platforms) {
+    const cwd = mkdtempSync(join(tmpdir(), 'darkband-package-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const linux = platform.startsWith('linux-');
+    const suffix = `v1.2.3-${platform}.tar.gz`;
+    execFileSync('bash', ['-eo', 'pipefail', '-c', setup + script], {
+      cwd, env: { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
+        GITHUB_REF_NAME: 'v1.2.3', ARCHIVE_SUFFIX: suffix },
+    });
+    const dir = join(cwd, 'dist/release');
+    const cli = `darkband-${suffix}`;
+    const relay = `darkband-relay-${suffix}`;
+    assert.deepEqual(readdirSync(dir).sort(), linux ? [relay, cli] : [cli]);
+    if (!linux) continue;
+    const members = execFileSync('tar', ['-tzf', join(dir, relay)], { encoding: 'utf8' }).trim().split('\n');
+    assert.deepEqual(members.sort(), [
+      'dist/darkband-relay', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt', 'licenses/',
+      ...['ciphers', 'curves', 'hashes', 'post-quantum'].map(name => `licenses/noble-${name}.txt`),
+    ].sort());
+  }
+});
+
+test('release draft requires verified CLI and relay archives', { skip: process.platform === 'win32' }, (t) => {
+  const script = release.split('  draft:\n')[1]?.split('        run: |\n')[1];
+  assert.ok(script);
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-draft-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const tag = 'v1.2.3';
+  const archives = [
+    ...['linux-arm64', 'linux-x64', 'macos-arm64'].map(platform => `darkband-${tag}-${platform}.tar.gz`),
+    ...['linux-arm64', 'linux-x64'].map(platform => `darkband-relay-${tag}-${platform}.tar.gz`),
+  ];
+  const stubs = `
+    gh() {
+      case "$1 $2" in
+        "attestation verify") printf '%s\\n' "$@"; [[ "$3" != "$reject" ]] ;;
+        "api --paginate") return 0 ;;
+        "api repos/"*) echo "$GITHUB_SHA" ;;
+        "release create") echo "$*" ;;
+        *) return 1 ;;
+      esac
+    }
+    sha256sum() { printf '%s\\n' "$@"; }
+  `;
+  function draft(reject: string) {
+    return spawnSync('bash', ['-eo', 'pipefail', '-c', stubs + script], {
+      cwd, encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', GITHUB_REPOSITORY: 'example/darkband', GITHUB_REF_NAME: tag,
+        GITHUB_REF: `refs/tags/${tag}`, GITHUB_SHA: 'a'.repeat(40), reject },
+    });
+  }
+  const failed = draft(archives.at(-1)!);
+  assert.equal(failed.status, 1);
+  assert.doesNotMatch(failed.stdout, /release create/);
+  const result = draft('');
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  assert.deepEqual(lines.slice(0, -1), archives.flatMap(name => [
+    'attestation', 'verify', name, '--repo', 'example/darkband',
+    '--signer-workflow', 'example/darkband/.github/workflows/release.yml',
+    '--source-ref', `refs/tags/${tag}`, '--source-digest', 'a'.repeat(40), '--deny-self-hosted-runners',
+  ]));
+  assert.deepEqual(readFileSync(join(cwd, 'SHA256SUMS'), 'utf8').trim().split('\n'), archives);
+  assert.ok(result.stdout.includes(`release create ${tag} ${archives.join(' ')} SHA256SUMS `));
+  assert.match(result.stdout, / --draft /);
 });
 
 test('CI local matrix covers every npm run test:local file', () => {

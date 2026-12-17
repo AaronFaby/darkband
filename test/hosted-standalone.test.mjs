@@ -12,16 +12,21 @@ import { childProcess, eventually, initializedMasterPin, workspace } from './fix
 test('standalone service locks its state and trusts proxy headers only on loopback', () => {
   const unit = readFileSync(new URL('../relay/darkband-relay.service', import.meta.url), 'utf8');
   const config = readFileSync(new URL('../relay/standalone.capnp', import.meta.url), 'utf8');
-  assert.match(unit, /^ExecStart=\/usr\/bin\/flock --nonblock --no-fork (\S+) \S+ --directory-path state=\1$/m);
+  assert.match(unit, /^StateDirectory=darkband-relay$/m);
+  assert.match(unit, /^ExecStart=\/usr\/bin\/flock --nonblock --no-fork (\/var\/lib\/darkband-relay) \S+ --directory-path state=\1$/m);
   assert.match(unit, /^IPAddressDeny=any$/m);
-  assert.match(unit, /^IPAddressAllow=localhost$/m);
+  assert.deepEqual(unit.split('\n').map(line => line.trim()).filter(line => /^IPAddressAllow\s*=/.test(line)),
+    ['IPAddressAllow=localhost']);
   assert.match(config, /^ *sockets = \[\(name = "http", address = "127\.0\.0\.1:8787",/m);
   assert.match(config, /^ *http = \(forwardedProtoHeader = "X-Forwarded-Proto"\),/m);
 });
 
 test('standalone relay pins the HTTPS origin and delivers queued messages after restart', { timeout: 120000 }, async (t) => {
-  const { cwd, origin, port, tlsOptions, track, launch, cli } = await workspace(t, { tls: true });
-  await buildRelay(cwd, 'v0.1.0-test');
+  const release = process.env.DARKBAND_RELAY_RELEASE;
+  const version = release ? process.env.GITHUB_REF_NAME : 'v0.1.0-test';
+  const { cwd, origin, port, tlsOptions, track, launch, cli } = await workspace(t, { tls: true, binary: process.env.DARKBAND_BIN });
+  if (!release) await buildRelay(cwd, version);
+  const executable = release ? join(release, 'dist/darkband-relay') : join(cwd, 'darkband-relay');
   const admin = ['--state-dir', 'admin'];
   const pin = await initializedMasterPin(launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'invites']));
   const token = 'ab'.repeat(32);
@@ -29,7 +34,7 @@ test('standalone relay pins the HTTPS origin and delivers queued messages after 
   let backend;
   async function start(overrides = {}) {
     const env = { DARKBAND_RELAY_ORIGIN: origin, DARKBAND_MASTER_SHA256: pin, ...overrides };
-    const relay = track(childProcess(join(cwd, 'darkband-relay'), [
+    const relay = track(childProcess(executable, [
       '--directory-path', 'state=state', '--socket-addr', 'http=127.0.0.1:0', '--control-fd', '1',
     ], { cwd, env }));
     const [, localPort] = await relay.match('stdout', /"port":\s*(\d+)/);
@@ -83,7 +88,7 @@ test('standalone relay pins the HTTPS origin and delivers queued messages after 
   assert.equal((await direct.json()).error, 'https_required');
   await expectError('/health', { host: '127.0.0.1' }, 403, 'invalid_origin');
   await expectError('/web/', { host: `localhost:${port}`, 'x-forwarded-host': new URL(origin).host }, 403, 'invalid_origin');
-  assert.deepEqual(JSON.parse((await read('/health')).body), { ok: true, version: 'v0.1.0-test', compatibility });
+  assert.deepEqual(JSON.parse((await read('/health')).body), { ok: true, version, compatibility });
   assert.ok((await read('/web/')).body.includes(`name="darkband-master" content="${pin}"`));
   const roles = ['author', 'reviewer'];
   const agents = roles.map((role) => launch(['--state-dir', role, 'enroll', '--from', `invites/${role}.json`, '--as', 'review']));
