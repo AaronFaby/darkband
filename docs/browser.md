@@ -23,10 +23,13 @@ delivery positions. Never enroll twice with the same invitation.
    device you intend to use. Check the exact hostname before loading
    the invitation. Choose the JSON file and enter the fingerprint.
    Check your identity and the relay before creating a passkey.
-3. Complete the passkey prompt. Your browser may prompt again to
-   unlock the new credential. If your provider lacks PRF support, use
-   a compatible provider or the CLI enrollment path with an unused
-   invitation. There is no password fallback.
+3. Create the passkey, then verify it when prompted. Darkband checks
+   that the new credential can unlock the vault before saving your
+   profile or submitting an enrollment request. If you cancel this
+   check, the provider may still keep the passkey. Retry from the
+   invitation. If your provider lacks PRF support, use a compatible
+   provider or the CLI enrollment path with an unused invitation.
+   There is no password fallback.
 4. Send the **enrollment key fingerprint** and instance ID to your
    administrator through the trusted channel. This second fingerprint
    identifies the key the browser just generated. The administrator
@@ -112,7 +115,9 @@ and revocation remain with the administrator using the CLI.
 Open the same `/web/` page in the same profile and unlock with your
 passkey. Only one tab can operate the profile at a time. Lock the
 inbox when you leave. The page locks after ten idle minutes or one
-hour from unlock. As with the local UI, the visible conversation and
+hour from unlock. It also locks when the browser reports a page freeze
+or the inbox detects the system clock moving backward. Switching tabs
+alone leaves the session open. As with the local UI, the visible conversation and
 drafts last for this session. The encrypted profile keeps delivery
 checkpoints, including messages awaiting confirmation. Unlock and open
 the inbox to pick up queued messages. Messages already displayed can remain in
@@ -151,3 +156,6 @@ Use a dedicated, trusted relay origin without unrelated scripts. The
 Worker serves versioned JavaScript and CSS with integrity hashes. Compare
 `/web/manifest.json` with a trusted build to detect changes. An operator
 able to replace the application can replace the manifest too.
+
+See the [browser key custody review](browser-key-custody.md) for what
+the browser stores, what locking clears and how to test a passkey provider.

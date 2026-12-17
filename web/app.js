@@ -31,8 +31,11 @@ let pollFailures = 0;
 let polling = false;
 let queue = Promise.resolve();
 let apiAbort = new AbortController();
-let lastActivity = Date.now();
+let lastActivity = 0;
+let lastActivityMonotonic = 0;
+let lastWallTime = 0;
 let sessionDeadline = 0;
+let sessionMonotonicDeadline = Infinity;
 let serial = 0;
 let messageLimit = pageSize;
 let sharedFileLimit = filesPerPage;
@@ -46,6 +49,7 @@ let messagesSeen = new Set();
 let downloads = new Set();
 let nativeGate;
 let nativeRequest;
+let hostedSuspended = false;
 let projectReview;
 let roomDialogRevision = 0;
 let projectControls;
@@ -132,8 +136,10 @@ function lock(message, revoke = true) {
   mode = 'locked';
   token = undefined;
   apiAbort.abort();
+  queue = Promise.resolve();
   clearTimeout(pollTimer);
   clearTimeout(idleTimer);
+  idleTimer = undefined;
   clearTimeout(toastTimer);
   for (const url of downloads) URL.revokeObjectURL(url);
   downloads.clear();
@@ -154,7 +160,11 @@ function lock(message, revoke = true) {
   $('rooms-dialog').close();
   $('project-manage-dialog').close();
   $('delivery-dialog').close();
+  $('composer-area').hidden = $('chips').hidden = true;
+  $('send').disabled = true;
   $('message-input').placeholder = 'Write a message…';
+  $('message-input').classList.remove('json-input');
+  $('format').setAttribute('aria-pressed', 'false');
   $('ttl').value = '604800';
   for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
   $('profile-instance').removeAttribute('title');
@@ -167,7 +177,7 @@ function lock(message, revoke = true) {
   $('access-details').hidden = true;
   $('gate-title').textContent = 'Darkband';
   $('gate-message').textContent = message ?? 'Inbox locked. Run darkband web again and open the new private link.';
-  nativeGate?.lock(message);
+  nativeGate?.lock(message, hostedSuspended);
   if (revoke && session) fetch('/api/lock', {
     method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session },
@@ -203,11 +213,12 @@ function api(action, input = {}) {
     if (mode !== 'live' && !(mode === 'confirming' && (action === 'rooms' || action === 'confirm'))) {
       throw new Error('Inbox access is pending');
     }
-    checkIdle();
-    signal.throwIfAborted();
-    const result = await (nativeRequest ? nativeRequest(action, input) : request(action, input, token));
-    signal.throwIfAborted();
-    return result;
+    checkSession(signal);
+    try {
+      return await (nativeRequest ? nativeRequest(action, input) : request(action, input, token));
+    } finally {
+      checkSession(signal);
+    }
   });
   queue = operation.catch(() => {});
   return operation;
@@ -215,26 +226,34 @@ function api(action, input = {}) {
 
 const sessionActive = () => mode === 'live' || mode === 'confirming' || mode === 'pending';
 
-function activity() {
+const activity = () => checkIdle(true);
+
+function checkIdle(interaction = false) {
   if (!sessionActive()) return;
   const now = Date.now();
-  if (now >= sessionDeadline || now - lastActivity >= idleMs) {
-    checkIdle();
-    return;
+  const monotonic = performance.now();
+  const rollback = native && now < lastWallTime;
+  lastWallTime = now;
+  // Either clock can expire access. Some platforms pause the monotonic clock during sleep.
+  const remaining = Math.min(sessionDeadline - now, sessionMonotonicDeadline - monotonic);
+  const idleRemaining = idleMs - Math.max(now - lastActivity, native ? monotonic - lastActivityMonotonic : 0);
+  if (rollback || remaining <= 0) lock(native ? 'This session has expired. Unlock with your passkey to continue.' : 'This inbox session has expired. Run darkband web to get a new link.');
+  else if (idleRemaining <= 0) lock(native ? 'Locked after ten minutes of inactivity. Unlock with your passkey to continue.' : 'Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
+  else {
+    if (interaction) {
+      lastActivity = now;
+      lastActivityMonotonic = monotonic;
+      if (idleTimer) return;
+    }
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(checkIdle, Math.min(interaction ? idleMs : idleRemaining, remaining));
   }
-  lastActivity = now;
-  if (!idleTimer) checkIdle();
 }
 
-function checkIdle() {
-  clearTimeout(idleTimer);
-  idleTimer = undefined;
-  if (!sessionActive()) return;
-  const now = Date.now();
-  const idleRemaining = idleMs - (now - lastActivity);
-  if (now >= sessionDeadline) lock(native ? 'This session has expired. Unlock with your passkey to continue.' : 'This inbox session has expired. Run darkband web to get a new link.');
-  else if (idleRemaining <= 0) lock(native ? 'Locked after ten minutes of inactivity. Unlock with your passkey to continue.' : 'Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
-  else idleTimer = setTimeout(checkIdle, Math.min(idleRemaining, sessionDeadline - now));
+function checkSession(signal) {
+  signal.throwIfAborted();
+  checkIdle();
+  signal.throwIfAborted();
 }
 
 function showLayout(focus) {
@@ -373,6 +392,8 @@ function textFor(record) {
 }
 
 function copy(value, message = 'Copied') {
+  checkIdle();
+  if (!active()) return;
   if (!navigator.clipboard?.writeText) {
     toast('Clipboard unavailable');
     return;
@@ -401,6 +422,7 @@ function validAttachment(attachment) {
 }
 
 function download(file) {
+  checkIdle();
   if (!active() || !validAttachment(file)) return;
   try {
     const bytes = binaryData(file.data);
@@ -794,6 +816,7 @@ function validJson(value, depth = 0) {
 
 async function submitMessage(event) {
   event.preventDefault();
+  checkIdle();
   const room = currentRoom();
   if (!active() || !room || busy) return;
   const signal = apiAbort.signal;
@@ -820,8 +843,7 @@ async function submitMessage(event) {
   error.textContent = '';
   updateSendButton();
   try {
-    const attachments = await Promise.all(files.map(encodeFile));
-    if (signal.aborted || !active()) return;
+    const attachments = await Promise.all(files.map(encodeFile)).finally(() => checkSession(signal));
     if (native && !workspace.rooms.some(({ id, joined }) => id === room.id && joined === room.joined)) {
       toast('Project membership changed. Start a new draft.');
       return;
@@ -1053,7 +1075,9 @@ async function reviewProject(event) {
   try {
     let invite;
     try {
-      invite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()));
+      const bytes = await file.arrayBuffer();
+      checkSession(signal);
+      invite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     } catch {
       throw new Error('The project invitation must contain valid JSON.');
     }
@@ -1660,7 +1684,6 @@ async function start() {
         begin(controller) {
           apiAbort = controller;
           mode = 'pending';
-          queue = Promise.resolve();
           busy = polling = false;
           pollFailures = 0;
           roomsOpen = searchOpen = false;
@@ -1668,11 +1691,13 @@ async function start() {
           messageLimit = pageSize;
           sharedFileLimit = filesPerPage;
           for (const id of ['confirm-access', 'refresh-rooms', 'refresh-delivery']) $(id).disabled = false;
-          lastActivity = Date.now();
+          lastActivity = lastWallTime = Date.now();
+          lastActivityMonotonic = performance.now();
           sessionDeadline = lastActivity + sessionMs;
+          sessionMonotonicDeadline = lastActivityMonotonic + sessionMs;
           checkIdle();
         },
-        check: checkIdle,
+        check: checkSession,
         review(data, request) {
           checkIdle();
           if (mode !== 'pending') return;
@@ -1827,18 +1852,39 @@ document.addEventListener('keydown', (event) => {
     else if (searchOpen) openSearch(false);
   }
 });
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) clearTimeout(pollTimer);
-  else { checkIdle(); schedulePoll(0); }
-});
-window.addEventListener('pagehide', () => {
+function suspend() {
+  if (native) {
+    if (hostedSuspended) return;
+    hostedSuspended = true;
+  }
   if (nativeGate || mode !== 'locked') lock();
-});
-window.addEventListener('pageshow', (event) => {
-  if (event.persisted && native && !nativeGate) {
+}
+
+function resume() {
+  checkIdle();
+  if (!hostedSuspended) return;
+  hostedSuspended = false;
+  if (nativeGate) nativeGate.resume();
+  else {
     apiAbort = new AbortController();
     void start();
   }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    checkIdle();
+    clearTimeout(pollTimer);
+  } else {
+    resume();
+    schedulePoll(0);
+  }
+});
+document.addEventListener('freeze', () => { if (native) suspend(); });
+document.addEventListener('resume', resume);
+window.addEventListener('pagehide', suspend);
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) resume();
 });
 $('room-shortcut').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 

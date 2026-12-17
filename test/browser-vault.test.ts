@@ -36,6 +36,19 @@ test('WebAuthn authenticator data binds the RP hash and requires UP, UV, and the
   }
 });
 
+test('WebAuthn accepts device-bound and syncable passkeys and requires backup eligibility when backed up', async () => {
+  for (const [type, flags] of [['webauthn.get', 0x05], ['webauthn.create', 0x45]] as const) {
+    const data = fromHex(rpHash + '0000000000');
+    const json = clientData(type);
+    for (const backupFlags of [0x00, 0x08, 0x18]) {
+      data[32] = flags | backupFlags;
+      await verifyAuthenticatorData(json, data, challenge, type, relay);
+    }
+    data[32] = flags | 0x10;
+    await assert.rejects(verifyAuthenticatorData(json, data, challenge, type, relay), verificationError);
+  }
+});
+
 test('WebAuthn client data binds the ceremony type, exact origin, and challenge', async () => {
   const type = 'webauthn.get';
   const data = fromHex(rpHash + '0500000000');

@@ -87,10 +87,13 @@ export async function verifyAuthenticatorData(
 ) {
   const client = JSON.parse(decoder.decode(clientDataJSON));
   const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(relay.hostname)));
+  const flags = data[32];
+  const backupEligible = Boolean(flags & 0x08);
+  const backedUp = Boolean(flags & 0x10);
   if (client.type !== type || client.challenge !== encode(challenge) || client.origin !== relay.origin
     || (client.crossOrigin !== undefined && client.crossOrigin !== false) || client.topOrigin !== undefined
-    || data.length < 37 || !equalBytes(rp, data.subarray(0, 32)) || (data[32] & 0x05) !== 0x05
-    || Boolean(data[32] & 0x40) !== (type === 'webauthn.create')) {
+    || data.length < 37 || !equalBytes(rp, data.subarray(0, 32)) || (flags & 0x05) !== 0x05
+    || Boolean(flags & 0x40) !== (type === 'webauthn.create') || (backedUp && !backupEligible)) {
     throw new Error('The passkey response did not verify for this relay and device user');
   }
 }
@@ -115,54 +118,71 @@ export function es256Signature(der: Uint8Array) {
   return signature;
 }
 
-function passkeyPublicKey(passkey: Passkey) {
-  return crypto.subtle.importKey('spki', decodeField(passkey.spki, 91), p256, false, ['verify']);
+function passkeyPrf(value: Credential | null) {
+  return value instanceof PublicKeyCredential ? value.getClientExtensionResults().prf : undefined;
 }
 
-async function deriveKey(result: BufferSource | undefined) {
-  if (!result || result.byteLength !== 32) throw new Error('This passkey cannot unlock an encrypted vault with WebAuthn PRF');
-  const bytes = result instanceof ArrayBuffer
-    ? new Uint8Array(result) : new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
-  try {
-    return await crypto.subtle.importKey('raw', result, 'AES-GCM', false, ['encrypt', 'decrypt']);
-  } finally {
+function wipePrf(results: AuthenticationExtensionsPRFValues | undefined) {
+  for (const output of [results?.first, results?.second]) {
+    if (!output) continue;
+    const bytes = ArrayBuffer.isView(output)
+      ? new Uint8Array(output.buffer, output.byteOffset, output.byteLength) : new Uint8Array(output);
     bytes.fill(0);
   }
 }
 
 async function assertPasskey(passkey: Passkey, signal: AbortSignal) {
+  const publicKey = await crypto.subtle.importKey('spki', decodeField(passkey.spki, 91), p256, false, ['verify']);
+  signal.throwIfAborted();
   const challenge = random();
-  const value = credential(await navigator.credentials.get({ signal, publicKey: {
+  const selected = await navigator.credentials.get({ signal, publicKey: {
     challenge, rpId: location.hostname, userVerification: 'required', timeout: 60_000,
     allowCredentials: [{ id: decodeField(passkey.id), type: 'public-key' }],
     extensions: { prf: { eval: { first: decodeField(passkey.salt, 32) } } },
-  } }));
-  const { response } = value;
-  if (value.id !== passkey.id || !(response instanceof AuthenticatorAssertionResponse)
-    || (response.userHandle && encode(new Uint8Array(response.userHandle)) !== passkey.user)) {
-    throw new Error('The selected passkey does not match this browser vault');
+  } });
+  const results = passkeyPrf(selected)?.results;
+  const wipe = () => wipePrf(results);
+  signal.addEventListener('abort', wipe, { once: true });
+  try {
+    signal.throwIfAborted();
+    const value = credential(selected);
+    const { response } = value;
+    if (value.id !== passkey.id || !(response instanceof AuthenticatorAssertionResponse)
+      || (response.userHandle && encode(new Uint8Array(response.userHandle)) !== passkey.user)) {
+      throw new Error('The selected passkey does not match this browser vault');
+    }
+    const data = new Uint8Array(response.authenticatorData);
+    await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.get', location);
+    const clientHash = new Uint8Array(await crypto.subtle.digest('SHA-256', response.clientDataJSON));
+    if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey,
+      es256Signature(new Uint8Array(response.signature)), concatBytes(data, clientHash))) {
+      throw new Error('The passkey signature does not match this browser vault');
+    }
+    signal.throwIfAborted();
+    const result = results?.first;
+    if (result?.byteLength !== 32) throw new Error('This passkey cannot unlock an encrypted vault with WebAuthn PRF');
+    const key = await crypto.subtle.importKey('raw', result, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    signal.throwIfAborted();
+    return key;
+  } finally {
+    signal.removeEventListener('abort', wipe);
+    wipe();
   }
-  const data = new Uint8Array(response.authenticatorData);
-  await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.get', location);
-  const clientHash = new Uint8Array(await crypto.subtle.digest('SHA-256', response.clientDataJSON));
-  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await passkeyPublicKey(passkey),
-    es256Signature(new Uint8Array(response.signature)), concatBytes(data, clientHash))) {
-    throw new Error('The passkey signature does not match this browser vault');
-  }
-  signal.throwIfAborted();
-  return deriveKey(value.getClientExtensionResults().prf?.results?.first);
 }
 
 async function createPasskey(name: string, signal: AbortSignal) {
   const challenge = random();
-  const salt = random();
   const user = random();
-  const value = credential(await navigator.credentials.create({ signal, publicKey: {
+  const created = await navigator.credentials.create({ signal, publicKey: {
     challenge, rp: { id: location.hostname, name: 'Darkband' }, user: { id: user, name, displayName: name },
     pubKeyCredParams: [{ type: 'public-key', alg: -7 }], timeout: 60_000, attestation: 'none',
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
-    extensions: { prf: { eval: { first: salt } } },
-  } }));
+    extensions: { prf: {} },
+  } });
+  const prf = passkeyPrf(created);
+  wipePrf(prf?.results);
+  signal.throwIfAborted();
+  const value = credential(created);
   const { response } = value;
   if (!(response instanceof AuthenticatorAttestationResponse) || response.getPublicKeyAlgorithm() !== -7) {
     throw new Error('This passkey cannot create an ES256 credential');
@@ -175,13 +195,10 @@ async function createPasskey(name: string, signal: AbortSignal) {
     || !equalBytes(data.subarray(55, 55 + value.rawId.byteLength), new Uint8Array(value.rawId))) {
     throw new Error('The browser did not register the expected passkey');
   }
-  const passkey = { id: value.id, spki: encode(new Uint8Array(publicKey)), salt: encode(salt), user: encode(user) };
-  await passkeyPublicKey(passkey);
-  const prf = value.getClientExtensionResults().prf;
   if (prf?.enabled !== true) throw new Error('This passkey does not support WebAuthn PRF');
   signal.throwIfAborted();
-  const key = prf.results?.first ? await deriveKey(prf.results.first) : await assertPasskey(passkey, signal);
-  return { passkey, key };
+  const passkey = { id: value.id, spki: encode(new Uint8Array(publicKey)), salt: encode(random()), user: encode(user) };
+  return { passkey, key: await assertPasskey(passkey, signal) };
 }
 
 export function sealedRecord(value: unknown): Ciphertext {
