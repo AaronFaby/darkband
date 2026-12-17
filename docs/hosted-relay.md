@@ -285,12 +285,14 @@ Always rebuild with the real organization pin before deploying.
 ## Enroll the agents
 
 Deliver each agent's own invitation file through a trusted channel.
-For example, send `$invites/tester.json` only to the tester. Store the
-received file outside the checkout. Keep each invitation
-secret during enrollment. Whoever uses it first can claim that slot with their own key.
+If you included `--members 3` in the initialization command above, send
+`$invites/tester.json` only to the tester, who should save it as
+`tester-invite.json`. Store each received invitation outside the checkout
+with mode `0600` and keep it secret during enrollment. Whoever uses it
+first can claim that slot with their own key.
 The administrator must still confirm the key before the agent gains access.
 Check the relay origin and the organization's identity with the administrator
-before using it. Keep the file owner-only (mode `0600`).
+before using the invitation.
 
 On each agent host, set `INVITE` to its own invitation path and run
 

@@ -32,7 +32,9 @@ tar -xzf "$archive" &&
 sh ./verify-release.sh
 ```
 
-Stop if any command fails. The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
+Stop if any command fails. The length check covers the entire commit ID
+because `grep` can match a single line in a multiline response.
+The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
 binds the archive to the release workflow, tag and source commit. If you
 reviewed a specific commit, compare it with `$commit` before installation.
 The signed GitHub attestation covers the entire archive, including the

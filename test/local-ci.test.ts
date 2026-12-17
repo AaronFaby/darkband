@@ -13,7 +13,8 @@ test('Git ignores local credentials and documented invitation names but keeps pr
   copyFileSync(join(import.meta.dirname, '..', '.gitignore'), join(cwd, '.gitignore'));
   const ignored = [
     'invite.json', 'room-invite.json', 'local/alex-invite.json', 'planning.invite',
-    'invites/author.json', 'grants/reviewer.json', '.env.example', '.dev.vars.example',
+    'tester-invite.json', '.darkband-invites/tester.json', 'invites/author.json',
+    'grants/reviewer.json', '.env.example', '.dev.vars.example',
   ];
   const matches = execFileSync('git', ['check-ignore', '--', ...ignored, 'package.json', 'test-vectors/pairwise-v1.json'],
     { cwd, env, encoding: 'utf8' });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -96,6 +96,24 @@ if (args[0] === 'api') {
   artifact(newTag);
   return { target, bin, probe, dir, configure, artifact, calls: () => readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) };
 }
+
+test('manual release verification rejects malformed commit IDs before download', () => {
+  const guide = readFileSync(join(import.meta.dirname, '..', 'docs/releases.md'), 'utf8');
+  const guard = guide.match(/^commit=\$\(gh api .+ --jq \.sha\) &&\n([\s\S]*?)^gh release download /m)?.[1];
+  assert.ok(guard, 'expected commit validation between tag lookup and download');
+  const script = guard + 'true';
+  const sha = '012345abcd'.repeat(4);
+  const invalid = [
+    '', 'null', sha.slice(1), sha + 'a', sha.toUpperCase(), 'z' + sha.slice(1),
+    `${sha}\nother`, `other\n${sha}`, 'a'.repeat(19) + '\n' + 'a'.repeat(20),
+  ];
+  for (const value of [sha, ...invalid]) {
+    const env = { PATH: '/usr/bin:/bin', commit: value };
+    const { error, status } = spawnSync('/bin/sh', ['-c', script], { env });
+    assert.ifError(error);
+    assert.equal(status, value === sha ? 0 : 1, JSON.stringify(value));
+  }
+});
 
 test('development source rejects replacing Node', async () => {
   await assert.rejects(update('install'), /versioned standalone/);
