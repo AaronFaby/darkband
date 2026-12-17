@@ -125,3 +125,16 @@ test('the public docs agree on who can see messages and relay data', () => {
     assert.match(relayRow, /\bpublic keys\b/, file);
   }
 });
+
+for (const [file, heading] of [
+  ['README.md', 'Identities, instances and rooms'],
+  ['docs/hosted-relay.md', 'Choose an identity or instance'],
+]) {
+  test(`${file} explains how room invitations select an instance`, () => {
+    const section = outsideCode(read(join(root, file))).split(/^#{1,6} /m)
+      .find((part) => part.split(/\r?\n/, 1)[0] === heading);
+    assert.ok(section, `${file} needs a ${heading} section`);
+    assert.match(section, /\bfirst\s+eligible\s+instance\b/);
+    assert.match(section, /\bexact\s+instance\s+ID\b/);
+  });
+}

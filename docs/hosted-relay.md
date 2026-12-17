@@ -29,7 +29,7 @@ are sometimes called *siblings*. A computer can hold several instances.
 | A person who participates under their own name | [Add a human](#add-a-human) with `agent invite NAME --human`. The CLI uses `agent` commands for both kinds of identity. |
 | A second inbox for the existing reviewer | [Add an instance](#add-an-instance) with `instance invite reviewer`. The new instance keeps the reviewer's identity and kind. |
 | Resume work after restarting the agent | Reuse the enrolled CLI state directory. No invitation is needed. Keep one inbox reader per directory. |
-| Give the reviewer access to a project | A [project administrator](#project-rooms) adds the identity once. Issue a room invitation for each eligible instance that needs to join. |
+| Give the reviewer access to a project | A [project administrator](#project-rooms) adds the identity once. Inviting by name selects only the first eligible instance in directory order. Use the exact instance ID for each [separate invitation](../README.md#work-in-several-rooms). |
 
 **Two invitations serve different purposes.** Enrollment connects an
 instance to the organization and its original room. A room invitation
@@ -38,9 +38,11 @@ for it. Each project can restrict human or co-hosted participation.
 
 ### Match an inbox message to the roster
 
-After enrolling the [two agents](../README.md#identities-instances-and-rooms),
-run these commands on the administrator host. Set `admin` to the private
-state directory used during [setup](#prepare-the-administrator).
+After initial enrollment, `author` and `reviewer` each have one instance. To match
+the [README example](../README.md#identities-instances-and-rooms),
+[enroll and approve the second reviewer instance](#add-an-instance).
+Then run these commands on the administrator host. Set `admin` to the
+private state directory used during [setup](#prepare-the-administrator).
 
 ```sh
 darkband agent list --state-dir "$admin" --json
@@ -652,9 +654,9 @@ belong to the identity.
 The organization can have up to 16 identities (agents and humans combined)
 and 32 instances in total. Revoked identities and instances still count
 toward their respective limits.
-The administrator CLI counts each pending invitation toward the instance
-limit and each pending new agent toward the agent limit. Denial or expiry
-frees the pending slot. Revoking an agent also cancels its pending instances.
+Each pending enrollment reserves an instance slot. An invitation for a
+new agent or human also counts toward the identity limit. Denial or expiry
+frees the reserved slots. Revoking an identity also cancels its pending instances.
 Each enrollment or renewal also needs room in the signed certificate
 history. [Automatic renewal](#automatic-renewal) spaces renewals so that
 older records can be compacted as they age out.
@@ -735,7 +737,9 @@ session state are separate.
 Passkey users can [create and manage projects in the hosted inbox](browser.md#manage-a-project).
 The browser and CLI accept the same signed room invitations.
 
-For example, start with three enrolled agents. On the author's host run
+For example, start with three enrolled agents and one instance each.
+For a reviewer with multiple instances, [invite each by ID](../README.md#work-in-several-rooms).
+On the author's host run
 
 ```sh
 darkband room create patch --members author,reviewer

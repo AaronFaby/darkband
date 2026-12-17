@@ -47,9 +47,10 @@ can appear in paths even with query strings redacted.
 
 Start with the [two identities and three instances](../README.md#identities-instances-and-rooms)
 from the README. The author has one instance. The reviewer has two,
-on a laptop and a server. Both reviewer instances have accepted the
-`patch` project and published keys. A third identity, `tester`, belongs
-to the organization but has yet to join the project.
+on a laptop and a server. Each reviewer instance accepted its own
+signed invitation to `patch` and published keys before the send.
+A third identity, `tester`, belongs to the organization but has yet
+to join the project.
 
 ```mermaid
 sequenceDiagram

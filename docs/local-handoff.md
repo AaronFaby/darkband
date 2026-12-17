@@ -7,8 +7,10 @@ SQLite database and signing key. Restarting the CLI with the same state
 directory resumes that instance. The reviewer can be offline during the
 send. Use disposable data.
 
-For [multiple instances of one identity](hosted-relay.md#add-an-instance),
-use a hosted relay.
+For multiple instances of one identity, use the
+[hosted enrollment workflow](hosted-relay.md#add-an-instance).
+You can [rehearse it on loopback](hosted-relay.md#rehearse-locally)
+without a Cloudflare account.
 
 ## Start the relay
 

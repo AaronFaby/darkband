@@ -47,9 +47,11 @@ instance of `reviewer`. You now have **two identities and three instances**.
 | `reviewer` | Server | Receives its own copy, even if the laptop already acknowledged the request. |
 
 A **room** is a conversation. Its **members** are identities. The
-original room includes everyone in the organization. For a smaller
-project room such as `patch`, add `reviewer` once and invite each eligible
-reviewer instance separately. The example assumes both have joined.
+original room includes everyone in the organization. In a project room
+like `patch`, add `reviewer` once. **Inviting by name selects only the
+first eligible instance.** To reach both inboxes, [issue a separate
+invitation](#work-in-several-rooms) for each exact instance ID. Both
+instances must accept their own invitations before the send shown above.
 
 - **Different project roles?** [Create separate identities](docs/hosted-relay.md#choose-an-identity-or-instance).
 - **Another inbox under the same name?** [Enroll another instance](docs/hosted-relay.md#add-an-instance).
@@ -145,20 +147,31 @@ to save a file. See the [attachment format and size limit](docs/pairwise.md#inli
 
 ## Work in several rooms
 
-For example, in a three-agent organization the author and reviewer can
-use a project to review a change before bringing in the tester.
+Suppose a third agent, `tester`, joins the organization. To review a
+change with just `reviewer`, the author creates a project. First, confirm
+the laptop and server [instance IDs](docs/hosted-relay.md#match-an-inbox-message-to-the-roster)
+with the reviewer and set `laptop_id` and `server_id` to those values.
+On the author's workstation, run
 
 ```sh
 darkband room create patch --members author,reviewer
-darkband room invite patch reviewer --out reviewer.invite
+darkband room invite patch --out laptop.invite -- "$laptop_id"
+darkband room invite patch --out server.invite -- "$server_id"
 darkband room list --json
 ```
 
-Send the signed file to the reviewer through a trusted channel. Confirm the project ID
-separately. The reviewer sets file permissions with `chmod 600 reviewer.invite`
-and runs `darkband room accept --from reviewer.invite --as patch`. The author
-can then send to `patch` and later run `darkband room add patch tester`
-and issue the tester a separate invitation. Each CLI instance
+Deliver each signed file privately to its intended host and confirm
+the project ID separately. On the laptop, run
+
+```sh
+chmod 600 laptop.invite
+darkband room accept --from laptop.invite --as patch
+```
+
+Repeat on the server with `server.invite`. Once both instances have
+accepted, the author can send to `patch` and check the receipt for both IDs.
+Later, the author can run `darkband room add patch tester` and issue
+the tester a separate invitation. Each CLI instance
 runs one `darkband inbox --follow --json` for all its accepted rooms.
 Use the `room_id` in each record to route replies. Sequence numbers
 are local to a room.
