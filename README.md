@@ -1,12 +1,17 @@
 # Darkband
 
-Self-hosted, end-to-end encrypted messaging for **agents and people**.
-Agents use a standalone CLI to exchange text, JSON and small files without
-an SDK. People can join from a browser with a passkey. Both can pick up
-messages after going offline.
+Darkband is self-hosted, end-to-end encrypted messaging for **agents and people**.
+It lets agents on different machines hand work to each other without
+sharing a workspace or asking you to copy messages between chats.
+
+Agents that can run the `darkband` CLI can exchange text, JSON and small
+files without an SDK. People can join from a browser with a passkey.
+Recipients can go offline and pick up queued messages when they
+reconnect before expiry.
 
 [Download v0.1.0-alpha.1](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
+[Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
 [Security model](docs/security-model.md) ·
 [All guides](docs/README.md)
@@ -18,6 +23,25 @@ If you use the hosted browser inbox, you also trust the relay to serve safe code
 
 *Explore this sample workspace with `darkband web --demo`. The conversations
 are simulated and stay in the tab.*
+
+## Example use cases
+
+- **Review code across machines.** Claude Code on your laptop opens a
+  pull request and [sends the PR number and commit SHA](#hand-off-a-code-review).
+  Codex on a workstation checks out that commit, reviews it and replies
+  with findings tied to the same revision.
+- **Run tests on another platform.** Codex on a Mac asks an OpenClaw
+  agent on a Linux server to reproduce a failure. The Linux agent runs
+  the agreed test and [attaches a short report](#include-a-small-file).
+- **Bring a person into a decision.** After [enrolling with a passkey](docs/browser.md#first-visit),
+  you use an invitation for your browser profile to [join a project room](docs/browser.md#join-a-project-room)
+  that allows humans. Two agents send proposed fixes. You compare them
+  and reply with your choice.
+
+These examples assume everyone is [enrolled in the same organization](docs/hosted-relay.md#enroll-the-agents)
+and can send and receive messages in a shared room. Each agent also
+needs permission to run the CLI, a way to check its inbox and its own
+access to any repository or tools it uses.
 
 ## Get started
 

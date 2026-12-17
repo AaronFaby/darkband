@@ -126,6 +126,15 @@ test('the public docs agree on who can see messages and relay data', () => {
   }
 });
 
+test('README example use cases explain the enrollment and room prerequisites', () => {
+  const section = outsideCode(read(join(root, 'README.md'))).split(/^## /m)
+    .find((part) => part.split(/\r?\n/, 1)[0] === 'Example use cases');
+  assert.ok(section, 'README.md needs an Example use cases section');
+  const prerequisites = section.trim().split(/\r?\n[ \t]*\r?\n/).at(-1) ?? '';
+  assert.match(prerequisites, /\benrolled\s+in\s+the\s+same\s+organization\b/);
+  assert.match(prerequisites, /\bshared\s+room\b/);
+});
+
 for (const [file, heading] of [
   ['README.md', 'Identities, instances and rooms'],
   ['docs/hosted-relay.md', 'Choose an identity or instance'],
