@@ -181,6 +181,7 @@ function existingRelay(t: TestContext) {
     drift: false, webPin: masterHash, deployedWebPin: masterHash,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
     recheckedMigration: undefined as string | undefined, deployedMigration: undefined as string | undefined,
+    switchResponse: undefined as ((deployment: typeof deployments[number]) => object) | undefined,
   };
   let staged: typeof previous | undefined;
   let stagedReads = 0;
@@ -233,7 +234,7 @@ function existingRelay(t: TestContext) {
       assert.deepEqual(body.versions, [{ version_id: liveVersion === oldVersion ? newVersion : oldVersion, percentage: 100 }]);
       const deployment = { id: deploymentId(deployments.length + 1), ...body };
       deployments.unshift(deployment);
-      return success(deployment);
+      return success(scenario.switchResponse?.(deployment) ?? deployment);
     }
     assert.equal(request.method, 'GET');
     if (url === `${workers}/subdomain`) return success({ subdomain: 'example' });
@@ -290,16 +291,37 @@ test('upgrade and rollback tolerate an omitted deployed migration tag, even when
   assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
 });
 
-test('a migration tag populated after deployment allows the upgrade and an immediate rollback', async (t) => {
+test('ID-only responses allow upgrade and immediate rollback when deployment populates the migration tag', async (t) => {
   const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t);
   t.mock.method(console, 'log', () => {});
   scenario.deployedMigration = 'room-exports-v2';
+  scenario.switchResponse = ({ id }) => ({ id });
   await deploy(state, true, true);
   assert.equal(deployments[0].versions[0].version_id, newVersion);
   await deploy(state, true, false, true);
   assert.equal(deployments[0].versions[0].version_id, oldVersion);
   assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL, deploymentsURL]);
 });
+
+for (const [label, response, message] of [
+  ['invalid deployment ID', { id: 'invalid' }, /Cloudflare did not confirm the deployment ID/],
+  ['different deployment ID', { id: deploymentId(9) }, /deployment changed during the traffic switch/],
+  ['malformed versions', { versions: null }, /100% of traffic/],
+  ['split traffic', { versions: [{ version_id: newVersion, percentage: 50 },
+    { version_id: oldVersion, percentage: 50 }] }, /100% of traffic/],
+  ['wrong version', { versions: [{ version_id: oldVersion, percentage: 100 }] }, /web inbox could not be verified/],
+] as const) {
+  test(`traffic switch rejects a response with ${label}`, async (t) => {
+    const { state, scenario } = existingRelay(t);
+    t.mock.method(console, 'log', () => {});
+    scenario.switchResponse = ({ id }) => ({ id, ...response });
+    await assert.rejects(deploy(state, true, true), (error: Error) => {
+      assert.match(error.message, message);
+      assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
+      return true;
+    });
+  });
+}
 
 for (const [label, field, value, message] of [
   ['web pin', 'deployedWebPin', 'f'.repeat(64), /web inbox could not be verified/],

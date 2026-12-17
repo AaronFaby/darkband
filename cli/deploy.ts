@@ -385,13 +385,15 @@ async function changeDeployment(
   if (request) verifyStagedMigration(approved, beforeSwitch);
   try {
     const message = request ? predecessor(active) : `Darkband rollback from ${current.id}`;
-    const deployed = fullDeployment(await cf(deploymentsURL, 'Worker traffic switch', {
+    const deployed = await cf(deploymentsURL, 'Worker traffic switch', {
       strategy: 'percentage',
       code_update_strategy: { mode: 'immediate' },
       versions: [{ version_id: next.id, percentage: 100 }],
       annotations: { 'workers/message': message },
-    }));
-    if (deployed.version !== next.id || !await verifyOrigin(next, true)) {
+    });
+    if (!versionId(deployed.id)) throw new Error('Cloudflare did not confirm the deployment ID');
+    if ((Object.hasOwn(deployed, 'versions') && fullDeployment(deployed).version !== next.id)
+      || !await verifyOrigin(next, true)) {
       throw new Error('The requested Worker version or web inbox could not be verified at the live origin');
     }
     const [latest, previous] = await recentDeployments();
