@@ -34,6 +34,44 @@ X-Wing self-test and previews deployment of the bundled Cloudflare Worker
 offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
+## Update the CLI
+
+Use a standalone release in a writable directory you control. Install
+an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)
+with attestation verification support and put `gh` and `tar` on your
+path. Run updates as the user who owns the installation. For hosted
+rooms, follow the [upgrade order](hosted-relay.md#upgrade-an-existing-relay).
+
+```sh
+darkband --version
+darkband update --check
+darkband update
+darkband --version --json
+```
+
+`--check` leaves the installation alone. When a candidate is available,
+it downloads and verifies the full archive in a temporary directory
+and runs the candidate's version command. The updater targets the latest
+stable release in `AaronFaby/darkband`. It verifies the archive against
+the [release workflow](../.github/workflows/release.yml), release tag,
+source commit and SHA-256 checksum before running the candidate. It
+checks the version and compatibility generation before replacing the
+executable. A generation change requires manual migration. Keep your
+state directory in place and restart long-running commands after updating.
+
+Source checkouts and untagged local builds report `dev`. To switch to a
+release, [install a verified archive](#verify-and-run) once. For a CLI
+that predates the update command, use the same manual procedure.
+
+To return to the preceding compatible release after an update, run
+`darkband update --rollback`. Keep the hidden update receipt beside the
+installed executable. Rollback downloads the previous release again,
+repeats verification and checks that the executable matches the saved
+digest. It requires network access and the old release must still be
+available. It only affects the local executable.
+Coordinate any [relay rollback](hosted-relay.md#roll-back-a-relay-upgrade)
+separately.
+
 ## Prepare a draft
 
 The workflow must be on `main` before the first dispatch. Public repositories

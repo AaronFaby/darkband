@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { compatibility, version } from "../cli/version.ts";
 import { certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
 import { envelopeSignatureInput, MAX_SESSION_MESSAGES, MAX_WIRE_BYTES, parseEnvelopes, utf8 } from "../src/crypto/pairwise-wire.ts";
 import { sessionId } from "../src/crypto/pairwise.ts";
@@ -1360,7 +1361,9 @@ export default {
     try {
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
-      if (request.method === "GET" && path === "/health") return Response.json({ ok: true }, { headers });
+      if (request.method === "GET" && path === "/health") {
+        return Response.json({ ok: true, version, compatibility, workerVersionId: env.DARKBAND_WORKER_VERSION?.id }, { headers });
+      }
       if (pin && request.method === "GET" && Object.hasOwn(webAssets, path)) {
         const { body, type, digest } = webAssets[path];
         return new Response(path === "/web/" ? body.replace("DARKBAND_PUBLIC_MASTER_PIN", pin) : body, {

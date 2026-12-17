@@ -19,8 +19,7 @@ disposable file-based handoff.
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
 | Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
 
-For an existing room, pause sends, upgrade the relay first, then upgrade
-the administrator, monitor and all clients before resuming publication.
+For an existing room, follow the [upgrade procedure](#upgrade-an-existing-relay).
 Older builds reject directories with signed checkpoints, delegated
 refreshes, administrator changes or co-hosting flags. Keep each instance's private state so it
 can open messages queued before the upgrade.
@@ -103,8 +102,81 @@ The CLI checks that the account owns the subdomain, creates a new Worker,
 uploads the relay to that Worker ID and checks `/health`. It refuses to
 replace an existing Worker. If creation or upload is interrupted, inspect
 the Worker and its deployment history in Cloudflare before retrying. For
-a deployed Worker, check `curl -fsS "$RELAY_ORIGIN/health"` for
-`{"ok":true}` before [enrolling agents](#enroll-the-agents).
+a deployed Worker, check that `curl -fsS "$RELAY_ORIGIN/health"` returns
+`"ok":true` before [enrolling agents](#enroll-the-agents).
+
+### Upgrade an existing relay
+
+Schedule a quiet period and pause sends. Stop long-running inboxes
+and coordinate with anyone who can deploy to this Worker, including
+automated builds. Keep the signer and expiry monitor on schedule. Keep
+the administrator database, each client's state directory and the same
+HTTPS origin and organization fingerprint. Do not repeat `init` or
+re-enroll participants.
+
+1. [Obtain the target CLI](releases.md#update-the-cli) on the deployment
+   host. This executable contains the relay and web inbox. Use it to
+   upgrade the relay before starting clients on the new release.
+2. Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as for
+   [creation](#create-a-worker-with-the-cli). Leave
+   `DARKBAND_MONITOR_TOKEN` unset. The upgrade inherits the secret
+   from the active version when monitoring is configured.
+3. Preview the change. This reads Cloudflare and the relay. Confirm the
+   target and version before applying.
+
+   ```sh
+   admin="$HOME/.darkband-admin"
+   darkband deploy --state-dir "$admin" --upgrade
+   ```
+
+   After review, apply the upgrade with the same executable and account.
+
+   ```sh
+   darkband deploy --state-dir "$admin" --upgrade --apply
+   ```
+
+4. Confirm the deployment and health checks succeeded. Update the
+   administrator, signer, monitor and agent executables on their own
+   hosts. Restart long-running commands. Have browser users reload
+   `/web/` in the same profile and unlock. Verify a test message in
+   both directions before resuming sends. Unset the deployment token.
+
+This path handles the standard single-version Darkband Worker on
+`workers.dev`, including the original unversioned deployment with the
+hosted inbox. Split traffic, custom bindings or changes to runtime
+compatibility settings require separate review. An upgrade first
+uploads a version without routing traffic to it. It checks the Room
+namespace, bindings and current deployment before switching traffic,
+then checks the deployed version, health response and web inbox pin.
+The switch requests an immediate Durable Object code update, which
+can interrupt active connections. If staging fails, an unused version
+can remain in Cloudflare.
+
+The CLI rechecks the live deployment during apply. A separate deployer
+could still race the final switch. Keep other deployers paused until
+verification finishes.
+
+#### Roll back a relay upgrade
+
+Keep sends paused. If deployment was interrupted or health verification
+failed, first inspect the active version in Cloudflare. A failed check
+can leave the new version serving traffic. Preview the previous version
+and confirm its ID before applying.
+
+```sh
+darkband deploy --state-dir "$admin" --rollback
+darkband deploy --state-dir "$admin" --rollback --apply
+```
+
+Rollback is available for the immediately preceding deployment recorded
+by a Darkband upgrade. A later deployment outside this workflow can
+invalidate that target. Rollback switches the Worker and web inbox code
+together. It leaves queued messages, membership and delivery state in
+place. Only use a compatible predecessor from the same organization.
+If checks fail,
+inspect deployment history before making further changes. Never restore
+old client databases or browser profiles to undo a software update.
+See [Cloudflare rollback limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
 
 ### Deploy from GitHub
 

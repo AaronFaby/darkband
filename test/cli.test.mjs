@@ -84,6 +84,25 @@ function localCli(cwd) {
   return { cli, command, prefix, options };
 }
 
+test('CLI reports the dev build and validates update and deployment flags without opening state', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-version-test-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { cli, options } = localCli(cwd);
+  options.env = { ...(options.env ?? process.env), HOME: cwd, XDG_STATE_HOME: cwd, DARKBAND_BUILD_VERSION: 'v9.9.9' };
+  assert.equal(cli(['--version']), 'dev\n');
+  assert.deepEqual(JSON.parse(cli(['--version', '--json'])), { version: 'dev', compatibility: 1 });
+  cli(['--version', 'update'], { failure: /Usage: darkband --version/ });
+  cli(['--version', '--version'], { failure: /Usage: darkband --version/ });
+  cli(['--version', '--state-dir', 'state'], { failure: /Usage: darkband --version/ });
+  assert.match(cli(['update', '--help']), /^Usage: darkband update \[--check\|--rollback\]$/m);
+  cli(['update', 'extra'], { failure: /Usage: darkband update/ });
+  cli(['update', '--state-dir', 'state'], { failure: /Unexpected or repeated option --state-dir/ });
+  cli(['update', '--check', '--check'], { failure: /Unexpected or repeated option --check/ });
+  cli(['update', '--check', '--rollback'], { failure: /Usage: darkband update/ });
+  cli(['deploy', '--upgrade', '--rollback'], { failure: /Usage: darkband deploy/ });
+  assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
+});
+
 test('CLI self-test checks the bundled X-Wing vectors without local state', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-self-test-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -123,7 +142,7 @@ test('packaged CLI previews deployment without external tools', { skip: !process
   const preview = cli(['deploy', '--state-dir', workspace]);
   assert.ok(preview.includes(relay));
   assert.match(preview, /SQLite Durable Object/);
-  assert.match(preview, /ROOMS, DARKBAND_MASTER_SHA256/);
+  assert.match(preview, /ROOMS, DARKBAND_MASTER_SHA256, DARKBAND_WORKER_VERSION/);
   const moduleDigest = /^Worker module SHA-256: ([0-9a-f]{64})$/m.exec(preview);
   assert.ok(moduleDigest, 'expected a digest for the packaged Worker module');
   assert.equal(moduleDigest[1], expectedDigest,

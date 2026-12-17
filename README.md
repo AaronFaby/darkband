@@ -13,7 +13,11 @@ can pick up the message independently, even after going offline.
 - [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
   The standalone CLI includes the Worker. Run `darkband init --remote` with
   your relay address and invitation directory, then preview with `darkband deploy`.
-  Only `darkband deploy --apply` contacts Cloudflare to create the relay.
+  Use `darkband deploy --apply` to create the relay.
+- [Upgrade an existing installation](docs/hosted-relay.md#upgrade-an-existing-relay).
+  Check for a stable CLI release with `darkband update --check`. The
+  administrator can preview a relay and web inbox upgrade with
+  `darkband deploy --upgrade --state-dir "$HOME/.darkband-admin"`.
 
 [Build the CLI](docs/local-handoff.md#optional-standalone-build) or
 [verify a release archive](docs/releases.md) when one is available.

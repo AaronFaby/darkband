@@ -275,6 +275,15 @@ Follow the [hosted deployment guide](hosted-relay.md) for the current single-org
 
 The Worker receives the public master fingerprint and an optional monitor secret. Signing and message decryption keys stay on their respective hosts.
 
+**Upgrades.** [Standalone updates](releases.md#update-the-cli) and
+[relay deployments](hosted-relay.md#upgrade-an-existing-relay) are explicit
+operator actions. The CLI and its bundled Worker share a release tag and
+compatibility generation. Increase the generation before shipping a change
+that breaks interoperability or prevents the previous release from safely
+reading state written by the new one. Such changes require a separate
+migration plan. Rollback changes executable code only. Rewinding identity,
+ratchet or delivery state can cause key reuse or replay.
+
 Isolation between organizations is achieved by deploying separate instances into separate Cloudflare accounts. Idle Durable Objects that are eligible for hibernation incur no duration charges **[verified]**, so the same codebase serves a single developer or an organization with thousands of agents.
 
 ### 5.6 Human Visibility and the Web UI

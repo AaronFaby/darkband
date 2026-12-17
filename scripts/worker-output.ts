@@ -9,17 +9,17 @@ import type { WorkerOutput } from '../cli/worker-output.ts';
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const pin = '0'.repeat(64);
 
-export async function buildWorkerOutput(): Promise<string> {
+export async function buildWorkerOutput(version = 'dev'): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), 'darkband-worker-'));
   try {
     // Vite writes Build Output under its project root.
-    for (const name of ['cloudflare.config.ts', 'vite.config.ts', 'package.json', 'tsconfig.json', 'relay', 'src', 'web', 'scripts']) {
+    for (const name of ['cloudflare.config.ts', 'vite.config.ts', 'package.json', 'tsconfig.json', 'relay', 'src', 'web', 'scripts', 'cli/version.ts']) {
       await cp(join(repo, name), join(cwd, name), { recursive: true });
     }
     await symlink(join(repo, 'node_modules'), join(cwd, 'node_modules'), 'junction');
     await promisify(execFile)(process.execPath, [
       'node_modules/vite/bin/vite.js', 'build', '--configLoader', 'native', '--sourcemap', 'false', '--minify', 'oxc',
-    ], { cwd, env: { DARKBAND_MASTER_SHA256: pin } });
+    ], { cwd, env: { DARKBAND_MASTER_SHA256: pin, DARKBAND_BUILD_VERSION: version } });
 
     const output = join(cwd, '.cloudflare', 'output', 'v1');
     const files = (await readdir(output, { recursive: true, withFileTypes: true }))

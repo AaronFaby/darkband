@@ -18,11 +18,14 @@ import { publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState } from './state.ts';
+import { update } from './update.ts';
+import { compatibility, version } from './version.ts';
 import { startWeb } from './web.ts';
 
 const usage: Record<string, string> = {
   init: 'init [--remote [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
-  deploy: 'deploy [--apply]',
+  deploy: 'deploy [--upgrade|--rollback] [--apply]',
+  update: 'update [--check|--rollback]',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
@@ -50,7 +53,7 @@ const usage: Record<string, string> = {
 
 const allowed: Record<string, string[]> = {
   init: ['remote', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
-  deploy: ['apply'],
+  deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
@@ -73,6 +76,7 @@ const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['foll
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean' },
   relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
   'master-sha256': { type: 'string' }, master: { type: 'string' },
   author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
@@ -82,7 +86,7 @@ const optionDefinitions = {
   sender: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
-  apply: { type: 'boolean' },
+  apply: { type: 'boolean' }, upgrade: { type: 'boolean' }, rollback: { type: 'boolean' }, check: { type: 'boolean' },
   demo: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
@@ -111,8 +115,8 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'self-test'].includes(command) ? '' : ' [--state-dir PATH]'}`);
-  else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n\n${Object.values(usage).join('\n')}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
+  else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n       darkband --version [--json]\n\n${Object.values(usage).join('\n')}`);
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
     console.log('Confirm each fingerprint over the provisioning channel and supply it to approve.');
@@ -128,8 +132,15 @@ function help(command?: string) {
   }
   if (!command || command === 'deploy') {
     console.log('\nPreview a first Cloudflare Workers deployment offline using hosted administrator state.');
-    console.log('--apply creates the Worker and requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access.');
-    console.log('Set DARKBAND_MONITOR_TOKEN to a 32-byte lowercase hex secret to enable the independent monitor.');
+    console.log('Use --upgrade to deploy the bundled version to an existing relay or --rollback to restore its previous Worker version.');
+    console.log('Upgrade and rollback previews require CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN. Supply --apply to make changes with Workers Scripts Write access.');
+    console.log('For the first deployment, set DARKBAND_MONITOR_TOKEN to a 32-byte lowercase hex secret to enable the independent monitor.');
+    console.log('Unset DARKBAND_MONITOR_TOKEN when upgrading or rolling back.');
+  }
+  if (!command || command === 'update') {
+    console.log('\nUpdate a standalone executable from the latest stable release. Requires an authenticated GitHub CLI (gh) and tar.');
+    console.log('--check reports availability without installing.');
+    console.log('--rollback restores the previous executable.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
     console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
@@ -223,6 +234,15 @@ async function main() {
     args: normalizeDashValues(process.argv.slice(2)), allowPositionals: true, tokens: true, options: optionDefinitions,
   });
   const [command, operand, ...extra] = positionals;
+  if (values.version) {
+    const options = tokens.filter((token) => token.kind === 'option').map((token) => token.name);
+    if (command !== undefined || options.some((option) => option !== 'version' && option !== 'json')
+      || new Set(options).size !== options.length) {
+      throw new Error('Usage: darkband --version [--json]');
+    }
+    console.log(values.json ? JSON.stringify({ version, compatibility }) : version);
+    return;
+  }
   if (values.help || command === undefined) {
     help(command);
     return;
@@ -236,7 +256,8 @@ async function main() {
   const options = new Set<string>();
   for (const token of tokens) {
     if (token.kind !== 'option') continue;
-    const permitted = commandOptions.includes(token.name) || (token.name === 'state-dir' && command !== 'self-test');
+    const permitted = commandOptions.includes(token.name)
+      || (token.name === 'state-dir' && command !== 'self-test' && command !== 'update');
     if ((options.has(token.name) && token.name !== 'attach') || !permitted) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
@@ -252,6 +273,10 @@ async function main() {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
+  if (command === 'update') {
+    if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
+    return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
+  }
   if (command === 'web') {
     if (values.demo ? values['state-dir'] !== undefined : !values['state-dir']) {
       throw new Error(`Usage: darkband ${usage[command]}`);
@@ -282,7 +307,10 @@ async function main() {
   if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
 
   const statePath = values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband');
-  if (command === 'deploy') return deploy(statePath, values.apply === true);
+  if (command === 'deploy') {
+    if (values.upgrade && values.rollback) throw new Error(`Usage: darkband ${usage.deploy}`);
+    return deploy(statePath, values.apply === true, values.upgrade === true, values.rollback === true);
+  }
   const workspace = directory(statePath, command !== 'signer' && command !== 'admin', true);
   const db = openState(workspace, command === 'monitor' ? 'monitor' : command === 'signer' && operand === 'refresh' ? 'signer' : 'agent-or-admin');
   try {

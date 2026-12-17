@@ -34,7 +34,7 @@ run_cli deploy --state-dir admin >preview.out 2>preview.err ||
 awk -v pin="$pin" 'index($0, pin) { exit 1 }' preview.out preview.err ||
   fail 'The deployment preview exposed the master fingerprint.'
 if ! grep -Fxq -e "Preview for $relay" preview.out ||
-  ! grep -Fxq -e "Worker $worker uses a SQLite Durable Object and bindings ROOMS, DARKBAND_MASTER_SHA256." preview.out ||
+  ! grep -Fxq -e "Worker $worker uses a SQLite Durable Object and bindings ROOMS, DARKBAND_MASTER_SHA256, DARKBAND_WORKER_VERSION." preview.out ||
   ! grep -Eq '^Worker module SHA-256: [0-9a-f]{64}$' preview.out ||
   ! grep -Fq -e '--apply' preview.out; then
   fail 'The deployment preview did not report the expected Worker, bindings, module digest and --apply guidance.'
