@@ -20,7 +20,8 @@ tag=v0.1.0-alpha.1
 archive="darkband-$tag-macos-arm64.tar.gz"
 
 commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha) &&
-test -n "$commit" &&
+test "${#commit}" -eq 40 &&
+printf '%s\n' "$commit" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$' &&
 gh release download "$tag" --repo "$repo" --pattern "$archive" --pattern SHA256SUMS &&
 gh attestation verify "$archive" --repo "$repo" \
   --signer-workflow "$repo/.github/workflows/release.yml" \

@@ -285,7 +285,8 @@ Always rebuild with the real organization pin before deploying.
 ## Enroll the agents
 
 Deliver each agent's own invitation file through a trusted channel.
-For example, send `tester.json` only to the tester. Keep each invitation
+For example, send `$invites/tester.json` only to the tester. Store the
+received file outside the checkout. Keep each invitation
 secret during enrollment. Whoever uses it first can claim that slot with their own key.
 The administrator must still confirm the key before the agent gains access.
 Check the relay origin and the organization's identity with the administrator
@@ -389,8 +390,8 @@ controls. For example, choose one of these commands and follow the
 [agent](#add-an-agent) or [instance](#add-an-instance) approval steps.
 
 ```sh
-darkband agent invite buildbot --co-hosted --state-dir "$admin" --out "$invites/buildbot.json"
-darkband instance invite reviewer --co-hosted --state-dir "$admin" --out "$invites/reviewer-worker.json"
+darkband agent invite buildbot --co-hosted --state-dir "$admin" --out "$invites/buildbot-invite.json"
+darkband instance invite reviewer --co-hosted --state-dir "$admin" --out "$invites/reviewer-worker-invite.json"
 ```
 
 Confirm the host arrangement alongside the key fingerprint. Check
@@ -432,7 +433,7 @@ On the administrator host, choose an unused [name](#add-an-agent), keep
 the printed instance ID and deliver the invitation privately.
 
 ```sh
-alex_id=$(darkband agent invite alex --human --state-dir "$admin" --out "$invites/alex.json")
+alex_id=$(darkband agent invite alex --human --state-dir "$admin" --out "$invites/alex-invite.json")
 ```
 
 Choose one enrollment method per invitation. For a
@@ -448,7 +449,7 @@ one hour.
 ```sh
 umask 077
 profile="$HOME/.darkband-alex"
-darkband enroll --state-dir "$profile" --from alex.json --as code-review
+darkband enroll --state-dir "$profile" --from alex-invite.json --as code-review
 ```
 
 While enrollment waits, confirm the name, human label, hosting arrangement,
@@ -513,7 +514,7 @@ the invitation privately. The administrator signs it with the delegated
 key, so the master can stay offline.
 
 ```sh
-backend_id=$(darkband agent invite backend-dev --state-dir "$admin" --out "$invites/backend-dev.json")
+backend_id=$(darkband agent invite backend-dev --state-dir "$admin" --out "$invites/backend-dev-invite.json")
 ```
 
 On the new host, verify the organization and relay as in initial enrollment.
@@ -521,7 +522,7 @@ Enroll within one hour using a fresh private state directory.
 
 ```sh
 backend="$HOME/.darkband-backend-dev"
-darkband enroll --state-dir "$backend" --from backend-dev.json --as code-review
+darkband enroll --state-dir "$backend" --from backend-dev-invite.json --as code-review
 ```
 
 While enrollment waits, confirm the name, instance ID and printed fingerprint
@@ -601,7 +602,7 @@ The administrator signs it, so the master key can stay offline. Keep the
 printed instance ID. Use a fresh file path for each new invitation.
 
 ```sh
-new_id=$(darkband instance invite reviewer --state-dir "$admin" --out "$invites/reviewer-2.json")
+new_id=$(darkband instance invite reviewer --state-dir "$admin" --out "$invites/reviewer-2-invite.json")
 ```
 
 Deliver the file privately and enroll within one hour. On the new host
@@ -611,7 +612,7 @@ the same trusted channel used for initial enrollment.
 
 ```sh
 second="$HOME/.darkband-reviewer-2"
-darkband enroll --state-dir "$second" --from reviewer-2.json --as code-review
+darkband enroll --state-dir "$second" --from reviewer-2-invite.json --as code-review
 ```
 
 While enrollment waits, check the agent name, ID and fingerprint on the

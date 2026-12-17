@@ -9,10 +9,8 @@ __pycache__/
 # Cloudflare credentials and local configuration
 .env
 .env.*
-!.env.example
 .dev.vars
 .dev.vars.*
-!.dev.vars.example
 
 # Darkband keys, inboxes, invitations and local relay state
 .darkband-*
@@ -21,5 +19,6 @@ __pycache__/
 master.json
 *.invite
 invite.json
+*-invite.json
 /invites/
 /grants/

@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
+test('Git ignores local credentials and documented invitation names but keeps project JSON visible', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-ignore-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  execFileSync('git', ['init', '-q'], { cwd, env });
+  copyFileSync(join(import.meta.dirname, '..', '.gitignore'), join(cwd, '.gitignore'));
+  const ignored = [
+    'invite.json', 'room-invite.json', 'local/alex-invite.json', 'planning.invite',
+    'invites/author.json', 'grants/reviewer.json', '.env.example', '.dev.vars.example',
+  ];
+  const matches = execFileSync('git', ['check-ignore', '--', ...ignored, 'package.json', 'test-vectors/pairwise-v1.json'],
+    { cwd, env, encoding: 'utf8' });
+  assert.deepEqual(matches.trim().split('\n'), ignored);
+});
 
 test('local CI gates committed branch tips and reports only verified GitHub updates', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-hooks-'));
