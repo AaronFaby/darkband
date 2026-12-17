@@ -314,7 +314,13 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.equal((await health(origin, {})).status, 503);
   assert.equal((await health("https://relay.example", { DARKBAND_MASTER_SHA256: `${pin}\n` })).status, 503);
   assert.equal((await health(origin, { DARKBAND_MASTER_SHA256: pin })).status, 403);
-  assert.equal((await health("https://relay.example", { DARKBAND_MASTER_SHA256: pin })).status, 200);
+  const healthy = await health("https://relay.example", { DARKBAND_MASTER_SHA256: pin });
+  assert.equal(healthy.status, 200);
+  assert.deepEqual(await healthy.json(), { ok: true, version: "dev", compatibility: 1 });
+  const versioned = await health("https://relay.example", {
+    DARKBAND_MASTER_SHA256: pin, DARKBAND_WORKER_VERSION: { id: "test-version" },
+  });
+  assert.deepEqual(await versioned.json(), { ok: true, version: "dev", compatibility: 1, workerVersionId: "test-version" });
   const log = t.mock.method(console, "error", () => {});
   const failure = await worker.fetch(new Request("https://relay.example/v1/hosted/publish", { method: "POST", body: "{}" }), {
     DARKBAND_MASTER_SHA256: pin, ROOMS: { getByName() { throw new Error("private exception"); } },

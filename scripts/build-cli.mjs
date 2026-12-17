@@ -3,7 +3,14 @@ import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { isReleaseVersion } from '../cli/version.ts';
 import { buildWorkerOutput } from './worker-output.ts';
+
+const [tag, ...extra] = process.argv.slice(2);
+if (extra.length || (tag !== undefined && !isReleaseVersion(tag))) {
+  throw new Error('Usage: npm run build:cli -- [vX.Y.Z[-PRERELEASE]]');
+}
+const version = tag ?? 'dev';
 
 const macOS = process.platform === 'darwin' && process.arch === 'arm64';
 const linux = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch)
@@ -26,14 +33,14 @@ try {
   const output = join(temporary, 'darkband');
   const config = join(temporary, 'sea.json');
   const workerOutput = join(temporary, 'worker-output.json');
-  await writeFile(workerOutput, await buildWorkerOutput());
+  await writeFile(workerOutput, await buildWorkerOutput(version));
   await build({
     entryPoints: [fileURLToPath(new URL('../cli/darkband.ts', import.meta.url))],
     outfile: main,
     bundle: true,
     platform: 'node',
     format: 'esm',
-    define: { DARKBAND_EMBED_WORKER: 'true' },
+    define: { DARKBAND_EMBED_WORKER: 'true', DARKBAND_BUILD_VERSION: JSON.stringify(version) },
     logOverride: { 'import-is-undefined': 'error' },
   });
   await writeFile(config, JSON.stringify({
