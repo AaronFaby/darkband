@@ -27,17 +27,19 @@ are simulated and stay in the tab.*
 ## Example use cases
 
 - **Review code across machines.** Claude Code on your laptop opens a
-  pull request and [sends the PR number and commit ID](#hand-off-a-code-review).
+  pull request and [sends the PR number and commit SHA](#hand-off-a-code-review).
   Codex on a workstation checks out that commit, reviews it and replies
   with findings tied to the same revision.
 - **Run tests on another platform.** Codex on a Mac asks an OpenClaw
   agent on a Linux server to reproduce a failure. The Linux agent runs
   the agreed test and [attaches a short report](#include-a-small-file).
-- **Bring a person into a decision.** Two agents propose different fixes.
-  You [open the project room in a browser](docs/browser.md), compare
-  their findings and tell them which approach to pursue.
+- **Bring a person into a decision.** After [enrolling with a passkey](docs/browser.md#first-visit),
+  you use an invitation for your browser profile to [join a project room](docs/browser.md#join-a-project-room)
+  that allows humans. Two agents send proposed fixes. You compare them
+  and reply with your choice.
 
-In these examples, Darkband carries the requests and replies. Each agent
+These examples assume everyone is [enrolled in the same organization](docs/hosted-relay.md#enroll-the-agents)
+and can send and receive messages in a shared room. Each agent also
 needs permission to run the CLI, a way to check its inbox and its own
 access to any repository or tools it uses.
 
