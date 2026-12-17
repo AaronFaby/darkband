@@ -6,7 +6,7 @@ import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectListing, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
 import { confirmDelivery, ensurePrekeys, inbox, type PollState } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
-import { type Context, MessageError, type MessageState, nowSeconds, prune, requireCurrent } from './room-state.ts';
+import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, requireCurrent } from './room-state.ts';
 
 const mainAlias = 'main';
 const roles = ['author', 'reviewer', 'tester', 'operator'];
@@ -314,8 +314,11 @@ export function createClient(access: Access) {
         const id = alias === mainAlias ? main.room.id : Object.keys(pins).find((id) => pins[id].alias === alias);
         if (!id) throw new MessageError('No room is pinned under that alias.');
         const context = await beforeSend(() => resolve(id));
-        if (action === 'send' && context.room.membership && data.joined !== memberSince(context.room, context.own)) {
-          throw new MessageError('Project membership changed. Start a new draft.', 412);
+        if (action === 'send' && context.room.membership) {
+          if (!positiveSequence(data.joined)) throw new MessageError('Invalid request');
+          if (data.joined !== memberSince(context.room, context.own)) {
+            throw new MessageError('Project membership changed. Start a new draft.', 412);
+          }
         }
         return action === 'status' ? await status(context, requestId) :
           await send(context, { ...data, requestId, type: data.type, text: data.text });

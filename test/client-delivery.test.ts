@@ -137,8 +137,9 @@ async function hosted(t: TestContext, browser: boolean) {
     const stateFor = (room: string) => room === alias ? saved.messages :
       Object.values(saved.projects ?? {}).find((project) => project.alias === room)?.messages;
     const inbox = async (ack?: string) => await action('inbox', { ack }) as Delivery;
-    const dispatch = (room: string, requestId: string, text: string, retry?: true, joined = room === alias ? undefined : 1) =>
-      action('send', { alias: room, requestId, type: textType, text, retry, ...(joined !== undefined && { joined }) });
+    const dispatch = (room: string, requestId: string, text: string, retry?: true,
+      membership: { joined?: unknown } = room === alias ? {} : { joined: 1 }) =>
+      action('send', { alias: room, requestId, type: textType, text, retry, ...membership });
     return {
       send: async (room, requestId, text, retry?: true) => {
         const receipt = await dispatch(room, requestId, text, retry) as Receipt;
@@ -426,6 +427,10 @@ test('native browser client verifies project invitations and scopes delivery acr
 
   const accepted = (await author.acceptProject(authorInvite, projectAlias)).rooms.find((room) => room.alias === projectAlias);
   assert.deepEqual([accepted?.id, accepted?.epoch, accepted?.joined], [project.id, 2, 1]);
+  for (const membership of [{}, { joined: '1' }, { joined: 0 }, { joined: 1.5 }, { joined: Number.MAX_SAFE_INTEGER + 1 }]) {
+    await assert.rejects(author.dispatch(projectAlias, 'invalid-membership', 'Invalid request', undefined, membership),
+      { message: 'Invalid request', status: 400 });
+  }
   const pendingText = 'Wait until the invited reviewer has published prekeys';
   const pending = await author.dispatch(projectAlias, 'waiting', pendingText) as { status: string; msg_id: string };
   assert.equal(pending.status, 'pending');
@@ -463,19 +468,19 @@ test('native browser client verifies project invitations and scopes delivery acr
   assert.deepEqual([exposed.record.room_id, exposed.record.msg_id], [project.id, prior.msg_id]);
   transport.intercept = (request, forward) => request.room === project.id && request.operation === 'claim'
     ? Promise.resolve(Response.json({ error: 'pending' }, { status: 409 })) : forward();
-  assert.deepEqual((await reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', undefined, 1) as { status: string }).status, 'pending');
+  assert.deepEqual((await reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal') as { status: string }).status, 'pending');
   transport.intercept = undefined;
 
   const removed = await changeRoom(root, log, 0, 'remove', 1, peers[0].privateSeed);
   assert.deepEqual(await fixture.roomPost(root.id, 0, 'membership', { log: removed }), { ok: true, id: project.id, epoch: 3 });
   assert.deepEqual((await reviewer.warm()).rooms.map((room) => room.alias), [alias]);
-  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, 1), MessageError);
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true), MessageError);
   const rejoined = await changeRoom(root, removed, 0, 'add', 1, peers[0].privateSeed);
   assert.deepEqual(await fixture.roomPost(root.id, 0, 'membership', { log: rejoined }), { ok: true, id: project.id, epoch: 4 });
   const refreshed = (await reviewer.warm()).rooms.find((room) => room.id === project.id);
   assert.deepEqual([refreshed?.alias, refreshed?.epoch, refreshed?.joined], [projectAlias, 4, 4]);
-  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, 1), { status: 412 });
-  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, 4), MessageError);
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 1 }), { status: 412 });
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 4 }), MessageError);
   assert.deepEqual(await reviewer.inbox(exposed.ack), { record: null });
   const fresh = await author.send(projectAlias, 'after-rejoin', 'Delivered in the new membership epoch');
   assert.equal(parseEnvelopes(author.savedWire(projectAlias, 'after-rejoin')!)[0].epoch, 4);

@@ -780,7 +780,10 @@ async function submitMessage(event) {
   try {
     const attachments = await Promise.all(files.map(encodeFile));
     if (signal.aborted || !active()) return;
-    if (native && !workspace.rooms.some(({ id, joined }) => id === room.id && joined === room.joined)) return;
+    if (native && !workspace.rooms.some(({ id, joined }) => id === room.id && joined === room.joined)) {
+      toast('Project membership changed. Start a new draft.');
+      return;
+    }
     const record = {
       record_type: 'message', room_id: room.id, sender_instance: workspace.self, body, type, attachments,
       at: Date.now(), outgoing: true, sending: true, member: currentMember(),

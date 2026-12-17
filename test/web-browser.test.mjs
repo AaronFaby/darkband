@@ -314,6 +314,39 @@ test('hosted browser resumes passkey enrollment and exchanges encrypted original
     && seq === projectDelivery.seq), 'The browser did not acknowledge the project delivery');
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
+
+  const projectDraft = page.locator('#message-input');
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === 'before-rejoin.bin') {
+        File.prototype.arrayBuffer = read;
+        await new Promise((resolve) => { window.finishAttachmentRead = resolve; });
+      }
+      return read.call(this);
+    };
+  });
+  await projectDraft.fill('Draft from before rejoining');
+  await page.locator('#file-input').setInputFiles({
+    name: 'before-rejoin.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([1]),
+  });
+  const beforeRejoin = posts.length;
+  await page.locator('#send').click();
+  await page.waitForFunction(() => typeof window.finishAttachmentRead === 'function');
+  await cli([...role('author'), 'room', 'add', 'planning', 'reviewer']);
+  await cli([...role('author'), 'room', 'remove', 'planning', 'alice']);
+  await cli([...role('author'), 'room', 'add', 'planning', 'alice']);
+  await page.getByRole('button', { name: 'Add rooms' }).click();
+  await page.getByRole('button', { name: 'Refresh rooms' }).click();
+  await page.getByText('Room list refreshed', { exact: true }).waitFor();
+  await roomList.getByRole('button', { name: 'ops-planning' }).click();
+  assert.equal(await projectDraft.inputValue(), '');
+  await projectDraft.fill('Draft after rejoining');
+  await page.evaluate(() => window.finishAttachmentRead());
+  await page.waitForFunction(() => !document.querySelector('#send').disabled);
+  assert.equal(await page.getByText('Project membership changed. Start a new draft.', { exact: true }).isVisible(), true);
+  assert.equal(await projectDraft.inputValue(), 'Draft after rejoining');
+  assert.ok(posts.slice(beforeRejoin).every((request) => !new URL(request.url()).pathname.endsWith('/send')));
   await roomList.getByRole('button', { name: 'main' }).click();
 
   await page.clock.install();
