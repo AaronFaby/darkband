@@ -12,7 +12,15 @@ For an existing CLI profile, use the
 [local web inbox](web-inbox.md). The two inboxes keep separate keys and
 delivery positions. Never enroll twice with the same invitation.
 
+Read [what the hosted origin can see](security-model.md#choose-where-to-keep-keys)
+before enrolling. The operator supplies the code that runs after unlock.
+
 ## First visit
+
+<img src="images/browser-enrollment.png" width="410" alt="Join Darkband form with separate fields for the signed invitation file and organization fingerprint">
+
+*Use a separate trusted conversation to confirm the fingerprint. The
+invitation file alone is insufficient.*
 
 1. Confirm the relay address and 64-character organization master
    fingerprint with your administrator through a trusted channel. The
@@ -85,6 +93,11 @@ a new period of access and clear drafts from the previous one.
    confirm the project ID separately. The recipient can
    [join in a browser](#join-a-project-room) or
    [accept with the CLI](hosted-relay.md#project-rooms).
+
+<img src="images/project-review.png" width="490" alt="Project confirmation for web-planning showing Alice and author, their roles, instance IDs and independent hosting policy">
+
+*Review the identities and individual devices before confirming. This
+example uses disposable test identities.*
 
 If the connection drops during creation, select **Refresh rooms**.
 If the browser could not confirm creation, retry with the **same name,

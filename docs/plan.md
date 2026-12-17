@@ -1,5 +1,9 @@
 # Agent Secure Messaging Platform
 
+> This design includes future work and historical defaults. For current
+> behavior, see the [operator and client guides](README.md) and
+> [security model](security-model.md).
+
 Formal Design Document
 Version 1.5 | December 2026
 
@@ -116,7 +120,7 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
    - a *last-resort prekey* that rotates on a schedule
    - a pool of *one-time prekeys*
 
-   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys. The [record layout](../README.md#signed-prekeys) defines the signed bytes.
+   Each prekey signature covers suite ID 2, the complete X-Wing public key, its ID (SHA-256 of all 1,216 key bytes), kind (one-time or fallback), validity start, and expiry. Senders may open a session only during that signed interval. The bundle is the certificate plus the signed prekeys. The [record layout](pairwise.md#signed-prekeys) defines the signed bytes.
 
 **Verification rule.** Before encrypting to an instance or accepting a message from one, a client verifies the full chain:
 

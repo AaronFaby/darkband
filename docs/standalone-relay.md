@@ -15,14 +15,14 @@ agent state and invitations off this machine. See the [security policy](../SECUR
 
 ## Install and prepare the server
 
-These instructions target Linux with systemd, util-linux `flock` and
+These instructions target Linux with systemd, util-linux `flock`, `curl` and
 [Caddy](https://caddyserver.com/docs/). Use a dedicated DNS name, such as
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-When available, [download and verify a standalone relay release](releases.md#verify-a-standalone-relay)
-for Linux x64 or ARM64. The archive contains `dist/darkband-relay` and
-`relay/darkband-relay.service`.
+[Download and verify the standalone relay alpha](releases.md#verify-a-standalone-relay)
+for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
+The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
 To build from source, use Node.js 24.7+ and npm from a trusted checkout on
 the same OS and CPU architecture as the server. Use the same revision for
@@ -120,6 +120,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
+For the alpha archive, expect `v0.1.0-alpha.1` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical

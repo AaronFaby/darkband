@@ -1,22 +1,26 @@
 # CLI and standalone relay releases
 
-Download the CLI or [standalone relay](#verify-a-standalone-relay) from
-[GitHub Releases](https://github.com/AaronFaby/darkband/releases) when available.
+The public [v0.1.0-alpha.1 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1)
+includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
+[standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
+Both use compatibility generation `1`. Use disposable data with this alpha.
+[Download and verify the archive](#verify-and-run) to install it manually.
 You can also build the [CLI](local-handoff.md#optional-standalone-build) or
 [relay](standalone-relay.md#install-and-prepare-the-server) from source.
 
 For the CLI, choose the archive for your platform.
 Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
-`macos-arm64` for Apple Silicon. The executable includes Node.js and uses its
+`macos-arm64` for Apple Silicon. The executable bundles Node.js and uses its
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
 
 ## Verify and run
 
-Replace the example tag below with a published release tag and select your
-platform in `archive`. Run these commands in a fresh directory with an authenticated
-[GitHub CLI](https://cli.github.com/).
+The commands below use `v0.1.0-alpha.1`. Set `archive` to the filename for
+your platform. Run them in a fresh directory with network access, `shasum`,
+`tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
+`gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
@@ -55,6 +59,11 @@ X-Wing self-test and previews deployment of the bundled Cloudflare Worker
 offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
+For the CLI, run `./darkband --version --json` after verification. For this
+alpha, expect version `v0.1.0-alpha.1` and compatibility generation `1`.
+Run the verified `./darkband` from this directory or install it in a directory
+you control on your `PATH`.
+
 ## Verify a standalone relay
 
 Use the [verification commands above](#verify-and-run) in a separate, empty
@@ -66,6 +75,11 @@ use the [health checks](standalone-relay.md#start-and-verify) to confirm the
 running version before accepting traffic. [Upgrade the server separately](standalone-relay.md#operate-and-upgrade).
 
 ## Update the CLI
+
+`darkband update --check` and `darkband update` look for the latest published
+stable release. When GitHub has no published stable release, the commands report
+that no stable release could be found. To switch to another prerelease,
+[install its verified archive manually](#verify-and-run) using its tag.
 
 Use a standalone release in a writable directory you control. Install
 an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)
@@ -82,8 +96,7 @@ darkband --version --json
 
 `--check` leaves the installation alone. When a candidate is available,
 it downloads and verifies the full archive in a temporary directory
-and runs the candidate's version command. The updater targets the latest
-stable release in `AaronFaby/darkband`. It verifies the archive against
+and runs the candidate's version command. It verifies the archive against
 the [release workflow](../.github/workflows/release.yml), release tag,
 source commit and SHA-256 checksum before running the candidate. It
 checks the version and compatibility generation before replacing the
@@ -103,18 +116,17 @@ available. It only affects the local executable.
 Coordinate any [relay rollback](hosted-relay.md#roll-back-a-relay-upgrade)
 separately.
 
-## Before opening the repository
+<a name="before-opening-the-repository"></a>
 
-Publishing the source and publishing binaries are separate decisions.
-The package is marked `private` to prevent accidental npm publication.
+## Maintain the public repository
+
+Keep the npm package marked `private` to prevent accidental publication.
 
 1. Review the files, reachable history (including old PR branches), commit
-   identities, discussions, wiki, Actions logs and retained artifacts for
-   credentials, personal details or private deployment data. GitHub
-   [exposes historical Actions logs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility)
-   when visibility changes. Revoke exposed credentials before cleanup.
-   The fixed seeds in `test-vectors/` are public test data. Never use
-   them to provision an identity.
+   identities, discussions, wiki, Actions logs (including historical runs)
+   and retained artifacts for credentials, personal details or private deployment data.
+   Revoke exposed credentials before cleanup. The fixed seeds in
+   `test-vectors/` are public test data. Never use them to provision an identity.
 2. Check the [security policy](../SECURITY.md), contributor instructions
    and license notices from a clean checkout. Run the
    [offline demo](../README.md#try-the-in-memory-example) and the
@@ -123,9 +135,10 @@ The package is marked `private` to prevent accidental npm publication.
    integrations. Keep workflows manual. Review outside contributions
    before running them in an isolated environment without credentials.
    The maintainer's local CI hooks execute trusted code with local privileges.
-4. After the owner makes the repository public, enable and check
+4. Keep
    [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/configuring-private-vulnerability-reporting-for-a-repository)
-   and [push protection](https://docs.github.com/en/code-security/how-tos/secure-your-secrets/prevent-future-leaks/enable-push-protection).
+   and [push protection](https://docs.github.com/en/code-security/how-tos/secure-your-secrets/prevent-future-leaks/enable-push-protection)
+   enabled. Verify that both are active.
    Check that a contributor can reach the report form and clone the
    repository without write access. Confirm protections on `main` and
    release tags before accepting changes or publishing a binary.
