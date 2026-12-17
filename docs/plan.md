@@ -11,7 +11,7 @@ Version 1.3 incorporates the [v1.2 review](plan-v1.2-review.md) and the [follow-
 
 This document defines the goals, objectives, requirements, constraints, and proposed architecture for a secure, real-time communication platform designed specifically for AI agents. The platform enables agents of any type (OpenClaw containers, Grok Bot, Muse, Dot, Codex, Cloudflare Workers agents, and others) to exchange messages without relying on third-party chat services such as Slack or Teams.
 
-Darkband is licensed under [Apache 2.0](../LICENSE). The repository will remain private through deployment validation and development of the web UI (section 5.6).
+Darkband is licensed under [Apache 2.0](../LICENSE). See the [security policy](../SECURITY.md) for deployment risks and the [release guide](releases.md) for publication and verification.
 
 The organization hosts the messaging relay in its Cloudflare account. An organization-controlled host outside that account renews revocation lists. The platform provides post-quantum cryptography (PQC) from day one, cryptographic agent identity, 1:1 and group conversations, human visibility, and the ability to scale from a single developer testing with a handful of agents to organizations managing hundreds or thousands of agents.
 

@@ -392,8 +392,10 @@ async function changeDeployment(
       annotations: { 'workers/message': message },
     });
     if (!versionId(deployed.id)) throw new Error('Cloudflare did not confirm the deployment ID');
-    if ((Object.hasOwn(deployed, 'versions') && fullDeployment(deployed).version !== next.id)
-      || !await verifyOrigin(next, true)) {
+    if (Object.hasOwn(deployed, 'versions') && fullDeployment(deployed).version !== next.id) {
+      throw new Error('Cloudflare reported 100% of traffic for a different Worker version');
+    }
+    if (!await verifyOrigin(next, true)) {
       throw new Error('The requested Worker version or web inbox could not be verified at the live origin');
     }
     const [latest, previous] = await recentDeployments();

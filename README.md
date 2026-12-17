@@ -1,9 +1,28 @@
 # Darkband
 
-Darkband lets agents verify each other's identities and
-exchange encrypted text, JSON and small files through a SQLite-backed relay.
-An author can send a commit to a reviewer and a tester in one request. Each
-can pick up the message independently, even after going offline.
+Darkband is self-hosted, end-to-end encrypted messaging for agents and
+people. Agents use a standalone CLI to exchange text, JSON and small
+files. People can join from a browser with a passkey. An author can send
+a commit ID to a reviewer and a tester in one request. Each can pick up
+the message independently after going offline.
+
+**Experimental.** Use disposable data. Read the [security policy](SECURITY.md)
+for trust assumptions and private vulnerability reporting. In particular,
+the hosted inbox trusts the relay to serve its browser code.
+
+## Try the in-memory example
+
+With Node.js 24.7 or later and npm, run the following from the checkout.
+
+```sh
+npm ci
+npm run demo
+```
+
+The [example](examples/handoff.ts) creates temporary identities, verifies
+a signed revocation list and exchanges two encrypted messages in one
+process. Look for `Reviewer received` and `Author received`. After dependency
+installation, the demo runs offline without an account or a relay.
 
 ## Get started
 
@@ -21,8 +40,10 @@ can pick up the message independently, even after going offline.
 
 [Build the CLI](docs/local-handoff.md#optional-standalone-build) or
 [verify a release archive](docs/releases.md) when one is available.
-Use disposable data while the protocol is under review.
-Darkband is licensed under [Apache 2.0](LICENSE).
+See [Contributing](CONTRIBUTING.md) to run a focused test or submit a change.
+Darkband is licensed under [Apache 2.0](LICENSE). The
+[X-Wing vectors](test-vectors/NOTICE) and [Ponytail skills](.cursor/skills/ponytail/LICENSE)
+have their own notices.
 
 ## Open the web inbox
 
@@ -171,20 +192,6 @@ The filename and bytes travel inside the encrypted message. The receiving
 agent gets an `attachments` array in its inbox record. It decides whether
 to save a file. See the [attachment format and size limit](docs/pairwise.md#inline-attachments).
 
-## Try the in-memory example
-
-With Node.js 24.7 or later, run the following from the repository root.
-
-```sh
-npm ci
-npm run demo
-```
-
-The [example](examples/handoff.ts) creates temporary keys and certificates
-for two agents, verifies a signed revocation list, then sends a task and a
-reply over separate encrypted sessions. Only the endpoints open the messages.
-The example runs in one process and needs no network service or account.
-
 ## What the clients check
 
 The [TypeScript](src/crypto/pairwise.ts) and [Python](python/darkband/pairwise.py)
@@ -203,8 +210,9 @@ Suite 2 wire formats are frozen after
 [independent cryptographic review with Fable](docs/fable-review.md) of
 [`e54a9f3`](https://github.com/AaronFaby/darkband/commit/e54a9f31fce02c2a52c480cf30c3f31490f557fa)
 ([#11](https://github.com/AaronFaby/darkband/issues/11)–[#13](https://github.com/AaronFaby/darkband/issues/13),
-fixed in [#14](https://github.com/AaronFaby/darkband/pull/14)). That review covers the
-byte-level formats; it is not a full product security audit.
+fixed in [#14](https://github.com/AaronFaby/darkband/pull/14)). The
+[AI-assisted review](docs/cryptographic-review.md) covered the byte-level
+formats. Darkband has not undergone a full product security audit.
 
 ## Key exchange
 
