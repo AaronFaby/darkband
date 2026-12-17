@@ -136,11 +136,31 @@ test('README example use cases explain the enrollment and room prerequisites', (
 });
 
 test('README links to the named Darkband agent skill', () => {
-  assert.match(outsideCode(read(join(root, 'README.md'))), /\[[^\]\n]+\]\(skills\/darkband\/SKILL\.md\)/);
+  const readme = outsideCode(read(join(root, 'README.md')));
+  const callout = (readme.match(/^>.*(?:\r?\n>.*)*/gm) ?? [])
+    .map((quote) => quote.replace(/^>[ \t]?/gm, '').replace(/\s+/g, ' '))
+    .find((quote) => /\[[^\]]+\]\(skills\/darkband\/SKILL\.md\)/.test(quote));
+  assert.ok(callout, 'README.md needs a callout linking to the Darkband agent skill');
+  assert.match(callout, /\bfile path\b/i);
+  assert.match(callout, /\bkeep the contents out of chat\b/i);
   const skill = read(join(root, 'skills/darkband/SKILL.md'));
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill)?.[1] ?? '';
   assert.match(frontmatter, /^name: darkband\r?$/m);
   assert.match(frontmatter, /^description:[ \t]+\S/m);
+  assert.match(outsideCode(skill), /\bprivate\s+file\s+paths,\s+never\s+pasted\s+secrets\b/i);
+});
+
+test('agent skill explains how to use the original hosted room', () => {
+  const section = outsideCode(read(join(root, 'skills/darkband/SKILL.md'))).split(/^## /m)
+    .find((part) => part.split(/\r?\n/, 1)[0] === 'Select a hosted room');
+  assert.ok(section, 'The agent skill needs a Select a hosted room section');
+  const originalRoom = section.split(/\r?\n[ \t]*\r?\n/)
+    .find((paragraph) => paragraph.startsWith('**Original room.**'));
+  assert.ok(originalRoom, 'The hosted section needs an Original room paragraph');
+  const prose = originalRoom.replace(/\s+/g, ' ');
+  assert.match(prose, /\bif the user intends to reach the entire enrollment group\b/i);
+  assert.match(prose, /`ROOM=code-review`/);
+  assert.match(prose, /\bno project invitation is needed\b/i);
 });
 
 test('agent skill examples select the profile and handoff room explicitly', () => {
