@@ -119,12 +119,13 @@ test('manual relay download verifies before extraction and checks the installed 
   const guide = readFileSync(join(import.meta.dirname, '..', 'docs/releases.md'), 'utf8');
   const recipe = guide.split('```sh\n')[1]?.split('\n```')[0];
   assert.ok(recipe);
-  const script = recipe.replace(/^archive=.*$/m, 'archive="darkband-relay-$tag-linux-x64.tar.gz"');
+  const script = recipe.replace(/^tag=.*$/m, `tag=${oldTag}`)
+    .replace(/^archive=.*$/m, 'archive="darkband-relay-$tag-linux-x64.tar.gz"');
   const stub = `
     gh() {
       case "$1 $2" in
         "api "*) echo '${commit}' ;;
-        "attestation verify") test "$failure" != attestation ;;
+        "attestation verify") printf '%s\\n' "$@"; test "$failure" != attestation ;;
         "release download")
           mkdir -p package/dist package/relay
           touch package/dist/darkband-relay package/relay/darkband-relay.service package/LICENSE package/WORKERD-NOTICE.txt
@@ -146,6 +147,13 @@ test('manual relay download verifies before extraction and checks the installed 
     });
     assert.ifError(result.error);
     assert.equal(result.status, failure ? 1 : 0, `${failure}: ${result.stderr}`);
+    if (!failure) {
+      assert.deepEqual(result.stdout.trimEnd().split('\n'), [
+        'attestation', 'verify', `darkband-relay-${oldTag}-linux-x64.tar.gz`, '--repo', repo,
+        '--signer-workflow', `${repo}/.github/workflows/release.yml`, '--source-ref', `refs/tags/${oldTag}`,
+        '--source-digest', commit, '--deny-self-hosted-runners',
+      ]);
+    }
     assert.equal(existsSync(join(cwd, 'dist')), !['attestation', 'checksum'].includes(failure), failure);
   }
 });

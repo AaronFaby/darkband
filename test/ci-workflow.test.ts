@@ -90,6 +90,8 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
       'dist/darkband-relay', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt', 'licenses/',
       ...['ciphers', 'curves', 'hashes', 'post-quantum'].map(name => `licenses/noble-${name}.txt`),
     ].sort());
+    const notice = execFileSync('tar', ['-xOf', join(dir, relay), 'WORKERD-NOTICE.txt'], { encoding: 'utf8' });
+    assert.match(notice, /\bworkerd\b.*Apache License 2\.0 terms in the LICENSE file included in this archive/, platform);
   }
 });
 
