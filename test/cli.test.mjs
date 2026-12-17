@@ -1188,3 +1188,56 @@ test('inbox checkpoints only confirmed permanent rejections and delivered output
   });
   assert.deepEqual(pulls.filter(({ roomId }) => roomId === secondRoom.id).slice(0, 2).map(({ after }) => after), [0, 0]);
 });
+
+test('agent skill examples send, retry, check status, and reply between profiles', async (t) => {
+  const skill = readFileSync(new URL('../skills/darkband/SKILL.md', import.meta.url), 'utf8');
+  const examples = [...skill.matchAll(/^```sh[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gm)]
+    .flatMap(([, block]) => block.replace(/[ \t]*\\\r?\n[ \t]*/g, ' ')
+      .replace(/\|\r?\n[ \t]*/g, '| ').trim().split(/\r?\n/));
+  const [author, reviewer] = await localRoom(t);
+  const { cli } = localCli(join(author.state, '..'));
+  const state = ['--state-dir', '"$DB_STATE"'];
+  const inbox = ['inbox', '--json', ...state];
+  const requestId = 'pr42-abc123-request';
+  const resultId = 'pr42-abc123-result';
+  const requestBody = { type: 'review_requested', pr: 42, commit: 'abc123' };
+  const resultBody = { ...requestBody, type: 'review_completed' };
+  const sender = (profile) => profile.context.enrollment.proof.grant;
+  const recipient = (profile, status) => [{ instance_id: sender(profile).instanceId, status }];
+  const send = (option, id) => ['send', '"$ROOM"', ...state, ...jsonType, option, id, '--json'];
+  const status = ['status', '"$ROOM"', ...state, '--request-id', requestId, '--json'];
+  const run = (profile, args, body) => {
+    const json = body && JSON.stringify(body);
+    const command = ['darkband', ...args].join(' ');
+    const example = json ? `printf '%s\\n' '${json}' | ${command}` : command;
+    assert.ok(examples.includes(example), `Missing example: ${example}`);
+    const values = { '"$ROOM"': fixtureAlias, '"$DB_STATE"': profile.state };
+    return cli(args.map((arg) => values[arg] ?? arg), { input: json && json + '\n' });
+  };
+  const checkMessage = (profile, from, receipt, body) => {
+    assert.deepEqual(JSON.parse(run(profile, inbox)), {
+      record_type: 'message', room_id: profile.context.room.id, seq: receipt.seq, msg_id: receipt.msg_id,
+      sender_agent: sender(from).agentId, sender_instance: sender(from).instanceId, sender_kind: 'agent',
+      co_hosted: false, type: 'application/json', body,
+    });
+  };
+
+  assert.equal(run(author, inbox), '');
+  const request = JSON.parse(run(author, send('--request-id', requestId), requestBody));
+  assert.equal(request.request_id, requestId);
+  assert.equal(request.status, 'accepted');
+  assert.deepEqual(request.recipients, recipient(reviewer, 'queued'));
+  const queued = JSON.parse(run(author, status));
+  assert.equal(queued.msg_id, request.msg_id);
+  assert.deepEqual(queued.recipients, request.recipients);
+  assert.deepEqual(JSON.parse(run(author, send('--retry', requestId), requestBody)), request);
+  checkMessage(reviewer, author, request, requestBody);
+  assert.equal(run(reviewer, inbox), '');
+  assert.deepEqual(JSON.parse(run(author, status)), { ...queued, recipients: recipient(reviewer, 'acknowledged') });
+
+  const reply = JSON.parse(run(reviewer, send('--request-id', resultId), resultBody));
+  assert.equal(reply.request_id, resultId);
+  assert.equal(reply.status, 'accepted');
+  assert.deepEqual(reply.recipients, recipient(author, 'queued'));
+  checkMessage(author, reviewer, reply, resultBody);
+});
