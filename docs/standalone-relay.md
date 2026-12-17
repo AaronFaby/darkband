@@ -76,7 +76,9 @@ cannot protect the host against denial of service.
 
 On a **separate administrator host**, use the [CLI](releases.md).
 Prepare the proxy first because the initial grants expire in one hour.
-Use the exact HTTPS origin with no path, query or trailing slash.
+Use the canonical HTTPS origin with a lowercase hostname and any
+nondefault port. Omit the default port `:443`, credentials, path, query,
+fragment and trailing slash.
 
 ```sh
 umask 077
@@ -110,28 +112,41 @@ monitor access. Keep the file out of version control.
 
 ```sh
 sudo systemctl enable --now darkband-relay
-curl --fail --show-error https://relay.example.com/health
+curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-A running service can still reject requests. Check the exact origin,
-proxy headers and HTTPS for a 403, and the service environment and
-proxy upstream for a 503. Restart the unit after changing the environment.
+Use the relay's error code to diagnose a failed health check.
+
+- `503 unconfigured_relay` means the service environment needs a canonical
+  HTTPS origin, a valid master fingerprint, or a valid monitor token if set.
+- `403 invalid_origin` means the request Host or port differs from the
+  configured origin. Check that the proxy preserves the original Host.
+- `403 https_required` means the relay sees an HTTP request. Check TLS at the
+  proxy and the `X-Forwarded-Proto` header it sets.
+
+If the proxy itself returns a 503, check its connection to the relay.
+Restart the unit after changing the environment.
 Open `https://relay.example.com/web/` and confirm the organization
 fingerprint independently before enrolling.
 
-The service runs one unprivileged process and locks its private
-`/var/lib/darkband-relay` directory. Use persistent local storage. A
+The systemd unit uses util-linux `flock` to lock its private
+`/var/lib/darkband-relay` directory while the unprivileged relay runs.
+The executable relies on its launcher for this lock. Every custom supervisor
+must acquire the same advisory lock on the state directory and hold it for
+the life of the relay process. Use persistent local storage. A
 different master fingerprint selects different organization state. Never
 change the fingerprint to work around enrollment or availability problems.
-For a foreground test with the same environment variables exported, use
-a separate clean directory and the same local HTTPS proxy. Stop the service
-first and use a disposable organization.
+For a foreground test on Linux with the same environment variables
+exported, use a separate fresh directory, util-linux `flock` and the same
+local HTTPS proxy. Stop the service first and use a disposable organization.
 
 ```sh
 umask 077
-mkdir "$HOME/.darkband-relay-test" &&
-  ./dist/darkband-relay --directory-path "state=$HOME/.darkband-relay-test"
+state_dir="$HOME/.darkband-relay-test"
+mkdir "$state_dir" &&
+  flock --nonblock --no-fork "$state_dir" \
+    ./dist/darkband-relay --directory-path "state=$state_dir"
 ```
 
 ## Operate and upgrade

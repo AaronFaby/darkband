@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { createServer, get } from 'node:https';
 import { join } from 'node:path';
@@ -8,6 +8,16 @@ import { test } from 'node:test';
 import { compatibility } from '../cli/version.ts';
 import { buildRelay } from '../scripts/build-relay.mjs';
 import { childProcess, eventually, initializedMasterPin, workspace } from './fixtures/hosted-cli.mjs';
+
+test('standalone service locks its state and trusts proxy headers only on loopback', () => {
+  const unit = readFileSync(new URL('../relay/darkband-relay.service', import.meta.url), 'utf8');
+  const config = readFileSync(new URL('../relay/standalone.capnp', import.meta.url), 'utf8');
+  assert.match(unit, /^ExecStart=\/usr\/bin\/flock --nonblock --no-fork (\S+) \S+ --directory-path state=\1$/m);
+  assert.match(unit, /^IPAddressDeny=any$/m);
+  assert.match(unit, /^IPAddressAllow=localhost$/m);
+  assert.match(config, /^ *sockets = \[\(name = "http", address = "127\.0\.0\.1:8787",/m);
+  assert.match(config, /^ *http = \(forwardedProtoHeader = "X-Forwarded-Proto"\),/m);
+});
 
 test('standalone relay pins the HTTPS origin and delivers queued messages after restart', { timeout: 120000 }, async (t) => {
   const { cwd, origin, port, tlsOptions, track, launch, cli } = await workspace(t, { tls: true });
@@ -47,20 +57,32 @@ test('standalone relay pins the HTTPS origin and delivers queued messages after 
     return { status: reply.statusCode, body };
   }
 
+  async function expectError(path, headers, status, error) {
+    const reply = await read(path, headers);
+    assert.equal(reply.status, status, reply.body);
+    assert.equal(JSON.parse(reply.body).error, error);
+  }
+
   for (const invalid of [
     { DARKBAND_MASTER_SHA256: undefined }, { DARKBAND_MASTER_SHA256: 'A'.repeat(64) },
     { DARKBAND_RELAY_ORIGIN: undefined }, { DARKBAND_MONITOR_TOKEN: 'invalid' },
+    { DARKBAND_RELAY_ORIGIN: 'http://relay.example.com' },
+    { DARKBAND_RELAY_ORIGIN: 'http://127.0.0.1:8787' },
+    { DARKBAND_RELAY_ORIGIN: 'https://relay.example.com/' },
+    { DARKBAND_RELAY_ORIGIN: 'https://relay.example.com/relay' },
+    { DARKBAND_RELAY_ORIGIN: 'https://[invalid' },
+    { DARKBAND_RELAY_ORIGIN: 'https://relay.example.com:443' },
   ]) {
     const server = await start(invalid);
-    assert.equal((await read('/health')).status, 503);
+    await expectError('/health', {}, 503, 'unconfigured_relay');
     await server.stop();
   }
   const first = await start();
   const direct = await fetch(backend + '/health');
   assert.equal(direct.status, 403);
   assert.equal((await direct.json()).error, 'https_required');
-  assert.equal((await read('/health', { host: '127.0.0.1' })).status, 403);
-  assert.equal((await read('/web/', { host: `localhost:${port}`, 'x-forwarded-host': new URL(origin).host })).status, 403);
+  await expectError('/health', { host: '127.0.0.1' }, 403, 'invalid_origin');
+  await expectError('/web/', { host: `localhost:${port}`, 'x-forwarded-host': new URL(origin).host }, 403, 'invalid_origin');
   assert.deepEqual(JSON.parse((await read('/health')).body), { ok: true, version: 'v0.1.0-test', compatibility });
   assert.ok((await read('/web/')).body.includes(`name="darkband-master" content="${pin}"`));
   const roles = ['author', 'reviewer'];
