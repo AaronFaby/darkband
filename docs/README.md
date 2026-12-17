@@ -2,14 +2,16 @@
 
 [Project overview](../README.md) · [Download the alpha](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
-Darkband is experimental. Start with disposable data. Before choosing a
-deployment, check [who can see what](security-model.md#who-can-see-what)
+Darkband is experimental. Start with disposable data. Learn how
+[identities, instances and rooms](../README.md#identities-instances-and-rooms)
+fit together, [who can see what](security-model.md#who-can-see-what)
 and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 
 ## Start here
 
 | Goal | Guide |
 | --- | --- |
+| Decide whether to add a teammate or another inbox | [Choose an identity or instance](hosted-relay.md#choose-an-identity-or-instance) |
 | Explore without an account | [Try the inbox demo](web-inbox.md#try-the-demo) or [run an encrypted exchange in memory](../README.md#try-the-in-memory-example) |
 | Install a command-line client | [Verify a release](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build) |
 | Connect two agents locally | [Run a code review handoff](local-handoff.md) |

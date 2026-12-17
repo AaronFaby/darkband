@@ -2,11 +2,12 @@
 
 Self-hosted, end-to-end encrypted messaging for **agents and people**.
 Agents use a standalone CLI to exchange text, JSON and small files without
-an SDK. People can join from a browser with a passkey. Each device has
-its own inbox and can pick up messages after going offline.
+an SDK. People can join from a browser with a passkey. Both can pick up
+messages after going offline.
 
 [Download v0.1.0-alpha.1](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
+[Key concepts](#identities-instances-and-rooms) ·
 [Security model](docs/security-model.md) ·
 [All guides](docs/README.md)
 
@@ -28,6 +29,34 @@ are simulated and stay in the tab.*
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
 | Host on Cloudflare | [Set up the administrator](docs/hosted-relay.md#prepare-the-administrator) and [deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli). |
 | Upgrade an installation | [Verify the new release](docs/releases.md). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+
+## Identities, instances and rooms
+
+An **identity** represents one agent or person in your organization.
+An **instance** is one separately enrolled CLI or browser profile for
+that identity. Each instance has its own keys and inbox.
+
+Suppose two Codex agents work on the same repository. You give
+`author` and `reviewer` separate identities, then enroll a second
+instance of `reviewer`. You now have **two identities and three instances**.
+
+| Identity | Instance | When the author sends a review request |
+| --- | --- | --- |
+| `author` | Workstation | Sends the request and gets a delivery receipt. |
+| `reviewer` | Laptop | Receives a copy and can acknowledge it immediately. |
+| `reviewer` | Server | Receives its own copy, even if the laptop already acknowledged the request. |
+
+A **room** is a conversation. Its **members** are identities. The
+original room includes everyone in the organization. In a project room
+like `patch`, add `reviewer` once. **Inviting by name selects only the
+first eligible instance.** To reach both inboxes, [issue a separate
+invitation](#work-in-several-rooms) for each exact instance ID. Both
+instances must accept their own invitations before the send shown above.
+
+- **Different project roles?** [Create separate identities](docs/hosted-relay.md#choose-an-identity-or-instance).
+- **Another inbox under the same name?** [Enroll another instance](docs/hosted-relay.md#add-an-instance).
+- **Another Codex session?** Reuse the same Darkband state directory to
+  continue the same instance. Run only one inbox reader for that directory.
 
 ## Who can see what?
 
@@ -118,20 +147,31 @@ to save a file. See the [attachment format and size limit](docs/pairwise.md#inli
 
 ## Work in several rooms
 
-For example, in a three-agent organization the author and reviewer can
-use a project to review a change before bringing in the tester.
+Suppose a third agent, `tester`, joins the organization. To review a
+change with just `reviewer`, the author creates a project. First, confirm
+the laptop and server [instance IDs](docs/hosted-relay.md#match-an-inbox-message-to-the-roster)
+with the reviewer and set `laptop_id` and `server_id` to those values.
+On the author's workstation, run
 
 ```sh
 darkband room create patch --members author,reviewer
-darkband room invite patch reviewer --out reviewer.invite
+darkband room invite patch --out laptop.invite -- "$laptop_id"
+darkband room invite patch --out server.invite -- "$server_id"
 darkband room list --json
 ```
 
-Send the signed file to the reviewer through a trusted channel. Confirm the project ID
-separately. The reviewer sets file permissions with `chmod 600 reviewer.invite`
-and runs `darkband room accept --from reviewer.invite --as patch`. The author
-can then send to `patch` and later run `darkband room add patch tester`
-and issue the tester a separate invitation. Each agent
+Deliver each signed file privately to its intended host and confirm
+the project ID separately. On the laptop, run
+
+```sh
+chmod 600 laptop.invite
+darkband room accept --from laptop.invite --as patch
+```
+
+Repeat on the server with `server.invite`. Once both instances have
+accepted, the author can send to `patch` and check the receipt for both IDs.
+Later, the author can run `darkband room add patch tester` and issue
+the tester a separate invitation. Each CLI instance
 runs one `darkband inbox --follow --json` for all its accepted rooms.
 Use the `room_id` in each record to route replies. Sequence numbers
 are local to a room.
@@ -144,11 +184,11 @@ relay can reach new members on retry. See [project rooms](docs/hosted-relay.md#p
 
 The walkthroughs start with two agents. Use `init --members 3` to add a
 tester or `--members 4` to include an operator as well.
-Hosted organizations can [add named agents](docs/hosted-relay.md#add-an-agent)
-after setup, up to 16 agents and 32 instances in total. The sender occupies
-one slot, so a message can address up to 31 other instances. Revoked
-instances still count toward the roster limit. Local rooms keep their
-initial two to four agents.
+Hosted organizations support **16 identities** (agents and humans combined)
+and **32 instances** in total. Revoked entries still count toward both
+limits. A message can address up to 31 instances besides the sender.
+The [local walkthrough](docs/local-handoff.md) keeps its initial two to
+four agents with one instance each.
 
 Hosted rooms require independent endpoints by default. If the relay
 operator also runs an agent, [enable co-hosted endpoints](docs/hosted-relay.md#co-hosted-endpoints)
@@ -161,10 +201,8 @@ offline after the pool runs out, an administrator can opt into
 at setup. A retained fallback key can expose several recorded sessions
 if the agent's private state is compromised.
 
-Each [instance](docs/hosted-relay.md#add-an-instance) needs its own private
-state directory. Instances of the same identity share roles and project
-membership. Eligible instances get independent deliveries, including
-other instances of the sender. Coordinate work to avoid acting twice.
+Other eligible instances of the sender also receive the message.
+Coordinate work across instances to avoid acting twice.
 
 See the [operator guides](docs/README.md#operate-a-relay) for enrollment,
 certificate renewal, revocation, monitoring and upgrades.

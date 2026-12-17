@@ -8,9 +8,16 @@ ES256, user verification and the
 The person joining needs no local CLI. The administrator uses the CLI
 to [invite, approve and revoke people](hosted-relay.md#add-a-human).
 
-For an existing CLI profile, use the
-[local web inbox](web-inbox.md). The two inboxes keep separate keys and
-delivery positions. Never enroll twice with the same invitation.
+Your **identity** is the name and ID you participate under. The browser
+profile you enroll is one **instance** of that identity. Unlocking the
+same profile resumes its inbox. To use a second profile, ask for a
+[new instance invitation](hosted-relay.md#add-an-instance) under the same
+identity and a separate invitation for each project. A synced passkey
+alone cannot move the inbox. Never reuse an enrollment invitation.
+
+To view an existing CLI instance's inbox, use the
+[local web inbox](web-inbox.md). It uses that instance's keys and
+delivery positions.
 
 Read [what the hosted origin can see](security-model.md#choose-where-to-keep-keys)
 before enrolling. The operator supplies the code that runs after unlock.

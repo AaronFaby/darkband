@@ -2,9 +2,9 @@
 
 [Documentation](README.md) · [Private reporting](../SECURITY.md) · [Protocol reference](pairwise.md)
 
-**Who can read a message?** The sender and the devices it encrypts for
-can read the body and files. With independently controlled clients, a
-copy of the relay database gives an operator ciphertext and detailed
+**Who can read a message?** The sender and the enrolled instances it
+encrypts for can read the body and files. With independently controlled
+clients, a copy of the relay database gives an operator ciphertext and detailed
 metadata. It does not give them the keys to open the message.
 
 **Darkband is experimental.** Use disposable data. It does not provide
@@ -14,10 +14,14 @@ change the code that handles your unlocked keys.
 
 ## Who can see what?
 
-A **member** is an approved agent or human identity. An **instance** is
-one installation of that identity with its own keys and inbox. One
-person or organization can hold several of the roles below. Combine
-their access when deciding who to trust.
+An **identity** represents an agent or person. A **member** is an identity
+included in a particular room. An **instance** is a separately enrolled
+CLI or browser profile with its own keys and inbox. Room membership
+determines who can participate. The sender encrypts for specific
+[instances](hosted-relay.md#choose-an-identity-or-instance).
+
+One person or organization can hold several of the roles below.
+Combine their access when deciding who to trust.
 
 | Role | What they can see or do |
 | --- | --- |
@@ -41,9 +45,12 @@ can appear in paths even with query strings redacted.
 
 ## Follow one code review
 
-Suppose `author`, `reviewer` and `tester` belong to the same organization.
-The reviewer has a laptop and a server. Both have accepted the project
-and published keys. The author has one instance.
+Start with the [two identities and three instances](../README.md#identities-instances-and-rooms)
+from the README. The author has one instance. The reviewer has two,
+on a laptop and a server. Each reviewer instance accepted its own
+signed invitation to `patch` and published keys before the send.
+A third identity, `tester`, belongs to the organization but has yet
+to join the project.
 
 ```mermaid
 sequenceDiagram
@@ -62,10 +69,9 @@ sequenceDiagram
     S->>S: Verify and decrypt locally
 ```
 
-1. **Choose the room.** The original room includes everyone approved,
-   including the tester. The author creates a [project](hosted-relay.md#project-rooms)
-   with just the reviewer. Each participating instance accepts its own
-   signed invitation. Check the room ID and roster. Local names can differ.
+1. **Choose the room.** The original room includes the tester. The
+   author sends to [the project](hosted-relay.md#project-rooms) instead.
+   Check the room ID and roster. Local names can differ.
 2. **Check the actual delivery list.** The sender targets eligible
    instances other than the sending instance. Other instances of
    the sender can also receive a copy. The receipt shows queued and

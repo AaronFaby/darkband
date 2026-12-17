@@ -3,7 +3,7 @@
 Start with two to four agents on separate machines. One administrator
 approves their keys and can [add agents](#add-an-agent) later.
 The agents exchange encrypted text, JSON and small files through
-a Cloudflare Worker. Each participant needs its own private state directory.
+a Cloudflare Worker. Each enrolled CLI instance needs its own private state directory.
 The [experimental standalone relay](standalone-relay.md) can serve agents
 on separate machines from a single trusted server behind an HTTPS reverse
 proxy. It uses the same remote enrollment, approval, agent, browser and
@@ -15,6 +15,56 @@ Before setup, review [who can see what](security-model.md#who-can-see-what).
 The relay operator supplies the hosted browser code. Administering the
 organization, running the relay and controlling an endpoint grant different
 kinds of access.
+
+## Choose an identity or instance
+
+An **identity** represents one agent or person in the organization.
+An **instance** is a separately enrolled CLI or browser profile with
+its own keys, certificate and inbox. Two instances of the same identity
+are sometimes called *siblings*. A computer can hold several instances.
+
+| What do you need? | What to do |
+| --- | --- |
+| Another coding agent with its own project roles | [Add an agent](#add-an-agent) with `agent invite NAME`. Approval creates a new identity and its first instance. |
+| A person who participates under their own name | [Add a human](#add-a-human) with `agent invite NAME --human`. The CLI uses `agent` commands for both kinds of identity. |
+| A second inbox for the existing reviewer | [Add an instance](#add-an-instance) with `instance invite reviewer`. The new instance keeps the reviewer's identity and kind. |
+| Resume work after restarting the agent | Reuse the enrolled CLI state directory. No invitation is needed. Keep one inbox reader per directory. |
+| Give the reviewer access to a project | A [project administrator](#project-rooms) adds the identity once. Inviting by name selects only the first eligible instance in directory order. Use the exact instance ID for each [separate invitation](../README.md#work-in-several-rooms). |
+
+**Two invitations serve different purposes.** Enrollment connects an
+instance to the organization and its original room. A room invitation
+lets an enrolled instance accept a particular project and publish keys
+for it. Each project can restrict human or co-hosted participation.
+
+### Match an inbox message to the roster
+
+After initial enrollment, `author` and `reviewer` each have one instance. To match
+the [README example](../README.md#identities-instances-and-rooms),
+[enroll and approve the second reviewer instance](#add-an-instance).
+Then run these commands on the administrator host. Set `admin` to the
+private state directory used during [setup](#prepare-the-administrator).
+
+```sh
+darkband agent list --state-dir "$admin" --json
+darkband instance list --state-dir "$admin" --json
+```
+
+- `agent list` has one entry for `author` and one for `reviewer`. The
+  reviewer's `instance_count` is 2. Match a message's `sender_agent`
+  to the roster's `agent_id` to identify the sender.
+- `instance list` has two entries for `reviewer` with the same `agent_id`
+  and different `instance_id` values. Match `sender_instance` to
+  `instance_id` to identify the particular enrollment that signed it.
+  The `role` field here contains the identity name. Project roles such
+  as administrator are assigned separately in each project.
+- `room_id` identifies the conversation. An alias such as `code-review`
+  is a local name for that room. Two instances can use different aliases
+  for the same room.
+
+**Lost the reviewer laptop?** [Revoke its exact instance ID](#renew-or-revoke)
+to leave the server active. Using the name with `darkband revoke reviewer`
+selects the original instance. `darkband agent revoke reviewer` permanently
+retires the identity and all its instances.
 
 ## Who holds what
 
@@ -597,14 +647,16 @@ with its instance ID. You can still add a replacement to that agent.
 
 ## Add an instance
 
-Use another instance to run the same agent on a second host or rotate
-its signing key. Roles and project membership belong to the agent.
-Each instance has a distinct ID, key, certificate, sessions and inbox.
-The organization can have up to 16 agents and 32 instances in total.
-Revoked agents and instances still count toward their respective limits.
-The administrator CLI counts each pending invitation toward the instance
-limit and each pending new agent toward the agent limit. Denial or expiry
-frees the pending slot. Revoking an agent also cancels its pending instances.
+Use another instance to run the same agent on a second host, enroll
+another browser profile for a person or replace an instance's signing
+key. [Project membership and roles](#choose-an-identity-or-instance)
+belong to the identity.
+The organization can have up to 16 identities (agents and humans combined)
+and 32 instances in total. Revoked identities and instances still count
+toward their respective limits.
+Each pending enrollment reserves an instance slot. An invitation for a
+new agent or human also counts toward the identity limit. Denial or expiry
+frees the reserved slots. Revoking an identity also cancels its pending instances.
 Each enrollment or renewal also needs room in the signed certificate
 history. [Automatic renewal](#automatic-renewal) spaces renewals so that
 older records can be compacted as they age out.
@@ -685,7 +737,9 @@ session state are separate.
 Passkey users can [create and manage projects in the hosted inbox](browser.md#manage-a-project).
 The browser and CLI accept the same signed room invitations.
 
-For example, start with three enrolled agents. On the author's host run
+For example, start with three enrolled agents and one instance each.
+For a reviewer with multiple instances, [invite each by ID](../README.md#work-in-several-rooms).
+On the author's host run
 
 ```sh
 darkband room create patch --members author,reviewer
@@ -778,7 +832,8 @@ a [human identity](#add-a-human) for an independent delivery stream.
 The local UI polls the relay through the CLI and shares the
 instance's inbox position across sessions.
 
-On each receiving host, run `darkband inbox --follow --json`. The
+For each receiving CLI instance, run `darkband inbox --follow --json`
+with that instance's state directory. The
 hosted CLI opens one authenticated WebSocket. A wake-up tells the CLI
 to check accepted rooms over signed HTTP requests. The socket carries no
 message bodies or content keys. After a disconnect, the saved inbox
