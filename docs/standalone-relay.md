@@ -13,19 +13,23 @@ Use a trusted host with no untrusted local users or workloads. Anyone who
 can reach the loopback port can supply proxy headers. Keep signing keys,
 agent state and invitations off this machine. See the [security policy](../SECURITY.md).
 
-## Build and prepare the server
+## Install and prepare the server
 
 These instructions target Linux with systemd, util-linux `flock` and
 [Caddy](https://caddyserver.com/docs/). Use a dedicated DNS name, such as
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-From a trusted checkout on the same OS and CPU architecture as the server,
-use Node.js 24.7+ and npm to build. Use the same revision for clients and
-relay. For a tagged checkout you can append `-- vX.Y.Z` to the build
-command using the actual tag. Without a tag, health reports `dev`.
-The build labels the executable with the supplied version. Verify the
-source revision separately.
+When available, [download and verify a standalone relay release](releases.md#verify-a-standalone-relay)
+for Linux x64 or ARM64. The archive contains `dist/darkband-relay` and
+`relay/darkband-relay.service`.
+
+To build from source, use Node.js 24.7+ and npm from a trusted checkout on
+the same OS and CPU architecture as the server. Use the same revision for
+clients and relay. For a tagged checkout you can append `-- vX.Y.Z` to the
+build command using the actual tag. Without a tag, health reports `dev`.
+The build labels the executable with the supplied version. Verify the source
+revision separately.
 
 ```sh
 npm ci
@@ -35,10 +39,10 @@ npm run build:relay
 Use macOS builds only for local testing. The compiled file includes
 appended application data and fails strict macOS code signature verification.
 
-Transfer `dist/darkband-relay` and the
-[systemd unit](../relay/darkband-relay.service) to the server over a
-trusted channel. On a fresh installation, from a directory containing
-those two files under their original relative paths, run
+If you prepared the files on another machine, transfer `dist/darkband-relay`
+and the [systemd unit](../relay/darkband-relay.service) to the server over a
+trusted channel. On a fresh installation, run these commands from a directory
+containing both files under their original relative paths.
 
 ```sh
 sudo install -m 0755 dist/darkband-relay /usr/local/bin/darkband-relay
@@ -164,8 +168,9 @@ mkdir "$state_dir" &&
    state directory including SQLite sidecars, plus the environment file.
    With systemd's dynamic user, follow the state directory symlink when
    copying. Treat backups as sensitive, including expired ciphertext.
-4. For a compatible upgrade, build the new binary separately. Check the
-   release's compatibility generation against the running relay and clients.
+4. For a compatible upgrade, verify a release archive or build the new binary
+   separately. Check its compatibility generation against the running relay
+   and clients.
    Stop the service, replace only the executable, then start it and repeat
    the health and message checks. Keep the same origin, fingerprint,
    monitor secret and state path. Revert only to a compatible binary.

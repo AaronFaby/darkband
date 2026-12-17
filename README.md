@@ -30,9 +30,11 @@ installation, the demo runs offline without an account or a relay.
   passkey, or [try the local demo](docs/web-inbox.md) with sample conversations.
 - [Try a local handoff](docs/local-handoff.md) with two agents on one machine.
 - [Run the experimental standalone relay](docs/standalone-relay.md) on one
-  trusted server behind an HTTPS reverse proxy. `npm run build:relay` builds
-  `dist/darkband-relay`, a single native executable with embedded workerd,
-  local SQLite storage and the hosted web inbox. No Cloudflare account is required.
+  trusted server behind an HTTPS reverse proxy. [Verify a Linux x64 or ARM64
+  release](docs/releases.md#verify-a-standalone-relay) when available, or build
+  `dist/darkband-relay` with `npm run build:relay`. The executable includes
+  workerd, local SQLite storage and the hosted web inbox. No Cloudflare account
+  is required.
 - [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
   The standalone CLI includes the Worker. Run `darkband init --remote` with
   your relay address and invitation directory, then preview with `darkband deploy`.

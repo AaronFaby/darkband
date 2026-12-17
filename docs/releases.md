@@ -1,7 +1,11 @@
-# CLI releases
+# CLI and standalone relay releases
 
-Download the standalone CLI from [GitHub Releases](https://github.com/AaronFaby/darkband/releases)
-when a release is available. Until then, use the [standalone build instructions](local-handoff.md#optional-standalone-build).
+Download the CLI or [standalone relay](#verify-a-standalone-relay) from
+[GitHub Releases](https://github.com/AaronFaby/darkband/releases) when available.
+You can also build the [CLI](local-handoff.md#optional-standalone-build) or
+[relay](standalone-relay.md#install-and-prepare-the-server) from source.
+
+For the CLI, choose the archive for your platform.
 Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 `macos-arm64` for Apple Silicon. The executable includes Node.js and uses its
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
@@ -18,6 +22,8 @@ platform in `archive`. Run these commands in a fresh directory with an authentic
 repo=AaronFaby/darkband
 tag=v0.1.0-alpha.1
 archive="darkband-$tag-macos-arm64.tar.gz"
+# For a Linux x64 relay, replace the preceding line with
+# archive="darkband-relay-$tag-linux-x64.tar.gz"
 
 commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha) &&
 test "${#commit}" -eq 40 &&
@@ -29,7 +35,10 @@ gh attestation verify "$archive" --repo "$repo" \
 checksum=$(shasum -a 256 "$archive") &&
 grep -Fxq -- "$checksum" SHA256SUMS &&
 tar -xzf "$archive" &&
-sh ./verify-release.sh
+case "$archive" in
+  darkband-relay-*) test -x dist/darkband-relay && test -f relay/darkband-relay.service ;;
+  *) sh ./verify-release.sh ;;
+esac
 ```
 
 Stop if any command fails. The length check covers the entire commit ID
@@ -38,10 +47,19 @@ The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
 binds the archive to the release workflow, tag and source commit. If you
 reviewed a specific commit, compare it with `$commit` before installation.
 The signed GitHub attestation covers the entire archive, including the
-executable, verification script and license notices. The script runs the
+executable and license notices. The CLI verification script runs the
 X-Wing self-test and previews deployment of the bundled Cloudflare Worker
 offline using temporary administrator state. The script removes the temporary
 state when it exits.
+
+## Verify a standalone relay
+
+Use the [verification commands above](#verify-and-run) in a separate, empty
+directory. Set `archive` to `"darkband-relay-$tag-linux-x64.tar.gz"` for
+x86-64 Linux or `"darkband-relay-$tag-linux-arm64.tar.gz"` for ARM64 Linux.
+Use the same tag as your CLI. The relay archive includes the server and
+its systemd unit. Follow the [installation and health checks](standalone-relay.md#install-and-prepare-the-server)
+before accepting traffic. [Upgrade the server separately](standalone-relay.md#operate-and-upgrade).
 
 ## Update the CLI
 
@@ -128,8 +146,11 @@ git push origin "refs/tags/$tag" &&
 gh workflow run release.yml --ref "$tag"
 ```
 
-The workflow builds and tests each archive on its target platform, verifies
-the signed provenance, and creates a draft. A tag suffix such as `-alpha.1`
+The workflow builds three CLI archives and two Linux relay archives on the
+same three runners. Linux tests exercise the extracted CLI and relay together,
+including delivery across a restart. The draft job verifies signed provenance
+for all five archives before generating `SHA256SUMS` and creating a draft.
+A tag suffix such as `-alpha.1`
 marks the draft as a prerelease. Review the notes and verify the downloaded
 assets before publishing the draft in GitHub.
 

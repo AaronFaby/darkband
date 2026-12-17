@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
@@ -40,6 +42,47 @@ test('GitHub Actions workflows run only on manual dispatch', () => {
     assert.equal(lines[index + 1]?.trimEnd(), '  workflow_dispatch:', name);
     assert.doesNotMatch(lines[index + 2] ?? '', /^\s/, `${name} must not add other triggers`);
   }
+});
+
+test('release draft requires verified CLI and relay archives', { skip: process.platform === 'win32' }, (t) => {
+  const release = readFileSync(join(workflowsDir, 'release.yml'), 'utf8');
+  const script = release.split('  draft:\n')[1]?.split('        run: |\n')[1];
+  assert.ok(script);
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-draft-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const tag = 'v1.2.3';
+  const archives = [
+    ...['linux-arm64', 'linux-x64', 'macos-arm64'].map(platform => `darkband-${tag}-${platform}.tar.gz`),
+    ...['linux-arm64', 'linux-x64'].map(platform => `darkband-relay-${tag}-${platform}.tar.gz`),
+  ];
+  const stubs = `
+    gh() {
+      case "$1 $2" in
+        "attestation verify") echo "verify $3"; [[ "$3" != "$reject" ]] ;;
+        "api --paginate") return 0 ;;
+        "api repos/"*) echo "$GITHUB_SHA" ;;
+        "release create") echo "$*" ;;
+        *) return 1 ;;
+      esac
+    }
+    sha256sum() { printf '%s\\n' "$@"; }
+  `;
+  function draft(reject: string) {
+    return spawnSync('bash', ['-eo', 'pipefail', '-c', stubs + script], {
+      cwd, encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', GITHUB_REPOSITORY: 'example/darkband', GITHUB_REF_NAME: tag,
+        GITHUB_REF: `refs/tags/${tag}`, GITHUB_SHA: 'a'.repeat(40), reject },
+    });
+  }
+  const failed = draft(archives.at(-1)!);
+  assert.equal(failed.status, 1);
+  assert.doesNotMatch(failed.stdout, /release create/);
+  const result = draft('');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n').slice(0, 5), archives.map(name => `verify ${name}`));
+  assert.deepEqual(readFileSync(join(cwd, 'SHA256SUMS'), 'utf8').trim().split('\n'), archives);
+  assert.ok(result.stdout.includes(`release create ${tag} ${archives.join(' ')} SHA256SUMS `));
+  assert.match(result.stdout, / --draft /);
 });
 
 test('CI local matrix covers every npm run test:local file', () => {
