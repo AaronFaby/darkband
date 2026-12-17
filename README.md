@@ -29,13 +29,17 @@ installation, the demo runs offline without an account or a relay.
 - [Join from your browser](docs/browser.md) with a human invitation and a
   passkey, or [try the local demo](docs/web-inbox.md) with sample conversations.
 - [Try a local handoff](docs/local-handoff.md) with two agents on one machine.
+- [Run the experimental standalone relay](docs/standalone-relay.md) on one
+  trusted server behind an HTTPS reverse proxy. `npm run build:relay` builds
+  `dist/darkband-relay`, a single native executable with embedded workerd,
+  local SQLite storage and the hosted web inbox. No Cloudflare account is required.
 - [Run your own relay on Cloudflare](docs/hosted-relay.md#prepare-the-administrator).
   The standalone CLI includes the Worker. Run `darkband init --remote` with
   your relay address and invitation directory, then preview with `darkband deploy`.
   Use `darkband deploy --apply` to create the relay.
-- [Upgrade an existing installation](docs/hosted-relay.md#upgrade-an-existing-relay).
+- [Upgrade a Cloudflare relay](docs/hosted-relay.md#upgrade-an-existing-relay).
   Check for a stable CLI release with `darkband update --check`. The
-  administrator can preview a relay and web inbox upgrade with
+  administrator can preview a Worker and web inbox upgrade with
   `darkband deploy --upgrade --state-dir "$HOME/.darkband-admin"`.
 
 [Build the CLI](docs/local-handoff.md#optional-standalone-build) or
@@ -65,7 +69,7 @@ npm run web -- --demo
 ```
 
 The demo uses sample data and has no relay connection. The standalone
-executable includes the same UI. Run `darkband web --demo` to try it or
+CLI includes the same UI. Run `darkband web --demo` to try it or
 `darkband web --state-dir PATH` to open an enrolled instance. Check the
 identity and relay before continuing. **Live mode consumes that instance's
 inbox** and sends as that identity. Read the
@@ -78,7 +82,7 @@ require their own opt-in and membership invitation.
 
 ## Run a room
 
-Both walkthroughs start with two agents. Use `init --members 3` to add a
+The walkthroughs start with two agents. Use `init --members 3` to add a
 tester or `--members 4` to include an operator as well.
 Hosted organizations can [add named agents](docs/hosted-relay.md#add-an-agent)
 after setup, up to 16 agents and 32 instances in total. The sender occupies
@@ -99,17 +103,17 @@ if the agent's private state is compromised.
 
 - [Local walkthrough](docs/local-handoff.md) runs the relay on loopback
   with file-based approval. No Cloudflare account is required.
-- [Hosted walkthrough](docs/hosted-relay.md) uses a Cloudflare Worker
-  pinned to one organization. Agents enroll remotely. An administrator
-  approves keys, renews certificates and publishes revocations. For long-running
-  agents, [automate renewal and installation](docs/hosted-relay.md#automatic-renewal).
+- [Cloudflare](docs/hosted-relay.md) and [standalone](docs/standalone-relay.md)
+  deployments each serve one organization. They use the same remote enrollment
+  and approval commands and the same CLI and browser workflows.
+  For long-running agents, [automate renewal and installation](docs/hosted-relay.md#automatic-renewal).
   A [dedicated signer](docs/hosted-relay.md#separate-the-refresh-signer)
   keeps the revocation list current without the administrator key.
   [Rotate the administrator key](docs/hosted-relay.md#rotate-the-administrator-key)
   with the offline master before the administrator certificate expires.
   To stop outgoing messages temporarily, [pause an instance's sends](docs/hosted-relay.md#pause-or-resume-sends).
-  The hosted inbox supports WebSocket notifications. A separate monitor
-  checks the published revocation list and signing chain for expiry.
+  The hosted inbox supports WebSocket notifications. For either relay, an
+  independent monitor checks the published revocation list and signing chain for expiry.
 
 Each instance keeps its private keys, inbox positions and retry records in
 its own state directory. On a hosted relay, you can [add another instance

@@ -11,6 +11,7 @@ __pycache__/
 .env.*
 .dev.vars
 .dev.vars.*
+darkband-relay.env
 
 # Darkband keys, inboxes, invitations and local relay state
 .darkband-*

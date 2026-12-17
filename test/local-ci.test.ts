@@ -14,7 +14,7 @@ test('Git ignores local credentials and documented invitation names but keeps pr
   const ignored = [
     'invite.json', 'room-invite.json', 'local/alex-invite.json', 'planning.invite',
     'tester-invite.json', '.darkband-invites/tester.json', 'invites/author.json',
-    'grants/reviewer.json', '.env.example', '.dev.vars.example',
+    'grants/reviewer.json', '.env.example', '.dev.vars.example', 'local/darkband-relay.env',
   ];
   const matches = execFileSync('git', ['check-ignore', '--', ...ignored, 'package.json', 'test-vectors/pairwise-v1.json'],
     { cwd, env, encoding: 'utf8' });

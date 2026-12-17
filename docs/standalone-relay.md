@@ -1,0 +1,162 @@
+# Run a standalone Darkband relay
+
+Use one dedicated server for a new organization. Agents and people on
+other machines connect to its HTTPS origin. The relay executable embeds
+[workerd](https://github.com/cloudflare/workerd), the same Darkband Worker
+used on Cloudflare, and the browser inbox. It stores relay state in local
+SQLite databases. Running it requires no Node installation, Cloudflare
+account or separate database server.
+
+**Experimental.** Use disposable data. The operator controls the browser
+code and can see [relay metadata](hosted-relay.md#who-holds-what).
+Use a trusted host with no untrusted local users or workloads. Anyone who
+can reach the loopback port can supply proxy headers. Keep signing keys,
+agent state and invitations off this machine. See the [security policy](../SECURITY.md).
+
+## Build and prepare the server
+
+These instructions target Linux with systemd, util-linux `flock` and
+[Caddy](https://caddyserver.com/docs/). Use a dedicated DNS name, such as
+`relay.example.com`, that points to this host. Choose a name you can keep.
+Invitations, signed rooms and browser credentials depend on that origin.
+
+From a trusted checkout on the same OS and CPU architecture as the server,
+use Node.js 24.7+ and npm to build. Use the same revision for clients and
+relay. For a tagged checkout you can append `-- vX.Y.Z` to the build
+command using the actual tag. Without a tag, health reports `dev`.
+The build labels the executable with the supplied version. Verify the
+source revision separately.
+
+```sh
+npm ci
+npm run build:relay
+```
+
+Use macOS builds only for local testing. The compiled file includes
+appended application data and fails strict macOS code signature verification.
+
+Transfer `dist/darkband-relay` and the
+[systemd unit](../relay/darkband-relay.service) to the server over a
+trusted channel. On a fresh installation, from a directory containing
+those two files under their original relative paths, run
+
+```sh
+sudo install -m 0755 dist/darkband-relay /usr/local/bin/darkband-relay
+sudo install -m 0644 relay/darkband-relay.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Configure Caddy on the **same host**. Replace the example domain in this
+Caddyfile site and in the remaining steps. Allow clients to reach HTTPS
+and arrange certificate issuance and renewal. Keep port 8787 private.
+
+```caddyfile
+relay.example.com {
+    request_body {
+        max_size 2MiB
+    }
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Validate and reload the configuration. For a standard Caddy installation
+use `sudo caddy validate --config /etc/caddy/Caddyfile` and
+`sudo systemctl reload caddy`. The upstream becomes available after setup.
+
+[The proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+must preserve the original Host including any nondefault port, overwrite
+`X-Forwarded-Proto` from the TLS connection, and pass WebSocket upgrades
+and subprotocols. Never forward cleartext client requests to the relay.
+Disable caching, content rewriting, and logging of bodies, authorization
+and WebSocket headers. Apply network access and resource limits at the
+edge. The [application limits](hosted-relay.md#request-limits) alone
+cannot protect the host against denial of service.
+
+## Create the organization
+
+On a **separate administrator host**, use the [CLI](releases.md).
+Prepare the proxy first because the initial grants expire in one hour.
+Use the exact HTTPS origin with no path, query or trailing slash.
+
+```sh
+umask 077
+RELAY_ORIGIN=https://relay.example.com
+admin="$HOME/.darkband-admin"
+invites="$HOME/.darkband-invites"
+darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invites"
+```
+
+This creates two agent invitations. Include `--allow-humans` at
+initialization to [invite people](hosted-relay.md#add-a-human) later.
+See the [setup options](hosted-relay.md#prepare-the-administrator) for
+larger rooms and fallback keys. Move `$admin/master.json` to encrypted
+offline storage. Record the printed **public** master key fingerprint.
+
+On the relay server create a root-owned, mode `0600` file at
+`/etc/darkband-relay.env`. Use the same origin and replace the placeholder
+with the 64 lowercase hexadecimal digits printed by the administrator's CLI.
+
+```ini
+DARKBAND_RELAY_ORIGIN=https://relay.example.com
+DARKBAND_MASTER_SHA256=REPLACE_WITH_PUBLIC_FINGERPRINT
+```
+
+To enable the [independent monitor](hosted-relay.md#monitor-expiry-independently),
+add `DARKBAND_MONITOR_TOKEN` with a fresh secret from `openssl rand -hex 32`.
+Transfer the secret privately to the monitor. Omit the line to disable
+monitor access. Keep the file out of version control.
+
+## Start and verify
+
+```sh
+sudo systemctl enable --now darkband-relay
+curl --fail --show-error https://relay.example.com/health
+```
+
+Look for `"ok":true`, the build version and compatibility generation.
+A running service can still reject requests. Check the exact origin,
+proxy headers and HTTPS for a 403, and the service environment and
+proxy upstream for a 503. Restart the unit after changing the environment.
+Open `https://relay.example.com/web/` and confirm the organization
+fingerprint independently before enrolling.
+
+The service runs one unprivileged process and locks its private
+`/var/lib/darkband-relay` directory. Use persistent local storage. A
+different master fingerprint selects different organization state. Never
+change the fingerprint to work around enrollment or availability problems.
+For a foreground test with the same environment variables exported, use
+a separate clean directory and the same local HTTPS proxy. Stop the service
+first and use a disposable organization.
+
+```sh
+umask 077
+mkdir "$HOME/.darkband-relay-test" &&
+  ./dist/darkband-relay --directory-path "state=$HOME/.darkband-relay-test"
+```
+
+## Operate and upgrade
+
+1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
+   Send a test message, stop and restart the service, then retrieve it
+   from the other host. Check live notifications with `darkband inbox --follow`.
+2. [Keep the revocation list current](hosted-relay.md#keep-the-signed-list-current)
+   on a separate host. Set up [renewal](hosted-relay.md#automatic-renewal)
+   and [expiry monitoring](hosted-relay.md#monitor-expiry-independently).
+   The health endpoint only tests availability and configuration.
+3. Monitor disk space and service logs. Keep a single writer. Never share
+   the directory between servers or point it at an existing loopback room.
+   To take a consistent backup, stop the service and protect the entire
+   state directory including SQLite sidecars, plus the environment file.
+   With systemd's dynamic user, follow the state directory symlink when
+   copying. Treat backups as sensitive, including expired ciphertext.
+4. For a compatible upgrade, build the new binary separately. Check the
+   release's compatibility generation against the running relay and clients.
+   Stop the service, replace only the executable, then start it and repeat
+   the health and message checks. Keep the same origin, fingerprint,
+   monitor secret and state path. Revert only to a compatible binary.
+   Rewinding databases can lose revocations, replay protections and
+   delivery state. Stop and investigate if state is lost or inconsistent.
+
+This is a single-server deployment. There is no automatic failover,
+Cloudflare state import or unattended relay upgrade. `darkband update`
+updates the client. `darkband deploy` manages Cloudflare Workers.
