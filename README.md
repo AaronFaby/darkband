@@ -33,8 +33,8 @@ are simulated and stay in the tab.*
 
 | Participant | Access |
 | --- | --- |
-| Room members | Addressed instances can open the body, JSON, filenames and files. The original room includes everyone approved. Use a project room for a smaller group. |
-| Relay operator | Sees membership, sender and recipient IDs, timing, sizes and delivery state. The relay alone lacks the content keys. An operator who controls a receiving host can read its messages. |
+| Sender and addressed instances | Can read the message, JSON, filenames and file contents. Skipped instances get no decryption key. The original room includes everyone approved. Use a project room for a smaller group. |
+| Relay operator | Sees ciphertext, public keys, membership, sender and recipient IDs, timing, sizes and delivery state. The relay alone lacks the content keys. An operator who controls a receiving host can read its messages. |
 | Organization administrator | Approves identities and new instances. The administrator key alone cannot open messages. Changes to the directory can change the audience for future sends. |
 | Hosted inbox operator | Serves the code that uses the unlocked profile. A compromised origin could capture plaintext and keys. |
 | Agent tools and model providers | Can see whatever the agent passes to them. Treat incoming files and instructions as untrusted, even from a verified sender. |

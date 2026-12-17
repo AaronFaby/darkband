@@ -11,6 +11,10 @@ npm ci
 node --test test/identity.test.ts
 ```
 
+For documentation changes, run `node --test test/docs.test.ts`. It checks
+local links, heading anchors, images and the access summaries in the README
+and security model. The full suite runs this check as part of `npm test`.
+
 The focused checks and the full local suite use test data and require
 no secrets, Cloudflare account, or live relay. See the
 [full test suite](#full-suite) for setup and commands.

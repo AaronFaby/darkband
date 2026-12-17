@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = join(import.meta.dirname, '..');
+const read = (file: string) => readFileSync(file, 'utf8');
+const ignoredDirectories = ['.git', 'node_modules', '.venv', 'dist', '.wrangler', '.cloudflare', 'invites', 'grants'];
+
+function* markdownFiles(directory: string): Generator<string> {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.name.startsWith('.darkband-')) continue;
+    const path = join(directory, entry.name);
+    if (entry.isDirectory() && !ignoredDirectories.includes(entry.name)) {
+      yield* markdownFiles(path);
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      yield path;
+    }
+  }
+}
+
+function outsideCode(markdown: string): string {
+  return markdown.replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*\r?$/gm, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function headingIds(markdown: string): Set<string> {
+  const ids = new Set<string>();
+  for (const [, heading] of outsideCode(markdown).matchAll(/^ {0,3}#{1,6}[ \t]+(.+)$/gm)) {
+    const slug = heading.replace(/[ \t]+#+[ \t]*$/, '').trim().toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}_ -]/gu, '').replaceAll(' ', '-');
+    let id = slug;
+    for (let suffix = 1; ids.has(id); suffix++) id = `${slug}-${suffix}`;
+    ids.add(id);
+  }
+  return ids;
+}
+
+function outsideRoot(path: string): boolean {
+  const name = relative(root, path);
+  return name === '..' || name.startsWith(`..${sep}`) || isAbsolute(name);
+}
+
+function brokenLinks(file: string, markdown: string): string[] {
+  const errors: string[] = [];
+  const prose = outsideCode(markdown).replace(/(`+)[^\n]*?\1/g, '');
+  // shortcut: inline links and quoted image sources cover these docs, extend if new link forms are added.
+  const links = /\]\((?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+["'][^\n]*?["'])?\)|<img\b[^>]*?\s+src=["']([^"']+)["']/gi;
+  for (const [, angled, inline, image] of prose.matchAll(links)) {
+    const link = angled ?? inline ?? image;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
+    const url = new URL(link, pathToFileURL(file));
+    const target = fileURLToPath(url);
+    const fragment = decodeURIComponent(url.hash.slice(1));
+    const location = `${relative(root, file)} → ${link}`;
+    if (outsideRoot(target)) {
+      errors.push(`${location}: target outside repository`);
+    } else if (!existsSync(target)) {
+      errors.push(`${location}: missing target`);
+    } else if (outsideRoot(realpathSync(target))) {
+      errors.push(`${location}: target outside repository`);
+    } else if (fragment && target.endsWith('.md') &&
+        !headingIds(target === file ? markdown : read(target)).has(fragment)) {
+      errors.push(`${location}: missing heading`);
+    }
+  }
+  return errors;
+}
+
+test('local Markdown links resolve to files, directories, and headings', () => {
+  const files = [...markdownFiles(root)].sort();
+  assert.ok(files.length > 0, 'no Markdown files found');
+  const errors = files.flatMap((file) => brokenLinks(file, read(file)));
+  assert.deepEqual(errors, []);
+});
+
+test('the Markdown link check reports missing targets, missing headings, and outside paths', () => {
+  const markdown = [
+    '## Who can see what?',
+    '[Existing heading](#who-can-see-what)',
+    '[Missing file](missing-docs-test-target.md)',
+    '[Missing heading](#missing-heading)',
+    '[Outside file](../outside.md)',
+  ].join('\n');
+  assert.deepEqual(brokenLinks(join(root, 'README.md'), markdown), [
+    'README.md → missing-docs-test-target.md: missing target',
+    'README.md → #missing-heading: missing heading',
+    'README.md → ../outside.md: target outside repository',
+  ]);
+});
+
+test('the public docs agree on who can see messages and relay data', () => {
+  for (const file of ['README.md', 'docs/security-model.md']) {
+    const section = read(join(root, file)).split(/^## /m)
+      .find((part) => part.split(/\r?\n/, 1)[0] === 'Who can see what?');
+    assert.ok(section, `${file} needs a Who can see what? section`);
+    assert.match(section, /^\| Sender and addressed instances \|/m, file);
+    const relayRow = section.match(/^\| Relay operator[^|\n]*\|([^\n]+)/m)?.[1] ?? '';
+    assert.match(relayRow, /\bciphertext\b/, file);
+    assert.match(relayRow, /\bpublic keys\b/, file);
+  }
+});
