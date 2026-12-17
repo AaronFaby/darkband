@@ -850,8 +850,11 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
       pause(send(author, 'joining'), 'claim', 'From before approval'),
       pause(inbox(reviewer), 'pull'),
     ]) : [];
-    if (clock) await run([...admin, 'refresh']);
-    else await run(approveSibling(siblingId, siblingFp));
+    if (clock) {
+      // Refresh publishes the staged approval while both requests are paused on the old directory.
+      await run([...admin, 'refresh']);
+      assert.equal(meta('admin', 'hosted:sibling-publication'), undefined);
+    } else await run(approveSibling(siblingId, siblingFp));
     const completed = await siblingEnrollment.done;
     assert.equal(completed.status, 0, completed.stderr);
 

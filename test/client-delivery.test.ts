@@ -563,6 +563,10 @@ test('native project management binds invitations and membership changes to the 
   let opening: RoomLog | undefined;
   let submissions = 0;
   transport.intercept = async (request, forward) => {
+    if (request.operation === 'rooms' && submissions === 1 && opening) {
+      const entry = { log: opening, seq: 0 };
+      return Response.json({ rooms: [entry, entry] });
+    }
     if (request.operation !== 'membership') return forward();
     submissions++;
     if (submissions === 1) {
@@ -622,6 +626,10 @@ test('native project management binds invitations and membership changes to the 
   const current = room(await author.warm());
   assert.equal(current.epoch, 2);
   assert.ok(current.roster?.find(({ agent }) => agent === reviewerGrant.agentId)?.admin);
+  transport.intercept = (request, forward) => request.operation === 'membership'
+    ? Promise.resolve(Response.json({ error: 'invalid_member' }, { status: 403 })) : forward();
+  await assert.rejects(author.changeProject({ ...add, head: current.head }), { status: 409, message: /no longer eligible/ });
+  transport.intercept = undefined;
   const added = room(await author.changeProject({ ...add, head: current.head }));
   assert.equal(added.epoch, 3);
   const demoted = room(await author.changeProject({ id, head: added.head, action: 'demote', agent: reviewerGrant.agentId }));
@@ -635,7 +643,34 @@ test('native project management binds invitations and membership changes to the 
   assert.equal(removed.epoch, 5);
   assert.ok(!removed.roster?.some(({ agent }) => agent === testerGrant.agentId));
 
-  await author.acceptProject(otherInvite, 'other');
+  const unrelatedInput = { ...openingInput, alias: 'unrelated' };
+  const reusableInput = { ...openingInput, alias: 'reusable' };
+  let commit = false;
+  let committed: RoomLog | undefined;
+  transport.intercept = async (request, forward) => {
+    if (request.operation !== 'membership') return forward();
+    if (commit) {
+      committed = request.payload.log;
+      assert.equal((await forward()).status, 200);
+    }
+    return Response.json({}, { status: 503 });
+  };
+  await assert.rejects(author.createProject(unrelatedInput), { status: 503, message: /confirm project creation/ });
+  commit = true;
+  await assert.rejects(author.createProject(reusableInput), { status: 503, message: /confirm project creation/ });
+  assert.ok(committed);
+  transport.intercept = undefined;
+  const committedRoom = await verifyMembership(root, committed);
+  const selfInvite = await createRoomInvite(committedRoom, authorIndex, authorIndex, nowSeconds(), peers[authorIndex].privateSeed);
+  author.reopen();
+  const recovered = await author.acceptProject({ id: committedRoom.id, invite: selfInvite }, 'recovered');
+  assert.equal(recovered.rooms.find(({ id }) => id === committedRoom.id)?.alias, 'recovered');
+  author.reopen();
+  await assert.rejects(author.createProject({ ...unrelatedInput, agents: [grants[0].agentId] }),
+    { status: 400, message: /original identities/ });
+  const reused = await author.acceptProject(otherInvite, reusableInput.alias);
+  assert.equal(reused.rooms.find(({ id }) => id === other.project.id)?.alias, reusableInput.alias);
+
   const { rooms } = await fixture.roomPost(root.id, authorIndex, 'rooms', {}) as { rooms: { log: RoomLog; seq: number }[] };
   const listed = await Promise.all(rooms.map(async (entry) => [await membershipId(entry.log), entry] as const));
   let omitted = [id];

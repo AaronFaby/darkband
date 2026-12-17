@@ -1390,10 +1390,12 @@ async function submitProjectOperation(event) {
     const result = await api(operation, input);
     if (!stillCurrent()) return;
     if (operation === 'inviteProject') {
-      state.pending = false;
-      checkProjectControls();
-      if (state.stale) return;
       downloadBlob(new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json' }), state.room.alias + '.invite');
+      state.pending = false;
+      $('close-project-controls').disabled = false;
+      checkProjectControls();
+      $('project-controls-status').textContent = 'Signed invitation downloaded';
+      if (state.stale) return;
     } else {
       applyRooms(result);
       if (operation === 'createProject') {
@@ -1419,7 +1421,7 @@ async function submitProjectOperation(event) {
       renderProjectManagement(state);
       $('project-action-confirmation').hidden = true;
       $('project-membership-controls').hidden = false;
-      $('project-controls-status').textContent = operation === 'inviteProject' ? 'Signed invitation downloaded' : 'Project membership updated';
+      if (operation === 'changeProject') $('project-controls-status').textContent = 'Project membership updated';
       $(focus).focus();
     }
   } catch (error) {

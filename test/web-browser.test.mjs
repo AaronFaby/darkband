@@ -318,34 +318,37 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
 
   const projectDraft = page.locator('#message-input');
-  await page.evaluate(() => {
-    document.querySelector('#file-input').addEventListener('change', ({ target }) => {
-      const [file] = target.files;
-      const read = file.arrayBuffer.bind(file);
-      file.arrayBuffer = async () => {
-        try {
-          await new Promise((resolve) => { window.finishAttachmentRead = resolve; });
-          return await read();
-        } finally {
-          delete file.arrayBuffer;
-          delete window.finishAttachmentRead;
-        }
-      };
-    }, { capture: true, once: true });
-  });
+  const sendWithStalledAttachment = async (name) => {
+    await page.evaluate(() => {
+      document.querySelector('#file-input').addEventListener('change', ({ target }) => {
+        const [file] = target.files;
+        const read = file.arrayBuffer.bind(file);
+        file.arrayBuffer = async () => {
+          try {
+            await new Promise((resolve) => { window.finishAttachmentRead = resolve; });
+            return await read();
+          } finally {
+            delete file.arrayBuffer;
+            delete window.finishAttachmentRead;
+          }
+        };
+      }, { capture: true, once: true });
+    });
+    await page.locator('#file-input').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: Buffer.from([1]) });
+    await page.locator('#send').click();
+    await page.waitForFunction(() => typeof window.finishAttachmentRead === 'function');
+  };
+  const finishAttachment = () => page.evaluate(() => window.finishAttachmentRead?.());
   await projectDraft.fill('Draft from before rejoining');
-  await page.locator('#file-input').setInputFiles({
-    name: 'before-rejoin.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([1]),
-  });
   const beforeRejoin = posts.length;
   const refreshRooms = async () => {
     await page.getByRole('button', { name: 'Add rooms' }).click();
     await roomsDialog.getByRole('button', { name: 'Refresh rooms' }).click();
+    await roomsDialog.waitFor({ state: 'hidden' });
     await page.getByText('Room list refreshed', { exact: true }).waitFor();
   };
   try {
-    await page.locator('#send').click();
-    await page.waitForFunction(() => typeof window.finishAttachmentRead === 'function');
+    await sendWithStalledAttachment('before-rejoin.bin');
     await cli([...role('author'), 'room', 'add', 'planning', 'reviewer']);
     await cli([...role('author'), 'room', 'remove', 'planning', 'alice']);
     await cli([...role('author'), 'room', 'add', 'planning', 'alice']);
@@ -354,7 +357,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     assert.equal(await projectDraft.inputValue(), '');
     await projectDraft.fill('Draft after rejoining');
   } finally {
-    await page.evaluate(() => window.finishAttachmentRead?.());
+    await finishAttachment();
   }
   await page.waitForFunction(() => !document.querySelector('#send').disabled);
   assert.equal(await page.getByText('Project membership changed. Start a new draft.', { exact: true }).isVisible(), true);
@@ -383,11 +386,61 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   const browserProjectId = await browserProject.getAttribute('data-room');
   assert.match(browserProjectId, /^[A-Za-z0-9_-]{43}$/);
 
-  await page.locator('#member-stack').click();
-  await page.locator('#manage-project').click();
-  await page.locator('#project-invite-instance').selectOption(authorInstance);
-  await page.locator('#export-project-invite').click();
-  const [download] = await Promise.all([page.waitForEvent('download'), confirmProject()]);
+  const listing = '**/v1/*/rooms';
+  const omitProject = async (route, id) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const ids = await Promise.all(data.rooms.map(({ log }) => membershipId(log)));
+    data.rooms = data.rooms.filter((_, index) => ids[index] !== id);
+    await route.fulfill({ response, json: data });
+  };
+  const openProjectControls = async () => {
+    await page.locator('#member-stack').click();
+    await page.locator('#manage-project').click();
+  };
+  const resumeRefresh = Promise.withResolvers();
+  const holdRefresh = async (route) => {
+    await resumeRefresh.promise;
+    await omitProject(route, browserProjectId);
+  };
+  // Drain any poll already queued and suspend the timer so only the explicit refresh takes the held route.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  let download;
+  try {
+    await refreshRooms();
+    await page.locator('#member-stack').click();
+    await page.route(listing, holdRefresh, { times: 1 });
+    await Promise.all([
+      page.waitForRequest(listing),
+      page.getByRole('button', { name: 'Refresh verified rooms and members' }).click(),
+    ]);
+    await page.locator('#manage-project').click();
+    await page.locator('#project-invite-instance').selectOption(authorInstance);
+    await page.locator('#export-project-invite').click();
+    [download] = await Promise.all([
+      page.waitForEvent('download'),
+      (async () => {
+        await confirmProject();
+        await page.getByRole('button', { name: 'Working…', exact: true }).waitFor();
+        resumeRefresh.resolve();
+      })(),
+    ]);
+    await page.getByText(/The verified room or directory changed/).waitFor();
+    assert.equal(await browserProject.count(), 0);
+    await page.locator('#close-project-controls').click();
+    await refreshRooms();
+    await browserProject.click();
+  } finally {
+    resumeRefresh.resolve();
+    await page.unroute(listing, holdRefresh);
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  }
   const browserInvite = join(cwd, 'browser-project.invite');
   await writeFile(browserInvite, await readFile(await download.path()), { mode: 0o600 });
   await cli([...role('author'), 'room', 'accept', '--from', browserInvite, '--as', browserAlias]);
@@ -399,6 +452,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.deepEqual(created.admins, ['alice']);
   assert.deepEqual(new Set(created.roles), new Set(['alice', 'author']));
 
+  await openProjectControls();
   const actionForReviewer = (action) => page.locator(`#project-member-actions [data-action="${action}"][data-agent="${reviewerAgent}"]`);
   await page.locator('#project-add-agent').selectOption(reviewerAgent);
   await page.locator('#add-project-agent').click();
@@ -439,14 +493,6 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await projectDraft.fill(disappearingDraft);
   const beforeLoss = posts.length;
   let unavailableId = projectId;
-  const listing = '**/v1/*/rooms';
-  await page.route(listing, async (route) => {
-    const response = await route.fetch();
-    const data = await response.json();
-    const ids = await Promise.all(data.rooms.map(({ log }) => membershipId(log)));
-    data.rooms = data.rooms.filter((_, index) => ids[index] !== unavailableId);
-    await route.fulfill({ response, json: data });
-  });
   const noActiveRoom = async () => {
     await page.getByRole('heading', { level: 1, name: 'Select a room', exact: true }).waitFor();
     assert.equal(await roomList.locator('[aria-current="true"]').count(), 0);
@@ -456,25 +502,39 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     assert.equal(await page.locator('#message-input:focus').count(), 0);
   };
   try {
-    await planning.waitFor({ state: 'detached' });
-    await noActiveRoom();
-    await page.keyboard.type('Typing after the project disappears');
-    await page.keyboard.press('Enter');
-    await noActiveRoom();
-    await browserProject.waitFor();
-    await page.getByText('Relay connected · project rooms unavailable', { exact: true }).waitFor();
-    unavailableId = browserProjectId;
-    await browserProject.waitFor({ state: 'detached' });
-    await planning.waitFor();
-    await noActiveRoom();
-    assert.equal(await page.locator('#connection-label').textContent(), 'Relay connected · project rooms unavailable');
+    await sendWithStalledAttachment('project-draft.bin');
+    await projectDraft.focus();
+    await page.route(listing, (route) => omitProject(route, unavailableId));
+    try {
+      await planning.waitFor({ state: 'detached' });
+      await noActiveRoom();
+      assert.equal(await page.locator('#room-title:focus').count(), 1);
+      await browserProject.waitFor();
+      await page.getByText('Relay connected · project rooms unavailable', { exact: true }).waitFor();
+      unavailableId = browserProjectId;
+      await browserProject.waitFor({ state: 'detached' });
+      await planning.waitFor();
+      await noActiveRoom();
+      assert.equal(await page.locator('#connection-label').textContent(), 'Relay connected · project rooms unavailable');
+    } finally {
+      await page.unroute(listing);
+    }
   } finally {
-    await page.unroute(listing);
+    await finishAttachment();
   }
+  await page.getByText('Sending to #ops-planning was interrupted because the selected room became unavailable.', { exact: true }).waitFor();
+  await noActiveRoom();
+  assert.equal(await page.locator('#room-title:focus').count(), 1);
+  await page.keyboard.type('Typing after the project disappears');
+  await page.keyboard.press('Enter');
+  await noActiveRoom();
   await refreshRooms();
   await browserProject.waitFor();
-  await planning.waitFor();
   await noActiveRoom();
+  await planning.click();
+  assert.equal(await projectDraft.inputValue(), disappearingDraft);
+  assert.equal(await page.getByRole('button', { name: 'Remove project-draft.bin', exact: true }).isVisible(), true);
+  assert.equal(await page.locator('#send').isEnabled(), true);
   await roomList.getByRole('button', { name: 'main' }).click();
   assert.equal(await projectDraft.inputValue(), mainDraft);
   assert.equal(await page.locator('#thread-content').getByText(disappearingDraft, { exact: true }).count(), 0);

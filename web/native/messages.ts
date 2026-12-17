@@ -118,10 +118,7 @@ export function createClient(access: Access) {
   async function saveProject(main: Context, project: Project, alias: string) {
     const { room, log } = project;
     const previous = pins[room.id];
-    const key = ':' + alias;
-    const opening = creations[key];
-    const completesCreation = opening && await membershipId(opening) === room.id;
-    if (previous?.log.length === log.length && !completesCreation) return previous.messages;
+    if (previous?.log.length === log.length) return previous.messages;
     let messages = previous?.messages ?? messageState(room.id);
     if (previous && memberSince(room, main.own)! > previous.log.length) {
       const { prekeys, seen, sends } = messages;
@@ -130,9 +127,15 @@ export function createClient(access: Access) {
       };
       polls.delete(room.id);
     }
+    if (!previous) {
+      const completed = [];
+      for (const [key, opening] of Object.entries(creations)) {
+        if (await membershipId(opening) === room.id) completed.push(key);
+      }
+      for (const key of completed) delete creations[key];
+    }
     pins[room.id] = { alias, log, messages };
     access.state.projects = pins;
-    if (completesCreation) delete creations[key];
     await main.save();
     return messages;
   }
@@ -313,7 +316,7 @@ export function createClient(access: Access) {
         checkPinAlias(id, alias);
         if (retry) {
           const latest = await listing();
-          if (latest.has(id)) {
+          if (latest.get(id)) {
             const project = await verifiedProject(main, latest, id, { log });
             return await readyProject(project, alias);
           }
@@ -371,7 +374,12 @@ export function createClient(access: Access) {
         try {
           await publishMembership(main, room, log);
         } catch (error) {
-          if (error instanceof BrowserResponseError && error.status === 409 && error.code === 'membership_changed') throw staleHead();
+          if (error instanceof BrowserResponseError) {
+            if (error.status === 409 && error.code === 'membership_changed') throw staleHead();
+            if (error.status === 403 && error.code === 'invalid_member') {
+              throw new MessageError('The selected identity is no longer eligible for this project. Refresh rooms and choose an eligible identity.', 409);
+            }
+          }
           throw error;
         }
         return await readyProject({ room, log }, pins[id].alias);
