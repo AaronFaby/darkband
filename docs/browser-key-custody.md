@@ -31,6 +31,11 @@ cannot grant room membership.
   before generating or saving the signing seed. Cancellation and a wrong
   challenge leave no saved profile or enrollment request. The provider
   may retain the new passkey.
+- **Existing profiles need to keep working.** The Chromium test builds
+  a version 1 vault using the PRF result from passkey creation, as
+  supported in [PR #43](https://github.com/AaronFaby/darkband/pull/43).
+  It bypasses the current vault writer, then checks that the inbox
+  unlocks the saved identity and loads room members after approval.
 - **Temporary key material could outlive a failed assertion.** The client
   clears the PRF buffers it receives on success, failure and abort. It
   rejects a backed-up credential that lacks the backup eligibility flag,
@@ -39,9 +44,11 @@ cannot grant room membership.
 - **Timers can run late.** The hosted session checks elapsed time and wall
   time, locks on a detected clock rollback and checks again before using
   delayed results. A [page freeze](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)
-  or navigation aborts access. Returning to the page requires an unlock.
-  The browser tests exercise a stalled attachment, an interrupted relay
-  request, open project controls and an unsent draft.
+  or navigation aborts access. If the page becomes visible without a
+  resume event, the unlock button returns. A late resume event leaves
+  an already unlocked session alone. The browser tests also exercise a
+  stalled attachment, an interrupted relay request, open project controls
+  and an unsent draft.
 
 See the [vault tests](../test/browser-vault.test.ts) and
 [Chromium integration tests](../test/web-browser.test.mjs) for the
@@ -57,11 +64,6 @@ HTTPS relay on localhost. The same approved instance unlocked after a
 reload, exchanged encrypted messages with a CLI agent in both directions
 and locked. The check used a single Mac. It did not exercise cross-device
 sync, Safari, roaming security keys or a production Cloudflare deployment.
-
-We separately enrolled a virtual passkey with the merged PR #43 browser
-build, then loaded the new build at the same origin without changing
-the stored profile. The same credential unlocked the original instance,
-sent and received encrypted messages and locked again.
 
 To repeat the check from a trusted checkout, install project dependencies
 and use Node 24 with OpenSSL and a graphical session. For Brave on macOS run
@@ -81,8 +83,10 @@ and the later unlock. At the end, remove that exact test credential
 from your provider if it remains, including after an interrupted run.
 Record the browser, OS, provider and outcome without credentials or PINs.
 
-For a headless rehearsal, run `node scripts/check-passkey.mjs --virtual`.
-It uses a simulated authenticator and provides no physical-provider evidence.
+For an optional headless rehearsal, run `node scripts/check-passkey.mjs --virtual`.
+[Local CI](local-ci.md) runs the [Chromium tests](../test/web-browser.test.mjs)
+with a simulated authenticator via `npm run test:web`. Neither headless
+check exercises a physical provider.
 
 ## Residual risks
 

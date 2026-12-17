@@ -4,10 +4,12 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright-core';
+import { lockInbox } from '../cli/state.ts';
 import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
 import { buildWorkerOutput } from '../scripts/worker-output.ts';
 import { base64url, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
+import { prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { alias, fixture } from './fixtures/send.mjs';
@@ -626,7 +628,11 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     const request = await pending;
     const aborted = page.waitForEvent('requestfailed', (failed) => failed === request);
-    await page.evaluate(() => document.dispatchEvent(new Event('freeze')));
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('freeze'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
     assert.equal((await aborted).failure().errorText, 'net::ERR_ABORTED');
     assert.equal(await page.locator('#app').isVisible(), false);
     assert.equal(await page.locator('dialog[open]').count(), 0);
@@ -634,14 +640,22 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       assert.equal(await page.locator(`#${id}`).textContent(), '');
     }
     assert.equal(await projectDraft.inputValue(), '');
+    assert.equal(await page.locator('#gate-title').textContent(), 'Darkband is locked');
     assert.equal(await page.locator('#unlock-passkey').isVisible(), false);
-    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
     await assertLocked();
   } finally {
+    await page.evaluate(() => { delete document.hidden; });
     await page.unroute('**/pull');
   }
   await unlock();
   await confirm();
+  await page.evaluate(() => document.dispatchEvent(new Event('resume')));
+  assert.equal(await page.locator('#app').isVisible(), true);
+  assert.equal(await page.locator('#native-gate').evaluate((gate) => gate.hidden), true);
 
   await projectDraft.fill('Draft from a session whose clock rolled back');
   const beforeRollback = posts.length;
@@ -798,6 +812,67 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.getByText('The browser could not open the encrypted Darkband vault').waitFor();
   await assertLocked();
   assert.deepEqual(posts, []);
+
+  await t.test('unlocks a legacy vault sealed with the create-time PRF result', async () => {
+    const file = 'grants/legacy-browser.json';
+    const legacyInstance = (await cli([...admin, 'agent', 'invite', 'legacy-browser', '--human', '--out', file])).trim();
+    const legacyInvite = JSON.parse(await readFile(join(cwd, file), 'utf8'));
+    const seed = Buffer.alloc(32, 0x4a);
+    const proof = prove(legacyInvite.grant, seed, Math.floor(Date.now() / 1000));
+    const expectedFingerprint = createHash('sha256').update(Buffer.from(proof.publicKey, 'base64url')).digest('hex');
+
+    await page.evaluate(async (payload) => {
+      // Build the v1 record independently of the app's enrollment and vault writer.
+      const encode = (bytes) => new Uint8Array(bytes).toBase64({ alphabet: 'base64url', omitPadding: true });
+      const salt = new Uint8Array(32).fill(0x17);
+      const user = new Uint8Array(32).fill(0x31);
+      const name = 'legacy-browser';
+      const credential = await navigator.credentials.create({ publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { id: location.hostname, name: 'Darkband' }, user: { id: user, name, displayName: name },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }], timeout: 5000,
+        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+        extensions: { prf: { eval: { first: salt } } },
+      } });
+      const output = credential.getClientExtensionResults().prf?.results?.first;
+      if (output?.byteLength !== 32) throw new Error('The virtual authenticator did not evaluate PRF at creation');
+      const key = await crypto.subtle.importKey('raw', output, 'AES-GCM', false, ['encrypt']);
+      new Uint8Array(output).fill(0);
+      const passkey = { id: credential.id, spki: encode(credential.response.getPublicKey()), salt: encode(salt), user: encode(user) };
+      const utf8 = new TextEncoder();
+      const additionalData = utf8.encode(JSON.stringify([
+        'darkband/browser-vault/v1', location.origin, passkey.id, passkey.spki, passkey.salt, passkey.user,
+      ]));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, key, utf8.encode(JSON.stringify(payload)));
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('darkband-browser', 1);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('vault', 'readwrite');
+          tx.objectStore('vault').put({ passkey, iv, data }, 'profile');
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+      } finally {
+        db.close();
+      }
+    }, { pin, proof, invite: legacyInvite, state: {}, seed: seed.toString('base64url') });
+
+    await page.reload();
+    await unlock();
+    await fingerprintLabel.waitFor();
+    assert.equal(await fingerprintLabel.textContent(), expectedFingerprint);
+    await cli([...admin, 'agent', 'approve', '--fingerprint', expectedFingerprint, '--', legacyInstance]);
+    await page.locator('#confirm-access').waitFor();
+    assert.equal(await page.locator('#access-instance').textContent(), legacyInstance);
+    await confirm();
+    await page.locator('#member-stack').click();
+    await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
+  });
 });
 
 test('demo navigates rooms, searches messages, restores drafts, and shows JSON delivery', { timeout: 90_000 }, async (t) => {
@@ -933,6 +1008,15 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   })).status, token);
   assert.equal(status, 401);
 
+  await eventually(() => {
+    try {
+      lockInbox(reviewer.state).close();
+      return true;
+    } catch (error) {
+      if (error.message === 'An inbox is already running for this state directory') return false;
+      throw error;
+    }
+  }, 'The local inbox did not release its lock after the idle session ended');
   const decline = await tab(t);
   await decline.goto(competingUrl);
   await decline.getByRole('heading', { name: 'Open live inbox' }).waitFor();

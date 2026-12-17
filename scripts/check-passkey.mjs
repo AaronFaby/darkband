@@ -5,6 +5,27 @@ import { chromium } from 'playwright-core';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from '../test/fixtures/hosted-cli.mjs';
 import { buildWorkerOutput } from './worker-output.ts';
 
+function failureDetail(error) {
+  if (!(error instanceof Error)) return '';
+  if (error instanceof SyntaxError) return 'A local check returned invalid JSON.';
+  const [line] = error.message.split(/\r?\n/, 1);
+  // Fixture errors can put arguments on the first line and append captured CLI output.
+  if (line.startsWith('--state-dir ')) {
+    return Number.isInteger(error.actual) ? `The Darkband CLI exited with status ${error.actual}.` : 'The Darkband CLI did not exit cleanly.';
+  }
+  if (line.includes(' did not emit ')) {
+    return line.includes(' did not emit /Enrollment key SHA-256 ')
+      ? 'A CLI agent did not emit its enrollment fingerprint.' : 'workerd did not announce readiness on localhost.';
+  }
+  if (line.startsWith('Command failed:') || 'stdout' in error || 'stderr' in error || 'spawnargs' in error) {
+    const status = error.status ?? error.code;
+    if (Number.isInteger(status)) return `A local subprocess exited with status ${status}.`;
+    if (status === 'ENOENT') return 'A required local executable was not found.';
+    return 'A required local subprocess could not run.';
+  }
+  return line;
+}
+
 async function check(virtual) {
   const user = `passkey-check-${randomBytes(3).toString('hex')}`;
   const cleanup = [];
@@ -50,7 +71,9 @@ async function check(virtual) {
       return pending.length === 2 && pending.every(({ fingerprint }) => fingerprint);
     }, 'The CLI agents did not submit their enrollment proofs');
     await cli([...admin, 'approve', '--author', authorPin, '--reviewer', reviewerPin]);
-    for (const { status } of await Promise.all(agents.map(({ done }) => done))) assert.equal(status, 0);
+    for (const { status } of await Promise.all(agents.map(({ done }) => done))) {
+      assert.equal(status, 0, 'A CLI agent exited unsuccessfully after approval.');
+    }
     signal.throwIfAborted();
     const invitation = 'grants/passkey-check.json';
     const instance = (await cli([...admin, 'agent', 'invite', user, '--human', '--out', invitation])).trim();
@@ -87,10 +110,11 @@ async function check(virtual) {
       }
     };
     phase = 'opening and reviewing the local invitation';
-    assert.equal((await page.goto(`${origin}/web/`))?.status(), 200);
-    assert.equal(new URL(page.url()).origin, origin);
-    assert.ok(await page.evaluate(() => isSecureContext));
-    assert.equal(await page.locator('meta[name=darkband-master]').getAttribute('content'), pin);
+    assert.equal((await page.goto(`${origin}/web/`))?.status(), 200, 'The local inbox page did not return HTTP 200.');
+    assert.equal(new URL(page.url()).origin, origin, 'The inbox navigated away from the local relay.');
+    assert.ok(await page.evaluate(() => isSecureContext), 'The local relay page is not a secure browser context.');
+    assert.equal(await page.locator('meta[name=darkband-master]').getAttribute('content'), pin,
+      'The inbox organization fingerprint does not match the disposable relay.');
     await page.locator('#invite-file').setInputFiles(join(cwd, invitation));
     await page.locator('#org-fingerprint').fill(pin);
     await page.locator('#review-invitation').click();
@@ -104,8 +128,8 @@ async function check(virtual) {
     await page.locator('#create-passkey').click();
     await waitForGate('#enrollment-fingerprint', virtual ? undefined : 135_000);
     const fingerprint = await page.locator('#enrollment-fingerprint').textContent();
-    assert.match(fingerprint, /^[a-f0-9]{64}$/);
-    assert.equal(await page.locator('#enrollment-instance').textContent(), instance);
+    assert.match(fingerprint, /^[a-f0-9]{64}$/, 'The browser did not display a valid enrollment fingerprint.');
+    assert.equal(await page.locator('#enrollment-instance').textContent(), instance, 'The enrollment instance does not match the invitation.');
 
     phase = 'approving the browser identity';
     await eventually(async () => {
@@ -115,7 +139,7 @@ async function check(virtual) {
     }, 'The browser did not submit its enrollment proof');
     await cli([...admin, 'agent', 'approve', '--fingerprint', fingerprint, '--', instance]);
     await waitForGate('#confirm-access', 35_000);
-    assert.equal(await page.locator('#access-instance').textContent(), instance);
+    assert.equal(await page.locator('#access-instance').textContent(), instance, 'The approved browser instance does not match the invitation.');
     await page.locator('#confirm-access').click();
     await page.locator('#lock-app').click();
 
@@ -125,7 +149,7 @@ async function check(virtual) {
     if (!virtual) console.log(`Complete the unlock prompt using the passkey for ${user}.`);
     await page.locator('#unlock-passkey').click();
     await waitForGate('#confirm-access', virtual ? undefined : 75_000);
-    assert.equal(await page.locator('#access-instance').textContent(), instance);
+    assert.equal(await page.locator('#access-instance').textContent(), instance, 'The browser unlocked an unexpected instance after reload.');
     await page.locator('#confirm-access').click();
 
     phase = 'checking encrypted messages in both directions';
@@ -140,22 +164,22 @@ async function check(virtual) {
       const message = await cli([...author, 'inbox', '--json']);
       return message && JSON.parse(message);
     }, 'The CLI did not decrypt the browser reply');
-    assert.equal(received.body, reply);
-    assert.equal(received.sender_kind, 'human');
-    assert.equal(received.sender_instance, instance);
+    assert.equal(received.body, reply, 'The CLI decrypted an unexpected reply.');
+    assert.equal(received.sender_kind, 'human', 'The CLI did not identify the reply sender as human.');
+    assert.equal(received.sender_instance, instance, 'The CLI reply did not come from the invited instance.');
 
     phase = 'locking the browser';
     await page.locator('#lock-app').click();
     await waitForGate('#unlock-passkey');
-    assert.equal(await page.locator('#app').isVisible(), false);
-    assert.equal(await page.locator('#thread-content').textContent(), '');
+    assert.equal(await page.locator('#app').isVisible(), false, 'The inbox remained visible after locking.');
+    assert.equal(await page.locator('#thread-content').textContent(), '', 'The browser retained messages after locking.');
     signal.throwIfAborted();
     console.log(`${mode} passed on Chromium ${version} (${process.platform} ${process.arch}).`);
     console.log('Verified enrollment, reload and unlock, two-way encrypted messaging, and lock.');
-  } catch {
-    // Fixture errors can include captured CLI output. Only show the stage and browser gate status.
+  } catch (error) {
     console.error(signal.aborted ? `Interrupted by ${signal.reason} while ${phase}.` : `Check failed while ${phase}.`);
-    if (gateError) console.error(gateError);
+    const detail = !signal.aborted && (gateError || failureDetail(error));
+    if (detail) console.error(detail);
     if (phase === 'launching Chromium' && !executablePath && !signal.aborted) {
       console.error('Install Chromium with ./node_modules/.bin/playwright-core install chromium.');
     }

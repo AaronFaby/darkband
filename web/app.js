@@ -1852,12 +1852,6 @@ document.addEventListener('keydown', (event) => {
     else if (searchOpen) openSearch(false);
   }
 });
-document.addEventListener('visibilitychange', () => {
-  checkIdle();
-  if (document.hidden) clearTimeout(pollTimer);
-  else schedulePoll(0);
-});
-
 function suspend() {
   if (native) {
     if (hostedSuspended) return;
@@ -1877,6 +1871,15 @@ function resume() {
   }
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    checkIdle();
+    clearTimeout(pollTimer);
+  } else {
+    resume();
+    schedulePoll(0);
+  }
+});
 document.addEventListener('freeze', () => { if (native) suspend(); });
 document.addEventListener('resume', resume);
 window.addEventListener('pagehide', suspend);
