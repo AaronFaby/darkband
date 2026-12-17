@@ -29,7 +29,6 @@ let idleTimer;
 let toastTimer;
 let pollFailures = 0;
 let polling = false;
-let projectsUnavailable = false;
 let queue = Promise.resolve();
 let apiAbort = new AbortController();
 let lastActivity = Date.now();
@@ -49,6 +48,8 @@ let nativeGate;
 let nativeRequest;
 let projectReview;
 let roomDialogRevision = 0;
+let projectControls;
+let lostRoomRevision = 0;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -140,7 +141,6 @@ function lock(message, revoke = true) {
   nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
-  projectsUnavailable = false;
   entries = [];
   messagesSeen.clear();
   drafts.clear();
@@ -150,7 +150,9 @@ function lock(message, revoke = true) {
   verifiedAt = undefined;
   sessionDeadline = 0;
   clearProjectInvite();
+  clearProjectControls();
   $('rooms-dialog').close();
+  $('project-manage-dialog').close();
   $('delivery-dialog').close();
   $('message-input').placeholder = 'Write a message…';
   $('ttl').value = '604800';
@@ -294,6 +296,7 @@ function renderRooms() {
 }
 
 function selectRoom(id) {
+  if (!workspace.rooms.some((room) => room.id === id)) return;
   const previous = selected;
   selected = id;
   unread.delete(id);
@@ -318,7 +321,7 @@ function renderRoom() {
   $('profile-instance').hidden = mode === 'demo';
   $('profile-instance').title = workspace.self;
   $('profile-instance').textContent = workspace.self;
-  $('room-title').textContent = roomTitle(room);
+  $('room-title').textContent = room ? roomTitle(room) : 'Select a room';
   $('room-mark').hidden = !room;
   $('room-security').hidden = !room;
   $('room-security').lastElementChild.textContent = mode === 'demo' ? 'Demo room' : 'End-to-end encrypted';
@@ -401,19 +404,27 @@ function download(file) {
   if (!active() || !validAttachment(file)) return;
   try {
     const bytes = binaryData(file.data);
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
     bytes.fill(0);
-    downloads.add(url);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = file.name;
+    downloadBlob(blob, file.name);
+  } catch {
+    toast('This attachment could not be downloaded');
+  }
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  downloads.add(url);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  try {
     anchor.click();
+  } finally {
     setTimeout(() => {
       URL.revokeObjectURL(url);
       downloads.delete(url);
     }, 3000);
-  } catch {
-    toast('This attachment could not be downloaded');
   }
 }
 
@@ -509,6 +520,16 @@ function renderThread(scrollDown = false, preserve = false) {
   const content = $('thread-content');
   content.replaceChildren();
   const room = currentRoom();
+  if (!room) {
+    const empty = emptyState('No room selected', workspace.rooms.length
+      ? 'Choose a verified room to view its messages and start composing.'
+      : 'Refresh the verified room list or add a room.');
+    empty.append(phone.matches && workspace.rooms.length
+      ? button('Show rooms', null, () => $('show-rooms').click(), 'subtle-button')
+      : button('Manage rooms', null, openRoomGuide, 'subtle-button'));
+    content.append(empty);
+    return;
+  }
   const query = $('message-query').value.trim().toLowerCase();
   const records = roomEntries().filter((record) => {
     if (!query) return true;
@@ -516,12 +537,6 @@ function renderThread(scrollDown = false, preserve = false) {
       ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
   });
   if (searchOpen) $('search-count').textContent = query ? `${records.length} ${records.length === 1 ? 'match' : 'matches'}` : '';
-  if (!room) {
-    const empty = emptyState('No rooms available', 'Create or accept a room in the CLI, then refresh the verified room list.');
-    empty.append(button('Manage rooms', null, () => $('rooms-dialog').showModal(), 'subtle-button'));
-    content.append(empty);
-    return;
-  }
   if (!records.length) {
     content.append(query ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
       : emptyState('No messages yet', 'New messages will appear here while this inbox is open.'));
@@ -591,6 +606,7 @@ function detailsSection(title, count) {
 function renderDetails() {
   const container = $('details-content');
   const room = currentRoom();
+  const manageFocused = document.activeElement?.id === 'manage-project';
   container.replaceChildren();
   if (!room) {
     container.append(element('p', 'details-empty', 'Choose a room to see its members and security details.'));
@@ -666,6 +682,13 @@ function renderDetails() {
     shared.append(element('p', 'details-empty', 'Files received this session will appear here.'));
   }
   container.append(intro, trust, policy, people, identity, shared);
+  if (native && room.head) {
+    const manage = button('Manage project', null, () => openProjectControls(room), 'subtle-button');
+    manage.id = 'manage-project';
+    manage.setAttribute('aria-haspopup', 'dialog');
+    intro.after(manage);
+    if (manageFocused) manage.focus();
+  }
 }
 
 function localDraft() {
@@ -674,6 +697,10 @@ function localDraft() {
 }
 
 function updateSendButton() {
+  if (!currentRoom()) {
+    $('send').disabled = true;
+    return;
+  }
   const draft = localDraft();
   $('send').disabled = busy || (!draft.text.trim() && !draft.files.length);
 }
@@ -698,11 +725,21 @@ function renderChips() {
 
 function loadDraft() {
   $('composer-error').textContent = '';
-  if (!currentRoom()) return;
+  const room = currentRoom();
+  if (!room) {
+    $('composer').reset();
+    $('message-input').placeholder = 'Write a message…';
+    $('message-input').classList.remove('json-input');
+    $('format').setAttribute('aria-pressed', 'false');
+    $('chips').replaceChildren();
+    $('chips').hidden = true;
+    updateSendButton();
+    return;
+  }
   const draft = localDraft();
   $('message-input').value = draft.text;
   $('ttl').value = draft.ttl;
-  $('message-input').placeholder = draft.type === 'application/json' ? 'Write a JSON value…' : 'Message #' + currentRoom().alias;
+  $('message-input').placeholder = draft.type === 'application/json' ? 'Write a JSON value…' : 'Message #' + room.alias;
   $('message-input').classList.toggle('json-input', draft.type === 'application/json');
   $('format').setAttribute('aria-pressed', String(draft.type === 'application/json'));
   renderChips();
@@ -710,6 +747,10 @@ function loadDraft() {
 }
 
 function addFiles(event) {
+  if (!currentRoom()) {
+    event.target.value = '';
+    return;
+  }
   const draft = localDraft();
   const files = [...event.target.files];
   const names = new Set(draft.files.map(({ name }) => name));
@@ -756,6 +797,7 @@ async function submitMessage(event) {
   const room = currentRoom();
   if (!active() || !room || busy) return;
   const signal = apiAbort.signal;
+  const revision = lostRoomRevision;
   const draft = localDraft();
   const { text, type, ttl } = draft;
   const files = draft.files.slice();
@@ -782,6 +824,10 @@ async function submitMessage(event) {
     if (signal.aborted || !active()) return;
     if (native && !workspace.rooms.some(({ id, joined }) => id === room.id && joined === room.joined)) {
       toast('Project membership changed. Start a new draft.');
+      return;
+    }
+    if (revision !== lostRoomRevision) {
+      toast(`Sending to #${room.alias} was interrupted because the selected room became unavailable.`);
       return;
     }
     const record = {
@@ -850,7 +896,9 @@ async function sendRecord(record, retry = false) {
 }
 
 function retrySend(record) {
-  if (!record.sending && !record.receipt && record.input) void sendRecord(record, !record.notStarted);
+  if (currentRoom()?.id === record.room_id && !record.sending && !record.receipt && record.input) {
+    void sendRecord(record, !record.notStarted);
+  }
 }
 
 function restoreDraft(record) {
@@ -930,8 +978,11 @@ function clearRoomActivity(id) {
   }
 }
 
-function applyRooms(data) {
+function applyRooms(data, initial = false) {
   if (!active()) return;
+  const focused = document.activeElement;
+  const focusInRoom = $('main').contains(focused) || $('details').contains(focused)
+    || $('delivery-dialog').contains(focused) || focused?.dataset.room;
   for (const { id, joined } of data.rooms) {
     if (joined === undefined) continue;
     const previous = joinedEpochs.get(id);
@@ -940,18 +991,33 @@ function applyRooms(data) {
   }
   workspace = data;
   verifiedAt = Date.now();
-  if (!currentRoom()) {
-    const previous = selected;
+  const lostSelection = selected !== undefined && !currentRoom();
+  if (initial) {
     selected = data.rooms[0]?.id;
     unread.delete(selected);
-    if (previous !== undefined && previous !== selected) {
-      messageLimit = pageSize;
-      sharedFileLimit = filesPerPage;
-      openSearch(false, false);
+  } else if (lostSelection) {
+    if (viewingDelivery?.room_id === selected) {
+      viewingDelivery = undefined;
+      $('delivery-content').replaceChildren();
+      $('delivery-dialog').close();
     }
+    selected = undefined;
+    lostRoomRevision++;
+    messageLimit = pageSize;
+    sharedFileLimit = filesPerPage;
+    openSearch(false, false);
   }
   toggleDetails(detailsOpen);
   renderRoom();
+  if (lostSelection && focusInRoom) {
+    $(roomsOpen && phone.matches ? 'room-query' : 'room-title').focus();
+  }
+  checkProjectControls();
+}
+
+function openRoomGuide() {
+  clearProjectInvite();
+  $('rooms-dialog').showModal();
 }
 
 function clearProjectInvite() {
@@ -959,6 +1025,7 @@ function clearProjectInvite() {
   projectReview = undefined;
   $('project-preview').hidden = true;
   $('project-invite-form').hidden = !native;
+  $('open-create-project').hidden = !native;
   $('room-guide').hidden = false;
   $('room-refresh-actions').hidden = false;
   $('project-invite-form').reset();
@@ -1011,7 +1078,7 @@ async function reviewProject(event) {
       $('project-members').append(row);
     }
     $('project-alias').value = project.alias ?? workspace.rooms.find(({ id }) => id === project.id)?.alias ?? '';
-    $('project-invite-form').hidden = $('room-guide').hidden = $('room-refresh-actions').hidden = true;
+    $('project-invite-form').hidden = $('open-create-project').hidden = $('room-guide').hidden = $('room-refresh-actions').hidden = true;
     $('project-preview').hidden = false;
     $('project-preview-title').focus();
   } catch (error) {
@@ -1055,6 +1122,333 @@ async function joinProject(event) {
   }
 }
 
+const organizationRoom = () => workspace?.rooms.find(({ alias }) => alias === 'main');
+
+function projectIdentities(members, allowCoHosted) {
+  const identities = new Map();
+  for (const member of members) {
+    if (member.coHosted && !allowCoHosted) continue;
+    if (!identities.has(member.agent)) {
+      identities.set(member.agent, { agent: member.agent, name: member.name, instances: [] });
+    }
+    identities.get(member.agent).instances.push(member);
+  }
+  return identities;
+}
+
+function projectLabel(person) {
+  return `${person.name} · ${person.agent.slice(-8)}`;
+}
+
+function projectTargetRow(person, detail) {
+  const row = element('li', 'member');
+  const label = element('div', 'member-label');
+  label.append(element('strong', '', person.name), element('span', 'project-member-note', detail),
+    element('code', 'identity-id', person.id ?? person.agent));
+  row.append(avatar(person.name, person.id ?? person.agent), label);
+  return row;
+}
+
+function projectInstances(person) {
+  const row = projectTargetRow(person, person.admin ? 'Admin identity' : 'Member identity');
+  const list = element('ul', 'project-instance-list');
+  for (const instance of person.instances) {
+    const line = element('li', '', instance.coHosted ? 'Co-hosted instance' : 'Independent instance');
+    line.append(element('code', 'identity-id', instance.id));
+    list.append(line);
+  }
+  if (list.children.length) row.lastElementChild.append(list);
+  else row.lastElementChild.append(element('p', '', 'No currently eligible instances'));
+  return row;
+}
+
+function clearProjectControls() {
+  projectControls = undefined;
+  $('create-project-form').reset();
+  $('create-project-form').hidden = $('project-membership-controls').hidden = $('project-action-confirmation').hidden = true;
+  for (const id of ['create-project-agents', 'managed-project-name', 'project-member-actions', 'project-add-agent',
+    'project-invite-instance', 'project-action-title', 'project-action-summary', 'project-action-targets', 'project-controls-error',
+    'project-controls-status']) {
+    $(id).replaceChildren();
+  }
+  for (const id of ['close-project-controls', 'back-project-action', 'confirm-project-action', 'review-project-creation']) $(id).disabled = false;
+  $('confirm-project-action').classList.remove('danger');
+}
+
+function projectSnapshot(room) {
+  const main = organizationRoom();
+  const members = (item) => item?.members.map(({ id, agent, name, kind, coHosted, admin }) =>
+    JSON.stringify([id, agent, name, kind, coHosted, admin])).sort();
+  return JSON.stringify([main?.id, main?.allowCoHosted, members(main), room?.head, members(room)]);
+}
+
+function checkProjectControls() {
+  const state = projectControls;
+  if (!state || state.stale || state.pending) return;
+  const room = currentRoom();
+  if ((!state.room || room?.id === state.room.id) && state.snapshot === projectSnapshot(state.room ? room : undefined)) return;
+  invalidateProjectControls(state, 'The verified room or directory changed. Close these controls and open them again to review the current details.');
+}
+
+function invalidateProjectControls(state, reason) {
+  state.stale = true;
+  $('create-project-form').hidden = $('project-membership-controls').hidden = $('project-action-confirmation').hidden = true;
+  $('project-controls-status').textContent = '';
+  $('project-controls-error').textContent = reason;
+  $('close-project-controls').focus();
+}
+
+function renderCreationChoices() {
+  const state = projectControls;
+  if (!state || state.room || state.pending || state.stale) return;
+  const chosen = new Set([...$('create-project-agents').querySelectorAll('input:checked')].map(({ value }) => value));
+  const identities = projectIdentities(state.main.members, $('create-project-cohosted').checked);
+  state.choices = identities;
+  const choices = $('create-project-agents');
+  choices.replaceChildren();
+  for (const person of identities.values()) {
+    if (person.agent === state.own.agent) continue;
+    const control = element('input');
+    control.type = 'checkbox';
+    control.value = person.agent;
+    control.checked = chosen.has(person.agent);
+    const label = element('label', 'project-check');
+    label.append(control, element('span', '', projectLabel(person)));
+    choices.append(label);
+  }
+  if (!choices.children.length) choices.append(element('p', '', 'No other identities are eligible under this policy.'));
+  $('review-project-creation').disabled = !choices.querySelector('input');
+  $('project-controls-error').textContent = '';
+}
+
+function projectOptions(id, people, label, emptyText) {
+  const select = $(id);
+  const hint = element('option', '', people.length ? 'Choose one' : emptyText);
+  hint.value = '';
+  hint.disabled = true;
+  hint.selected = true;
+  select.replaceChildren(hint);
+  for (const person of people) {
+    const option = element('option', '', label(person));
+    option.value = person.id ?? person.agent;
+    select.append(option);
+  }
+  select.disabled = !people.length;
+}
+
+function renderProjectManagement(state) {
+  const { room, main, own } = state;
+  const eligible = projectIdentities(room.members, room.allowCoHosted);
+  const candidates = projectIdentities(main.members, room.allowCoHosted);
+  const roster = room.roster.map((person) => ({ ...person, instances: eligible.get(person.agent)?.instances ?? [] }));
+  const membership = new Map(roster.map((person) => [person.agent, person]));
+  const atMinimum = roster.length <= 2;
+  $('project-member-actions').replaceChildren();
+  $('managed-project-name').textContent = `#${room.alias} · Membership epoch ${room.epoch}`;
+  $('project-member-minimum').hidden = !own.admin || !atMinimum;
+  for (const person of roster) {
+    const self = person.agent === own.agent;
+    const role = person.admin ? 'Admin' : 'Member';
+    const count = person.instances.length;
+    const detail = `${role}${self ? ' · Your identity' : ''} · ${count} eligible ${count === 1 ? 'instance' : 'instances'}`;
+    const row = projectTargetRow(person, detail);
+    if (own.admin && !self) {
+      const actions = element('div', 'project-member-buttons');
+      for (const [action, label] of [person.admin ? ['demote', 'Demote'] : ['promote', 'Promote'], ['remove', 'Remove']]) {
+        const control = button(label, null, () => reviewMembershipAction(action, person), 'subtle-button');
+        control.disabled = (action === 'promote' && !count) || (action === 'remove' && atMinimum);
+        control.setAttribute('aria-label', `${label} ${person.name}`);
+        control.dataset.action = action;
+        control.dataset.agent = person.agent;
+        actions.append(control);
+      }
+      row.append(actions);
+    }
+    $('project-member-actions').append(row);
+  }
+  state.candidates = new Map([...candidates].filter(([agent]) => !membership.has(agent)));
+  $('project-add-form').hidden = !own.admin;
+  projectOptions('project-add-agent', [...state.candidates.values()], projectLabel, 'No eligible identities to add');
+  $('add-project-agent').disabled = !state.candidates.size;
+  const invitees = room.members.filter((person) => person.id !== own.id && (own.admin || person.agent === own.agent));
+  state.invitees = new Map(invitees.map((person) => [person.id, person]));
+  projectOptions('project-invite-instance', invitees, (person) =>
+    `${person.name} · ${person.id.slice(-8)}${person.coHosted ? ' · Co-hosted' : ''}`, 'No eligible instances to invite');
+  $('export-project-invite').disabled = !invitees.length;
+}
+
+function openProjectControls(room) {
+  const main = organizationRoom();
+  const own = (room ?? main)?.members.find(({ id }) => id === workspace.self);
+  if (!nativeRequest || !main || !own || (room && room !== currentRoom())) return;
+  const launchFocus = room ? 'manage-project' : 'room-create';
+  $('rooms-dialog').close();
+  clearProjectControls();
+  projectControls = { room, main, own, launchFocus, snapshot: projectSnapshot(room) };
+  $('project-controls-title').textContent = room ? 'Manage project' : 'Create project';
+  if (room) renderProjectManagement(projectControls);
+  else {
+    $('create-hosting-choice').hidden = !main.allowCoHosted;
+    $('create-project-cohosted').required = own.coHosted;
+    $('create-hosting-hint').hidden = !own.coHosted;
+    renderCreationChoices();
+  }
+  $('create-project-form').hidden = Boolean(room);
+  $('project-membership-controls').hidden = !room;
+  $('project-manage-dialog').showModal();
+  $(room ? 'project-controls-title' : 'create-project-alias').focus();
+}
+
+function confirmProjectOperation(operation, input, title, summary, confirm, targets, danger = false) {
+  const state = projectControls;
+  if (!state || state.pending || state.stale) return;
+  state.confirmation = { operation, input, confirm, focus: document.activeElement };
+  $('project-controls-error').textContent = '';
+  $('project-controls-status').textContent = '';
+  $('create-project-form').hidden = $('project-membership-controls').hidden = true;
+  $('project-action-title').textContent = title;
+  $('project-action-summary').textContent = summary;
+  $('project-action-targets').replaceChildren(...targets);
+  $('confirm-project-action').textContent = confirm;
+  $('confirm-project-action').classList.toggle('danger', danger);
+  $('project-action-confirmation').hidden = false;
+  $('project-action-title').focus();
+}
+
+function reviewProjectCreation(event) {
+  event.preventDefault();
+  const state = projectControls;
+  if (!state || state.room || !$('create-project-humans').checked) return;
+  const alias = $('create-project-alias').value;
+  const allowCoHosted = $('create-project-cohosted').checked;
+  const agents = [...$('create-project-agents').querySelectorAll('input:checked')].map(({ value }) => value);
+  if (!agents.length) {
+    $('project-controls-error').textContent = 'Choose at least one other identity.';
+    $('create-project-agents').querySelector('input')?.focus();
+    return;
+  }
+  if (!state.choices.has(state.own.agent)) return;
+  const roster = [{ ...state.choices.get(state.own.agent), admin: true },
+    ...agents.map((agent) => state.choices.get(agent))];
+  const hosting = allowCoHosted ? 'Co-hosted instances are allowed.' : 'Only independently hosted instances can join.';
+  confirmProjectOperation('createProject', { alias, agents, allowCoHosted, allowHumans: true },
+    `Create #${alias}`, `Humans and agents are allowed. ${hosting}`, 'Confirm and create', roster.map(projectInstances));
+}
+
+function reviewMembershipAction(action, person) {
+  const state = projectControls;
+  if (!state?.room || !state.own.admin || !person || person.agent === state.own.agent) return;
+  const { id, alias, head } = state.room;
+  const effect = {
+    add: 'Every eligible instance of this identity will be able to join and receive new messages.',
+    remove: 'Every instance of this identity will lose project access. Previously delivered messages may still be available to that identity.',
+    promote: 'Every eligible instance of this identity will gain permission to manage membership and sign invitations.',
+    demote: 'Every instance of this identity will lose administrator permissions and keep member access.',
+  };
+  const label = action[0].toUpperCase() + action.slice(1);
+  confirmProjectOperation('changeProject', { id, head, action, agent: person.agent },
+    `${label} ${person.name} in #${alias}`, effect[action], `Confirm and ${action}`, [projectInstances(person)], action === 'remove');
+}
+
+function reviewProjectExport(event) {
+  event.preventDefault();
+  const state = projectControls;
+  const person = state?.invitees?.get($('project-invite-instance').value);
+  if (!person) return;
+  const { id, alias, head } = state.room;
+  confirmProjectOperation('inviteProject', { id, head, instance: person.id },
+    `Sign invitation for #${alias}`, 'This file can be used by the exact certified instance below. Share it with the intended recipient.',
+    'Confirm and download', [projectTargetRow(person, `${kindLabel(person.kind)} · ${person.coHosted ? 'Co-hosted' : 'Independent'} instance`)]);
+}
+
+function backProjectAction() {
+  const state = projectControls;
+  if (!state?.confirmation || state.pending || state.stale) return;
+  const { focus } = state.confirmation;
+  state.confirmation = undefined;
+  $('project-controls-error').textContent = '';
+  $('project-action-confirmation').hidden = true;
+  $('create-project-form').hidden = Boolean(state.room);
+  $('project-membership-controls').hidden = !state.room;
+  focus.focus();
+}
+
+async function submitProjectOperation(event) {
+  event.preventDefault();
+  checkProjectControls();
+  const state = projectControls;
+  if (!state?.confirmation || state.pending || state.stale || !nativeRequest) return;
+  const signal = apiAbort.signal;
+  const stillCurrent = () => !signal.aborted && projectControls === state && $('project-manage-dialog').open;
+  const { operation, input, confirm } = state.confirmation;
+  state.pending = true;
+  const controls = ['close-project-controls', 'back-project-action', 'confirm-project-action'];
+  for (const id of controls) $(id).disabled = true;
+  $('confirm-project-action').textContent = 'Working…';
+  $('project-controls-error').textContent = '';
+  try {
+    const result = await api(operation, input);
+    if (!stillCurrent()) return;
+    if (operation === 'inviteProject') {
+      state.pending = false;
+      checkProjectControls();
+      if (state.stale) return;
+      downloadBlob(new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json' }), state.room.alias + '.invite');
+    } else {
+      applyRooms(result);
+      if (operation === 'createProject') {
+        const created = result.rooms.find(({ alias }) => alias === input.alias);
+        if (!created) throw new Error('The new project is currently unavailable. Refresh rooms to verify it again.');
+        $('room-query').value = '';
+        selectRoom(created.id);
+        state.launchFocus = 'room-title';
+        $('project-manage-dialog').close();
+        toast(`Created #${input.alias}`);
+      } else {
+        state.room = currentRoom();
+        state.main = organizationRoom();
+        state.own = state.room?.members.find(({ id }) => id === workspace.self);
+        if (!state.room || !state.own) throw new Error('This project is currently unavailable.');
+        state.snapshot = projectSnapshot(state.room);
+      }
+      schedulePoll(0);
+    }
+    if (operation !== 'createProject') {
+      const focus = operation === 'inviteProject' ? 'project-invite-instance' : 'project-controls-title';
+      state.confirmation = undefined;
+      renderProjectManagement(state);
+      $('project-action-confirmation').hidden = true;
+      $('project-membership-controls').hidden = false;
+      $('project-controls-status').textContent = operation === 'inviteProject' ? 'Signed invitation downloaded' : 'Project membership updated';
+      $(focus).focus();
+    }
+  } catch (error) {
+    if (!stillCurrent()) return;
+    if (error.status === 412) {
+      let refreshed = false;
+      try {
+        const data = await api('rooms');
+        if (!stillCurrent()) return;
+        applyRooms(data);
+        refreshed = true;
+      } catch {
+        if (!stillCurrent()) return;
+      }
+      $('close-project-controls').disabled = false;
+      invalidateProjectControls(state, refreshed
+        ? 'Project membership changed. Close these controls and open them again to review the current details.'
+        : 'Project membership changed. Close these controls and refresh rooms to review the current details.');
+    } else $('project-controls-error').textContent = error.message;
+  } finally {
+    if (stillCurrent()) {
+      state.pending = false;
+      for (const id of controls) $(id).disabled = false;
+      $('confirm-project-action').textContent = confirm;
+      checkProjectControls();
+    }
+  }
+}
+
 async function refreshRooms() {
   const signal = apiAbort.signal;
   const openRevision = $('rooms-dialog').open ? roomDialogRevision : undefined;
@@ -1086,6 +1480,8 @@ function schedulePoll(delay = 10000) {
   if (mode === 'live' && !document.hidden) pollTimer = setTimeout(poll, delay);
 }
 
+const unavailableKey = (ids = []) => JSON.stringify(ids);
+
 async function poll() {
   if (mode !== 'live' || document.hidden || polling) return;
   checkIdle();
@@ -1094,17 +1490,16 @@ async function poll() {
   polling = true;
   let delay = 10000;
   try {
-    const { record, ack: next, joined, unavailableProjects } = await api('inbox', ack ? { ack } : {});
+    const { record, ack: next, joined, unavailableProjects = [] } = await api('inbox', ack ? { ack } : {});
     if (signal.aborted || mode !== 'live') return;
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
-    const partial = unavailableProjects === true;
-    if (projectsUnavailable !== partial || (record && !workspace.rooms.some(matches))) {
+    const partial = unavailableProjects.length > 0;
+    if (unavailableKey(workspace.unavailableProjects) !== unavailableKey(unavailableProjects) || (record && !workspace.rooms.some(matches))) {
       const data = await api('rooms');
       signal.throwIfAborted();
       applyRooms(data);
       if (mode !== 'live') return;
     }
-    projectsUnavailable = partial;
     if (record) {
       if (!workspace.rooms.some(matches)) throw new Error('Room unavailable');
       const key = JSON.stringify([record.room_id, record.seq, record.msg_id, record.from_seq, record.to_seq]);
@@ -1202,11 +1597,11 @@ function startApp(data) {
   $('app').hidden = false;
   $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Session-only inbox';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
-  $('room-guide').textContent = native ? 'Choose a signed invitation to join a project. Refresh to verify rooms you’ve already joined.'
+  $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'
     : mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
     : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
   connection(mode === 'demo' ? 'Offline demo' : native ? 'Relay connected' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
-  applyRooms(data);
+  applyRooms(data, true);
   activity();
 }
 
@@ -1218,9 +1613,7 @@ function showAccess(data) {
   $('access-instance').textContent = self.id;
   $('access-relay').textContent = data.relay;
   if (native) {
-    $('access-scope').textContent = data.rooms.length > 1
-      ? `Read, acknowledge and send messages across ${data.rooms.length} verified rooms.`
-      : `Read, acknowledge and send messages in ${data.rooms[0].alias}.`;
+    $('access-scope').textContent = 'Read, acknowledge and send messages in verified rooms. Create projects or join with a signed invitation. Project admins can manage membership and sign invitations. Members can sign invitations for their own eligible instances.';
     $('access-session').textContent = 'Up to 1 hour from passkey unlock. Locks after 10 minutes of inactivity.';
   }
   const identity = element('div', 'access-person');
@@ -1344,10 +1737,7 @@ compact.addEventListener('change', () => {
   }
 });
 phone.addEventListener('change', () => { roomsOpen = false; showLayout(); });
-$('room-create').addEventListener('click', () => {
-  clearProjectInvite();
-  $('rooms-dialog').showModal();
-});
+$('room-create').addEventListener('click', openRoomGuide);
 $('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
 $('rooms-dialog').addEventListener('cancel', (event) => {
   if ($('join-project').disabled) event.preventDefault();
@@ -1361,6 +1751,26 @@ $('back-project').addEventListener('click', () => {
   clearProjectInvite();
   $('project-invite-file').focus();
 });
+$('open-create-project').addEventListener('click', () => openProjectControls());
+$('close-project-controls').addEventListener('click', () => $('project-manage-dialog').close());
+$('project-manage-dialog').addEventListener('cancel', (event) => {
+  if (projectControls?.pending) event.preventDefault();
+});
+$('project-manage-dialog').addEventListener('close', () => {
+  if ($('project-manage-dialog').open) return;
+  const focus = $(projectControls?.launchFocus);
+  clearProjectControls();
+  if (active()) (focus?.getClientRects().length ? focus : $('room-title')).focus();
+});
+$('create-project-cohosted').addEventListener('change', renderCreationChoices);
+$('create-project-form').addEventListener('submit', reviewProjectCreation);
+$('project-add-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  reviewMembershipAction('add', projectControls?.candidates?.get($('project-add-agent').value));
+});
+$('project-export-form').addEventListener('submit', reviewProjectExport);
+$('back-project-action').addEventListener('click', backProjectAction);
+$('project-action-confirmation').addEventListener('submit', submitProjectOperation);
 $('refresh-rooms').addEventListener('click', refreshRooms);
 $('close-delivery').addEventListener('click', () => $('delivery-dialog').close());
 $('delivery-dialog').addEventListener('close', () => {
@@ -1368,16 +1778,18 @@ $('delivery-dialog').addEventListener('close', () => {
   $('delivery-content').replaceChildren();
 });
 $('refresh-delivery').addEventListener('click', refreshDelivery);
-$('attach').addEventListener('click', () => $('file-input').click());
+$('attach').addEventListener('click', () => { if (currentRoom()) $('file-input').click(); });
 $('file-input').addEventListener('change', addFiles);
-$('ttl').addEventListener('change', () => { localDraft().ttl = Number($('ttl').value); });
+$('ttl').addEventListener('change', () => { if (currentRoom()) localDraft().ttl = Number($('ttl').value); });
 $('format').addEventListener('click', () => {
+  if (!currentRoom()) return;
   const draft = localDraft();
   draft.type = draft.type === 'text/plain' ? 'application/json' : 'text/plain';
   loadDraft();
   $('message-input').focus();
 });
 $('message-input').addEventListener('input', () => {
+  if (!currentRoom()) return;
   localDraft().text = $('message-input').value;
   $('composer-error').textContent = '';
   updateSendButton();
@@ -1394,7 +1806,7 @@ $('lock-app').addEventListener('click', () => {
 });
 for (const event of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) document.addEventListener(event, activity, { passive: true });
 document.addEventListener('keydown', (event) => {
-  if (!active() || $('rooms-dialog').open || $('delivery-dialog').open) return;
+  if (!active() || $('rooms-dialog').open || $('project-manage-dialog').open || $('delivery-dialog').open) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (phone.matches) {

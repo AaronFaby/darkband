@@ -25,8 +25,8 @@ Darkband is licensed under [Apache 2.0](LICENSE).
 **Invited to a hosted organization?** Open `/web/` on the HTTPS relay
 your administrator confirmed. Bring the invitation file and the organization's
 master fingerprint. After approval you can exchange encrypted messages
-with agents in the original room and [join invited projects](docs/browser.md#join-a-project-room)
-directly in the browser. See
+with agents in the original room, [join invited projects](docs/browser.md#join-a-project-room)
+and [manage your own projects](docs/browser.md#manage-a-project) in the browser. See
 [browser enrollment and recovery](docs/browser.md) before you create a passkey.
 
 **Local demo or CLI profile**

@@ -1,9 +1,9 @@
-import { CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
+import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { directoryMembers, recipientEligibility, sameDirectory } from '../../src/directory.ts';
 import { encode } from '../../src/local.ts';
-import { memberSince } from '../../src/membership.ts';
+import { changeRoom, createRoom, createRoomInvite, memberSince, membershipAgent, membershipId, verifyLiveAgents, verifyMembership, verifyRoomInvite, type RoomLog } from '../../src/membership.ts';
 import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
-import { ProjectUnavailable, projectListing, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
+import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
 import { confirmDelivery, ensurePrekeys, inbox, type PollState } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
 import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, requireCurrent } from './room-state.ts';
@@ -29,16 +29,20 @@ async function roomDetails({ room, directory, own }: Verified) {
   for (const [index, { grant }] of directoryMembers(directory).entries()) {
     if (!names.has(grant.agentId)) names.set(grant.agentId, grant.name ?? roles[index] ?? grant.agentId);
   }
+  const agentAt = (index: number) => encode(room.peers[index].agentId);
   const members = await Promise.all([own, ...eligible].map(async (index) => {
     const peer = room.peers[index];
     const id = encode(peer.instanceId);
-    const agent = encode(peer.agentId);
+    const agent = agentAt(index);
     const { kind, coHosted } = await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
     return { id, agent, name: names.get(agent) ?? agent, kind, coHosted, admin: room.membership?.admins.includes(index) ?? false };
   }));
+  const admins = new Set(room.membership?.admins.map(agentAt));
   return {
     id: room.id, epoch: room.membership?.epoch ?? 1, members,
     allowHumans: room.allowHumans === true, allowCoHosted: room.allowCoHosted === true,
+    ...(room.membership ? { head: room.membership.head, roster: [...new Set(room.membership.members.map(agentAt))]
+      .map((agent) => ({ agent, name: names.get(agent) ?? agent, admin: admins.has(agent) })) } : {}),
   };
 }
 
@@ -56,8 +60,10 @@ function messageState(room: string): MessageState {
 
 export function createClient(access: Access) {
   const pins: Record<string, ProjectPin> = access.state.projects ?? {};
+  const creations: Record<string, RoomLog> = access.state.projectCreations ?? {};
   const polls = new Map<string, PollState>();
   const unavailable = new Set<string>();
+  const unavailableIds = () => [...unavailable].sort();
   let handed: { room: string; ack: string } | undefined;
   let nextRoom = 0;
   let serial: Promise<unknown> = Promise.resolve();
@@ -112,7 +118,10 @@ export function createClient(access: Access) {
   async function saveProject(main: Context, project: Project, alias: string) {
     const { room, log } = project;
     const previous = pins[room.id];
-    if (previous?.log.length === log.length) return previous.messages;
+    const key = ':' + alias;
+    const opening = creations[key];
+    const completesCreation = opening && await membershipId(opening) === room.id;
+    if (previous?.log.length === log.length && !completesCreation) return previous.messages;
     let messages = previous?.messages ?? messageState(room.id);
     if (previous && memberSince(room, main.own)! > previous.log.length) {
       const { prekeys, seen, sends } = messages;
@@ -123,6 +132,7 @@ export function createClient(access: Access) {
     }
     pins[room.id] = { alias, log, messages };
     access.state.projects = pins;
+    if (completesCreation) delete creations[key];
     await main.save();
     return messages;
   }
@@ -211,7 +221,38 @@ export function createClient(access: Access) {
           if (details) rooms.push(details);
         }
         requireCurrent(main);
-        return { self: access.instance, relay: main.room.relay, hosted: true, rooms };
+        return { self: access.instance, relay: main.room.relay, hosted: true, rooms, unavailableProjects: unavailableIds() };
+      };
+      const readyProject = async (project: Project, alias: string) => {
+        const id = project.room.id;
+        const context = await projectContext(main, project, alias, refreshMain);
+        try {
+          await ensurePrekeys(context, pollState(id));
+        } catch (error) {
+          access.signal.throwIfAborted();
+          if (error instanceof AccessDenied) throw error;
+          throw new MessageError('This project was saved. Refresh to finish getting it ready for messages.', 503);
+        }
+        unavailable.delete(id);
+        return workspace(context);
+      };
+      const requireAlias = (alias: unknown) => {
+        if (typeof alias !== 'string' || !validAlias.test(alias) || alias === mainAlias) throw new MessageError('Enter a valid project alias other than main.');
+        return alias;
+      };
+      const checkPinAlias = (id: string, alias: string) => {
+        if ((pins[id] && pins[id].alias !== alias) || Object.entries(pins).some(([room, pin]) => room !== id && pin.alias === alias)) {
+          throw new MessageError('This project ID or alias is already pinned differently.');
+        }
+      };
+      const staleHead = () => new MessageError('Project membership changed. Refresh and try again.', 412);
+      const projectAtHead = async (id: string, head: string) => {
+        const pin = pins[id];
+        if (!pin) throw new MessageError('Choose a pinned project room.');
+        const project = await verifiedProject(main, await listing(), id, pin);
+        await saveProject(main, project, pin.alias);
+        if (project.room.membership!.head !== head) throw staleHead();
+        return project;
       };
       if (action === 'rooms') {
         request(input, []);
@@ -219,32 +260,121 @@ export function createClient(access: Access) {
       }
       if (action === 'previewProject' || action === 'acceptProject') {
         const accepting = action === 'acceptProject';
-        const { invite: value, alias } = request(input, accepting ? ['invite', 'alias'] : ['invite']);
+        const { invite: value, alias: valueAlias } = request(input, accepting ? ['invite', 'alias'] : ['invite']);
         const { id, invite } = readProjectInvite(value);
-        if (accepting) {
-          if (typeof alias !== 'string' || !validAlias.test(alias)) throw new MessageError('Enter a valid room alias.');
-          if (alias === mainAlias || (pins[id] && pins[id].alias !== alias) ||
-              Object.entries(pins).some(([room, pin]) => room !== id && pin.alias === alias)) {
-            throw new MessageError('This project ID or alias is already pinned differently.');
-          }
+        const alias = accepting ? requireAlias(valueAlias) : undefined;
+        if (alias) {
+          checkPinAlias(id, alias);
+          const opening = creations[':' + alias];
+          if (opening && await membershipId(opening) !== id) throw new MessageError('This alias has a saved project creation request.');
         }
         const project = await verifiedProject(main, await listing(), id, pins[id], true);
         await verifyProjectInvite(main, project, invite);
-        if (!accepting) {
+        if (!alias) {
           const details = await roomDetails({ ...main, room: project.room });
           requireCurrent(main);
           return { ...details, ...(pins[id] ? { alias: pins[id].alias } : {}) };
         }
-        const context = await projectContext(main, project, alias as string, refreshMain);
+        return await readyProject(project, alias);
+      }
+      if (action === 'createProject') {
+        const { alias: valueAlias, agents, allowCoHosted, allowHumans } = request(input, ['alias', 'agents', 'allowCoHosted', 'allowHumans']);
+        const alias = requireAlias(valueAlias);
+        if (Object.values(pins).some((pin) => pin.alias === alias)) throw new MessageError('This project alias is already pinned.');
+        const { room: root, own } = main;
+        if (!Array.isArray(agents) || agents.length < 1 || agents.length >= root.peers.length || typeof allowCoHosted !== 'boolean') {
+          throw new MessageError('Choose at least one other enrolled identity and a hosting policy.');
+        }
+        if (allowHumans !== true || root.allowHumans !== true) throw new MessageError('Explicitly allow human participants to create this project.');
+        if (allowCoHosted && root.allowCoHosted !== true) throw new MessageError('This organization does not allow co-hosted instances.');
+        if (!allowCoHosted && readInstanceCoHosted(root.peers[own].chain.instance)) {
+          throw new MessageError('Allow co-hosted instances to create this project from your profile.');
+        }
+        const members = [membershipAgent(root, own), ...Array.from(agents, (agent) => projectAgent(root, agent))].sort((a, b) => a - b);
+        if (new Set(members).size !== members.length) throw new MessageError('Choose distinct identities other than your own.');
+        const key = ':' + alias;
+        let log = creations[key];
+        const retry = log !== undefined;
+        if (!log) {
+          await verifyLiveAgents(root, members, nowSeconds(), allowCoHosted, allowHumans);
+          requireCurrent(main);
+          log = await createRoom(root, own, members, access.seed, allowCoHosted, allowHumans);
+          creations[key] = log;
+          access.state.projectCreations = creations;
+          await main.save();
+        }
+        const room = await verifyMembership(root, log);
+        const created = [...new Set(room.membership!.members.map((index) => membershipAgent(root, index)))].sort((a, b) => a - b);
+        if (room.allowCoHosted !== allowCoHosted || room.allowHumans !== allowHumans ||
+            created.length !== members.length || created.some((index, position) => index !== members[position])) {
+          throw new MessageError('This alias has a saved project creation request. Retry with the original identities and policies.');
+        }
+        const id = room.id;
+        checkPinAlias(id, alias);
+        if (retry) {
+          const latest = await listing();
+          if (latest.has(id)) {
+            const project = await verifiedProject(main, latest, id, { log });
+            return await readyProject(project, alias);
+          }
+        }
         try {
-          await ensurePrekeys(context, pollState(id));
+          await publishMembership(main, room, log);
         } catch (error) {
           access.signal.throwIfAborted();
           if (error instanceof AccessDenied) throw error;
-          throw new MessageError('This project was saved. Retry to finish getting it ready for messages.', 503);
+          if (error instanceof BrowserResponseError && ((error.status === 403 && error.code === 'invalid_member') ||
+              (error.status === 409 && error.code === 'project_directory_full'))) {
+            delete creations[key];
+            await main.save();
+            if (error.code === 'project_directory_full') throw new MessageError('The organization has reached its project room limit.', 409);
+            throw new MessageError('A selected identity is no longer eligible for this project.', 409);
+          }
+          throw new MessageError('Unable to confirm project creation. Retry the same alias, identities, and policies.', 503);
         }
-        unavailable.delete(id);
-        return await workspace(context);
+        return await readyProject({ room, log }, alias);
+      }
+      if (action === 'changeProject' || action === 'inviteProject') {
+        const changing = action === 'changeProject';
+        const inputFields = request(input, changing ? ['id', 'head', 'action', 'agent'] : ['id', 'head', 'instance']);
+        const id = projectIdentifier(inputFields.id, 32);
+        const head = projectIdentifier(inputFields.head, 32);
+        const project = await projectAtHead(id, head);
+        const { own } = main;
+        const { members, admins } = project.room.membership!;
+        const isAdmin = admins.includes(own);
+        if (!changing) {
+          const instance = projectIdentifier(inputFields.instance, 16);
+          const target = project.room.peers.findIndex(({ instanceId }) => encode(instanceId) === instance);
+          if (!members.includes(target)) throw new MessageError('Choose a current project member instance.');
+          if (!isAdmin && (target === own || membershipAgent(project.room, target) !== membershipAgent(project.room, own))) {
+            throw new MessageError('Only a room administrator or a member of the same identity can issue this invitation.', 403);
+          }
+          const invite = await createRoomInvite(project.room, own, target, nowSeconds(), access.seed);
+          await refreshMain();
+          const latest = await projectAtHead(id, head);
+          await verifyRoomInvite(latest.room, invite, target, nowSeconds());
+          requireCurrent(main);
+          return { id, invite };
+        }
+        const change = inputFields.action;
+        if (change !== 'add' && change !== 'remove' && change !== 'promote' && change !== 'demote') throw new MessageError('Invalid request');
+        if (!isAdmin) throw new MessageError('Only a room administrator can change membership.', 403);
+        const target = projectAgent(main.room, inputFields.agent);
+        if (target === membershipAgent(main.room, own)) throw new MessageError('Choose a project identity other than your own.');
+        if (change === 'add' || change === 'promote') await verifyLiveAgents(project.room, [target], nowSeconds());
+        requireCurrent(main);
+        const log = await changeRoom(main.room, project.log, own, change, target, access.seed).catch((error: Error) => {
+          throw new MessageError(error.message);
+        });
+        const room = await verifyMembership(main.room, log, project.log);
+        try {
+          await publishMembership(main, room, log);
+        } catch (error) {
+          if (error instanceof BrowserResponseError && error.status === 409 && error.code === 'membership_changed') throw staleHead();
+          throw error;
+        }
+        return await readyProject({ room, log }, pins[id].alias);
       }
       if (action === 'inbox') {
         const { ack } = request(input, [], ['ack']);
@@ -283,12 +413,11 @@ export function createClient(access: Access) {
             if (!(error instanceof ProjectUnavailable || (error instanceof MessageError && error.status === 412))) failure ??= error;
           }
         };
-        const unavailableProjects = () => unavailable.size > 0 ? { unavailableProjects: true } : {};
         if (handed) {
           const previous = await read(handed.room, ack === handed.ack ? handed.ack : undefined);
           if (previous?.record) {
             handed = { room: previous.record.room_id, ack: previous.ack };
-            return { ...previous, ...unavailableProjects() };
+            return { ...previous, unavailableProjects: unavailableIds() };
           }
           handed = undefined;
         }
@@ -300,11 +429,11 @@ export function createClient(access: Access) {
           const result = await read(id);
           if (result?.record) {
             handed = { room: id, ack: result.ack };
-            return { ...result, ...unavailableProjects() };
+            return { ...result, unavailableProjects: unavailableIds() };
           }
         }
         if (failure) throw failure;
-        return { record: null, ...unavailableProjects() };
+        return { record: null, unavailableProjects: unavailableIds() };
       }
       if (action === 'send' || action === 'status') {
         const data = action === 'send'

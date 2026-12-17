@@ -1,4 +1,4 @@
-import { decode, fields } from '../../src/local.ts';
+import { decode, encode, fields, type Room } from '../../src/local.ts';
 import { membershipId, verifyMembership, verifyNewSigners, verifyRoomInvite, type RoomLog } from '../../src/membership.ts';
 import { AccessDenied } from './access.ts';
 import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, post, requireCurrent } from './room-state.ts';
@@ -10,6 +10,28 @@ export class ProjectUnavailable extends MessageError {
   constructor(message = 'This project room is unavailable. Ask a room administrator for a current invitation.') {
     super(message, 503);
   }
+}
+
+export function projectIdentifier(value: unknown, length: number) {
+  try {
+    if (typeof value !== 'string') throw new TypeError();
+    decode(value, length);
+    return value;
+  } catch {
+    throw new MessageError('Invalid request');
+  }
+}
+
+export function projectAgent(room: Room, value: unknown) {
+  const agent = projectIdentifier(value, 16);
+  const index = room.peers.findIndex(({ agentId }) => encode(agentId) === agent);
+  if (index < 0) throw new MessageError('Choose an enrolled organization identity.');
+  return index;
+}
+
+export async function publishMembership(root: Context, room: Room, log: RoomLog) {
+  const { ok, id, epoch } = fields(await post(root, 'membership', { log }), 'ok', 'id', 'epoch');
+  if (ok !== true || id !== room.id || epoch !== room.membership!.epoch) throw new Error('Invalid room publication response');
 }
 
 export async function projectListing(root: Context): Promise<Listing> {
@@ -37,7 +59,7 @@ export async function projectListing(root: Context): Promise<Listing> {
   }
 }
 
-export async function verifiedProject(root: Context, listing: Listing, id: string, pin?: ProjectPin, invited = false) {
+export async function verifiedProject(root: Context, listing: Listing, id: string, pin?: Pick<ProjectPin, 'log'>, invited = false) {
   const log = listing.get(id);
   if (!log) throw new ProjectUnavailable();
   try {

@@ -597,6 +597,9 @@ project room. It uses the same organization, relay, certificate chain,
 prekey policy and retention policy. Its message sequence, prekeys and
 session state are separate.
 
+Passkey users can [create and manage projects in the hosted inbox](browser.md#manage-a-project).
+The browser and CLI accept the same signed room invitations.
+
 For example, start with three enrolled agents. On the author's host run
 
 ```sh
@@ -613,6 +616,9 @@ Give the reviewer the signed invitation file over a trusted channel.
 Confirm who sent it and which room ID to expect. Each invitation names
 one recipient and the current membership head. On the reviewer's host,
 compare the roster to the expected project. The alias is local to each host.
+The CLI requires the recipient to own the file with mode `0600`.
+If a browser download or file transfer changed those permissions, run
+`chmod 600 reviewer.invite` on the recipient's copy.
 
 ```sh
 darkband room list --json

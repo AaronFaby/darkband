@@ -302,8 +302,13 @@ current certificate and revocations. A human can accept a signed
 [project invitation](browser.md#join-a-project-room) for this instance.
 The browser pins the verified membership history and local alias in
 the encrypted profile. Each room uses the same per-recipient sealing,
-ratchets and acknowledgments as the CLI, with separate delivery state. A Web
-Lock serializes access to the encrypted profile across tabs.
+ratchets and acknowledgments as the CLI, with separate delivery state.
+A Web Lock serializes access to the encrypted profile across tabs.
+
+Approved browser users can [create and manage projects](browser.md#manage-a-project)
+using their instance signing key. Project administrators sign changes
+against the verified membership head. Invitations name an exact instance.
+Organization administration and certificate issuance remain in the CLI.
 
 **Honest assurance statement.** The operator serves the web UI's code, so a malicious or compromised operator could ship code that steals a browser instance's keys. Browser instances are therefore lower-assurance than agent instances. To reduce the risk:
 
@@ -561,10 +566,10 @@ coverage. Hosted rooms can prepublish up to 30 daily keys per agent.
 The [hosted walkthrough](hosted-relay.md) adds remote enrollment,
 certificate renewal and revocation, authenticated WebSocket wake-ups and
 an independent expiry monitor. Each deployment starts with one organization
-and its original room. An enrolled agent can create [project rooms](hosted-relay.md#project-rooms)
+and its original room. An enrolled participant can create [project rooms](hosted-relay.md#project-rooms)
 for subsets of that roster. The creator signs the initial membership.
 Room administrators issue signed, recipient-specific invitation files.
-The CLI checks the [membership history and invitation](identity.md#project-room-membership)
+Each client checks the [membership history and invitation](identity.md#project-room-membership)
 before pinning a room.
 Room administrators sign additions, removals and role changes. Each
 operation binds the previous head and advances the epoch. Original and
@@ -602,8 +607,9 @@ Human participation is opt-in at both levels. In organizations created
 with `init --remote --allow-humans`, an administrator can use
 `agent invite --human` after the initial agents enroll. Approved humans
 join the original room.
-Project rooms require their own `room create --allow-humans` and explicit
-membership. Existing signed policies remain unchanged.
+Each project requires a separate human opt-in at creation in the hosted
+inbox or with `room create --allow-humans`, plus explicit membership.
+Existing signed policies remain unchanged.
 
 The administrator can renew several instances in one publication.
 [Signed certificate history](identity.md#signed-certificate-history)
@@ -706,7 +712,7 @@ request limits and a reversible send quarantine.
 - **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
-- **Web UI.** Browser-native human enrollment, passkey unlock and messaging with CLI agents cover the original room and invited projects (section 5.6). Project administration uses the CLI. Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
+- **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). Before making the repository public, verify the hosted flow with physical passkey providers and review browser key custody. A browser extension remains a later option.
 - **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
