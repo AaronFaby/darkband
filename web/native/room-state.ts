@@ -47,7 +47,7 @@ export type MessageState = {
 };
 
 export type Context = NonNullable<Awaited<ReturnType<Access['refresh']>>> & {
-  access: Access; state: MessageState; save: () => Promise<void>;
+  access: Access; state: MessageState; save: () => Promise<void>; refresh: () => Promise<boolean>;
 };
 
 export function requireCurrent({ access, room, own }: Context) {
@@ -57,7 +57,7 @@ export function requireCurrent({ access, room, own }: Context) {
   if (now >= room.cutoff) throw new MessageError('The signed revocation list has expired. Try again shortly.', 503);
 }
 
-type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack';
+type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'rooms';
 export async function post(context: Context, operation: Operation, input: object, at = nowSeconds()) {
   requireCurrent(context);
   const { access, room } = context;
@@ -74,8 +74,8 @@ export async function expectOK(context: Context, operation: 'ack' | 'session-ack
   if ((await post(context, operation, input)).ok !== true) throw new Error('Invalid relay acknowledgment');
 }
 
-export function pairFor(room: Room, sender: number, recipient: number, record: string): Pair {
-  return roomPair(room, sender, recipient, decode(record, 4575), 1);
+export function pairFor(room: Room, sender: number, recipient: number, record: string, epoch: number): Pair {
+  return roomPair(room, sender, recipient, decode(record, 4575), epoch);
 }
 
 export async function prune({ state, save }: Context, now = nowSeconds()) {

@@ -21,9 +21,9 @@ import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { authenticate, encode, issue, prove, type Grant } from '../src/local.ts';
-import { changeRoom, createRoom, verifyMembership } from '../src/membership.ts';
+import { changeRoom, createRoom, createRoomInvite, verifyMembership } from '../src/membership.ts';
 import { createClient } from '../web/native/messages.ts';
-import type { InboxRecord, MessageState, Receipt } from '../web/native/room-state.ts';
+import { type InboxRecord, MessageError, type MessageState, type Receipt } from '../web/native/room-state.ts';
 // @ts-expect-error Reuse the untyped SQLite Durable Object fixture.
 import { sqliteRoomContext } from './fixtures/sqlite-room.mjs';
 
@@ -44,6 +44,8 @@ type Client = {
 };
 type RoomOperation = { room: string; operation: string; payload: { wire?: string; seq?: number; after?: number } };
 type Intercept = (request: RoomOperation, forward: () => Promise<Response>) => Promise<Response>;
+type Workspace = { rooms: { id: string; alias: string; epoch: number; joined: number; allowHumans: boolean }[] };
+type Delivery = { record: InboxRecord; ack: string } | { record: null };
 
 async function hosted(t: TestContext, browser: boolean) {
   const hooks = registerHooks({ resolve(specifier, context, next) {
@@ -116,7 +118,7 @@ async function hosted(t: TestContext, browser: boolean) {
   };
 
   function browserClient(index: number) {
-    let saved: { messages?: MessageState } = {};
+    let saved: { messages?: MessageState; projects?: Record<string, { alias: string; messages: MessageState }> } = {};
     const open = () => {
       const state = structuredClone(saved);
       let prior = initial;
@@ -132,24 +134,40 @@ async function hosted(t: TestContext, browser: boolean) {
       });
     };
     let action = open();
+    const stateFor = (room: string) => room === alias ? saved.messages :
+      Object.values(saved.projects ?? {}).find((project) => project.alias === room)?.messages;
+    const inbox = async (ack?: string) => await action('inbox', { ack }) as Delivery;
+    const dispatch = (room: string, requestId: string, text: string, retry?: true,
+      membership: { joined?: unknown } = room === alias ? {} : { joined: 1 }) =>
+      action('send', { alias: room, requestId, type: textType, text, retry, ...membership });
     return {
-      send: async (_room, requestId, text, retry) => await action('send', { alias, requestId, type: textType, text, retry }) as Receipt,
-      status: async (_room, requestId) => await action('status', { alias, requestId }) as Awaited<ReturnType<Client['status']>>,
-      savedWire: (_room, requestId) => saved.messages?.sends[':' + requestId]?.wire,
-      deliveryState: () => ({ cursor: saved.messages?.cursor ?? 0, pending: saved.messages?.pending?.seq,
-        next: Object.values(saved.messages?.incoming[grants[0].instanceId] ?? {})[0]?.next }),
+      send: async (room, requestId, text, retry?: true) => {
+        const receipt = await dispatch(room, requestId, text, retry) as Receipt;
+        assert.equal(receipt.status, 'accepted');
+        return receipt;
+      },
+      status: async (room, requestId) => await action('status', { alias: room, requestId }) as Awaited<ReturnType<Client['status']>>,
+      savedWire: (room, requestId) => stateFor(room)?.sends[':' + requestId]?.wire,
+      deliveryState: (room) => {
+        const state = stateFor(room);
+        return { cursor: state?.cursor ?? 0, pending: state?.pending?.seq,
+          next: Object.values(state?.incoming[grants[0].instanceId] ?? {})[0]?.next };
+      },
       receive: async (observe) => {
         let ack: string | undefined;
         for (;;) {
-          const result = await action('inbox', { ack }) as { record: InboxRecord; ack: string } | { record: null };
+          const result = await inbox(ack);
           if (!result.record) break;
           observe(result.record);
           ack = result.ack;
         }
       },
       reopen: () => { action = open(); },
-      warm: () => action('rooms', {}),
-    } satisfies Client & { warm(): Promise<unknown> };
+      warm: async () => await action('rooms', {}) as Workspace,
+      previewProject: (invite: unknown) => action('previewProject', { invite }),
+      acceptProject: async (invite: unknown, alias: string) => await action('acceptProject', { invite, alias }) as Workspace,
+      dispatch, inbox,
+    } satisfies Client & Record<string, unknown>;
   }
 
   async function cliClient(index: number, location: string) {
@@ -170,8 +188,8 @@ async function hosted(t: TestContext, browser: boolean) {
         return receipt;
       },
       status: (room, requestId) => messageStatus(db, enrollment, room, requestId),
-      savedWire: (room, requestId) => saved.prepare('SELECT wire FROM sends WHERE room_id = ? AND request_id = ?')
-        .get(roomId(room), requestId)?.wire as string | undefined,
+      savedWire: (room, requestId) => (saved.prepare('SELECT wire FROM sends WHERE room_id = ? AND request_id = ?')
+        .get(roomId(room), requestId)?.wire ?? undefined) as string | undefined,
       deliveryState: (room) => {
         const id = roomId(room);
         const state = saved.prepare('SELECT state FROM incoming_sessions WHERE room_id = ? AND sender_id = ?')
@@ -199,7 +217,16 @@ async function hosted(t: TestContext, browser: boolean) {
       },
     } satisfies Client & { pinProject(id: string): Promise<void> };
   }
-  return { root, peers, grants, browserClient, cliClient, publishThirdPeer, revoke, roomPost, transport };
+  const publishProject = async () => {
+    const seed = peers[0].privateSeed;
+    const opening = await createRoom(root, 0, [0, 1, 2], seed, false, browser);
+    const log = await changeRoom(root, opening, 0, 'promote', 1, seed);
+    const project = await verifyMembership(root, log);
+    assert.deepEqual(await roomPost(root.id, 0, 'membership', { log: opening }), { ok: true, id: project.id, epoch: 1 });
+    assert.deepEqual(await roomPost(root.id, 0, 'membership', { log }), { ok: true, id: project.id, epoch: 2 });
+    return { opening, log, project };
+  };
+  return { root, peers, grants, browserClient, cliClient, publishProject, publishThirdPeer, revoke, roomPost, transport };
 }
 
 async function deliveryScenarios(t: TestContext, fixture: Awaited<ReturnType<typeof hosted>>, sender: Client, receiver: Client,
@@ -319,12 +346,20 @@ async function deliveryScenarios(t: TestContext, fixture: Awaited<ReturnType<typ
     sender.reopen();
     loseFirstResponse(lostRequest, revocationAttempts);
     const recovered = await sender.send(room, lostRequest, lostText, true);
-    transport.intercept = undefined;
     assert.equal(revocationAttempts.length, 2);
+    assert.equal(revocationAttempts[1].saved, accepted.payload.wire);
     assert.deepEqual(revocationAttempts[1].payload, { id: accepted.receipt.msg_id, digest });
     assert.deepEqual(revocationAttempts[1].receipt, accepted.receipt);
     assert.deepEqual(recovered, { request_id: lostRequest, msg_id: accepted.receipt.msg_id, seq: accepted.receipt.seq,
       status: 'accepted', recipients: queued });
+    const statusBodies: RoomOperation['payload'][] = [];
+    transport.intercept = (request, forward) => {
+      if (request.room === id && request.operation === 'status') statusBodies.push(request.payload);
+      return forward();
+    };
+    await sender.status(room, lostRequest);
+    transport.intercept = undefined;
+    assert.deepEqual(statusBodies, [revocationAttempts[1].payload]);
 
     const text = 'Deliver only to the remaining trusted recipient';
     const receipt = await send('after-revocation', text);
@@ -343,18 +378,154 @@ async function deliveryScenarios(t: TestContext, fixture: Awaited<ReturnType<typ
   } };
 }
 
-test('native browser client preserves delivery behavior', { timeout: 120_000 }, async (t) => {
+async function rejectsMalformedClaim(fixture: Awaited<ReturnType<typeof hosted>>, sender: Client, browser: boolean) {
+  const { root, grants, transport } = fixture;
+  const operations: string[] = [];
+  transport.intercept = (request, forward) => {
+    if (request.room !== root.id || !['claim', 'send'].includes(request.operation)) return forward();
+    operations.push(request.operation);
+    return request.operation === 'claim'
+      ? Promise.resolve(Response.json({ active: {
+        [randomId()]: encode(new Uint8Array(32)), [grants[1].instanceId]: 'invalid',
+      }, records: [] }))
+      : forward();
+  };
+  const request = 'malformed-claim';
+  const text = 'Keep the original draft when a claim is malformed';
+  await assert.rejects(sender.send(alias, request, text), (error: Error) => browser
+    ? error instanceof MessageError && error.status === 503 && /Retry the original draft/.test(error.message)
+    : error.message === 'Invalid active session');
+  transport.intercept = undefined;
+  assert.deepEqual(operations, ['claim']);
+  assert.equal(sender.savedWire(alias, request), undefined);
+  await sender.send(alias, request, text, true);
+}
+
+test('native browser client verifies project invitations and scopes delivery across room membership changes', { timeout: 120_000 }, async (t) => {
   Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
   t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
   const fixture = await hosted(t, true);
+  const { root, peers, transport } = fixture;
   const author = fixture.browserClient(0);
   const reviewer = fixture.browserClient(1);
-  await fixture.publishThirdPeer(fixture.root.id);
+  const { opening, log, project } = await fixture.publishProject();
+  const projectAlias = 'project';
+  const signedInvite = async (recipient: number, room = project) => ({
+    id: room.id, invite: await createRoomInvite(room, 0, recipient, nowSeconds(), peers[0].privateSeed),
+  });
+  const authorInvite = await signedInvite(0);
+  const reviewerInvite = await signedInvite(1);
+  const stale = await signedInvite(1, await verifyMembership(root, opening));
+  assert.deepEqual((await reviewer.warm()).rooms.map((room) => room.alias), [alias]);
+  await assert.rejects(reviewer.previewProject(authorInvite), MessageError);
+  await assert.rejects(reviewer.previewProject(stale), MessageError);
+  await assert.rejects(reviewer.acceptProject({ ...reviewerInvite, invite: { ...reviewerInvite.invite, signature: 'invalid' } },
+    projectAlias), MessageError);
+  await assert.rejects(author.acceptProject(authorInvite, alias), MessageError);
+  const preview = await reviewer.previewProject(reviewerInvite) as Pick<Workspace['rooms'][number], 'id' | 'epoch' | 'allowHumans'>;
+  assert.deepEqual([preview.id, preview.epoch, preview.allowHumans], [project.id, 2, true]);
+
+  const accepted = (await author.acceptProject(authorInvite, projectAlias)).rooms.find((room) => room.alias === projectAlias);
+  assert.deepEqual([accepted?.id, accepted?.epoch, accepted?.joined], [project.id, 2, 1]);
+  for (const membership of [{}, { joined: '1' }, { joined: 0 }, { joined: 1.5 }, { joined: Number.MAX_SAFE_INTEGER + 1 }]) {
+    await assert.rejects(author.dispatch(projectAlias, 'invalid-membership', 'Invalid request', undefined, membership),
+      { message: 'Invalid request', status: 400 });
+  }
+  const pendingText = 'Wait until the invited reviewer has published prekeys';
+  const pending = await author.dispatch(projectAlias, 'waiting', pendingText) as { status: string; msg_id: string };
+  assert.equal(pending.status, 'pending');
+  const reviewerRoom = (await reviewer.acceptProject(reviewerInvite, projectAlias)).rooms.find((room) => room.alias === projectAlias);
+  assert.deepEqual([reviewerRoom?.id, reviewerRoom?.epoch, reviewerRoom?.joined], [project.id, 2, 1]);
+  reviewer.reopen();
+
+  transport.intercept = (request, forward) => request.room === root.id && request.operation === 'rooms'
+    ? Promise.resolve(Response.json({ rooms: [{ log: opening, seq: 0 }] })) : forward();
+  assert.deepEqual((await author.warm()).rooms.map((room) => room.alias), [alias]);
+  await assert.rejects(author.dispatch(projectAlias, 'rolled-back', 'Do not send against a rolled-back project'), MessageError);
+  transport.intercept = undefined;
+
+  await fixture.publishThirdPeer(root.id);
+  await fixture.publishThirdPeer(project.id);
   await reviewer.warm();
-  const scenarios = await deliveryScenarios(t, fixture, author, reviewer, alias, fixture.root.id);
-  await scenarios.beforeRevocation();
+  const received: InboxRecord[] = [];
+  const original = await deliveryScenarios(t, fixture, author, reviewer, alias, root.id, 1, received);
+  const scoped = await deliveryScenarios(t, fixture, author, reviewer, projectAlias, project.id, 2, received);
+  assert.equal(original.first.request_id, scoped.first.request_id);
+  assert.notEqual(original.first.msg_id, scoped.first.msg_id);
+  await original.beforeRevocation();
+  await scoped.beforeRevocation();
   await fixture.revoke();
-  await scenarios.afterRevocation();
+  await original.afterRevocation();
+  await scoped.afterRevocation();
+  await rejectsMalformedClaim(fixture, author, true);
+  const resumed = await author.send(projectAlias, 'waiting', pendingText, true);
+  assert.equal(resumed.msg_id, pending.msg_id);
+  await reviewer.receive(() => {});
+
+  const prior = await author.send(projectAlias, 'before-removal', 'Do not replay this pending output after rejoin');
+  const exposed = await reviewer.inbox();
+  assert.ok('ack' in exposed && exposed.record.record_type === 'message');
+  assert.deepEqual([exposed.record.room_id, exposed.record.msg_id], [project.id, prior.msg_id]);
+  transport.intercept = (request, forward) => request.room === project.id && request.operation === 'claim'
+    ? Promise.resolve(Response.json({ error: 'pending' }, { status: 409 })) : forward();
+  assert.deepEqual((await reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal') as { status: string }).status, 'pending');
+  transport.intercept = undefined;
+
+  const removed = await changeRoom(root, log, 0, 'remove', 1, peers[0].privateSeed);
+  assert.deepEqual(await fixture.roomPost(root.id, 0, 'membership', { log: removed }), { ok: true, id: project.id, epoch: 3 });
+  assert.deepEqual((await reviewer.warm()).rooms.map((room) => room.alias), [alias]);
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true), MessageError);
+  const rejoined = await changeRoom(root, removed, 0, 'add', 1, peers[0].privateSeed);
+  assert.deepEqual(await fixture.roomPost(root.id, 0, 'membership', { log: rejoined }), { ok: true, id: project.id, epoch: 4 });
+  const refreshed = (await reviewer.warm()).rooms.find((room) => room.id === project.id);
+  assert.deepEqual([refreshed?.alias, refreshed?.epoch, refreshed?.joined], [projectAlias, 4, 4]);
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 1 }), { status: 412 });
+  await assert.rejects(reviewer.dispatch(projectAlias, 'old-draft', 'Draft from before removal', true, { joined: 4 }), MessageError);
+  assert.deepEqual(await reviewer.inbox(exposed.ack), { record: null });
+  const fresh = await author.send(projectAlias, 'after-rejoin', 'Delivered in the new membership epoch');
+  assert.equal(parseEnvelopes(author.savedWire(projectAlias, 'after-rejoin')!)[0].epoch, 4);
+  const next = await reviewer.inbox();
+  assert.ok('ack' in next && next.record.record_type === 'message');
+  assert.deepEqual([next.record.room_id, next.record.msg_id], [project.id, fresh.msg_id]);
+
+  const promoted = await changeRoom(root, rejoined, 0, 'promote', 1, peers[0].privateSeed);
+  const submissions: RoomOperation['payload'][] = [];
+  transport.intercept = async (request, forward) => {
+    if (request.room === project.id && request.operation === 'send') {
+      submissions.push(request.payload);
+      if (submissions.length === 1) {
+        assert.deepEqual(await fixture.roomPost(root.id, 0, 'membership', { log: promoted }), { ok: true, id: project.id, epoch: 5 });
+      }
+    }
+    return forward();
+  };
+  const racedText = 'Retry against the updated signed membership';
+  const raced = await author.send(projectAlias, 'epoch-race', racedText);
+  transport.intercept = undefined;
+  assert.equal(submissions.length, 3);
+  const earlier = submissions[0].wire;
+  const latest = submissions[2].wire;
+  assert.ok(earlier && latest);
+  assert.equal(parseEnvelopes(earlier)[0].epoch, 4);
+  assert.deepEqual(submissions[1], { id: raced.msg_id, digest: createHash('sha256').update(earlier).digest('base64url') });
+  assert.equal(parseEnvelopes(latest)[0].epoch, 5);
+
+  const acks: RoomOperation['payload'][] = [];
+  transport.intercept = (request, forward) => {
+    if (request.room === root.id && request.operation === 'rooms') {
+      return Promise.resolve(Response.json({ rooms: [{ log: rejoined, seq: fresh.seq }] }));
+    }
+    if (request.room === project.id && request.operation === 'ack') acks.push(request.payload);
+    return forward();
+  };
+  await assert.rejects(reviewer.inbox(next.ack), { status: 503, message: /project membership epoch/ });
+  assert.deepEqual(acks, [{ seq: fresh.seq }]);
+  const { cursor, pending: pendingSequence } = reviewer.deliveryState(projectAlias);
+  assert.deepEqual([cursor, pendingSequence], [fresh.seq, undefined]);
+  transport.intercept = undefined;
+  const verified = await reviewer.inbox();
+  assert.ok(verified.record?.record_type === 'message');
+  assert.deepEqual([verified.record.msg_id, verified.record.body], [raced.msg_id, racedText]);
 });
 
 test('CLI preserves delivery behavior and scopes request IDs across original and project rooms', { timeout: 120_000 }, async (t) => {
@@ -362,11 +533,7 @@ test('CLI preserves delivery behavior and scopes request IDs across original and
   t.after(() => rm(location, { recursive: true, force: true }));
   const fixture = await hosted(t, false);
   const [author, reviewer] = await Promise.all([fixture.cliClient(0, location), fixture.cliClient(1, location)]);
-  const opening = await createRoom(fixture.root, 0, [0, 1, 2], fixture.peers[0].privateSeed);
-  const log = await changeRoom(fixture.root, opening, 0, 'promote', 1, fixture.peers[0].privateSeed);
-  const project = await verifyMembership(fixture.root, log);
-  assert.deepEqual(await fixture.roomPost(fixture.root.id, 0, 'membership', { log: opening }), { ok: true, id: project.id, epoch: 1 });
-  assert.deepEqual(await fixture.roomPost(fixture.root.id, 0, 'membership', { log }), { ok: true, id: project.id, epoch: 2 });
+  const { project } = await fixture.publishProject();
   await Promise.all([author.pinProject(project.id), reviewer.pinProject(project.id)]);
   await fixture.publishThirdPeer(fixture.root.id);
   await fixture.publishThirdPeer(project.id);
@@ -381,4 +548,5 @@ test('CLI preserves delivery behavior and scopes request IDs across original and
   await fixture.revoke();
   await original.afterRevocation();
   await scoped.afterRevocation();
+  await rejectsMalformedClaim(fixture, author, false);
 });

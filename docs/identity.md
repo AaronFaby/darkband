@@ -190,11 +190,11 @@ a specific head for 24 hours. A current administrator instance can invite
 any current member instance. A current member can also invite a sibling
 of its own agent from its locally pinned project. An eligible new sibling of a
 member agent inherits its project role and pins that project by accepting
-an invitation. The CLI verifies the entire signed history, both instances'
+an invitation. The CLI and hosted inbox verify the entire signed history, both instances'
 current credentials, the inviter's authority, the intended recipient
-and the exact head. It allows the inviter's clock to run up to five minutes
-ahead and enforces the expiry time. It saves the verified history and
-rejects rollback or forks. Later changes require current credentials for
+and the exact head. They allow the inviter's clock to run up to five minutes
+ahead and enforce the expiry time. Each client saves the verified history
+and rejects rollback or forks. Later changes require current credentials for
 each signer beyond the saved checkpoint. A fresh invitation can attest to
 a longer history if an earlier signer is no longer active. The relay can
 still withhold a change a client has never seen.

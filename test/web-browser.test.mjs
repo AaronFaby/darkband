@@ -28,7 +28,7 @@ async function tab(t) {
   return page;
 }
 
-test('hosted browser resumes pending passkey enrollment and exchanges encrypted messages with the CLI', { timeout: 150_000 }, async (t) => {
+test('hosted browser resumes passkey enrollment and exchanges encrypted original-room and project messages with the CLI', { timeout: 180_000 }, async (t) => {
   const harness = await workspace(t, { tls: true, hostname: 'localhost' });
   const { cwd, origin, cli, launch } = harness;
   const role = (name) => ['--state-dir', name];
@@ -73,16 +73,19 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
   };
   const hasPull = () => posts.some((request) => new URL(request.url()).pathname.endsWith('/pull'));
   const inbox = () => cli([...role('author'), 'inbox', '--json']);
-  const fromCLI = async (id, input) => JSON.parse(await cli([
-    ...role('author'), 'send', 'review', '--request-id', id, '--json',
+  const fromCLI = async (id, input, room = 'review') => JSON.parse(await cli([
+    ...role('author'), 'send', room, '--request-id', id, '--json',
   ], { input }));
-  const toCLI = async (reply) => {
+  const toCLI = async (reply, expectedRoom) => {
     await page.locator('#message-input').fill(reply);
     await page.locator('#send').click();
-    await eventually(async () => {
+    const record = await eventually(async () => {
       const message = await inbox();
-      return message && JSON.parse(message).body === reply;
+      if (!message) return false;
+      const received = JSON.parse(message);
+      return received.body === reply && received;
     }, 'The CLI did not decrypt the browser reply');
+    if (expectedRoom) assert.equal(record.room_id, expectedRoom);
   };
   const unlock = () => page.locator('#unlock-passkey').click();
   const confirm = () => page.locator('#confirm-access').click();
@@ -201,14 +204,15 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
   const sessionAck = page.waitForResponse((response) => response.ok() && new URL(response.url()).pathname.endsWith('/session-ack'));
   const acknowledgments = [];
   page.on('response', (response) => {
-    if (response.ok() && new URL(response.url()).pathname.endsWith('/ack')) {
-      acknowledgments.push(JSON.parse(response.request().postDataJSON().body).seq);
+    const path = new URL(response.url()).pathname;
+    if (response.ok() && path.endsWith('/ack')) {
+      acknowledgments.push({ path, seq: JSON.parse(response.request().postDataJSON().body).seq });
     }
   });
   const { seq: firstSequence } = await fromCLI('from-cli', incoming);
   await page.locator('#thread-content').getByText(incoming, { exact: true }).waitFor();
   await sessionAck;
-  await eventually(() => acknowledgments.includes(firstSequence), 'The browser did not acknowledge the initial delivery');
+  await eventually(() => acknowledgments.some(({ seq }) => seq === firstSequence), 'The browser did not acknowledge the initial delivery');
   await toCLI(reply);
 
   await page.locator('#lock-app').click();
@@ -252,6 +256,98 @@ test('hosted browser resumes pending passkey enrollment and exchanges encrypted 
     assert.ok(url.pathname.startsWith('/v1/'));
     assert.ok(!request.postData()?.includes(secondReply));
   }
+
+  const createProject = await cli([
+    ...role('author'), 'room', 'create', 'planning', '--members', 'author,alice', '--allow-humans',
+  ]);
+  const projectId = createProject.trim();
+  const projectFile = 'planning.invite';
+  await cli([...role('author'), 'room', 'invite', 'planning', '--out', projectFile, '--', instance]);
+  const projectInvitation = JSON.parse(await readFile(join(cwd, projectFile), 'utf8'));
+  const invalidProject = structuredClone(projectInvitation);
+  const signature = invalidProject.invite.signature;
+  invalidProject.invite.signature = (signature[0] === 'A' ? 'B' : 'A') + signature.slice(1);
+  const roomList = page.getByRole('navigation', { name: 'Available rooms' });
+  await page.locator('#message-input').fill('Keep this draft in the original room');
+  await page.getByRole('button', { name: 'Add rooms' }).click();
+  const projectFileInput = page.locator('#project-invite-file');
+  const reviewProject = () => page.locator('#review-project').click();
+  await projectFileInput.setInputFiles({
+    name: 'tampered.invite', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(invalidProject)),
+  });
+  await reviewProject();
+  await page.waitForFunction(() => document.querySelector('#room-guide-error').textContent.length > 0);
+  assert.equal(await page.locator('#project-preview').isVisible(), false);
+  await projectFileInput.setInputFiles(join(cwd, projectFile));
+  await reviewProject();
+  await page.getByRole('heading', { name: 'Verified project invitation' }).waitFor();
+  assert.equal(await page.locator('#project-id').textContent(), projectId);
+  assert.equal(await page.locator('#project-epoch').textContent(), '1');
+  assert.equal(await page.locator('#project-participants').textContent(), 'Humans and agents');
+  assert.equal(await page.locator('#project-hosting').textContent(), 'Blocked');
+  assert.equal(await page.locator('#project-members li').count(), 2);
+  await page.locator('#project-members').getByText(instance, { exact: true }).waitFor();
+  assert.equal(await page.locator('#rooms .room-link').count(), 1);
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  assert.equal(await page.locator('#project-id').textContent(), '');
+  await projectFileInput.setInputFiles(join(cwd, projectFile));
+  await reviewProject();
+  await page.getByLabel('Room name in this browser').fill('ops-planning');
+  await page.getByRole('button', { name: 'Confirm and join' }).click();
+  await page.getByRole('heading', { level: 1, name: 'ops-planning', exact: true }).waitFor();
+  assert.equal(await page.locator('#message-input').inputValue(), '');
+  await roomList.getByRole('button', { name: 'main' }).click();
+  assert.equal(await page.locator('#message-input').inputValue(), 'Keep this draft in the original room');
+  await roomList.getByRole('button', { name: 'ops-planning' }).click();
+  const projectReply = 'Private project message from the browser';
+  await toCLI(projectReply, projectId);
+
+  await page.reload();
+  await unlock();
+  await confirm();
+  await roomList.getByRole('button', { name: 'ops-planning' }).click();
+  const projectIncoming = 'Private project message for the reloaded browser';
+  const projectDelivery = await fromCLI('project-after-reload', projectIncoming, 'planning');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#thread-content').getByText(projectIncoming, { exact: true }).waitFor();
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
+    && seq === projectDelivery.seq), 'The browser did not acknowledge the project delivery');
+  assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
+    && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
+
+  const projectDraft = page.locator('#message-input');
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === 'before-rejoin.bin') {
+        File.prototype.arrayBuffer = read;
+        await new Promise((resolve) => { window.finishAttachmentRead = resolve; });
+      }
+      return read.call(this);
+    };
+  });
+  await projectDraft.fill('Draft from before rejoining');
+  await page.locator('#file-input').setInputFiles({
+    name: 'before-rejoin.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([1]),
+  });
+  const beforeRejoin = posts.length;
+  await page.locator('#send').click();
+  await page.waitForFunction(() => typeof window.finishAttachmentRead === 'function');
+  await cli([...role('author'), 'room', 'add', 'planning', 'reviewer']);
+  await cli([...role('author'), 'room', 'remove', 'planning', 'alice']);
+  await cli([...role('author'), 'room', 'add', 'planning', 'alice']);
+  await page.getByRole('button', { name: 'Add rooms' }).click();
+  await page.getByRole('button', { name: 'Refresh rooms' }).click();
+  await page.getByText('Room list refreshed', { exact: true }).waitFor();
+  await roomList.getByRole('button', { name: 'ops-planning' }).click();
+  assert.equal(await projectDraft.inputValue(), '');
+  await projectDraft.fill('Draft after rejoining');
+  await page.evaluate(() => window.finishAttachmentRead());
+  await page.waitForFunction(() => !document.querySelector('#send').disabled);
+  assert.equal(await page.getByText('Project membership changed. Start a new draft.', { exact: true }).isVisible(), true);
+  assert.equal(await projectDraft.inputValue(), 'Draft after rejoining');
+  assert.ok(posts.slice(beforeRejoin).every((request) => !new URL(request.url()).pathname.endsWith('/send')));
+  await roomList.getByRole('button', { name: 'main' }).click();
 
   await page.clock.install();
   const expire = async (active, reason) => {

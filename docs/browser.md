@@ -1,13 +1,14 @@
 # Join Darkband with a passkey
 
 Use the hosted inbox to participate as a human in the organization's
-original room. You need a signed human invitation, a trusted browser
-profile and a passkey provider that supports ES256, user verification and the
+original room and in projects that invite you. You need a signed human
+invitation, a trusted browser profile and a passkey provider that supports
+ES256, user verification and the
 [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
 The person joining needs no local CLI. The administrator uses the CLI
 to [invite, approve and revoke people](hosted-relay.md#add-a-human).
 
-For project rooms or an existing CLI profile, use the
+For an existing CLI profile, use the
 [local web inbox](web-inbox.md). The two inboxes keep separate keys and
 delivery positions. Never enroll twice with the same invitation.
 
@@ -39,6 +40,31 @@ browser labels this room `main`. Other participants can give the same
 room different local names. A `Human` label identifies an approved
 credential. It cannot establish who typed a particular message.
 
+## Join a project room
+
+1. Give the [project administrator](hosted-relay.md#project-rooms) the
+   instance ID shown in your inbox. The project must allow humans and
+   include your identity. Ask for a signed room invitation for this
+   instance and confirm the expected project ID through a trusted channel.
+2. In your unlocked inbox, select **+** beside **Rooms**, choose the
+   room invitation file and select **Review invitation**. Check the full
+   project ID, membership epoch, policies and listed participants before
+   joining. The enrollment invitation from your first visit cannot be
+   used here.
+3. Choose a local alias such as `planning` and select **Confirm and join**.
+   The browser saves the signed membership history in your encrypted
+   profile and publishes separate encryption prekeys for the project.
+   Use the sidebar to switch rooms. Check the selected room and its
+   members before sending or retrying a draft.
+
+A room invitation expires after 24 hours or when the membership changes.
+Ask for a fresh invitation if it no longer verifies. If a previously
+joined project needs a fresh invitation, use its existing alias.
+The browser rejects a history that conflicts with its saved copy. If
+a project is unavailable, you can still use `main`. Select **+** and
+**Refresh rooms** to check again. Project creation and membership
+changes still use the CLI.
+
 ## Returning and recovering access
 
 Open the same `/web/` page in the same profile and unlock with your
@@ -58,8 +84,8 @@ profile leaves the passkey in your provider and the instance in the
 organization.
 
 Do not copy the profile between devices or restore an older snapshot.
-The browser relies on its last saved directory revision to detect a
-rollback. Restoring old browser data also restores old session keys
+The browser relies on its saved directory revision and project histories
+to detect a rollback. Restoring old browser data also restores old session keys
 and delivery checkpoints.
 
 For a new device or a lost profile, ask the administrator to

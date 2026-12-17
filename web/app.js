@@ -3,6 +3,7 @@ const namespace = 'http://www.w3.org/2000/svg';
 const phone = matchMedia('(max-width: 600px)');
 const compact = matchMedia('(max-width: 860px)');
 const maxBytes = 96 * 1024;
+const maxInviteBytes = 64 * 1024;
 const maxSessionMessages = 400;
 const pageSize = 60;
 const filesPerPage = 8;
@@ -28,6 +29,7 @@ let idleTimer;
 let toastTimer;
 let pollFailures = 0;
 let polling = false;
+let projectsUnavailable = false;
 let queue = Promise.resolve();
 let apiAbort = new AbortController();
 let lastActivity = Date.now();
@@ -39,11 +41,14 @@ let viewingDelivery;
 let verifiedAt;
 let drafts = new Map();
 let unread = new Map();
+const joinedEpochs = new Map();
 let entries = [];
 let messagesSeen = new Set();
 let downloads = new Set();
 let nativeGate;
 let nativeRequest;
+let projectReview;
+let roomDialogRevision = 0;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -135,13 +140,16 @@ function lock(message, revoke = true) {
   nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
+  projectsUnavailable = false;
   entries = [];
   messagesSeen.clear();
   drafts.clear();
   unread.clear();
+  joinedEpochs.clear();
   viewingDelivery = undefined;
   verifiedAt = undefined;
   sessionDeadline = 0;
+  clearProjectInvite();
   $('rooms-dialog').close();
   $('delivery-dialog').close();
   $('message-input').placeholder = 'Write a message…';
@@ -772,11 +780,16 @@ async function submitMessage(event) {
   try {
     const attachments = await Promise.all(files.map(encodeFile));
     if (signal.aborted || !active()) return;
+    if (native && !workspace.rooms.some(({ id, joined }) => id === room.id && joined === room.joined)) {
+      toast('Project membership changed. Start a new draft.');
+      return;
+    }
     const record = {
       record_type: 'message', room_id: room.id, sender_instance: workspace.self, body, type, attachments,
       at: Date.now(), outgoing: true, sending: true, member: currentMember(),
       input: { alias: room.alias, requestId: crypto.randomUUID(), type, text, attachments, ttl },
     };
+    if (native && room.alias !== 'main') record.input.joined = room.joined;
     remember(record);
     if (drafts.get(room.id) === draft && draft.text === text && draft.type === type
       && draft.ttl === ttl && draft.files.length === files.length && files.every((file, index) => draft.files[index] === file)) {
@@ -816,6 +829,17 @@ async function sendRecord(record, retry = false) {
   } catch (error) {
     if (!signal.aborted && active()) {
       record.error = error.message;
+      if (native && record.input.joined !== undefined && error.status === 412) {
+        clearRoomActivity(record.room_id);
+        if (selected === record.room_id) loadDraft();
+        try {
+          applyRooms(await api('rooms'));
+        } catch {
+          // Keep the rejection visible if the room list could not refresh.
+        }
+        if (!signal.aborted) toast(error.message);
+        return;
+      }
       record.notStarted = !retry && error.status === 409;
       record.rejected = error.status === 400 && /^(Check the message format|Invalid or oversized input|Payload exceeds the wire size limit|This room has no eligible recipients)/.test(error.message);
     }
@@ -895,20 +919,146 @@ function showDelivery(record) {
   void refreshDelivery();
 }
 
+function clearRoomActivity(id) {
+  entries = entries.filter(({ room_id }) => room_id !== id);
+  unread.delete(id);
+  drafts.delete(id);
+  if (viewingDelivery?.room_id === id) {
+    viewingDelivery = undefined;
+    $('delivery-content').replaceChildren();
+    $('delivery-dialog').close();
+  }
+}
+
 function applyRooms(data) {
   if (!active()) return;
+  for (const { id, joined } of data.rooms) {
+    if (joined === undefined) continue;
+    const previous = joinedEpochs.get(id);
+    if (previous !== undefined && joined > previous) clearRoomActivity(id);
+    joinedEpochs.set(id, joined);
+  }
   workspace = data;
   verifiedAt = Date.now();
   if (!currentRoom()) {
+    const previous = selected;
     selected = data.rooms[0]?.id;
     unread.delete(selected);
+    if (previous !== undefined && previous !== selected) {
+      messageLimit = pageSize;
+      sharedFileLimit = filesPerPage;
+      openSearch(false, false);
+    }
   }
   toggleDetails(detailsOpen);
   renderRoom();
 }
 
+function clearProjectInvite() {
+  roomDialogRevision++;
+  projectReview = undefined;
+  $('project-preview').hidden = true;
+  $('project-invite-form').hidden = !native;
+  $('room-guide').hidden = false;
+  $('room-refresh-actions').hidden = false;
+  $('project-invite-form').reset();
+  $('join-project-form').reset();
+  for (const id of ['close-room-guide', 'project-invite-file', 'review-project', 'project-alias', 'back-project', 'join-project']) $(id).disabled = false;
+  $('review-project').textContent = 'Review invitation';
+  $('join-project').textContent = 'Confirm and join';
+  for (const id of ['project-id', 'project-epoch', 'project-participants', 'project-hosting', 'project-members', 'room-guide-error']) $(id).replaceChildren();
+}
+
+async function reviewProject(event) {
+  event.preventDefault();
+  if (!nativeRequest || !$('rooms-dialog').open || $('review-project').disabled) return;
+  const revision = roomDialogRevision;
+  const signal = apiAbort.signal;
+  const current = () => !signal.aborted && $('rooms-dialog').open && roomDialogRevision === revision;
+  const file = $('project-invite-file').files[0];
+  $('room-guide-error').textContent = '';
+  if (!file || file.size > maxInviteBytes) {
+    $('room-guide-error').textContent = 'Choose a signed project invitation file no larger than 64 KB.';
+    return;
+  }
+  $('project-invite-file').disabled = $('review-project').disabled = true;
+  $('review-project').textContent = 'Verifying invitation…';
+  try {
+    let invite;
+    try {
+      invite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()));
+    } catch {
+      throw new Error('The project invitation must contain valid JSON.');
+    }
+    if (!current()) return;
+    const project = await api('previewProject', { invite });
+    if (!current()) return;
+    projectReview = { invite, id: project.id };
+    $('project-id').textContent = project.id;
+    $('project-epoch').textContent = project.epoch;
+    $('project-participants').textContent = project.allowHumans ? 'Humans and agents' : 'Agents only';
+    $('project-hosting').textContent = project.allowCoHosted ? 'Allowed' : 'Blocked';
+    for (const person of project.members) {
+      const row = element('li', 'member');
+      const label = element('div', 'member-label');
+      const certification = element('div', 'member-certification');
+      certification.append(kindBadge(person));
+      if (person.id === workspace.self) certification.append(element('span', 'identity-note', 'You'));
+      if (person.coHosted) certification.append(element('span', 'identity-note', 'Co-hosted'));
+      if (person.admin) certification.append(element('span', 'member-role', 'Admin'));
+      label.append(element('strong', '', person.name), certification, element('code', 'identity-id', person.id));
+      row.append(avatar(person.name, person.id), label);
+      $('project-members').append(row);
+    }
+    $('project-alias').value = project.alias ?? workspace.rooms.find(({ id }) => id === project.id)?.alias ?? '';
+    $('project-invite-form').hidden = $('room-guide').hidden = $('room-refresh-actions').hidden = true;
+    $('project-preview').hidden = false;
+    $('project-preview-title').focus();
+  } catch (error) {
+    if (current()) $('room-guide-error').textContent = error.message;
+  } finally {
+    if (current()) {
+      $('project-invite-file').disabled = $('review-project').disabled = false;
+      $('review-project').textContent = 'Review invitation';
+    }
+  }
+}
+
+async function joinProject(event) {
+  event.preventDefault();
+  if (!nativeRequest || !$('rooms-dialog').open || !projectReview || $('join-project').disabled) return;
+  const signal = apiAbort.signal;
+  const { invite, id } = projectReview;
+  const alias = $('project-alias').value;
+  const controls = ['close-room-guide', 'project-alias', 'back-project', 'join-project'];
+  for (const control of controls) $(control).disabled = true;
+  $('join-project').textContent = 'Joining project…';
+  $('room-guide-error').textContent = '';
+  try {
+    const data = await api('acceptProject', { invite, alias });
+    signal.throwIfAborted();
+    applyRooms(data);
+    if (!data.rooms.some((room) => room.id === id)) throw new Error('This project is currently unavailable. Ask a room administrator for a current invitation.');
+    $('rooms-dialog').close();
+    $('room-query').value = '';
+    selectRoom(id);
+    if (!phone.matches) $('thread').focus();
+    toast(`Joined #${alias}`);
+    schedulePoll(0);
+  } catch (error) {
+    if (!signal.aborted) $('room-guide-error').textContent = error.message;
+  } finally {
+    if (!signal.aborted) {
+      for (const control of controls) $(control).disabled = false;
+      $('join-project').textContent = 'Confirm and join';
+    }
+  }
+}
+
 async function refreshRooms() {
   const signal = apiAbort.signal;
+  const openRevision = $('rooms-dialog').open ? roomDialogRevision : undefined;
+  const stillManaging = () => $('rooms-dialog').open && openRevision === roomDialogRevision && !projectReview;
   $('refresh-rooms').disabled = true;
   $('room-guide-error').textContent = '';
   try {
@@ -918,12 +1068,12 @@ async function refreshRooms() {
       applyRooms(data);
     }
     if (signal.aborted || !active()) return;
-    $('rooms-dialog').close();
+    if (stillManaging()) $('rooms-dialog').close();
     toast(mode === 'demo' ? 'Sample rooms are ready' : 'Room list refreshed');
     if (mode === 'live') schedulePoll(0);
   } catch (error) {
     if (!signal.aborted && active()) {
-      if ($('rooms-dialog').open) $('room-guide-error').textContent = error.message;
+      if (stillManaging()) $('room-guide-error').textContent = error.message;
       else toast(error.message);
     }
   } finally {
@@ -944,16 +1094,19 @@ async function poll() {
   polling = true;
   let delay = 10000;
   try {
-    const { record, ack: next } = await api('inbox', ack ? { ack } : {});
+    const { record, ack: next, joined, unavailableProjects } = await api('inbox', ack ? { ack } : {});
     if (signal.aborted || mode !== 'live') return;
+    const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
+    const partial = unavailableProjects === true;
+    if (projectsUnavailable !== partial || (record && !workspace.rooms.some(matches))) {
+      const data = await api('rooms');
+      signal.throwIfAborted();
+      applyRooms(data);
+      if (mode !== 'live') return;
+    }
+    projectsUnavailable = partial;
     if (record) {
-      if (!workspace.rooms.some(({ id }) => id === record.room_id)) {
-        const data = await api('rooms');
-        signal.throwIfAborted();
-        applyRooms(data);
-        if (mode !== 'live') return;
-        if (!workspace.rooms.some(({ id }) => id === record.room_id)) throw new Error('Room unavailable');
-      }
+      if (!workspace.rooms.some(matches)) throw new Error('Room unavailable');
       const key = JSON.stringify([record.room_id, record.seq, record.msg_id, record.from_seq, record.to_seq]);
       if (!messagesSeen.has(key)) {
         remember({ ...record, at: Date.now() });
@@ -971,7 +1124,8 @@ async function poll() {
     ack = next;
     if (next) delay = 180;
     pollFailures = 0;
-    connection(native ? 'Relay connected' : 'Local Darkband connected', 'online');
+    connection(partial ? 'Relay connected · project rooms unavailable'
+      : native ? 'Relay connected' : 'Local Darkband connected', partial ? 'offline' : 'online');
   } catch (error) {
     if (!signal.aborted && mode === 'live') {
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
@@ -1048,7 +1202,7 @@ function startApp(data) {
   $('app').hidden = false;
   $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Session-only inbox';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
-  $('room-guide').textContent = native ? 'This profile can access the original room. Refresh to verify the room and its current members.'
+  $('room-guide').textContent = native ? 'Choose a signed invitation to join a project. Refresh to verify rooms you’ve already joined.'
     : mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
     : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
   connection(mode === 'demo' ? 'Offline demo' : native ? 'Relay connected' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
@@ -1064,7 +1218,9 @@ function showAccess(data) {
   $('access-instance').textContent = self.id;
   $('access-relay').textContent = data.relay;
   if (native) {
-    $('access-scope').textContent = `Read, acknowledge and send messages in ${data.rooms[0].alias}.`;
+    $('access-scope').textContent = data.rooms.length > 1
+      ? `Read, acknowledge and send messages across ${data.rooms.length} verified rooms.`
+      : `Read, acknowledge and send messages in ${data.rooms[0].alias}.`;
     $('access-session').textContent = 'Up to 1 hour from passkey unlock. Locks after 10 minutes of inactivity.';
   }
   const identity = element('div', 'access-person');
@@ -1188,8 +1344,23 @@ compact.addEventListener('change', () => {
   }
 });
 phone.addEventListener('change', () => { roomsOpen = false; showLayout(); });
-$('room-create').addEventListener('click', () => $('rooms-dialog').showModal());
+$('room-create').addEventListener('click', () => {
+  clearProjectInvite();
+  $('rooms-dialog').showModal();
+});
 $('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
+$('rooms-dialog').addEventListener('cancel', (event) => {
+  if ($('join-project').disabled) event.preventDefault();
+});
+$('rooms-dialog').addEventListener('close', () => {
+  if (!$('rooms-dialog').open) clearProjectInvite();
+});
+$('project-invite-form').addEventListener('submit', reviewProject);
+$('join-project-form').addEventListener('submit', joinProject);
+$('back-project').addEventListener('click', () => {
+  clearProjectInvite();
+  $('project-invite-file').focus();
+});
 $('refresh-rooms').addEventListener('click', refreshRooms);
 $('close-delivery').addEventListener('click', () => $('delivery-dialog').close());
 $('delivery-dialog').addEventListener('close', () => {

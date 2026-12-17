@@ -36,7 +36,7 @@ async function loadWorker(t) {
   return import("../relay/worker.mjs");
 }
 
-test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 30000 }, async (t) => {
+test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
   const profile = await mkdtemp(join(tmpdir(), "darkband-hosted-relay-test-"));

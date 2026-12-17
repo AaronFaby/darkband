@@ -4,7 +4,7 @@ import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody,
 import { recipientEligibility } from '../../src/directory.ts';
 import { encode, fields } from '../../src/local.ts';
 import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
-  type Receipt, sealClaimedSend, sendSubmission } from '../../src/room-send.ts';
+  InvalidActiveClaimsError, type Receipt, sealClaimedSend, sendSubmission, wireDigest } from '../../src/room-send.ts';
 import { BrowserResponseError } from './access.ts';
 import { type Context, DAY, digest, MessageError, nowSeconds, positiveSequence,
   post, randomId, type SendRecord, SESSION_AGE } from './room-state.ts';
@@ -12,7 +12,8 @@ import { type Context, DAY, digest, MessageError, nowSeconds, positiveSequence,
 type SendInput = { requestId: string; type: unknown; text: unknown; attachments?: unknown; ttl?: unknown; retry?: unknown };
 const expired = () => new MessageError('Send expired');
 const changed = (error: unknown) => error instanceof BrowserResponseError &&
-  (error.code === 'directory_changed' || error.code === 'recipients_changed' || error.code === 'session_changed');
+  (error.code === 'directory_changed' || error.code === 'membership_changed' ||
+    error.code === 'recipients_changed' || error.code === 'session_changed');
 const requestKey = (id: string) => ':' + id;
 
 async function stageWire(context: Context, record: SendRecord, payload: Payload) {
@@ -68,12 +69,6 @@ function saveAcceptance(context: Context, record: SendRecord, id: string, sequen
   const receipt: Receipt = { request_id: id, msg_id: record.id, seq: sequence, status: 'accepted', recipients: record.recipients! };
   record.receipt = receipt;
   return receipt;
-}
-
-async function refresh(context: Context) {
-  const latest = await context.access.refresh();
-  if (!latest || latest.room.id !== context.room.id) throw new Error('Unable to verify the current room');
-  Object.assign(context, latest);
 }
 
 async function submit(context: Context, record: SendRecord) {
@@ -132,8 +127,11 @@ export async function send(context: Context, { requestId, type, text, attachment
         if (error instanceof ClaimedSessionChangedError) {
           throw new MessageError('The recipient session changed. Retry the original draft.', 503);
         }
+        if (error instanceof InvalidActiveClaimsError) {
+          throw new MessageError('Unable to verify the active recipient sessions. Retry the original draft.', 503);
+        }
         if (!changed(error) || attempt === 3) throw error;
-        await refresh(context);
+        await context.refresh();
         continue;
       }
       replace = false;
@@ -147,12 +145,12 @@ export async function send(context: Context, { requestId, type, text, attachment
           error.code === 'stale_envelope_timestamp' || error.code === 'invalid_envelope_certificates');
       if ((!rejected && !changed(error)) || attempt === 3) throw error;
       replace = rejected;
-      await refresh(context);
+      await context.refresh();
       continue;
     }
     if (Object.keys(accepted).length === 0 && attempt < 3) {
       replace = true;
-      await refresh(context);
+      await context.refresh();
       continue;
     }
     if (accepted.msg_id !== record.id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay acceptance');
@@ -170,7 +168,7 @@ export async function status(context: Context, id: string) {
   if (record.expires <= nowSeconds()) throw expired();
   if (!record.receipt || !record.wire) throw new MessageError('Send has no saved acceptance. Retry with the original draft.');
   const addressed = parseEnvelopes(record.wire).map(({ recipientInstance }) => encode(recipientInstance));
-  const response = await post(context, 'status', { id: record.id, digest: await digest(record.wire) });
+  const response = await post(context, 'status', { id: record.id, digest: await wireDigest(record.wire) });
   const delivered = deliveryStatuses(response, record.receipt.seq, record.id, record.expires, addressed);
   return { request_id: id, msg_id: record.id, seq: record.receipt.seq, expires_at: record.expires, recipients: record.receipt.recipients.map((entry) =>
     entry.status === 'skipped' ? entry : { instance_id: entry.instance_id, status: delivered.get(entry.instance_id) }) };

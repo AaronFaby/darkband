@@ -21,22 +21,23 @@ type DeliveryStatus = 'queued' | 'pulled' | 'acknowledged';
 
 export class ClaimedRecipientsChangedError extends Error {}
 export class ClaimedSessionChangedError extends Error {}
+export class InvalidActiveClaimsError extends Error {}
 
 export function currentSendSession(state: SendState, epoch: number, now: number) {
   return state.epoch === epoch && state.openedAt <= now && now - state.openedAt < SESSION_AGE;
 }
 
-function activeClaims(value: unknown, instances: readonly string[]): Map<string, string> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid active sessions');
-  return new Map(Object.entries(value).map(([instance, id]) => {
-    if (typeof id !== 'string') throw new Error('Invalid active session');
-    decode(id, 32);
-    if (!instances.includes(instance)) {
-      decode(instance, 16);
-      throw new ClaimedRecipientsChangedError('Active sessions reference a different recipient set');
-    }
-    return [instance, id];
-  }));
+function activeClaims(value: unknown): Map<string, string> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new InvalidActiveClaimsError('Invalid active sessions');
+  try {
+    return new Map(Object.entries(value).map(([instance, id]) => {
+      decodeField(instance, 16);
+      decodeField(id, 32);
+      return [instance, id];
+    }));
+  } catch (error) {
+    throw new InvalidActiveClaimsError('Invalid active session', { cause: error });
+  }
 }
 
 export async function claimSend(message: Message, epoch: number | undefined, instances: readonly string[],
@@ -52,20 +53,21 @@ export async function claimSend(message: Message, epoch: number | undefined, ins
     const response = await post({ id: message.id, exp: message.exp, reconcile: true, sessions: offered,
       ...(epoch !== undefined && { epoch }) }, at);
     if (response === undefined) return 'pending';
-    if (!Object.hasOwn(response, 'unavailable')) {
-      return { ...message, at, active: activeClaims(response.active, instances), records: response.records };
+    const active = activeClaims(response.active);
+    const unavailable = Object.hasOwn(response, 'unavailable') ? activeClaims(response.unavailable) : undefined;
+    if (unavailable && (!unavailable.size || [...unavailable].some(([instance, id]) => active.get(instance) !== id))) {
+      throw new InvalidActiveClaimsError('Invalid unavailable sessions');
     }
+    if ([...active.keys()].some((instance) => !instances.includes(instance))) {
+      throw new ClaimedRecipientsChangedError('Active sessions reference a different recipient set');
+    }
+    if (!unavailable) return { ...message, at, active, records: response.records };
     if (round === 2) return 'unreconciled';
-    const active = activeClaims(response.active, instances);
-    const unavailable = activeClaims(response.unavailable, instances);
-    if (!unavailable.size || [...unavailable].some(([instance, id]) => active.get(instance) !== id)) {
-      throw new Error('Invalid unavailable sessions');
-    }
     if (canReconcile && !canReconcile()) return 'unreconciled';
     // The first reconciliation reveals the active IDs. The next can confirm a saved index is spent.
     offered = [...active].flatMap<SessionOffer>(([instance, session_id]) => {
       const saved = offers.get(session_id);
-      if (saved && saved.instance !== instance) throw new Error('Invalid active session');
+      if (saved && saved.instance !== instance) throw new InvalidActiveClaimsError('Invalid active session');
       const previous = offered.find((offer) => offer.session_id === session_id);
       if (previous?.next === null || (unavailable.has(instance) && (!saved || previous))) {
         return [{ instance, session_id, next: null }];
@@ -131,12 +133,19 @@ export async function sealClaimedSend(room: Room, own: number, { eligible, skipp
   return { ...proposed, recipients, acknowledged };
 }
 
+export async function wireDigest(wire: string): Promise<string> {
+  return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(wire))));
+}
+
 export async function sendSubmission(room: Room, own: number, wire: string, id: string) {
   const { eligible } = await recipientEligibility(room, own, Math.floor(Date.now() / 1000));
   const instances = new Set(eligible.map((index) => encode(room.peers[index].instanceId)));
-  if (parseEnvelopes(wire).every(({ recipientInstance }) => instances.has(encode(recipientInstance)))) return { wire };
-  // Recover a lost acceptance without uploading a wrap for a now-ineligible recipient.
-  return { id, digest: encode(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(wire)))) };
+  const epoch = room.membership?.epoch ?? 1;
+  if (parseEnvelopes(wire).every((entry) => entry.epoch === epoch && instances.has(encode(entry.recipientInstance)))) {
+    return { wire };
+  }
+  // Recover a lost acceptance without uploading wraps from stale membership.
+  return { id, digest: await wireDigest(wire) };
 }
 
 export function deliveryStatuses(response: unknown, sequence: number, messageId: string, expiry: number, addressed: string[]) {

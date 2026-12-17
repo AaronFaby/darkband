@@ -1,6 +1,5 @@
 import { CertificateValidityError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { Receiver } from '../../src/crypto/pairwise.ts';
-import { sameDirectory } from '../../src/directory.ts';
 import { decode, encode } from '../../src/local.ts';
 import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type WireDelivery } from '../../src/room-inbox.ts';
@@ -38,14 +37,6 @@ async function postSessionAcks(context: Context) {
   await context.save();
 }
 
-async function refresh(context: Context) {
-  const verified = await context.access.refresh();
-  if (!verified || verified.room.id !== context.room.id) throw new Error('Unable to verify the current room');
-  if (sameDirectory(verified.directory, context.directory)) return false;
-  Object.assign(context, verified);
-  return true;
-}
-
 async function verifyPending(context: Context, retry = true): Promise<void> {
   const { room, own, state } = context;
   const record = state.pending?.record;
@@ -53,7 +44,7 @@ async function verifyPending(context: Context, retry = true): Promise<void> {
   try {
     await verifyPendingSender(room, own, record.sender_instance, nowSeconds());
   } catch (error) {
-    if (error instanceof CertificateValidityError && retry && await refresh(context)) return verifyPending(context, false);
+    if (error instanceof CertificateValidityError && retry && await context.refresh()) return verifyPending(context, false);
     if (!(error instanceof RevokedCertificateError)) throw error;
     delete state.pending;
     await context.save();
@@ -82,10 +73,11 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
     await acknowledge(context, poll);
   };
   const prepared = await prepareDelivery(context, delivery.wire, nowSeconds,
-    (senderId, messageId) => Object.hasOwn(state.seen, senderId + ':' + messageId), true);
+    (senderId, messageId) => Object.hasOwn(state.seen, senderId + ':' + messageId), !room.membership);
   if (prepared.status === 'refresh') {
-    if (retry && await refresh(context)) return receive(context, delivery, poll, false);
+    if (retry && await context.refresh()) return receive(context, delivery, poll, false);
     if (prepared.error instanceof CertificateValidityError) throw prepared.error;
+    if (prepared.epoch !== undefined) throw new MessageError('Unable to verify the message’s project membership epoch.', 503);
     return reject();
   }
   if (prepared.status === 'rejected') return reject();
@@ -95,7 +87,7 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   const prekeyId = parsed.hasSetup ? encode(parsed.prekeyId) : undefined;
   const key = !stored && prekeyId ? state.prekeys[prekeyId] : undefined;
   if (!stored && !key) return reject();
-  const pair = pairFor(verifiedRoom, senderIndex, own, stored?.record ?? key!.record);
+  const pair = pairFor(verifiedRoom, senderIndex, own, stored?.record ?? key!.record, parsed.epoch);
   const seed = key ? decode(key.seed, 32) : undefined;
   let receiver;
   try {
@@ -145,8 +137,7 @@ export async function ensurePrekeys(context: Context, poll: PollState) {
   poll.refilledAt = nowSeconds();
 }
 
-export async function inbox(context: Context, poll: PollState, ack: unknown) {
-  if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) throw new MessageError('Invalid request');
+export async function confirmDelivery(context: Context, poll: PollState, ack: string) {
   const { state } = context;
   await verifyPending(context);
   if (state.pending && state.pending.ack === ack) {
@@ -155,6 +146,12 @@ export async function inbox(context: Context, poll: PollState, ack: unknown) {
     delete state.pending;
     await context.save();
   }
+  await acknowledge(context, poll);
+}
+
+export async function inbox(context: Context, poll: PollState) {
+  const { state } = context;
+  await verifyPending(context);
   await acknowledge(context, poll);
   if (!state.pending) {
     await postSessionAcks(context);
