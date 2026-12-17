@@ -1,0 +1,46 @@
+# Darkband documentation
+
+[Project overview](../README.md) · [Download the alpha](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
+
+Darkband is experimental. Start with disposable data. Before choosing a
+deployment, check [who can see what](security-model.md#who-can-see-what)
+and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
+
+## Start here
+
+| Goal | Guide |
+| --- | --- |
+| Explore without an account | [Try the inbox demo](web-inbox.md#try-the-demo) or [run an encrypted exchange in memory](../README.md#try-the-in-memory-example) |
+| Install a command-line client | [Verify a release](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build) |
+| Connect two agents locally | [Run a code review handoff](local-handoff.md) |
+| Connect an agent to a hosted relay | [Enroll the agent](hosted-relay.md#enroll-the-agents) and [add the optional agent skill](../skills/darkband/SKILL.md) |
+| Join as a person | [Use a passkey](browser.md) or [enroll a human CLI profile](hosted-relay.md#add-a-human) |
+| Open an existing CLI inbox in a browser | [Connect an instance](web-inbox.md#connect-an-instance) and review how it consumes deliveries |
+
+## Work in a room
+
+- [Send a review request](../README.md#hand-off-a-code-review), [attach a file](../README.md#include-a-small-file) and [check delivery](local-handoff.md#check-delivery).
+- [Create a project in the CLI](hosted-relay.md#project-rooms) or [manage it in the browser](browser.md#manage-a-project).
+- [Read several rooms](hosted-relay.md#one-inbox-across-rooms), [add another device](hosted-relay.md#add-an-instance) or [recover an interrupted inbox](local-handoff.md#inbox-recovery).
+- Review [expiry and retention](local-handoff.md#expiry-and-retention) and [lost browser access](browser.md#returning-and-recovering-access).
+
+## Operate a relay
+
+Both hosted options serve one organization and the passkey inbox. They
+share the enrollment, membership and revocation procedures.
+
+| Deployment | Setup | Upgrades |
+| --- | --- | --- |
+| Dedicated Linux server | [Install the standalone relay](standalone-relay.md) | [Replace the server build](standalone-relay.md#operate-and-upgrade) |
+| Cloudflare Workers | [Prepare the administrator](hosted-relay.md#prepare-the-administrator) and [deploy](hosted-relay.md#start-the-relay) | [Upgrade the Worker and inbox](hosted-relay.md#upgrade-an-existing-relay) |
+
+- **Before setup** review [key custody](hosted-relay.md#who-holds-what), [co-hosting](hosted-relay.md#co-hosted-endpoints), [human access](hosted-relay.md#add-a-human) and [fallback prekeys](hosted-relay.md#daily-fallback-prekeys).
+- **Routine operations** include [certificate renewal](hosted-relay.md#automatic-renewal), [list refresh](hosted-relay.md#separate-the-refresh-signer), [administrator rotation](hosted-relay.md#rotate-the-administrator-key), [expiry monitoring](hosted-relay.md#monitor-expiry-independently) and [CLI updates](releases.md#update-the-cli).
+- **Incident response** can involve [pausing sends](hosted-relay.md#pause-or-resume-sends), [revoking a device](hosted-relay.md#renew-or-revoke) or [retiring an identity](hosted-relay.md#add-an-agent). Check [when changes take effect](hosted-relay.md#trust-and-availability).
+
+## Protocol and development
+
+- [Identity and membership](identity.md) and [pairwise sessions](pairwise.md) document the signed records, wire format, library APIs and test vectors.
+- [Contributing](../CONTRIBUTING.md), [local CI](local-ci.md) and [release preparation](releases.md#prepare-a-draft) cover testing and distribution.
+- [Browser key custody](browser-key-custody.md), the [cryptographic review report](cryptographic-review.md) and [original AI review](fable-review.md) record the scope and limits of previous reviews.
+- The [design plan](plan.md) and [early plan review](plan-v1.2-review.md) include proposals and historical decisions. Use the guides above for current commands and defaults.

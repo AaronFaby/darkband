@@ -20,8 +20,13 @@ npm run relay -- --port 8787 --data-dir .darkband-local/relay
 
 ## Optional standalone build
 
-Use an official, self-contained Node.js 26 distribution on the build
-host. From a fresh checkout, run
+To use the packaged CLI, [download and verify the alpha archive](releases.md#verify-and-run)
+for your platform. Run the local relay from a checkout of the same release
+tag. The packaged CLI includes its runtime. The local relay still uses the
+Node.js and npm setup above.
+
+To build the CLI from source, use an official, self-contained Node.js 26
+distribution on the build host. Run the following from a fresh checkout.
 
 ```sh
 npm ci
@@ -50,7 +55,9 @@ bundled test data and needs no relay, credentials or state directory.
 
 In a second terminal at the project root, create a new test directory.
 The shell function runs the TypeScript CLI from source. To use the packaged
-executable, replace `db=darkband` with `db="$PWD/dist/darkband"`.
+or locally built executable, set `db` to its absolute path. For a local
+build, use `db="$PWD/dist/darkband"`. Use the same `db` value in the
+four-agent setup below.
 
 ```sh
 umask 077

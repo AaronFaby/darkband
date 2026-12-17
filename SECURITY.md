@@ -15,6 +15,10 @@ inbox links, tokens, message contents or unredacted logs.
 
 ## Before using Darkband
 
+Read the [security model](docs/security-model.md) for a breakdown of
+access by role, what the relay stores, where plaintext can persist and
+what changes after revocation.
+
 Darkband is experimental. Use disposable data. Report findings against
 the current development branch (`main`) or identify the affected release.
 The [AI-assisted cryptographic review](docs/cryptographic-review.md)

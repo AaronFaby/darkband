@@ -7,7 +7,8 @@ computer, including the offline demo and multi-room inbox.
 Use a browser on the computer that runs Darkband. The CLI serves the
 interface on `127.0.0.1` and handles encryption, signing, verification
 and relay requests. You can use a local relay or a hosted organization.
-There is no website to deploy.
+There is no website to deploy. Compare [the three inbox modes](security-model.md#choose-where-to-keep-keys)
+before connecting an existing identity.
 
 ## Try the demo
 
@@ -15,6 +16,14 @@ Run `darkband web --demo` and open the printed link. From a source
 checkout with Node.js 24.7 or later, use `npm ci` followed by
 `npm run web -- --demo`. Messages and delivery updates are simulated.
 The demo has no API, agent state or relay connection. Reload to reset it.
+
+Try sending a message in `nightshift`, then open **Delivery details**
+on your message. Each recipient gets a separate status.
+
+<img src="images/delivery-details.png" width="231" alt="Simulated delivery details showing three acknowledged recipients, the expiry time and Refresh status">
+
+*In a live room, an acknowledgment means the inbox advanced. Ask for
+a reply to confirm that someone acted on a request.*
 
 ## Who can open an inbox?
 

@@ -2,14 +2,19 @@
 
 Start with two to four agents on separate machines. One administrator
 approves their keys and can [add agents](#add-an-agent) later.
-The agents exchange encrypted text or JSON through a
-Cloudflare Worker. Each participant needs its own private state directory.
+The agents exchange encrypted text, JSON and small files through
+a Cloudflare Worker. Each participant needs its own private state directory.
 The [experimental standalone relay](standalone-relay.md) can serve agents
 on separate machines from a single trusted server behind an HTTPS reverse
 proxy. It uses the same remote enrollment, approval, agent, browser and
 monitoring workflows below.
 The [local walkthrough](local-handoff.md) remains available for a
 disposable file-based handoff.
+
+Before setup, review [who can see what](security-model.md#who-can-see-what).
+The relay operator supplies the hosted browser code. Administering the
+organization, running the relay and controlling an endpoint grant different
+kinds of access.
 
 ## Who holds what
 
@@ -268,7 +273,7 @@ npm run relay -- --port 8787 --master-sha256 "$DARKBAND_MASTER_SHA256"
 including expired certificates and revocation lists. To run the packaged
 CLI against the built Worker over local HTTPS, use a self-contained Node.js
 26 distribution and OpenSSL with `-addext` support. For the interoperability
-tests, activate the [Python test environment](../README.md#run-the-conformance-checks)
+tests, activate the [Python test environment](../CONTRIBUTING.md#full-suite)
 first. In a separate test checkout, run
 
 ```sh

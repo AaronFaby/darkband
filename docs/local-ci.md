@@ -42,8 +42,8 @@ unless you explicitly want to run the hosted matrix.
 Cloud agents can push and open PRs after running the checks available
 to them. Before merging, review the changes and [verify the published
 commit](#verify-a-published-commit-or-retry-reporting) on the trusted Mac.
-If you enable branch protection on `main`, require `ci/local-macos` and
-remove any requirement for the old Actions `test` job.
+The protected `main` branch in `AaronFaby/darkband` requires a pull
+request and a passing `ci/local-macos` status.
 
 ### Cloud agent setup
 

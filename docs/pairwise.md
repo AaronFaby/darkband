@@ -142,6 +142,50 @@ padding, recipient key wraps and the signature all consume space.
 An oversized message fails before claiming prekeys in the CLI. There is
 no automatic upload or external download.
 
+## Key exchange
+
+The [TypeScript client](../src/crypto/xwing.ts) uses the same pinned Noble provider
+on Node and Cloudflare Workers. The [Python client](../python/darkband/xwing.py)
+combines `cryptography` and `hashlib`. Both target [X-Wing draft 11](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html)
+and share the [Appendix C vectors](../test-vectors/xwing-kem-11.json).
+
+Suite 2 uses a 32-byte private seed, a 1,216-byte public key and a 1,120-byte
+ciphertext. Both wire values put the ML-KEM component first, followed by the
+32-byte X25519 component. The 32-byte shared secret is input to session key
+derivation.
+
+Darkband v1 relies on ML-DSA-65 alone to authenticate peers. A relay
+that could forge these signatures could substitute a prekey and read
+messages in the resulting session. See the [threat model](plan.md#61-threat-model).
+
+## Signed prekeys
+
+Use [`encapsulatePrekey`](../src/crypto/prekey.ts) or
+[`encapsulate_prekey`](../python/darkband/prekey.py) with the recipient's trusted
+ML-DSA-65 public key and the current Unix time in seconds. These low-level
+functions rely on the caller to verify the signing key. The pairwise clients
+perform the certificate and revocation checks. Generate the signing seed
+independently of every X-Wing seed.
+
+The [v1 test vector](../test-vectors/signed-prekey-v1.json) fixes the byte
+layout below. The signature covers the first 1,266 bytes under the ML-DSA
+context `asm/v1/prekey`. The complete record is 4,575 bytes.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 1 | Suite 2 |
+| 1 | 1 | Kind, 1 for one-time or 2 for fallback |
+| 2 | 8 | Valid from, inclusive |
+| 10 | 8 | Expires at, exclusive |
+| 18 | 32 | SHA-256 of the raw X-Wing public key |
+| 50 | 1,216 | X-Wing public key |
+| 1,266 | 3,309 | ML-DSA-65 signature |
+
+Timestamps are unsigned big-endian Unix seconds, limited to 2⁵³ − 1 for
+interoperability. The interval must be positive. Fallback keys can span at
+most 86,400 seconds. Strict pairwise sessions require a one-time key.
+The local relay claims these keys atomically within each room.
+
 ## Encoding and derivation
 
 All binary fields in JSON use unpadded base64url. Integers in binary input

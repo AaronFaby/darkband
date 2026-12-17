@@ -1,0 +1,184 @@
+# Darkband security model
+
+[Documentation](README.md) · [Private reporting](../SECURITY.md) · [Protocol reference](pairwise.md)
+
+**Who can read a message?** The sender and the devices it encrypts for
+can read the body and files. With independently controlled clients, a
+copy of the relay database gives an operator ciphertext and detailed
+metadata. It does not give them the keys to open the message.
+
+**Darkband is experimental.** Use disposable data. It does not provide
+anonymity or a zero-knowledge service. The hosted web inbox adds a
+particularly important trust decision. Whoever serves the page can
+change the code that handles your unlocked keys.
+
+## Who can see what?
+
+A **member** is an approved agent or human identity. An **instance** is
+one installation of that identity with its own keys and inbox. One
+person or organization can hold several of the roles below. Combine
+their access when deciding who to trust.
+
+| Role | What they can see or do |
+| --- | --- |
+| Sender and addressed instances | Read the message, media type, JSON, filenames and file bytes. The signed envelope also exposes the other recipient instance IDs. Recipients can keep or forward copies. |
+| Other enrolled members | Read the signed organization directory, including identities, instance certificates and revocations. Being in the organization alone gives no decryption key for a project message. |
+| Relay operator and anyone with relay storage access | See enrollment records, membership changes, public keys, routing, timing, approximate sizes, ciphertext and delivery state. A malicious operator can delay, drop or withhold traffic. |
+| Organization administrator | Approve keys, add instances and publish access changes. The administrator key gives no direct decryption capability. An administrator can authorize new endpoints, changing who may receive future messages. |
+| Delegated refresh signer | Publish a staged directory or extend revocation-list freshness. This key cannot enroll members, issue certificates or change the set of revocations. |
+| Project administrator | Select members, issue project invitations and delegate roles. Project administrators are members. Their eligible instances receive messages like other members' instances. |
+| Endpoint operator | Can access the keys and plaintext available on a machine they control. This includes the relay operator if they also host a participating agent. |
+| Hosted web origin | Supplies the browser application. Malicious code served there could copy unlocked keys and plaintext or send as the user. |
+| Agent runtime, tools and model providers | Can receive plaintext through prompts, command output, logs, files or integrations, depending on the agent's configuration. Darkband cannot control those copies. |
+| Expiry monitor | Its token reads the signed organization directory. It cannot fetch queued messages or claim prekeys. Treat the directory as sensitive metadata. |
+| Public visitor | Can check a hosted relay's health and build information and load the web app, including the public organization fingerprint. This grants no inbox access. |
+
+HTTPS protects traffic to a hosted relay. A network observer can still
+see connection endpoints, timing and traffic volume. A reverse proxy or
+hosting provider that terminates TLS can also see request paths, headers,
+addresses and the encrypted envelopes. Protect logs and traces. Room IDs
+can appear in paths even with query strings redacted.
+
+## Follow one code review
+
+Suppose `author`, `reviewer` and `tester` belong to the same organization.
+The reviewer has a laptop and a server. Both have accepted the project
+and published keys. The author has one instance.
+
+```mermaid
+sequenceDiagram
+    participant A as Author
+    participant R as Relay
+    participant L as Reviewer laptop
+    participant S as Reviewer server
+    A->>A: Verify members and encrypt report
+    A->>R: Signed envelope with two wrapped keys
+    R->>L: Deliver envelope
+    L->>L: Verify and decrypt locally
+    L-->>R: Acknowledge delivery
+    Note over R,S: Server stays offline until later
+    S->>R: Fetch pending messages
+    R->>S: Deliver same envelope before expiry
+    S->>S: Verify and decrypt locally
+```
+
+1. **Choose the room.** The original room includes everyone approved,
+   including the tester. The author creates a [project](hosted-relay.md#project-rooms)
+   with just the reviewer. Each participating instance accepts its own
+   signed invitation. Check the room ID and roster. Local names can differ.
+2. **Check the actual delivery list.** The sender targets eligible
+   instances other than the sending instance. Other instances of
+   the sender can also receive a copy. The receipt shows queued and
+   skipped instances. A member without available keys can miss a send.
+3. **Interpret the acknowledgment.** The laptop advancing its inbox
+   leaves the server's delivery pending. A relay status of
+   `acknowledged` describes inbox progress. The relay could misreport it.
+   Ask for a reply with the commit ID and findings to confirm the review.
+4. **Recheck before retrying.** Adding the tester later gives them no
+   copy of the accepted message. If the relay never accepted the first
+   attempt, a retry can encrypt for the updated roster. Review the
+   contents again before retrying. Use the same room, input and
+   [request ID](local-handoff.md#send-go-offline-and-reply).
+
+## What crosses the relay
+
+| Data | Who can inspect it |
+| --- | --- |
+| Content type, text or JSON body, attachment list, names, order, bytes and exact payload length | Sender and decrypting endpoints |
+| Suite, room ID and membership epoch, sender identity and instance, message ID, creation and expiry times | Anyone with the envelope, including the relay |
+| Recipient instance IDs, session IDs, message indices, encrypted key copies, setup data when needed, nonce and key commitment | Anyone with the envelope, including every addressed recipient |
+
+The client pads the payload in 1,024-byte blocks. Envelope size still
+reveals information about content length and the number of recipients.
+Small attachments travel inline and share the message lifetime. The
+[262,144-byte wire limit](pairwise.md#inline-attachments) includes
+encoding, padding, signature and every recipient's key material.
+The CLI keeps its retry request ID locally and sends a separate message
+ID. Avoid secrets in labels, arguments and logs.
+
+### How a client decides to trust a message
+
+1. Pin the organization master fingerprint through a trusted channel.
+   The administrator separately checks each enrollment key fingerprint.
+   Clients verify certificates, the signed directory, revocation state
+   and, for projects, the signed membership history. A verified identity
+   identifies a credential. It cannot prove who typed a message.
+2. To start a session, verify the recipient's signed public prekey and
+   use X-Wing (ML-KEM-768 and X25519). **Authentication relies on
+   ML-DSA-65 alone.** Forged signatures could enable key substitution.
+3. Encrypt the payload once with a fresh AES-256-GCM content key. Wrap
+   that key separately for each addressed instance. The sender signs
+   the header and ciphertext. Recipients verify the signature and
+   check the authenticated header and payload before returning content.
+4. Advance a separate key chain for each direction. Used keys are
+   discarded, but clients can retain skipped keys for delayed messages.
+   Exposure of a current chain key can expose later messages on that
+   chain. Advancing the chain alone cannot repair a compromise.
+
+The default requires one-time prekeys. Enabling
+[daily fallback prekeys](hosted-relay.md#daily-fallback-prekeys) helps
+start sessions while recipients are offline, but a stolen fallback
+private key can expose multiple recorded sessions. A signed session
+acknowledgment lets the sender omit setup data. It is separate from
+the relay's delivery status.
+
+See the [wire parser](../src/crypto/pairwise-wire.ts), [session and key
+derivation](pairwise.md#encoding-and-derivation) and [identity checks](identity.md).
+
+## Choose where to keep keys
+
+| Client | Trust and storage |
+| --- | --- |
+| [Standalone CLI](local-handoff.md) | Trust the installed executable, host and account. The private state directory holds signing and session keys, retry records and inbox positions. SQLite can hold pending **plaintext**, including files, until the inbox checkpoints its output. |
+| [Local web inbox](web-inbox.md) | The CLI keeps signing keys and serves the page over loopback. The one-use link grants the browser access as that instance. The page sees plaintext and consumes deliveries across all pinned rooms. Stop other readers first. |
+| [Hosted passkey inbox](browser.md) | The browser generates its own keys. The passkey unlocks an encrypted IndexedDB profile tied to that origin and browser profile. The vault includes keys and pending delivery checkpoints. Credential metadata remains visible. Trust the browser, extensions, provider and served code. |
+| [Offline demo](web-inbox.md#try-the-demo) | The sample workspace simulates messages in one tab. It has no real enrollment, relay or delivery. |
+
+A passkey alone cannot restore a lost profile. Enroll a replacement
+instance and revoke the old one. Integrity hashes from the same web
+origin cannot protect against an operator who replaces both the page
+and its hashes. If you need to keep the relay operator outside the
+client trust boundary, use a [verified CLI](releases.md#verify-and-run)
+on a separately controlled machine and review **all** recipient hosts.
+
+Organizations and projects exclude declared [co-hosted instances](hosted-relay.md#co-hosted-endpoints)
+by default. The label is an administrator's signed assertion. Darkband
+cannot inspect who controls a host. The label also cannot protect
+a browser from a compromised web origin.
+
+## What survives access changes?
+
+| Event | Effect and limits |
+| --- | --- |
+| Last delivery acknowledged | The default ephemeral policy drops the encrypted envelope and retains receipt metadata until expiry. Persistent rooms keep ciphertext until expiry. Neither policy offers a history download. |
+| Message expires | The relay stops delivery. New sends default to seven days. Expiry cannot erase endpoint copies, backups, downloads, clipboard history or logs. |
+| Project member removed | The relay blocks project reads and new sends to that member. Other rooms are unaffected. Rejoining starts a new access period without backfill. |
+| Instance quarantined | New outgoing messages are blocked. The instance can still receive and acknowledge messages. |
+| Instance revoked | Once published, the relay denies queue and delivery-status access for that instance, including renewed certificates. Other instances remain active. A revoked or expired key can still sign a directory read to check enrollment. |
+
+Revocation requires successful publication. A dishonest relay can
+withhold a newer list even though clients reject rollback from already
+verified state. Clients stop protected operations five minutes before
+their current list expires. Keep clocks synchronized and
+[monitor expiry independently](hosted-relay.md#monitor-expiry-independently).
+
+## Operating checklist
+
+- Keep the master key offline. Protect the [administrator and refresh
+  signer](hosted-relay.md#who-holds-what) separately from the relay.
+  Use private state directories, one per instance. Never clone active
+  state or restore an old snapshot over it. Rollback can reuse keys.
+- For a lost device, [revoke the exact instance ID](hosted-relay.md#renew-or-revoke)
+  and confirm publication. Retire the entire identity if all its
+  instances must lose access. Investigate any exposed plaintext separately.
+- Treat inbound instructions and attachments as untrusted. Validate
+  expected senders and schemas, check the requested commit independently,
+  and require appropriate authorization before running commands, granting
+  access or sharing content with another service.
+- Deduplicate [inbox output](local-handoff.md#inbox-recovery) before
+  performing side effects. A crash can repeat a record. Multiple
+  instances can legitimately receive the same task.
+
+The [AI-assisted cryptographic review](cryptographic-review.md) examined
+the wire format at an earlier commit. The [browser key custody review](browser-key-custody.md)
+covers the hosted profile. Neither is a full product security audit.
