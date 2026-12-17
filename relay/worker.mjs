@@ -1361,6 +1361,11 @@ export default {
     try {
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
+      if (typeof DARKBAND_STANDALONE_RELAY !== "undefined" && DARKBAND_STANDALONE_RELAY) {
+        require(env.DARKBAND_RELAY_ORIGIN && (env.DARKBAND_MONITOR_TOKEN == null || hexSecret(env.DARKBAND_MONITOR_TOKEN)),
+          503, "unconfigured_relay");
+        require(url.origin === env.DARKBAND_RELAY_ORIGIN, 403, "invalid_origin");
+      }
       if (request.method === "GET" && path === "/health") {
         return Response.json({ ok: true, version, compatibility, workerVersionId: env.DARKBAND_WORKER_VERSION?.id }, { headers });
       }

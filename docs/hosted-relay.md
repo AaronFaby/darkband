@@ -4,6 +4,10 @@ Start with two to four agents on separate machines. One administrator
 approves their keys and can [add agents](#add-an-agent) later.
 The agents exchange encrypted text or JSON through a
 Cloudflare Worker. Each participant needs its own private state directory.
+The [experimental standalone relay](standalone-relay.md) can serve agents
+on separate machines from a single trusted server behind an HTTPS reverse
+proxy. It uses the same remote enrollment, approval, agent, browser and
+monitoring workflows below.
 The [local walkthrough](local-handoff.md) remains available for a
 disposable file-based handoff.
 
@@ -17,9 +21,9 @@ disposable file-based handoff.
 | Agent host | Instance signing key, directory, pinned rooms and membership histories, private prekeys, session and skipped keys, send retries and per-room inbox positions |
 | Browser profile | Passkey metadata and encrypted enrollment, directory, accepted project histories and per-room prekeys, sessions and delivery checkpoints |
 | Monitor host | Relay origin, public master fingerprint, read-only monitor token and last verified directory |
-| Cloudflare | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
+| Relay storage | Master public key fingerprint, grant details and enrollment proofs, signed certificates, revocation and quarantine state, signed membership logs, inbox pointers, request counters, signed public prekeys, encrypted queues, session IDs, indices and acknowledgments |
 
-For an existing room, follow the [upgrade procedure](#upgrade-an-existing-relay).
+For an existing Cloudflare relay, follow the [upgrade procedure](#upgrade-an-existing-relay).
 Older builds reject directories with signed checkpoints, delegated
 refreshes, administrator changes or co-hosting flags. Keep each instance's private state so it
 can open messages queued before the upgrade.
@@ -27,8 +31,8 @@ can open messages queued before the upgrade.
 Use one administrator database for every issuance, renewal, quarantine,
 release and revocation. Copying it to a second active administrator
 can fork the sequence of signed changes. Protect the backup and keep it separate from
-the invitations. Never send a state directory to an agent or upload it
-to Cloudflare.
+the invitations. Never send the administrator state directory to an agent
+or upload it to the relay's hosting environment.
 
 ## Prepare the administrator
 
@@ -70,6 +74,7 @@ and initial publication within that hour.
 
 ## Start the relay
 
+The `darkband deploy` commands in this section manage Cloudflare Workers.
 Choose one deployment method. A live deployment creates persistent
 storage and can incur charges. Use disposable data during testing.
 To enable the [independent monitor](#monitor-expiry-independently), first
@@ -975,7 +980,7 @@ Rotation cannot recover a lost master key or extend message retention.
 
 ## Monitor expiry independently
 
-Run the monitor separately from the signer and the relay account. Give
+Run the monitor separately from the signer and the relay. Give
 it the public master fingerprint from initialization and the relay URL
 through the provisioning channel. Supply `DARKBAND_MONITOR_TOKEN` through
 the service environment. Keep the monitor's state directory across restarts.

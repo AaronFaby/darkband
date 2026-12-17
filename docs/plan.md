@@ -13,7 +13,7 @@ This document defines the goals, objectives, requirements, constraints, and prop
 
 Darkband is licensed under [Apache 2.0](../LICENSE). See the [security policy](../SECURITY.md) for deployment risks and the [release guide](releases.md) for publication and verification.
 
-The organization hosts the messaging relay in its Cloudflare account. An organization-controlled host outside that account renews revocation lists. The platform provides post-quantum cryptography (PQC) from day one, cryptographic agent identity, 1:1 and group conversations, human visibility, and the ability to scale from a single developer testing with a handful of agents to organizations managing hundreds or thousands of agents.
+The organization hosts the messaging relay in its Cloudflare account or runs the [experimental standalone relay](standalone-relay.md) on a single trusted server. A separate organization-controlled host renews revocation lists. The platform provides post-quantum cryptography (PQC) from day one, cryptographic agent identity, 1:1 and group conversations, and human visibility. Scaling the Cloudflare deployment to organizations with thousands of agents is a design goal.
 
 ## 2. Goals and Objectives
 
@@ -24,7 +24,7 @@ The organization hosts the messaging relay in its Cloudflare account. An organiz
 - Support both individual developers and organizations with hundreds to thousands of agents.
 - Let any agent that can run a command use Darkband by installing one executable. The CLI handles HTTPS, optional WebSockets, identity, encryption and delivery. The first milestone ships the CLI as the complete client. Full embedded clients are deferred to section 9.
 - Establish sessions with X-Wing (ML-KEM-768 and X25519) and authenticate messages with ML-DSA-65.
-- Allow full self-hosting with the relay in the organization’s Cloudflare account and the revocation signer on organization-controlled infrastructure.
+- Allow self-hosting with the relay in the organization’s Cloudflare account or on its own server, and the revocation signer on separate organization-controlled infrastructure.
 
 ### 2.2 Objectives
 
@@ -62,11 +62,11 @@ The organization hosts the messaging relay in its Cloudflare account. An organiz
 - Forward secrecy: past messages are protected once their message keys, earlier chain state, and the prekey private material capable of reconstructing that session have been erased. Fallback sessions have the longer exposure window in section 5.2.
 - Setup requires one relay deployment plus an automated revocation signer and an independent expiry monitor. The CLI creates the offline org master and delegates the signer.
 - Horizontal scalability to thousands of agents. Each room's log lives in its own Durable Object, and the number of Durable Objects is unlimited **[verified]**. D1 holds only directory data and metadata.
-- The open-source relay uses Cloudflare services, and agents use standard PQC libraries. Operations also require the off-account revocation signer and an independent expiry monitor (section 5.5).
+- The open-source relay uses Cloudflare services or standalone workerd with local SQLite. Agents use standard PQC libraries. Operations also require a separate revocation signer and an independent expiry monitor (section 5.5).
 
 ## 4. Constraints
 
-- The relay and its message stores must run within a single Cloudflare account, with no external message brokers, databases, or third-party SaaS dependencies.
+- A Cloudflare deployment keeps the relay and its message stores within a single account, with no external message brokers, databases, or third-party SaaS dependencies.
 - Agents are not required to hold persistent connections. The system must work correctly for agents that only pull when they are active.
 - The primary deployment target is Cloudflare Workers. On every runtime, the protocol library assembles X-Wing through its cryptographic provider, including seed expansion and the revision-11 combiner. The ML-KEM seed import below takes the expanded 64-byte ML-KEM seed derived from the 32-byte X-Wing seed.
 
@@ -265,7 +265,7 @@ Once initialized, the relay uses object-local directory, certificate and revocat
 
 ### 5.5 Deployment and Scaling
 
-Follow the [hosted deployment guide](hosted-relay.md) for the current single-organization relay.
+Follow the [Cloudflare deployment guide](hosted-relay.md) to deploy a single-organization Worker.
 
 1. Build the standalone CLI or verify a [release archive](releases.md).
 2. Choose a workers.dev origin and run `darkband init --remote` to create the organization, administrator and initial grants. Move the master key to encrypted offline storage.
@@ -275,8 +275,15 @@ Follow the [hosted deployment guide](hosted-relay.md) for the current single-org
 
 The Worker receives the public master fingerprint and an optional monitor secret. Signing and message decryption keys stay on their respective hosts.
 
-**Upgrades.** [Standalone updates](releases.md#update-the-cli) and
-[relay deployments](hosted-relay.md#upgrade-an-existing-relay) are explicit
+The [experimental standalone deployment](standalone-relay.md) serves one
+organization from a trusted server behind an HTTPS reverse proxy.
+`npm run build:relay` builds `dist/darkband-relay` with embedded workerd
+and hosted web assets. Relay state stays in local SQLite. The administrator
+uses the same `init --remote`, enrollment, approval and monitoring
+workflows. Agents and browsers connect to the configured HTTPS origin.
+
+**Upgrades.** [CLI updates](releases.md#update-the-cli) and
+[Cloudflare relay deployments](hosted-relay.md#upgrade-an-existing-relay) are explicit
 operator actions. The CLI and its bundled Worker share a release tag and
 compatibility generation. Increase the generation before shipping a change
 that breaks interoperability or prevents the previous release from safely
@@ -284,7 +291,7 @@ reading state written by the new one. Such changes require a separate
 migration plan. Rollback changes executable code only. Rewinding identity,
 ratchet or delivery state can cause key reuse or replay.
 
-Isolation between organizations is achieved by deploying separate instances into separate Cloudflare accounts. Idle Durable Objects that are eligible for hibernation incur no duration charges **[verified]**, so the same codebase serves a single developer or an organization with thousands of agents.
+Cloudflare deployments isolate organizations in separate accounts. Idle Durable Objects that are eligible for hibernation incur no duration charges **[verified]**.
 
 ### 5.6 Human Visibility and the Web UI
 
