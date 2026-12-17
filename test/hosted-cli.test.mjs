@@ -844,15 +844,28 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
         return result.stdout;
       };
     }
-    const sendDuringApproval = clock && await pause(send(author, 'joining'), 'claim', 'From before approval');
-    const pullDuringApproval = clock && await pause(inbox(reviewer), 'pull');
-    if (clock) {
-      await failPublication(approveSibling(siblingId, siblingFp));
-      await run([...admin, 'refresh']);
-    }
-    await run(approveSibling(siblingId, siblingFp));
+    // The failed publication leaves the relay on the old directory for both paused requests.
+    if (clock) await failPublication(approveSibling(siblingId, siblingFp));
+    const [sendDuringApproval, pullDuringApproval] = clock ? await Promise.all([
+      pause(send(author, 'joining'), 'claim', 'From before approval'),
+      pause(inbox(reviewer), 'pull'),
+    ]) : [];
+    if (clock) await run([...admin, 'refresh']);
+    else await run(approveSibling(siblingId, siblingFp));
     const completed = await siblingEnrollment.done;
     assert.equal(completed.status, 0, completed.stderr);
+
+    const siblingSent = JSON.parse(await run(send(sibling, 'from-sibling'), { input: 'Hello from sibling' }));
+    assert.deepEqual(siblingSent.recipients.map(({ instance_id }) => instance_id), [authorInstance.instance_id, reviewerInstance.instance_id]);
+    const deliveredFromSibling = JSON.parse(pullDuringApproval ? await pullDuringApproval() : await run(inbox(reviewer)));
+    assert.equal(deliveredFromSibling.sender_instance, siblingId);
+    assert.equal(deliveredFromSibling.body, 'Hello from sibling');
+    // The pull drains the reviewer's inbox, so wait for it to exit before releasing the claim.
+    const rootReceipt = JSON.parse(sendDuringApproval ? await sendDuringApproval()
+      : await run(send(author, 'after-approval'), { input: 'From before approval' }));
+    assert.deepEqual(rootReceipt.recipients.map(({ instance_id }) => instance_id), [reviewerInstance.instance_id, siblingId]);
+
+    if (clock) await run(approveSibling(siblingId, siblingFp));
     await run(initialApproval);
     assert.deepEqual(JSON.parse(await run([...admin, 'instance', 'pending'])), []);
     const members = await instanceList();
@@ -863,14 +876,6 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     ]);
     await run([...admin, 'quarantine', 'tester'], { failure: /tester role is not configured/ });
 
-    const siblingSent = JSON.parse(await run(send(sibling, 'from-sibling'), { input: 'Hello from sibling' }));
-    assert.deepEqual(siblingSent.recipients.map(({ instance_id }) => instance_id), [authorInstance.instance_id, reviewerInstance.instance_id]);
-    const deliveredFromSibling = JSON.parse(pullDuringApproval ? await pullDuringApproval() : await run(inbox(reviewer)));
-    assert.equal(deliveredFromSibling.sender_instance, siblingId);
-    assert.equal(deliveredFromSibling.body, 'Hello from sibling');
-    const rootReceipt = JSON.parse(sendDuringApproval ? await sendDuringApproval()
-      : await run(send(author, 'after-approval'), { input: 'From before approval' }));
-    assert.deepEqual(rootReceipt.recipients.map(({ instance_id }) => instance_id), [reviewerInstance.instance_id, siblingId]);
     const wraps = parseEnvelopes(query('author', 'SELECT wire FROM sends WHERE request_id = ?',
       clock ? 'joining' : 'after-approval').wire);
     assert.equal(wraps.length, 2);
