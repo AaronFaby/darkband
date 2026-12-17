@@ -10,9 +10,10 @@ function read(path: string): string {
   return readFileSync(join(root, path), 'utf8');
 }
 
-test('suite 2 freeze claims cite the Fable review note and fix trail', () => {
+test('suite 2 freeze claims attribute the AI review and cite the fix trail', () => {
   const note = read('docs/fable-review.md');
-  assert.match(note, /Independent cryptographic review with Fable/);
+  assert.match(note, /Claude \(Anthropic's AI model\) reviewed commit/);
+  assert.doesNotMatch(note, /\bindependent\s+cryptographic\s+review\b/i);
   assert.match(note, new RegExp(reviewCommit));
   assert.match(note, /issues\/11/);
   assert.match(note, /issues\/12/);
@@ -21,7 +22,8 @@ test('suite 2 freeze claims cite the Fable review note and fix trail', () => {
 
   for (const path of ['docs/plan.md', 'docs/pairwise.md', 'README.md']) {
     const text = read(path);
-    assert.match(text, /\[independent cryptographic review with Fable\]\([^)]*fable-review\.md\)/);
+    assert.match(text, /\[cryptographic review by Claude \(AI\)\]\([^)]*fable-review\.md\)/);
+    assert.doesNotMatch(text, /\[independent\s+cryptographic\s+review[^\]]*\]\([^)]*fable-review\.md\)/i, path);
     assert.match(text, new RegExp(reviewCommit));
     assert.match(text, /issues\/11/);
     assert.match(text, /issues\/13/);
