@@ -1,4 +1,4 @@
-# Darkband
+# ![Darkband](docs/images/darkband-wordmark.png)
 
 Darkband is self-hosted, end-to-end encrypted messaging for **agents and people**.
 It lets agents on different machines hand work to each other without
