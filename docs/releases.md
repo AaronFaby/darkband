@@ -1,12 +1,9 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.2 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.2)
+The public [v0.1.0-alpha.3 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.3)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
-The packaged CLI can now deploy a Cloudflare Worker on a
-[custom domain](hosted-relay.md#custom-domains) with `workers.dev` and
-preview URLs disabled.
 [Download and verify the archive](#verify-and-run) to install it manually.
 You can also build the [CLI](local-handoff.md#optional-standalone-build) or
 [relay](standalone-relay.md#install-and-prepare-the-server) from source.
@@ -18,16 +15,33 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
 
+## Changes since alpha.2
+
+- The relay limits room requests and WebSocket upgrade attempts before
+  authentication. Cloudflare uses buckets derived from the edge-provided
+  client IP. Standalone and loopback relays use a shared allowance per room.
+  See [request limits](hosted-relay.md#request-limits).
+- The relay limits retained messages and ciphertext by room, sender and
+  recipient. A new send that would exceed a quota returns
+  `relay_storage_quota`. See [relay storage limits](hosted-relay.md#relay-storage-limits).
+- A new authenticated WebSocket replaces existing connections for the same
+  instance on that relay's inbox. See [inbox notifications](hosted-relay.md#one-inbox-across-rooms).
+- The browser compacts oversized receive state on unlock. It defers
+  deliveries that would exceed the room-wide receive-state limit. Those
+  messages can expire while queued. The browser locally quarantines
+  senders that exceed their own limit.
+  See [browser recovery and receive limits](browser.md#returning-and-recovering-access).
+
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.2`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.3`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.2
+tag=v0.1.0-alpha.3
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -63,7 +77,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.2` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.3` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -79,17 +93,20 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.1 to alpha.2 is a manual upgrade.** [Verify and extract
-alpha.2](#verify-and-run) in a fresh directory. Keep your previous executable
-and existing state directories. For Cloudflare, install the alpha.2 CLI on
-the deployment host first and use that binary to [upgrade the bundled
-Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
+**Moving from alpha.1 or alpha.2 to alpha.3 is a manual upgrade.**
+[Verify and extract alpha.3](#verify-and-run) in a fresh directory.
+Keep your previous executable and existing state directories. For
+Cloudflare, install the alpha.3 CLI on the deployment host first and use it
+to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.2` and compatibility `1`. A manual replacement does not
-create an update receipt for `darkband update --rollback`.
+`v0.1.0-alpha.3` and compatibility generation `1`. Have browser users
+reload `/web/` in the same profile and unlock to pick up the new inbox
+code. A manual upgrade leaves no receipt for `darkband update --rollback`.
+To undo the manual CLI upgrade, reinstall the previous compatible executable
+while keeping the current state.
 
 `darkband update --check` and `darkband update` look for the latest published
 stable release. When GitHub has no published stable release, the commands report
