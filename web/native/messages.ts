@@ -4,7 +4,7 @@ import { encode } from '../../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, memberSince, membershipAgent, membershipId, verifyLiveAgents, verifyMembership, verifyRoomInvite, type RoomLog } from '../../src/membership.ts';
 import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
-import { confirmDelivery, ensurePrekeys, inbox, type PollState } from './room-inbox.ts';
+import { confirmDelivery, ensurePrekeys, inbox, type PollState, ReceiveCapacityError } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
 import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, pruneReceiveState,
   requireCurrent } from './room-state.ts';
@@ -59,6 +59,19 @@ function messageState(room: string): MessageState {
   return { room, cursor: 0, prekeys: {}, sends: {}, outgoing: {}, incoming: {}, seen: {}, sessionAcks: {}, quarantined: {} };
 }
 
+export async function refreshProfile(access: Pick<Access, 'state' | 'save' | 'refresh'>) {
+  // Refresh may write a new signed directory before the inbox client is created.
+  const projects: Record<string, ProjectPin> = access.state.projects ?? {};
+  const states = [access.state.messages as MessageState | undefined,
+    ...Object.values(projects).map(({ messages }) => messages)];
+  let changed = false;
+  for (const state of states) {
+    if (state && pruneReceiveState(state)) changed = true;
+  }
+  if (changed) await access.save();
+  return access.refresh();
+}
+
 export function createClient(access: Access) {
   const pins: Record<string, ProjectPin> = access.state.projects ?? {};
   const creations: Record<string, RoomLog> = access.state.projectCreations ?? {};
@@ -69,19 +82,6 @@ export function createClient(access: Access) {
   let nextRoom = 0;
   let serial: Promise<unknown> = Promise.resolve();
   let unusable = false;
-  let receiveStateChecked = false;
-
-  async function recoverReceiveState() {
-    if (receiveStateChecked) return;
-    let changed = false;
-    const states = [access.state.messages as MessageState | undefined,
-      ...Object.values(pins).map(({ messages }) => messages)];
-    for (const state of states) {
-      if (state && pruneReceiveState(state)) changed = true;
-    }
-    if (changed) await access.save();
-    receiveStateChecked = true;
-  }
 
   function pollState(id: string) {
     let poll = polls.get(id);
@@ -185,7 +185,6 @@ export function createClient(access: Access) {
     access.signal.throwIfAborted();
     if (unusable) throw new AccessDenied('Unlock the profile again to resume messaging.');
     try {
-      await recoverReceiveState();
       const starting = action === 'send' && !(input as { retry?: boolean })?.retry;
       const beforeSend = async <T>(operation: () => Promise<T>) => {
         try {
@@ -430,6 +429,11 @@ export function createClient(access: Access) {
             return result;
           } catch (error) {
             access.signal.throwIfAborted();
+            if (error instanceof ReceiveCapacityError) {
+              failed.add(id);
+              failure ??= error;
+              return;
+            }
             if (id === main.room.id || error instanceof AccessDenied) throw error;
             failed.add(id);
             unavailable.add(id);

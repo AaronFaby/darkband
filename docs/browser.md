@@ -143,6 +143,15 @@ checkpoints, including messages awaiting confirmation. Unlock and open
 the inbox to pick up queued messages. Messages already displayed can remain in
 downloads, screenshots or clipboard history.
 
+In each room, browser receive state is limited to 4,096 records or 1 MiB
+per sender and 8,192 records or 2 MiB across all senders. Unrelated vault
+data is excluded. If only the room limit is reached, the next message stays
+queued without acknowledgment and may expire while waiting for records to
+age out. A sender that exceeds its own limit is quarantined locally, and
+the browser skips its messages until replay protection expires. On unlock,
+the browser compacts oversized receive state from older versions before
+refreshing the inbox, including the largest contributors if needed.
+
 **Keep both your passkey and the site's browser data.** A synced passkey
 alone cannot restore your Darkband keys. Clearing site data, losing
 the browser profile or forgetting this enrollment can permanently

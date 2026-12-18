@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { refreshProfile } from '../web/native/messages.ts';
 import type { ReceiveState } from '../src/crypto/pairwise.ts';
-import { MAX_RECEIVE_BYTES_PER_SENDER, MAX_RECEIVE_RECORDS, MAX_RECEIVE_RECORDS_PER_SENDER,
-  pruneReceiveState, receiveStateWithinBudget, SESSION_AGE, type MessageState } from '../web/native/room-state.ts';
+import { MAX_RECEIVE_BYTES, MAX_RECEIVE_BYTES_PER_SENDER, MAX_RECEIVE_RECORDS, MAX_RECEIVE_RECORDS_PER_SENDER,
+  pruneReceiveState, receiveLimit, SESSION_AGE, type MessageState } from '../web/native/room-state.ts';
 
 const senderA = 'AAAAAAAAAAAAAAAAAAAAAA';
 const senderB = 'BBBBBBBBBBBBBBBBBBBBBB';
@@ -23,16 +24,16 @@ function seen(state: MessageState, sender: string, count: number, expires = 1000
 test('browser receive quotas preserve bounded deliveries and reject sender or total record growth', () => {
   const bounded = state();
   seen(bounded, senderA, MAX_RECEIVE_RECORDS_PER_SENDER - 2);
-  assert.equal(receiveStateWithinBudget(bounded, senderA, 'next', session, snapshot, 1000), true);
+  assert.equal(receiveLimit(bounded, senderA, 'next', session, snapshot, 1000), undefined);
   bounded.seen[senderA + ':extra'] = 1000;
-  assert.equal(receiveStateWithinBudget(bounded, senderA, 'next', session, snapshot, 1000), false);
+  assert.equal(receiveLimit(bounded, senderA, 'next', session, snapshot, 1000), 'sender');
 
   const total = state();
   seen(total, senderA, MAX_RECEIVE_RECORDS_PER_SENDER);
   seen(total, senderB, MAX_RECEIVE_RECORDS - MAX_RECEIVE_RECORDS_PER_SENDER - 2);
-  assert.equal(receiveStateWithinBudget(total, senderB, 'next', session, snapshot, 1000), true);
+  assert.equal(receiveLimit(total, senderB, 'next', session, snapshot, 1000), undefined);
   total.seen[senderC + ':extra'] = 1000;
-  assert.equal(receiveStateWithinBudget(total, senderB, 'next', session, snapshot, 1000), false);
+  assert.equal(receiveLimit(total, senderB, 'next', session, snapshot, 1000), 'room');
 });
 
 test('browser receive quotas reject serialized session growth below the record limit', () => {
@@ -45,7 +46,17 @@ test('browser receive quotas reject serialized session growth below the record l
   );
 
   assert.ok(sessions < MAX_RECEIVE_RECORDS_PER_SENDER);
-  assert.equal(receiveStateWithinBudget(saved, senderA, 'next', session, snapshot, 1000), false);
+  assert.equal(receiveLimit(saved, senderA, 'next', session, snapshot, 1000), 'sender');
+
+  const total = state();
+  const senders = [senderA, senderB, senderC];
+  const capacity = Math.floor(MAX_RECEIVE_BYTES / JSON.stringify(full).length);
+  for (let i = 0; i < capacity; i++) {
+    (total.incoming[senders[i % senders.length]] ??= {})[String(i).padStart(43, 'S')] = full;
+  }
+  assert.equal(receiveLimit(total, senderC, 'next', session, snapshot, 1000), undefined);
+  assert.equal(receiveLimit(total, senderC, 'next', session, full, 1000), 'room');
+  assert.deepEqual(total.quarantined, {});
 });
 
 test('browser receive compaction quarantines an oversized sender without deleting bounded peers', () => {
@@ -70,4 +81,27 @@ test('browser receive compaction restores the total record budget across bounded
   assert.equal(pruneReceiveState(saved, 500), true);
   assert.equal(Object.keys(saved.quarantined ?? {}).length, 1);
   assert.equal(Object.keys(saved.seen).length, 2 * records);
+});
+
+test('unlock compacts all rooms before the first directory refresh can persist the profile', async () => {
+  const main = state();
+  const project = state();
+  for (const room of [main, project]) {
+    seen(room, senderA, MAX_RECEIVE_RECORDS_PER_SENDER + 1, Math.floor(Date.now() / 1000) + 600);
+  }
+  const steps: string[] = [];
+  const access = {
+    state: { messages: main, projects: { project: { messages: project } } },
+    async save() {
+      for (const room of [main, project]) {
+        assert.deepEqual(room.seen, {});
+        assert.ok(room.quarantined?.[senderA]);
+      }
+      steps.push('save');
+    },
+    async refresh() { steps.push('refresh'); return null; },
+  };
+  await refreshProfile(access);
+  await refreshProfile(access);
+  assert.deepEqual(steps, ['save', 'refresh', 'refresh']);
 });

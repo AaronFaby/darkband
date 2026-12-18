@@ -6,9 +6,10 @@ import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDe
 import { makeControl } from '../../src/session-control.ts';
 import { BrowserResponseError } from './access.ts';
 import { type Context, DAY, expectOK, MessageError, nowSeconds, pairFor,
-  post, quarantineReceiveSender, randomId, receiveStateWithinBudget, refill, requireCurrent } from './room-state.ts';
+  post, quarantineReceiveSender, randomId, receiveLimit, refill, requireCurrent } from './room-state.ts';
 
 export type PollState = { acked?: number; refilledAt?: number };
+export class ReceiveCapacityError extends MessageError {}
 
 async function pull(context: Context) {
   const after = context.state.cursor;
@@ -111,7 +112,12 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
     ? makeControl('ack', {
       room: room.id, sender: senderId, recipient: access.instance, session_id: sessionId, iat: at, exp: at + DAY,
     }, access.seed) : undefined;
-  if (!receiveStateWithinBudget(state, senderId, messageId, sessionId, snapshot, parsed.exp, ack)) {
+  const limit = receiveLimit(state, senderId, messageId, sessionId, snapshot, parsed.exp, ack);
+  if (limit === 'room') {
+    // Leave the delivery queued. Pressure from other senders is not a rejection of this one.
+    throw new ReceiveCapacityError('This room’s receive storage is full. Retry after older records expire.', 503);
+  }
+  if (limit === 'sender') {
     return reject(() => quarantineReceiveSender(state, senderId, parsed.exp));
   }
   if (!payload) await confirmRejected(context, delivery);

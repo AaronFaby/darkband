@@ -138,7 +138,8 @@ function receiveBytes(state: ReceiveRecords, sender?: string, limit = Infinity) 
     if ((prefix === undefined || key.startsWith(prefix)) && !add([key, state.seen[key]])) return bytes;
   }
   for (const key in state.sessionAcks) {
-    if ((prefix === undefined || key.startsWith(prefix)) && !add([key, state.sessionAcks[key]])) return bytes;
+    // Reserve the posted flag before the acknowledgment goes to the relay.
+    if ((prefix === undefined || key.startsWith(prefix)) && !add([key, { ...state.sessionAcks[key], posted: true }])) return bytes;
   }
   for (const id in quarantined) {
     if ((sender === undefined || id === sender) && !add([id, quarantined[id]])) return bytes;
@@ -146,14 +147,12 @@ function receiveBytes(state: ReceiveRecords, sender?: string, limit = Infinity) 
   return bytes;
 }
 
-function withinReceiveBudget(state: ReceiveRecords, sender: string) {
-  return receiveCount(state, sender) <= MAX_RECEIVE_RECORDS_PER_SENDER
-    && receiveCount(state) <= MAX_RECEIVE_RECORDS
-    && receiveBytes(state, sender, MAX_RECEIVE_BYTES_PER_SENDER) <= MAX_RECEIVE_BYTES_PER_SENDER
-    && receiveBytes(state, undefined, MAX_RECEIVE_BYTES) <= MAX_RECEIVE_BYTES;
+function senderOverLimit(state: ReceiveRecords, sender: string) {
+  return receiveCount(state, sender) > MAX_RECEIVE_RECORDS_PER_SENDER
+    || receiveBytes(state, sender, MAX_RECEIVE_BYTES_PER_SENDER) > MAX_RECEIVE_BYTES_PER_SENDER;
 }
 
-export function receiveStateWithinBudget(state: MessageState, sender: string, message: string, session: string,
+export function receiveLimit(state: MessageState, sender: string, message: string, session: string,
   snapshot: ReceiveState, expires: number, ack?: SessionControl) {
   const controlKey = sender + ':' + session;
   const projected: ReceiveRecords = {
@@ -162,7 +161,9 @@ export function receiveStateWithinBudget(state: MessageState, sender: string, me
     sessionAcks: ack ? { ...state.sessionAcks, [controlKey]: { statement: ack } } : state.sessionAcks,
     quarantined: state.quarantined,
   };
-  return withinReceiveBudget(projected, sender);
+  if (senderOverLimit(projected, sender)) return 'sender';
+  if (receiveCount(projected) > MAX_RECEIVE_RECORDS ||
+    receiveBytes(projected, undefined, MAX_RECEIVE_BYTES) > MAX_RECEIVE_BYTES) return 'room';
 }
 
 export function quarantineReceiveSender(state: MessageState, sender: string, until: number) {
@@ -188,30 +189,35 @@ export function quarantineReceiveSender(state: MessageState, sender: string, unt
   (state.quarantined ??= {})[sender] = expires;
 }
 
-export function pruneReceiveState(state: MessageState, now = nowSeconds()) {
+function removeExpired<T>(records: Record<string, T>, expired: (value: T) => boolean) {
   let changed = false;
-  const remove = <T>(records: Record<string, T>, expired: (value: T) => boolean) => {
-    for (const id in records) {
-      const value = records[id];
-      if (!expired(value)) continue;
-      delete records[id];
-      changed = true;
-    }
-  };
+  for (const id in records) {
+    if (!expired(records[id])) continue;
+    delete records[id];
+    changed = true;
+  }
+  return changed;
+}
+
+function expireReceiveState(state: MessageState, now: number) {
+  let changed = false;
   for (const [sender, sessions] of Object.entries(state.incoming)) {
-    remove(sessions, (value) => value.openedAt <= now - 2 * SESSION_AGE);
+    if (removeExpired(sessions, (value) => value.openedAt <= now - 2 * SESSION_AGE)) changed = true;
     if (Object.keys(sessions).length === 0) {
       delete state.incoming[sender];
       changed = true;
     }
   }
-  remove(state.seen, (expires) => expires <= now);
-  remove(state.sessionAcks, ({ statement }) => statement.exp <= now);
-  if (state.quarantined) remove(state.quarantined, (expires) => expires <= now);
+  if (removeExpired(state.seen, (expires) => expires <= now)) changed = true;
+  if (removeExpired(state.sessionAcks, ({ statement }) => statement.exp <= now)) changed = true;
+  if (state.quarantined && removeExpired(state.quarantined, (expires) => expires <= now)) changed = true;
+  return changed;
+}
 
+export function pruneReceiveState(state: MessageState, now = nowSeconds()) {
+  let changed = expireReceiveState(state, now);
   for (const sender of receiveSenders(state)) {
-    if (receiveCount(state, sender) <= MAX_RECEIVE_RECORDS_PER_SENDER
-      && receiveBytes(state, sender, MAX_RECEIVE_BYTES_PER_SENDER) <= MAX_RECEIVE_BYTES_PER_SENDER) continue;
+    if (!senderOverLimit(state, sender)) continue;
     quarantineReceiveSender(state, sender, now);
     changed = true;
   }
@@ -220,10 +226,8 @@ export function pruneReceiveState(state: MessageState, now = nowSeconds()) {
     const overCount = count > MAX_RECEIVE_RECORDS;
     if (!overCount && receiveBytes(state, undefined, MAX_RECEIVE_BYTES) <= MAX_RECEIVE_BYTES) break;
     const measure = overCount ? receiveCount : receiveBytes;
-    const sender = [...receiveSenders(state)]
-      .filter((id) => state.incoming[id] || Object.keys(state.seen).some((key) => key.startsWith(id + ':'))
-        || Object.keys(state.sessionAcks).some((key) => key.startsWith(id + ':')))
-      .sort((a, b) => measure(state, b) - measure(state, a))[0];
+    const sender = [...receiveSenders(state)].map((id) => ({ id, size: measure(state, id) }))
+      .sort((a, b) => b.size - a.size)[0]?.id;
     if (!sender) break;
     quarantineReceiveSender(state, sender, now);
     changed = true;
@@ -232,18 +236,10 @@ export function pruneReceiveState(state: MessageState, now = nowSeconds()) {
 }
 
 export async function prune({ state, save }: Context, now = nowSeconds()) {
-  let changed = pruneReceiveState(state, now);
-  const remove = <T>(records: Record<string, T>, expired: (value: T) => boolean) => {
-    for (const id in records) {
-      const value = records[id];
-      if (!expired(value)) continue;
-      delete records[id];
-      changed = true;
-    }
-  };
-  remove(state.prekeys, (value) => value.expires <= now - SESSION_AGE);
-  remove(state.sends, (value) => value.expires <= now);
-  remove(state.outgoing, ({ state }) => state.openedAt <= now - SESSION_AGE);
+  let changed = expireReceiveState(state, now);
+  if (removeExpired(state.prekeys, (value) => value.expires <= now - SESSION_AGE)) changed = true;
+  if (removeExpired(state.sends, (value) => value.expires <= now)) changed = true;
+  if (removeExpired(state.outgoing, ({ state }) => state.openedAt <= now - SESSION_AGE)) changed = true;
   if (changed) await save();
 }
 
