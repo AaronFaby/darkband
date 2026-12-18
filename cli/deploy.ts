@@ -209,19 +209,21 @@ async function relayGet(url: string): Promise<Response | undefined> {
 
 const relayDelays = [0, 1000, 2000, 4000, 4000, 4000];
 
-async function healthyRelay(relay: string, id: string, tag: string | undefined, wait = true): Promise<boolean> {
+async function healthyRelay(relay: string, id: string, tag: string | undefined, wait = true, pin?: string): Promise<boolean> {
   for (const delay of wait ? relayDelays : [0]) {
     if (delay > 0) await timers.setTimeout(delay);
     const response = await relayGet(`${relay}/health`);
     if (!response) continue;
     const result = await responseJSON(response, 1024).catch(() => undefined);
     if (result?.ok !== true) continue;
-    if (tag !== undefined) {
-      if (result.workerVersionId === id && result.version === tag && result.compatibility === compatibility) return true;
-    } else if (Object.keys(result).length === 1 || (Object.keys(result).length === 3
-      && result.version === 'dev' && result.compatibility === compatibility && result.workerVersionId === undefined)) {
-      return true;
-    }
+    const matches = tag !== undefined
+      ? result.workerVersionId === id && result.version === tag && result.compatibility === compatibility
+      : Object.keys(result).length === 1 || (Object.keys(result).length === 3
+        && result.version === 'dev' && result.compatibility === compatibility && result.workerVersionId === undefined);
+    if (!matches) continue;
+    if (pin === undefined) return true;
+    const pinned = await webHasPin(relay, pin);
+    if (pinned !== undefined) return pinned;
   }
   return false;
 }
@@ -260,9 +262,9 @@ async function waitForCustomDomain(relay: string, id: string, pin: string) {
     if (!healthy) continue;
     const pinned = await webHasPin(relay, pin);
     if (pinned) return;
-    if (pinned === false) break;
+    if (pinned === false) throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
   }
-  if (healthy) throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
+  if (healthy) throw new Error(`Timed out waiting for ${relay}/web/ to become ready. Check DNS and TLS provisioning`);
   throw new Error(`Could not verify ${relay}/health. Check DNS and TLS provisioning`);
 }
 
@@ -394,7 +396,7 @@ async function changeDeployment(
   }
   const current = await readVersion(active.version);
   async function verifyOrigin(candidate: typeof current, wait: boolean) {
-    return await healthyRelay(relay, candidate.id, candidate.tag, wait) && await webHasPin(relay, pin);
+    return healthyRelay(relay, candidate.id, candidate.tag, wait, pin);
   }
   function verifyRelayState(candidate: typeof current) {
     if (candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
