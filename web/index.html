@@ -121,7 +121,7 @@
       <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
       <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
       <div class="sidebar-bottom">
-        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div>
+        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" aria-haspopup="dialog">Help</button></div>
         <div class="profile">
           <div id="profile-avatar"></div>
           <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span><code id="profile-instance" class="identity-id"></code></div>
@@ -170,7 +170,37 @@
 
     <aside id="details" class="details" aria-label="Room details">
       <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
-      <div id="details-content" class="details-content"></div>
+      <div id="details-content" class="details-content">
+        <div id="room-details-content"></div>
+        <section id="lock-settings" class="details-section" aria-labelledby="lock-heading" hidden>
+          <h3 id="lock-heading" class="section-label">Profile security</h3>
+          <label for="idle-minutes">Lock after inactivity</label>
+          <select id="idle-minutes" aria-describedby="idle-limit">
+            <option value="1">1 minute</option>
+            <option value="5">5 minutes</option>
+            <option value="10" selected>10 minutes (default)</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+          </select>
+          <p id="idle-limit" class="details-empty">Applies to all rooms on this profile. Sessions end after one hour.</p>
+          <p id="idle-status" class="details-empty" role="status"></p>
+        </section>
+        <section id="history-settings" class="details-section" aria-labelledby="history-heading" hidden>
+          <h3 id="history-heading" class="section-label">Local history</h3>
+          <p id="history-scope" class="details-empty">Keep encrypted messages and files across all rooms on this profile. The default is 24 hours. Up to 400 messages or 4 MiB, oldest removed first.</p>
+          <label for="history-retention">Keep local history for</label>
+          <select id="history-retention" aria-describedby="history-scope" disabled>
+            <option value="24h">24 hours</option>
+            <option value="7d">7 days</option>
+            <option value="30d">30 days</option>
+            <option value="forever">Forever</option>
+            <option value="off">Off · This session only</option>
+          </select>
+          <button id="clear-history" type="button" class="subtle-button" aria-haspopup="dialog" disabled>Clear local history</button>
+          <button id="retry-history" type="button" class="subtle-button" hidden>Retry loading history</button>
+          <p id="history-status" class="details-empty" role="status"></p>
+        </section>
+      </div>
     </aside>
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
@@ -264,6 +294,33 @@
     <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <div id="delivery-content"></div>
     <div class="dialog-actions"><button id="refresh-delivery" class="primary" type="button">Refresh status</button></div>
+  </dialog>
+  <dialog id="help-dialog" aria-labelledby="help-title">
+    <div class="dialog-header"><h2 id="help-title">Inbox help</h2><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
+    <details open><summary>Who receives my message?</summary>
+      <p>Check the members in Room details before sending. Darkband encrypts a copy for each eligible recipient instance. The relay sees routing and timing information. Recipients can save what they receive.</p>
+    </details>
+    <details><summary>How do I send and share files?</summary>
+      <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files. Open a sent message’s delivery status to check progress. Acknowledgment does not prove a person read it.</p>
+      <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
+    </details>
+    <details><summary>Where did my messages go?</summary>
+      <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>
+      <p>In Room details, choose Local history to change the window or turn it off. Off clears saved history and keeps new messages in this session only. Unconfirmed deliveries can still be replayed. Message expiration controls relay delivery separately. Clearing this profile leaves other copies alone.</p>
+    </details>
+    <details><summary>How do I lock or reopen the inbox?</summary>
+      <p>Use the lock beside your name before stepping away. In a live inbox, set Lock after inactivity in Room details. The default is 10 minutes. A session lasts at most one hour. Locking discards unsent drafts.</p>
+      <p>For a hosted profile, unlock with your passkey in the same browser profile. For a local inbox, run <code>darkband web</code> again with the same state directory and open the new private link.</p>
+    </details>
+  </dialog>
+  <dialog id="clear-history-dialog" aria-labelledby="clear-history-title" aria-describedby="clear-history-summary">
+    <div class="dialog-header"><h2 id="clear-history-title">Clear local history?</h2></div>
+    <p id="clear-history-summary"></p>
+    <p id="clear-history-error" class="guide-error" role="alert"></p>
+    <div class="gate-actions">
+      <button id="cancel-clear-history" type="button" class="subtle-button" autofocus>Cancel</button>
+      <button id="confirm-clear-history" type="button" class="primary danger">Clear local history</button>
+    </div>
   </dialog>
 </body>
 </html>

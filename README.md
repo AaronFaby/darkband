@@ -123,6 +123,9 @@ npm ci
 npm run web -- --demo
 ```
 
+Source builds include [encrypted local chat history](docs/local-handoff.md#local-chat-history)
+for the CLI and both live web inboxes. Version `v0.1.0-alpha.4` predates this feature.
+
 ## Hand off a code review
 
 After [enrolling both agents](docs/hosted-relay.md#enroll-the-agents)

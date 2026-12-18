@@ -11,6 +11,7 @@ import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHoste
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
   renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine, signAdminRotation } from './hosted-admin.ts';
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
+import { historyCommand } from './history.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
@@ -46,6 +47,7 @@ const usage: Record<string, string> = {
   send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
+  history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
   inbox: 'inbox [--json] [--follow]',
   web: 'web {--state-dir PATH | --demo}',
   'self-test': 'self-test',
@@ -59,7 +61,7 @@ const allowed: Record<string, string[]> = {
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
-  web: ['demo'],
+  history: ['retention', 'clear'], web: ['demo'],
   'self-test': [],
 };
 
@@ -87,7 +89,7 @@ const optionDefinitions = {
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   apply: { type: 'boolean' }, upgrade: { type: 'boolean' }, rollback: { type: 'boolean' }, check: { type: 'boolean' },
-  demo: { type: 'boolean' },
+  demo: { type: 'boolean' }, clear: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
   'allow-humans': { type: 'boolean' }, human: { type: 'boolean' },
@@ -220,6 +222,11 @@ function help(command?: string) {
     console.log('room add|remove|promote|demote ALIAS NAME changes hosted project membership.');
     console.log('room list [--json] lists available hosted rooms.');
   }
+  if (command === 'history' || !command) {
+    console.log('\nHistory ALIAS prints saved messages and files as untrusted newline-delimited JSON (NDJSON) without consuming deliveries.');
+    console.log('Without an alias, inspect or change local history and get the profile retention setting (default 24h) as a JSON object.');
+    console.log('Off and --clear erase saved history across rooms.');
+  }
   if (command === 'inbox' || !command) {
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
@@ -277,7 +284,7 @@ async function main() {
   const subcommandOperands = ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
-    : extra.length > 0 || (hasOperand ? operand === undefined : operand !== undefined)) {
+    : extra.length > 0 || (command !== 'history' && (hasOperand ? operand === undefined : operand !== undefined))) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
@@ -420,6 +427,8 @@ async function main() {
         }
         const accepted = await sendMessage(db, enrollment, operand!, requestId, values.retry, values.json === true, type, values.attach, ttl);
         if (!accepted) process.exitCode = 1;
+      } else if (command === 'history') {
+        await historyCommand(db, enrollment, operand, values.retention, values.clear);
       } else if (command === 'status') {
         await sendStatus(db, enrollment, operand!, requestId!, values.json === true);
       } else if (command === 'session-reset') {

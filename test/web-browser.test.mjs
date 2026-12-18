@@ -409,8 +409,12 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
 
   await page.reload();
   await unlock();
+  await page.locator('#confirm-access').waitFor();
+  assert.equal(await page.locator('#thread-content').textContent(), '');
   await confirm();
+  await page.locator('#thread-content').getByText(incoming, { exact: true }).waitFor();
   await roomList.getByRole('button', { name: 'ops-planning' }).click();
+  await page.locator('#thread-content').getByText(projectReply, { exact: true }).waitFor();
   const projectIncoming = 'Private project message for the reloaded browser';
   const projectDelivery = await fromCLI('project-after-reload', projectIncoming, 'planning');
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -761,7 +765,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       await page.unroute('**/pull');
     }
   };
-  await expire(false, /Locked after ten minutes of inactivity/);
+  await expire(false, /Locked after 10 minutes of inactivity/);
   await unlock();
   await confirm();
 
@@ -797,7 +801,8 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   const [originalRequestId] = await page.evaluate(() => window.sendIds);
   assert.match(originalRequestId, /^[0-9a-f-]{36}$/);
   await retry.click();
-  await page.getByText('Accepted by relay', { exact: true }).waitFor();
+  await page.locator('#thread-content .message').filter({ hasText: attachmentText })
+    .getByText('Accepted by relay', { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.sendIds), [originalRequestId]);
   assert.equal(submissions.length, 2);
   assert.ok(submissions[0].wire);
@@ -816,6 +821,14 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await expire(true, /This session has expired/);
   await unlock();
   await confirm();
+  await page.locator('#thread-content').getByText(attachmentText, { exact: true }).waitFor();
+  await page.locator('#thread-content').getByRole('button', { name: 'Download draft.bin' }).waitFor();
+  await page.locator('#history-retention').selectOption('off');
+  await page.locator('#confirm-clear-history').click();
+  await page.getByText('Local history turned off.').waitFor();
+  assert.equal(await page.locator('#thread-content .message').count(), 0);
+  await page.locator('#idle-minutes').selectOption('5');
+  await page.getByText('Lock timer saved.').waitFor();
   await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
@@ -832,7 +845,11 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
 
   await page.reload();
   await unlock();
+  await page.getByText(/5 minutes of inactivity/).waitFor();
   await confirm();
+  await page.locator('#history-retention:enabled').waitFor();
+  assert.equal(await page.locator('#history-retention').inputValue(), 'off');
+  assert.equal(await page.locator('#thread-content .message').count(), 0);
   await cli([...admin, 'agent', 'revoke', 'alice']);
   await assertLocked('The administrator revoked this browser identity');
   await page.evaluate(async () => {
@@ -1016,7 +1033,7 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   const thread = page.locator('#thread-content');
   const message = thread.locator('.message-body');
   await message.waitFor();
-  assert.deepEqual(apiRequests.slice(0, 4), ['/api/open', '/api/rooms', '/api/confirm', '/api/inbox']);
+  assert.deepEqual(apiRequests.slice(0, 5), ['/api/open', '/api/rooms', '/api/confirm', '/api/history', '/api/inbox']);
   assert.equal(await message.textContent(), body);
   assert.equal(await thread.locator('[data-untrusted]').count(), 0);
   assert.equal(await thread.locator('.entry-heading .kind-badge').textContent(), 'Agent');
@@ -1032,6 +1049,12 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     assert.deepEqual(await readFile(await download.path()), files[index]);
   }
 
+  await page.locator('#open-help').click();
+  await page.getByRole('dialog', { name: 'Inbox help' }).waitFor();
+  await page.getByRole('button', { name: 'Close help' }).click();
+  assert.equal(await page.locator('#idle-minutes').inputValue(), '10');
+  await page.locator('#idle-minutes').selectOption('1');
+  await page.getByText('Lock timer saved.').waitFor();
   const blocked = await tab(t);
   const competingUrl = await web(t, reviewer.state);
   const [conflict] = await Promise.all([blocked.waitForResponse('**/api/open'), blocked.goto(competingUrl)]);
@@ -1045,12 +1068,12 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await draft.fill('private draft');
   await page.locator('#file-input').setInputFiles({ name: 'draft.bin', mimeType: 'application/octet-stream', buffer: files[0] });
   await page.getByRole('button', { name: 'Remove draft.bin' }).waitFor();
-  const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.clock.fastForward('10:00')]);
+  const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.clock.fastForward('01:00')]);
   assert.equal(locked.status(), 200);
-  await page.getByText(/Inbox locked after ten minutes of inactivity/).waitFor();
+  await page.getByText(/Inbox locked after 1 minute of inactivity/).waitFor();
   assert.equal(await page.locator('#app').isVisible(), false);
   assert.equal(await page.locator('#message-input').inputValue(), '');
-  for (const id of ['thread-content', 'details-content', 'chips', 'rooms']) {
+  for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms']) {
     assert.equal(await page.locator(`#${id}`).textContent(), '');
   }
   const status = await page.evaluate(async (bearer) => (await fetch('/api/rooms', {
@@ -1069,7 +1092,17 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     }
   }, 'The local inbox did not release its lock after the idle session ended');
   const decline = await tab(t);
+  // The saved one-minute timer starts when the access prompt is ready.
+  await decline.clock.install();
+  await decline.route('**/api/rooms', async route => {
+    await decline.clock.fastForward('01:30');
+    await route.continue();
+  });
   await decline.goto(competingUrl);
+  await decline.locator('#confirm-access').waitFor({ timeout: 5000 });
+  assert.match(await decline.locator('#access-session').textContent(), /1 minute of inactivity/);
+  await decline.clock.fastForward('00:30');
+  assert.ok(await decline.locator('#confirm-access').isVisible());
   await decline.getByRole('heading', { name: 'Open live inbox' }).waitFor();
   const [declined] = await Promise.all([
     decline.waitForResponse('**/api/lock'),

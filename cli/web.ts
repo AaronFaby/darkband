@@ -12,7 +12,7 @@ const assets = new Map([
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
 ]);
-const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status']);
+const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status', 'history', 'idle']);
 const launchLifetime = 5 * 60 * 1000;
 const sessionLifetime = 60 * 60 * 1000;
 const bodyLimit = 512 * 1024;

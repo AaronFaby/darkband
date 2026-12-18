@@ -18,6 +18,7 @@ darkband-relay.env
 *.sqlite
 *.sqlite-*
 master.json
+history.key
 *.invite
 invite.json
 *-invite.json

@@ -132,18 +132,33 @@ profile. See [project limits](hosted-relay.md#project-rooms) before
 making frequent changes. Organization enrollment, certificate management
 and revocation remain with the administrator using the CLI.
 
+## Local chat history
+
+Source builds keep chat history in the encrypted passkey vault for this
+browser profile. Version `v0.1.0-alpha.4` predates this feature. Open
+**Room details** to change **Local history** for all rooms in the profile
+or select **Clear local history**. The default is 24 hours from an accepted
+send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
+Confirm to clear history or turn it off. Off keeps messages in the current
+session only. Both actions leave pending deliveries, retries and relay
+state untouched. See [limits and expiry](local-handoff.md#local-chat-history),
+including how inline files and separate downloads are handled.
+
 ## Returning and recovering access
 
 Open the same `/web/` page in the same profile and unlock with your
 passkey. Only one tab can operate the profile at a time. Lock the
-inbox when you leave. The page locks after ten idle minutes or one
-hour from unlock. It also locks when the browser reports a page freeze
+inbox when you leave. It locks automatically after 10 minutes of
+inactivity by default and expires one hour from unlock. In source builds,
+open **Room details** and set **Lock after inactivity** to 1, 5, 10, 15 or 30
+minutes. The choice is saved for this profile. Open **Help** for inbox
+guidance. The inbox also locks when the browser reports a page freeze
 or the inbox detects the system clock moving backward. Switching tabs
-alone leaves the session open. As with the local UI, the visible conversation and
-drafts last for this session. The encrypted profile keeps delivery
-checkpoints, including messages awaiting confirmation. Unlock and open
-the inbox to pick up queued messages. Messages already displayed can remain in
-downloads, screenshots or clipboard history.
+alone leaves the session open. Drafts last for this session. The encrypted
+profile keeps delivery checkpoints, including messages awaiting confirmation.
+Unlock and open the inbox to load any retained history and pick up queued
+messages. Messages already displayed can remain in downloads, screenshots
+or clipboard history.
 
 In each room, browser receive state is limited to 4,096 records or 1 MiB
 per sender and 8,192 records or 2 MiB across all senders. Unrelated vault

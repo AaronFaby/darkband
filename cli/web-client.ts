@@ -3,13 +3,16 @@ import { CertificateValidityError, RevocationListFreshnessError, RevokedCertific
 import type { Attachment } from '../src/crypto/pairwise-wire.ts';
 import { directoryMembers, NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { encode, readRoomManifest } from '../src/local.ts';
+import { historyView, validChange, validIdleMinutes } from '../src/history.ts';
+import { memberSince } from '../src/membership.ts';
+import { localHistory } from './history.ts';
 import { directoryAgents } from './hosted-admin.ts';
 import { pollInboxRoom, type InboxPollState, type StagedReceipt } from './inbox.ts';
 import { nowSeconds, randomId, requireAlias, type Enrollment, type PinnedRoom } from './provision.ts';
 import { ProjectUnavailableError, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
   type RoomCache } from './relay.ts';
 import { MAX_MESSAGE_TTL, messageStatus, sendPayload, SendInputError } from './send.ts';
-import { pruneSecrets } from './state.ts';
+import { metadata, setMetadata, pruneSecrets } from './state.ts';
 
 export class WebClientError extends Error {
   readonly status: number;
@@ -72,7 +75,7 @@ async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrol
   }));
   requireOperational(context);
   return {
-    id, alias: room.alias, epoch: membership?.epoch ?? 1, retention, cutoff, members,
+    id, alias: room.alias, joined: memberSince(context.room, own)!, epoch: membership?.epoch ?? 1, retention, cutoff, members,
     allowCoHosted: allowCoHosted === true, allowHumans: allowHumans === true,
   };
 }
@@ -136,8 +139,15 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
 
   return async (action: string, input: unknown): Promise<unknown> => {
     try {
-      if (action === 'rooms') {
-        requestFields(input, []);
+      if (action === 'idle') {
+        const { minutes } = requestFields(input, ['minutes']);
+        if (!validIdleMinutes(minutes)) invalidInput();
+        setMetadata(db, 'web:idleMinutes', minutes);
+        return { minutes };
+      }
+      if (action === 'rooms' || action === 'history') {
+        if (action === 'rooms') requestFields(input, []);
+        if (!validChange(input)) invalidInput();
         const cache: RoomCache = {};
         const verified = [];
         for (const room of rooms()) {
@@ -148,8 +158,12 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
           }
         }
         if (verified.length === 0) throw new WebClientError('No verified pinned rooms are available', 503);
+        if (action === 'history') {
+          const { retention, entries } = localHistory(db, enrollment, verified, input);
+          return historyView(retention, entries);
+        }
         const { instanceId, relay } = enrollment.proof.grant;
-        return { self: instanceId, relay, hosted: enrollment.hosted === true, rooms: verified };
+        return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }
       if (action === 'inbox') return await poll(requestFields(input, [], ['ack']).ack);
       if (action === 'status') {

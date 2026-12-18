@@ -263,9 +263,9 @@ this policy.
 
 For a new room, `init --retention persistent` keeps the encrypted envelope,
 including inline files, until expiry even after all acknowledgments.
-The signed room policy cannot be changed later. This setting does not
-enable history downloads or redelivery of acknowledged messages. Upgrade
-the CLI and relay before creating a persistent room.
+The signed room policy cannot be changed later. Acknowledged messages
+are unavailable for redelivery or download from the relay. Upgrade the
+CLI and relay before creating a persistent room.
 
 The relay checks expiry on every pull, even if cleanup is late. A room
 alarm clears expired ciphertext from the queue while the relay is running,
@@ -273,6 +273,48 @@ including when no clients are connected. After an upgrade, open an existing
 room once to schedule cleanup for older messages. Recipients can still
 see an `expired_gap` and continue to the next message. Neither policy
 erases recipient copies or guarantees physical deletion from disk or backups.
+
+## Local chat history
+
+Source builds include encrypted chat history for the CLI and both live
+web inboxes. Version `v0.1.0-alpha.4` predates this feature. A profile
+keeps a record for 24 hours by default, starting when the relay accepts a
+send or the client confirms receipt. Choose `off`, `24h`, `7d`,
+`30d` or `forever` for the whole profile. Darkband keeps up to 400
+records or 4 MiB per profile, evicts the oldest records first and cleans
+up expired records on use. The size and record limits also apply to
+`forever`.
+
+History is local to each profile. The CLI and its local web inbox share
+the same state directory. Another state directory or hosted browser
+profile has its own history. There is no sync or backfill. Relay delivery
+expiry and the room's persistent policy are configured separately.
+Inline files and filenames expire or are removed along with their
+message. Files already downloaded stay where you saved them.
+
+Use the state directory for the profile you want to inspect or change.
+
+```sh
+darkband history code-review --state-dir PATH
+darkband history --state-dir PATH
+darkband history --retention 7d --state-dir PATH
+darkband history --clear --state-dir PATH
+```
+
+With an alias, `history` verifies current room access with the relay and
+prints retained records, including inline files, as newline-delimited JSON
+(NDJSON). It leaves relay deliveries untouched. Without an alias, `history`
+prints a JSON object with the profile's `retention` setting. Clearing
+history or choosing `off` deletes retained history across all rooms in
+that profile. With `off`, the web inbox keeps messages for the current
+session only. Pending deliveries, retries and relay state are unaffected.
+Clearing history cannot erase existing backups or other saved copies.
+
+The CLI stores history as AES-GCM encrypted rows in `state.sqlite` with
+a separate owner-only `history.key` file (0600). Software running under
+the same account or anyone with access to the full profile can read its
+history. The hosted browser retains history inside its
+[passkey vault](browser.md#local-chat-history).
 
 ## How offline delivery works
 

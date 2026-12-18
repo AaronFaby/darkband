@@ -16,6 +16,10 @@ has a separate scope.
 | Unencrypted vault metadata | The credential ID, public key, PRF salt, random user handle and IV are visible in storage. Each write uses a fresh 12-byte IV. The authenticated data binds the vault format, HTTPS origin and credential metadata. |
 | Displayed conversations and drafts | The page holds them in memory. Lock clears the UI and its references. Copies saved to disk, clipboard history and screenshots survive lock. |
 
+Current source builds can restore retained conversations from the
+[encrypted vault](browser.md#local-chat-history) after unlock. This
+feature was added after the review described here.
+
 The [vault](../web/native/vault.ts) holds a Web Lock while the profile
 is open. The [access layer](../web/native/access.ts) checks that the
 signing seed reproduces the enrolled public key and verifies the directory,
