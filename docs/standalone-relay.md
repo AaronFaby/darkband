@@ -20,7 +20,7 @@ These instructions target Linux with systemd, util-linux `flock`, `curl` and
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-[Download and verify the standalone relay alpha](releases.md#verify-a-standalone-relay)
+[Download and verify the standalone relay v0.1.0-alpha.2](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
@@ -78,7 +78,7 @@ cannot protect the host against denial of service.
 
 ## Create the organization
 
-On a **separate administrator host**, use the [CLI](releases.md).
+On a **separate administrator host**, use the [verified CLI](releases.md#verify-and-run).
 Prepare the proxy first because the initial grants expire in one hour.
 Use the canonical HTTPS origin with a lowercase hostname and any
 nondefault port. Omit the default port `:443`, credentials, path, query,
@@ -120,7 +120,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-For the alpha archive, expect `v0.1.0-alpha.1` and compatibility generation `1`.
+For the Alpha 2 archive, expect `v0.1.0-alpha.2` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical
@@ -169,9 +169,9 @@ mkdir "$state_dir" &&
    state directory including SQLite sidecars, plus the environment file.
    With systemd's dynamic user, follow the state directory symlink when
    copying. Treat backups as sensitive, including expired ciphertext.
-4. For a compatible upgrade, verify a release archive or build the new binary
-   separately. Check its compatibility generation against the running relay
-   and clients.
+4. For a compatible upgrade, [verify a release archive](releases.md#verify-a-standalone-relay)
+   or build the new binary separately. Check its compatibility generation
+   against the running relay and clients.
    Stop the service, replace only the executable, then start it and repeat
    the health and message checks. Keep the same origin, fingerprint,
    monitor secret and state path. Revert only to a compatible binary.

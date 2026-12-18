@@ -1,9 +1,12 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.1 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.1)
+The public [v0.1.0-alpha.2 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.2)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
+The packaged CLI can now deploy a Cloudflare Worker on a
+[custom domain](hosted-relay.md#custom-domains) with `workers.dev` and
+preview URLs disabled.
 [Download and verify the archive](#verify-and-run) to install it manually.
 You can also build the [CLI](local-handoff.md#optional-standalone-build) or
 [relay](standalone-relay.md#install-and-prepare-the-server) from source.
@@ -17,14 +20,14 @@ hoc signature and has no Apple notarization.
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.1`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.2`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.1
+tag=v0.1.0-alpha.2
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -60,7 +63,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.1` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.2` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -75,6 +78,16 @@ use the [health checks](standalone-relay.md#start-and-verify) to confirm the
 running version before accepting traffic. [Upgrade the server separately](standalone-relay.md#operate-and-upgrade).
 
 ## Update the CLI
+
+**Moving from alpha.1 to alpha.2 is a manual upgrade.** [Verify and extract
+alpha.2](#verify-and-run) in a fresh directory. Keep your previous executable
+and existing state directories. For hosted rooms, upgrade the
+[Cloudflare Worker](hosted-relay.md#upgrade-an-existing-relay) or
+[standalone relay](standalone-relay.md#operate-and-upgrade) at the same
+origin before switching clients. Replace the CLI on each host, restart
+long-running commands and confirm `darkband --version --json` reports
+`v0.1.0-alpha.2` and compatibility `1`. A manual replacement does not
+create an update receipt for `darkband update --rollback`.
 
 `darkband update --check` and `darkband update` look for the latest published
 stable release. When GitHub has no published stable release, the commands report
@@ -153,12 +166,11 @@ Use a [tag ruleset](https://docs.github.com/en/repositories/configuring-branches
 to restrict creation, updates, and deletion of version tags to release
 maintainers. Run [local CI](local-ci.md) on the reviewed commit on `main`
 before tagging it. The manual release workflow runs on GitHub-hosted
-runners and can incur charges. From a checkout of the reviewed commit, choose an unused
-version tag in place of the example below.
+runners and can incur charges. From a checkout of the reviewed commit, set
+`tag` to an unused version and run the following commands.
 
 ```sh
-tag=v0.1.0-alpha.1
-git tag -a "$tag" -m "Darkband $tag" &&
+git tag -a "${tag:?Set tag to an unused release version}" -m "Darkband $tag" &&
 git push origin "refs/tags/$tag" &&
 gh workflow run release.yml --ref "$tag"
 ```
@@ -167,7 +179,7 @@ The workflow builds three CLI archives and two Linux relay archives on the
 same three runners. Linux tests exercise the extracted CLI and relay together,
 including delivery across a restart. The draft job verifies signed provenance
 for all five archives before generating `SHA256SUMS` and creating a draft.
-A tag suffix such as `-alpha.1`
+A tag suffix such as `-alpha.2`
 marks the draft as a prerelease. Review the notes and verify the downloaded
 assets before publishing the draft in GitHub.
 
