@@ -51,6 +51,15 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   await assert.rejects(send('send', { ...draft, text: '{"answer":0}', retry: true }), WebClientError);
   assert.ok((await status()).expires_at >= beforeSend + 300);
 
+  const history = async () => await receive()('history', {}) as { entries: Delivery['record'][] };
+  const sent = await send('history', {}) as { entries: { outgoing: boolean; attachments: unknown }[] };
+  assert.equal(sent.entries.length, 1);
+  assert.equal(sent.entries[0].outgoing, true);
+  assert.deepEqual(sent.entries[0].attachments, draft.attachments);
+  assert.deepEqual(await send('idle', { minutes: 5 }), { minutes: 5 });
+  assert.equal((await send('rooms', {}) as { idleMinutes: number }).idleMinutes, 5);
+  await assert.rejects(send('idle', { minutes: 0 }), WebClientError);
+  await assert.rejects(send('history', { retention: 'never' }), WebClientError);
   const initial = receive();
   const first = await initial('inbox', {}) as Delivery;
   assert.ok(first.ack);
@@ -62,6 +71,7 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   assert.equal(cursor(), 0);
   assert.equal((await status()).recipients[0].status, 'pulled');
 
+  assert.deepEqual((await history()).entries, []);
   const reopened = receive();
   const replayed = await reopened('inbox', { ack: first.ack }) as Delivery;
   assert.deepEqual(replayed.record, first.record);
@@ -86,13 +96,17 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   assert.equal(staged(), undefined);
   assert.equal(cursor(), 1);
 
+  assert.deepEqual((await history()).entries.map(e => e?.attachments), [draft.attachments]);
   const second = await send('send', { ...draft, requestId: 'next-browser-message' }) as { msg_id: string };
   const next = await reopened('inbox', { ack: replayed.ack }) as Delivery;
   assert.ok(next.ack);
   assert.equal(next.record?.msg_id, second.msg_id);
   assert.equal(cursor(), 1);
   assert.deepEqual(await reopened('inbox', { ack: replayed.ack }), next);
+  await reopened('history', { retention: 'off' });
+  await reopened('history', { retention: '24h' });
   assert.deepEqual(await reopened('inbox', { ack: next.ack }), { record: null });
+  assert.deepEqual((await history()).entries, []);
   assert.equal(staged(), undefined);
   assert.equal(cursor(), 2);
   assert.equal((await status()).recipients[0].status, 'acknowledged');

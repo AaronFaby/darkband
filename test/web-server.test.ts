@@ -140,7 +140,7 @@ test('live web API checks request provenance and authenticates exactly one sessi
   assert.match(bearer, /^[-_\w]{43}$/);
   assert.notEqual(bearer, token);
   assert.equal((await post(origin, 'confirm', bearer)).status, 409);
-  for (const action of ['send', 'inbox', 'status']) assert.equal((await post(origin, action, bearer)).status, 403);
+  for (const action of ['send', 'inbox', 'status', 'idle', 'history']) assert.equal((await post(origin, action, bearer)).status, 403);
   const rooms = await post(origin, 'rooms', bearer);
   assert.equal(rooms.status, 200, rooms.body);
   assert.deepEqual(JSON.parse(rooms.body).rooms.map((room: { alias: string }) => room.alias), ['handoff']);

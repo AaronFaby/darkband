@@ -1,7 +1,11 @@
+import { mentionFields } from '../../src/mentions.ts';
+import { memberSince } from '../../src/membership.ts';
+import { sentEntry } from '../../src/history.ts';
+import { remember } from './history.ts';
 import { CLOCK_SKEW } from '../../src/crypto/identity.ts';
 import { encodePlaintext, MAX_WIRE_BYTES, parseEnvelopes, parseJsonBody,
   type Attachment, type Payload } from '../../src/crypto/pairwise-wire.ts';
-import { recipientEligibility } from '../../src/directory.ts';
+import { directoryMembers, recipientEligibility } from '../../src/directory.ts';
 import { encode, fields } from '../../src/local.ts';
 import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
   InvalidActiveClaimsError, type Receipt, sealClaimedSend, sendSubmission, wireDigest } from '../../src/room-send.ts';
@@ -155,6 +159,9 @@ export async function send(context: Context, { requestId, type, text, attachment
     }
     if (accepted.msg_id !== record.id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay acceptance');
     const receipt = saveAcceptance(context, record, requestId, accepted.seq);
+    const { room, own, directory, access } = context;
+    const entry = sentEntry(directoryMembers(directory)[own].grant, room.id, memberSince(room, own)!, payload, receipt);
+    remember(access.state, { ...entry, ...mentionFields(context, payload, room.membership?.epoch ?? 1, true) });
     await context.save();
     return receipt;
   }

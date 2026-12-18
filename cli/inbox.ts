@@ -8,10 +8,12 @@ import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { verifyPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
+import { mentionFields } from '../src/mentions.ts';
 import { memberSince } from '../src/membership.ts';
 import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type Delivery, type WireDelivery } from '../src/room-inbox.ts';
 import { makeControl, type SessionControl } from '../src/session-control.ts';
+import { remember } from './history.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
 import { expectOK, pairFor, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
   requireOperational, resolveRoom, subscribeRoom, type Prekey, type PreparedRoom, type RoomCache, type RoomEvents } from './relay.ts';
@@ -106,20 +108,31 @@ function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pen
     const deleted = db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ? AND line = ?')
       .run(roomId, pending.seq, pending.line);
     if (deleted.changes !== 1) throw new Error('Pending inbox output changed');
+    const omitted = db.prepare('DELETE FROM history_omissions WHERE room_id = ? AND seq = ?').run(roomId, pending.seq);
+    const message = JSON.parse(pending.line);
+    // Incomplete legacy output can still be acknowledged, but cannot identify a history entry.
+    const joined = joinedAt(context);
+    if (!omitted.changes && joined && message.record_type === 'message' && message.room_id === roomId
+      && message.seq === pending.seq && typeof message.msg_id === 'string') {
+      remember(db, context.enrollment, { ...message, at: Date.now(), joined });
+    }
     advance(db, roomId, cursor, pending.seq);
   });
 }
 
-async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRoom, replayAck: boolean): Promise<PreparedRoom> {
+async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRoom, replayAck: boolean, mentionsOnly: boolean): Promise<PreparedRoom> {
   const verified = await verifiedPending(db, context, refresh);
   const { pending, cursor } = verified;
   context = verified.context;
   await postSessionAcks(db, context);
   if (pending) {
     requireOperational(context);
-    await new Promise<void>((resolve, reject) => {
-      stdout.write(pending.line + '\n', (error) => error ? reject(error) : resolve());
-    });
+    const record = mentionsOnly ? JSON.parse(pending.line) : undefined;
+    if (record?.record_type !== 'message' || record.mentioned_me === true) {
+      await new Promise<void>((resolve, reject) => {
+        stdout.write(pending.line + '\n', (error) => error ? reject(error) : resolve());
+      });
+    }
     checkpoint(db, context, cursor, pending);
   }
   const ack = pending?.seq ?? cursor;
@@ -282,6 +295,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
     sender_agent: senderAgent, sender_instance: senderId,
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
+    ...mentionFields(context, payload, parsed.epoch),
     ...(payload.attachments && { attachments: payload.attachments }),
   });
   stage(db, context, after, { seq: delivery.seq, line }, consumed);
@@ -369,7 +383,7 @@ export async function resetSession(db: DatabaseSync, enrollment: Enrollment, ali
   await expectOK(context, 'session-reset', signControl(context, 'reset', sender, sessionId));
 }
 
-export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean): Promise<void> {
+export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean, mentionsOnly = false): Promise<void> {
   const lock = lockInbox(workspace);
   let events: RoomEvents | undefined;
   try {
@@ -396,7 +410,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
           // Subscribe before pulling so an arrival between the last pull and waiting leaves a wake.
           if (follow && context.directory && !events) events = await subscribeRoom(context);
           await refillFallback(db, context);
-          context = await flush(db, context, refresh, !resumed.has(room.id));
+          context = await flush(db, context, refresh, !resumed.has(room.id), mentionsOnly);
           resumed.add(room.id);
           let handled = false;
           pulls: for (;;) {
@@ -414,7 +428,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
                 throw new RelayUnavailableError(new Error('Directory updated during delivery. Retry with current trust'));
               }
             }
-            if (currentCursor(db, room.id) === after) context = await flush(db, context, refresh, false);
+            if (currentCursor(db, room.id) === after) context = await flush(db, context, refresh, false, mentionsOnly);
             handled = true;
           }
           if (!context.directory || !follow || handled || nowSeconds() - (lastRefill.get(room.id) ?? 0) >= 60) {

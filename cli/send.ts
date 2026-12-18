@@ -12,6 +12,10 @@ import { NoEligibleRecipientsError, recipientEligibility } from '../src/director
 import { decode, encode } from '../src/local.ts';
 import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
   type Receipt, type Recipient, sealClaimedSend, sendSubmission, wireDigest } from '../src/room-send.ts';
+import { sentEntry } from '../src/history.ts';
+import { checkMentions, mentionFields } from '../src/mentions.ts';
+import { memberSince } from '../src/membership.ts';
+import { remember } from './history.ts';
 import { HostedDirectoryChangedError } from './hosted-agent.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
@@ -30,7 +34,7 @@ interface SendRecord {
 }
 
 type PendingSend = { status: 'pending'; request_id: string; msg_id: string };
-type SendInput = { payload: Payload; digest: string };
+type SendInput = { payload: Payload; digest: string; mentions: readonly string[] };
 type SessionRow = { recipient_id: string; session_id: string | null; state: string; acknowledged: number; send_expires_at: number | null };
 export class SendInputError extends Error {}
 
@@ -97,9 +101,11 @@ function readAttachments(paths: readonly string[]): NonNullable<Payload['attachm
   }
 }
 
-function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[]): SendInput {
+function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[],
+  mentions: readonly string[] = []): SendInput {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
-  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
+  const prefix = mentions.map(name => '@' + name + ' ').join('');
+  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + text };
   const attachments = loadAttachments();
   if (attachments.length > 0) payload.attachments = attachments;
   encodePlaintext(payload).fill(0);
@@ -108,10 +114,17 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
     digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
       .update(JSON.stringify(payload.attachments)).digest('hex');
   }
-  return { payload, digest };
+  if (mentions.length) {
+    digest = createHash('sha256').update('darkband-send-mentions\0').update(digest).update(JSON.stringify(mentions)).digest('hex');
+  }
+  return { payload, digest, mentions };
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[]): Promise<SendInput> {
+async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[]): Promise<SendInput> {
+  if (mentions.length && type !== 'text/plain') throw new Error('--mention requires text/plain');
+  if (mentions.some(name => !/^[a-z][a-z0-9-]{0,20}$/.test(name)) || new Set(mentions).size !== mentions.length) {
+    throw new Error('--mention requires distinct member names without @');
+  }
   const chunks: Buffer[] = [];
   let length = 0;
   try {
@@ -123,7 +136,7 @@ async function readInput(type: Payload['type'], paths: readonly string[]): Promi
     }
     const input = Buffer.concat(chunks);
     try {
-      return prepareInput(type, input, () => readAttachments(paths));
+      return prepareInput(type, input, () => readAttachments(paths), mentions);
     } finally {
       input.fill(0);
     }
@@ -187,7 +200,7 @@ function outgoing(db: DatabaseSync, room: string) {
 }
 
 async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRecord, payload: Payload,
-  replacing: string | null): Promise<string | undefined> {
+  replacing: string | null, mentions: readonly string[]): Promise<string | undefined> {
   const { room, own } = context;
   for (let attempt = 0; attempt < 8; attempt++) {
     const saved = currentSend(db, record);
@@ -199,6 +212,7 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
       if ((room.membership?.members.length ?? room.peers.length) === 2 && skipped.length) throw skipped[0].error;
       throw new NoEligibleRecipientsError();
     }
+    checkMentions(context, eligible, mentions);
     encodePlaintext(payload, eligible.length).fill(0);
     const before = outgoing(db, room.id);
     const instances = eligible.map((index) => encode(room.peers[index].instanceId));
@@ -286,8 +300,8 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = [],
-  ttl?: number): Promise<boolean> {
-  const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, () => readInput(type, paths), ttl,
+  ttl?: number, mentions: readonly string[] = []): Promise<boolean> {
+  const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, () => readInput(type, paths, mentions), ttl,
     (id) => console.error(`Request ID ${id}`));
   if (result.status === 'pending') {
     console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${result.request_id}`);
@@ -328,6 +342,14 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
   const id = retry ?? requestId ?? randomId();
   requireRequestId(id);
   const input = await read();
+  const { mentions } = input;
+  // Reject a mistyped target before consuming a request ID. Recheck if membership changes during staging.
+  let verified: PreparedRoom | undefined;
+  if (mentions.length && retry === undefined) {
+    verified = await resolveRoom(db, row, enrollment);
+    const { eligible } = await recipientEligibility(verified.room, verified.own, nowSeconds());
+    checkMentions(verified, eligible, mentions);
+  }
   const record = transaction(db, (): SendRecord | undefined => {
     const now = nowSeconds();
     db.prepare('DELETE FROM sends WHERE expires_at <= ?').run(now);
@@ -335,7 +357,7 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
     if (retry !== undefined) {
       if (!existing) return;
       if (existing.digest !== input.digest) {
-        throw new Error('Retry room, input type or stdin content changed, or attachments differ');
+        throw new Error('Retry room, input type or stdin content changed, or attachments or mentions differ');
       }
       return existing;
     }
@@ -351,14 +373,14 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
   if (!record) throw new Error('Retry request ID is missing or expired');
   if (requestId === undefined && retry === undefined) announce?.(id);
   if (record.receipt) return { result: JSON.parse(record.receipt) as Receipt };
-  let context = await resolveRoom(db, row, enrollment);
+  let context = verified ?? await resolveRoom(db, row, enrollment);
   let wire = record.wire ?? undefined;
   let replacing: string | null = null;
   let accepted;
   for (let attempt = 0; attempt < 8; attempt++) {
     if (wire === undefined || replacing !== null) {
       try {
-        wire = await stageWire(db, context, record, input.payload, replacing);
+        wire = await stageWire(db, context, record, input.payload, replacing, mentions);
       } catch (error) {
         if (!(error instanceof ClaimedRecipientsChangedError || claimChanged(error) || directoryChanged(error)) || attempt === 7) throw error;
         if (context.directory) context = await resolveRoom(db, row, enrollment);
@@ -405,6 +427,10 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
     };
     const encoded = JSON.stringify(receipt);
     if (current.receipt !== null && current.receipt !== encoded) throw new Error('Conflicting relay receipt');
+    if (current.receipt === null) {
+      const entry = sentEntry(enrollment.proof.grant, row.id, memberSince(context.room, context.own)!, input.payload, receipt);
+      remember(db, enrollment, { ...entry, ...mentionFields(context, input.payload, envelopes[0].epoch, true) });
+    }
     confirmSessions(db, row.id, envelopes, sequence);
     db.prepare('UPDATE sends SET receipt = ? WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
     return receipt;

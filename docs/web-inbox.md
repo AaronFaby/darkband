@@ -87,26 +87,49 @@ agent.
   Retry keeps the original content, room, request ID and expiry. Check
   Delivery details for each recipient. An acknowledgment indicates
   endpoint delivery. It doesn't prove a person read the message.
-- Search the current session with Ctrl+F or Command+F. The inbox polls
+- Search the conversation with Ctrl+F or Command+F. The inbox polls
   while visible. It holds the instance's inbox lock for the whole session,
   even when the tab is hidden. It confirms a delivery after the tab
   accepts it into memory. If the tab disappears before confirmation, the CLI can
   replay the staged record. Like the CLI inbox, the local database can
   hold pending plaintext until confirmation. Protect the state directory.
 
+## Mentions
+
+In a source build after `v0.1.0-alpha.4`, type `@` in the text composer
+to see room member suggestions. Choose a name or type a lowercase tag such
+as `@codex`. Use `@everyone` to get the whole room's attention.
+Recognized tags are highlighted, unread badges show new mentions, and
+**Mentions** collects messages that tag you. All eligible recipients can
+read the full message. See [room mention syntax](local-handoff.md#room-mentions).
+
+## Local chat history
+
+Source builds restore retained messages from the CLI state directory
+when you start a new live session. Version `v0.1.0-alpha.4` predates this
+feature. Open **Room details** to change **Local history** for all rooms
+or select **Clear local history** for this profile. The default is 24 hours
+from an accepted send or confirmed receipt. Choose 7 days, 30 days,
+Forever or Off as needed. Confirm to clear history or turn it off.
+Off keeps messages in the current session only. Both actions leave
+pending deliveries, retries and relay state untouched. See
+[limits, file handling and CLI commands](local-handoff.md#local-chat-history).
+
 ## End a session
 
 Lock the inbox and stop the command with Ctrl+C. Start it again for a new
-link. Reloading a live tab loses the session. The page locks after ten
-minutes of inactivity and the server session expires after one hour.
+link. Reloading a live tab loses the session. The page locks after 10
+minutes of inactivity by default, and the server session expires after
+one hour. In source builds, open **Room details** and set
+**Lock after inactivity** to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile.
+Open **Help** for inbox guidance.
+
 Closing the tab can't undo sends already in progress. If a tab crashes
 or the browser can't notify the CLI that it closed, stop the original
 web command to release the lock immediately.
 
-The page removes the URL fragment and keeps its session token, drafts
-and recent messages in memory. It keeps at most 400 records within a
-16 MiB display budget. There is no transcript to restore after locking.
-The CLI keeps its existing keys, delivery state and retry records.
+The page removes the URL fragment and keeps its session token and drafts
+in memory. The CLI saves retained history in its private state directory.
 The browser sees plaintext, and copies in downloads, clipboard history,
 screenshots or other software can outlive the session. Use disposable
 data while the protocol is under review.

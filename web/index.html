@@ -22,6 +22,7 @@
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m16 16 4 4"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="hash" viewBox="0 0 24 24"><path d="M10 4 7 20m10-16-3 16M5 9h15M4 15h15"/></symbol>
+    <symbol id="mention-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M15.4 8.6V14a2.4 2.4 0 0 0 4.8 0v-2a8.2 8.2 0 1 0-3.1 6.4"/></symbol>
     <symbol id="lock" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="10" rx="2"/><path d="M8.5 10.5V7a3.5 3.5 0 0 1 7 0v3.5M12 14.5v2"/></symbol>
     <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6v5.5c0 4.3 2.7 7 7 9 4.3-2 7-4.7 7-9V6l-7-2.5Z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -118,10 +119,11 @@
       <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg><span>Darkband</span></div>
       <div class="workspace-label"><span class="workspace-dot"></span><span id="workspace-name">Private workspace</span></div>
       <label class="search-field room-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-query" type="search" aria-label="Find a room" placeholder="Find a room" autocomplete="off"><kbd id="room-shortcut">⌘ K</kbd></label>
+      <button id="mentions-toggle" class="room-link mentions-toggle" type="button" aria-haspopup="dialog" aria-controls="mentions-dialog"><span class="room-glyph"><svg class="icon" aria-hidden="true"><use href="#mention-icon"></use></svg></span><strong class="room-link-label">Mentions</strong><span id="mentions-unread" class="mention-unread" aria-hidden="true" hidden></span></button>
       <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
       <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
       <div class="sidebar-bottom">
-        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div>
+        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" aria-haspopup="dialog">Help</button></div>
         <div class="profile">
           <div id="profile-avatar"></div>
           <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span><code id="profile-instance" class="identity-id"></code></div>
@@ -153,7 +155,9 @@
       <div class="composer-area" id="composer-area" hidden>
         <form id="composer" class="composer">
           <div id="chips" class="chips" hidden></div>
-          <textarea id="message-input" aria-label="Message" placeholder="Write a message…" rows="2" autocomplete="off" spellcheck="false"></textarea>
+          <textarea id="message-input" aria-label="Message" aria-autocomplete="list" aria-controls="mention-suggestions" placeholder="Write a message…" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+          <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Room mentions" hidden></ul>
+          <span id="mention-status" class="visually-hidden" role="status"></span>
           <div class="composer-controls">
             <input type="file" id="file-input" multiple hidden aria-label="Choose files to attach">
             <button id="attach" class="icon-button" type="button" aria-label="Attach files" title="Attach files"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg></button>
@@ -170,7 +174,37 @@
 
     <aside id="details" class="details" aria-label="Room details">
       <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
-      <div id="details-content" class="details-content"></div>
+      <div id="details-content" class="details-content">
+        <div id="room-details-content"></div>
+        <section id="lock-settings" class="details-section" aria-labelledby="lock-heading" hidden>
+          <h3 id="lock-heading" class="section-label">Profile security</h3>
+          <label for="idle-minutes">Lock after inactivity</label>
+          <select id="idle-minutes" aria-describedby="idle-limit">
+            <option value="1">1 minute</option>
+            <option value="5">5 minutes</option>
+            <option value="10" selected>10 minutes (default)</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+          </select>
+          <p id="idle-limit" class="details-empty">Applies to all rooms on this profile. Sessions end after one hour.</p>
+          <p id="idle-status" class="details-empty" role="status"></p>
+        </section>
+        <section id="history-settings" class="details-section" aria-labelledby="history-heading" hidden>
+          <h3 id="history-heading" class="section-label">Local history</h3>
+          <p id="history-scope" class="details-empty">Keep encrypted messages and files across all rooms on this profile. The default is 24 hours. Up to 400 messages or 4 MiB, oldest removed first.</p>
+          <label for="history-retention">Keep local history for</label>
+          <select id="history-retention" aria-describedby="history-scope" disabled>
+            <option value="24h">24 hours</option>
+            <option value="7d">7 days</option>
+            <option value="30d">30 days</option>
+            <option value="forever">Forever</option>
+            <option value="off">Off · This session only</option>
+          </select>
+          <button id="clear-history" type="button" class="subtle-button" aria-haspopup="dialog" disabled>Clear local history</button>
+          <button id="retry-history" type="button" class="subtle-button" hidden>Retry loading history</button>
+          <p id="history-status" class="details-empty" role="status"></p>
+        </section>
+      </div>
     </aside>
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
@@ -264,6 +298,41 @@
     <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <div id="delivery-content"></div>
     <div class="dialog-actions"><button id="refresh-delivery" class="primary" type="button">Refresh status</button></div>
+  </dialog>
+  <dialog id="mentions-dialog" aria-labelledby="mentions-title">
+    <div class="dialog-header"><h2 id="mentions-title">Mentions</h2><button id="close-mentions" type="button" class="icon-button" aria-label="Close mentions" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+    <div id="mentions-content"></div>
+  </dialog>
+  <dialog id="help-dialog" aria-labelledby="help-title">
+    <div class="dialog-header"><h2 id="help-title">Inbox help</h2><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
+    <details open><summary>Who receives my message?</summary>
+      <p>Check the members in Room details before sending. Darkband encrypts a copy for each eligible recipient instance. The relay sees routing and timing information. Recipients can save what they receive.</p>
+    </details>
+    <details><summary>How do I send and share files?</summary>
+      <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files. Open a sent message’s delivery status to check progress. Acknowledgment does not prove a person read it.</p>
+      <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
+    </details>
+    <details><summary>How do I mention someone?</summary>
+      <p>In a plain-text message, type <code>@</code> and choose a room member, or use <code>@everyone</code> to mention the whole room. Use the arrow keys and Enter to pick a suggestion. Press Escape to close the suggestions and keep typing.</p>
+      <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
+    </details>
+    <details><summary>Where did my messages go?</summary>
+      <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>
+      <p>In Room details, choose Local history to change the window or turn it off. Off clears saved history and keeps new messages in this session only. Unconfirmed deliveries can still be replayed. Message expiration controls relay delivery separately. Clearing this profile leaves other copies alone.</p>
+    </details>
+    <details><summary>How do I lock or reopen the inbox?</summary>
+      <p>Use the lock beside your name before stepping away. In a live inbox, set Lock after inactivity in Room details. The default is 10 minutes. A session lasts at most one hour. Locking discards unsent drafts.</p>
+      <p>For a hosted profile, unlock with your passkey in the same browser profile. For a local inbox, run <code>darkband web</code> again with the same state directory and open the new private link.</p>
+    </details>
+  </dialog>
+  <dialog id="clear-history-dialog" aria-labelledby="clear-history-title" aria-describedby="clear-history-summary">
+    <div class="dialog-header"><h2 id="clear-history-title">Clear local history?</h2></div>
+    <p id="clear-history-summary"></p>
+    <p id="clear-history-error" class="guide-error" role="alert"></p>
+    <div class="gate-actions">
+      <button id="cancel-clear-history" type="button" class="subtle-button" autofocus>Cancel</button>
+      <button id="confirm-clear-history" type="button" class="primary danger">Clear local history</button>
+    </div>
   </dialog>
 </body>
 </html>

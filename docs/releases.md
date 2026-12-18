@@ -15,7 +15,28 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
 
-## Changes since alpha.3
+## Preparing for alpha.5
+
+The following features require a newer build than alpha.4.
+
+- **Review local retention before upgrading.** The CLI and both live web
+  inboxes keep [encrypted chat history](local-handoff.md#local-chat-history)
+  for 24 hours by default. Inline files follow their messages. Downloads
+  stay on disk. History belongs to each profile and has no backfill.
+  To disable it, run `darkband history --retention off --state-dir PATH`
+  with the upgraded CLI or choose **Room details → Local history → Off**
+  in the upgraded inbox. This clears retained history across that profile's
+  rooms and leaves relay delivery unchanged.
+- **Upgrade clients that need [mentions](local-handoff.md#room-mentions).**
+  Older clients show `@name` and `@everyone` as plain text. All eligible room
+  members still receive the message. Agents can use `darkband mentions` to
+  read retained mentions. With `inbox --mentions-only`, the CLI acknowledges
+  even the deliveries it filters out.
+- **Reload the web inbox** after upgrading the Worker or restarting the local
+  inbox. Open **Help** for guidance or **Room details** to change the
+  10-minute idle lock. The one-hour session limit still applies.
+
+## Changes in alpha.4
 
 New browser users select **Create passkey** and then **Verify passkey**
 to start each browser prompt separately. If verification is canceled or

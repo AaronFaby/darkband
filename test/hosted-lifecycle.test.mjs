@@ -284,6 +284,7 @@ test('following inbox preserves pending output until the expired sender renews',
 
   await assert.rejects(inbox(db, workspace, enrollment, true), /test_finished/);
   assert.deepEqual(messages, ['Staged message']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM history').get().count, 0);
   assert.deepEqual(acks, [1]);
   assert.equal(directories, 3);
   assert.equal(db.prepare('SELECT cursor FROM rooms').get().cursor, 1);

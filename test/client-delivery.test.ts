@@ -185,6 +185,7 @@ async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
       createProject: async (input: unknown) => await action('createProject', input) as Workspace,
       changeProject: async (input: unknown) => await action('changeProject', input) as Workspace,
       inviteProject: (input: unknown) => action('inviteProject', input) as Promise<{ id: string; invite: unknown }>,
+      history: async (input: object = {}) => await action('history', input) as { entries: InboxRecord[] },
       dispatch, inbox, stateFor,
     } satisfies Client & Record<string, unknown>;
   }
@@ -419,6 +420,30 @@ async function rejectsMalformedClaim(fixture: Awaited<ReturnType<typeof hosted>>
   assert.equal(sender.savedWire(alias, request), undefined);
   await sender.send(alias, request, text, true);
 }
+
+test('clearing or disabling browser history excludes a pending delivery even after reopen', async t => {
+  Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const fixture = await hosted(t, true);
+  const sender = fixture.browserClient(0);
+  const reviewer = fixture.browserClient(1);
+  await reviewer.warm();
+  for (const operation of ['clear', 'off']) {
+    const sent = await sender.send(alias, operation, 'Pending during ' + operation);
+    const pending = await reviewer.inbox();
+    assert.equal(pending.record?.record_type, 'message');
+    await reviewer.history(operation === 'clear' ? { clear: true } : { retention: 'off' });
+    assert.equal(reviewer.stateFor(alias)?.pending?.omitHistory, true);
+    reviewer.reopen();
+    if (operation === 'off') await reviewer.history({ retention: '24h' });
+    const replay = await reviewer.inbox();
+    assert.deepEqual(replay.record, pending.record);
+    assert.ok(replay.record);
+    await reviewer.inbox(replay.ack);
+    assert.equal(reviewer.stateFor(alias)?.cursor, sent.seq);
+    assert.deepEqual((await reviewer.history()).entries, []);
+  }
+});
 
 test('a full browser room defers another sender without acknowledging or quarantining them', async (t) => {
   Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });

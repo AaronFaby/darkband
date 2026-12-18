@@ -162,10 +162,18 @@ test('public docs agree on the current release and compatibility generation', ()
   assert.ok(recipeProse.includes(`commands below use \`${tag}\``),
     'The verification instructions must name the recipe tag');
 
-  const cloudflareRow = outsideCode(read(join(root, 'README.md'))).split(/\r?\n/)
-    .find((line) => line.startsWith('| Host on Cloudflare |'));
+  const rows = outsideCode(read(join(root, 'README.md'))).split(/\r?\n/);
+  const cloudflareRow = rows.find((line) => line.startsWith('| Host on Cloudflare |'));
   assert.ok(cloudflareRow?.replace(/\s+/g, ' ').includes(`with the \`${tag}\` CLI`),
     'README.md Cloudflare hosting row must name the current CLI release');
+  const upgradeRow = rows.find((line) => line.startsWith('| Upgrade an installation |'));
+  const shortTag = tag.replace(/^v[\d.]+-/, '');
+  assert.ok(upgradeRow?.includes(`[Upgrade to ${shortTag} manually](docs/releases.md#update-the-cli)`),
+    'README.md upgrade row must link to the current manual upgrade');
+  const hosted = outsideCode(read(join(root, 'docs/hosted-relay.md')));
+  const customDomains = hosted.split(/^#{1,4} /m).find((part) => part.split(/\r?\n/, 1)[0] === 'Custom domains');
+  assert.ok(customDomains?.replace(/\s+/g, ' ').includes(`Verify and install the \`${tag}\` CLI`),
+    'docs/hosted-relay.md custom domains must name the current CLI release');
 
   const update = outsideCode(releases).split(/^## /m)
     .find((part) => part.split(/\r?\n/, 1)[0] === 'Update the CLI');
@@ -178,9 +186,18 @@ test('public docs agree on the current release and compatibility generation', ()
     ['docs/releases.md', recipeProse, `expect version ${expected}`],
     ['docs/releases.md (Update the CLI)', update, expected],
     ['docs/standalone-relay.md', standalone, `expect ${expected}`],
-    ['docs/hosted-relay.md', outsideCode(read(join(root, 'docs/hosted-relay.md'))), `expect ${expected}`],
+    ['docs/hosted-relay.md', hosted, `expect ${expected}`],
   ]) {
     assert.ok(prose.replace(/\s+/g, ' ').includes(expectation), `${file} version and compatibility expectation`);
+  }
+});
+
+test('browser and hosted enrollment instructions require separate passkey creation and verification', () => {
+  for (const [file, heading] of [['docs/browser.md', 'First visit'], ['docs/hosted-relay.md', 'Add a human']]) {
+    const section = outsideCode(read(join(root, file))).split(/^## /m)
+      .find((part) => part.split(/\r?\n/, 1)[0] === heading);
+    assert.ok(section, `${file} needs a ${heading} section`);
+    assert.match(section, /\*\*Create passkey\*\*[\s\S]*?\*\*Verify passkey\*\*/, file);
   }
 });
 

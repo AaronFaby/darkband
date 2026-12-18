@@ -636,7 +636,7 @@ directories and room IDs.
 
 Choose a unique name of 1–21 lowercase ASCII letters, digits and single
 hyphens. Start with a letter and end with a letter or digit. The names
-`author`, `reviewer`, `tester` and `operator` are reserved. Names are
+`author`, `reviewer`, `tester`, `operator` and `everyone` are reserved. Names are
 visible to the relay and everyone with directory access.
 
 On the administrator host, keep the printed instance ID and transfer

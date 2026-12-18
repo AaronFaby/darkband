@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import {
-  decode, encode, issue, prove, relayOrigin, requireGrant, requireProof, requireRetention, verifyRoom,
+  decode, encode, issue, prove, relayOrigin, roles, requireGrant, requireProof, requireRetention, verifyRoom,
   type Grant, type Manifest, type Proof, type Retention, type Room,
 } from '../src/local.ts';
 import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
@@ -41,7 +41,7 @@ export interface PinnedRoom {
 export const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 export const randomId = (): string => encode(randomBytes(16));
 export const fingerprint = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
-export const roles = ['author', 'reviewer', 'tester', 'operator'] as const;
+export { roles };
 
 export function requiredMembers(values: (string | undefined)[], count: number): string[] {
   for (const [index, role] of roles.entries()) {

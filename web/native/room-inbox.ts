@@ -1,3 +1,6 @@
+import { mentionFields } from '../../src/mentions.ts';
+import { memberSince } from '../../src/membership.ts';
+import { remember } from './history.ts';
 import { CertificateValidityError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { Receiver } from '../../src/crypto/pairwise.ts';
 import { decode, encode } from '../../src/local.ts';
@@ -135,7 +138,7 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   if (payload) {
     state.pending = {
       seq: delivery.seq, ack: randomId(), record: {
-        ...payload, record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
+        ...payload, ...mentionFields(context, payload, parsed.epoch), record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
         sender_instance: senderId, sender_agent: senderAgent, sender_kind: certificate.kind, co_hosted: certificate.coHosted,
       },
     };
@@ -155,6 +158,10 @@ export async function confirmDelivery(context: Context, poll: PollState, ack: st
   await verifyPending(context);
   if (state.pending && state.pending.ack === ack) {
     await postSessionAcks(context);
+    const { record, omitHistory } = state.pending;
+    if (!omitHistory && record.record_type === 'message') {
+      remember(context.access.state, { ...record, joined: memberSince(context.room, context.own)!, at: Date.now() });
+    }
     state.cursor = state.pending.seq;
     delete state.pending;
     await context.save();

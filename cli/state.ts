@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { SESSION_AGE } from '../src/crypto/pairwise-wire.ts';
+import { cutoff as historyCutoff, defaultRetention, validRetention, type Retention } from '../src/history.ts';
 
 export { SESSION_AGE };
 
@@ -179,6 +180,10 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
         fallback_from INTEGER, retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
         PRIMARY KEY (room_id, key_id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS history (
+        room_id TEXT NOT NULL, joined INTEGER NOT NULL, at INTEGER NOT NULL, sealed BLOB NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS history_omissions (room_id TEXT PRIMARY KEY, seq INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS seen (
         room_id TEXT NOT NULL, sender_id TEXT NOT NULL, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
         PRIMARY KEY (room_id, sender_id, message_id)
@@ -257,9 +262,20 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
   }
 }
 
+export const historyPreference = 'history:retention';
+
+export function pruneHistory(db: DatabaseSync, now: number) {
+  const value = metadata<Retention>(db, historyPreference) ?? defaultRetention;
+  if (!validRetention(value)) throw new Error('Invalid local history retention');
+
+  db.prepare('DELETE FROM history WHERE at <= ? OR at > ?').run(historyCutoff(value, now), now);
+  return value;
+}
+
 export function pruneSecrets(db: DatabaseSync, now: number): void {
   const cutoff = now - SESSION_AGE;
   transaction(db, () => {
+    pruneHistory(db, Date.now());
     db.prepare('DELETE FROM prekeys WHERE expires_at <= ?').run(cutoff);
     db.prepare('DELETE FROM outgoing_sessions WHERE opened_at <= ?').run(cutoff);
     db.prepare('DELETE FROM outgoing_openings WHERE opened_at <= ?').run(cutoff);

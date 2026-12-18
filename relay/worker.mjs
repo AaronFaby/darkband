@@ -8,7 +8,7 @@ import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
   directoryRotation, directoryVersion, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
-import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
+import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireAgentName, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership } from "../src/membership.ts";
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
@@ -658,6 +658,8 @@ export class Room extends DurableObject {
     }
     const siblings = [];
     for (let index = priorCount; saved && index < members.length; index++) {
+      const { name } = members[index].grant;
+      if (name !== undefined) await verified(() => requireAgentName(name), 400, "invalid_directory");
       if (membershipAgent(room, index) !== index) siblings.push(index);
     }
     const projectJoins = [];
