@@ -872,7 +872,7 @@ test("relay rechecks nonce freshness and replay before pruning expired data", as
   assert.equal(record.get().record, "record");
 });
 
-test("relay persists room and instance rate limits with replay checks and atomic minute rollover", async (t) => {
+test("relay persists pre-auth, room and instance rate limits with replay checks and atomic minute rollover", async (t) => {
   let clock = Math.floor(now() / 60) * 60 + 59;
   t.mock.method(Date, "now", () => clock * 1000);
   const origin = "http://127.0.0.1:8787";
@@ -883,9 +883,19 @@ test("relay persists room and instance rate limits with replay checks and atomic
   const window = Math.floor(clock / 60);
   const publishing = await prepare(0, "publish", { manifest, records: [] });
   const forged = { ...publishing, auth: { ...publishing.auth, instance: instances[1] } };
-  assert.deepEqual(await worker.request(path("publish"), origin, forged), { status: 401, result: { error: "invalid_auth" } });
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 0);
-  assert.deepEqual(await worker.request(path("publish"), origin, publishing), { status: 200, result: { ok: true, available: 0 } });
+  const attacker = { source: "192.0.2.1" };
+  const client = { source: "192.0.2.2" };
+  assert.deepEqual(await worker.request(path("publish"), origin, forged, attacker),
+    { status: 401, result: { error: "invalid_auth" } });
+  const preauth = db.prepare("SELECT scope,count FROM request_rates WHERE scope LIKE 'preauth:%'").get();
+  assert.equal(preauth.count, 1);
+  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope = ?").run(preauth.scope);
+  assert.deepEqual(await worker.request(path("publish"), origin, forged, attacker),
+    { status: 429, result: { error: "request_rate_limited" } });
+  assert.equal(rates.get(preauth.scope).count, 1441);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates WHERE scope NOT LIKE 'preauth:%'").get().n, 0);
+  assert.deepEqual(await worker.request(path("publish"), origin, publishing, client),
+    { status: 200, result: { ok: true, available: 0 } });
   assert.equal(rates.get(instances[0]).count, 1);
   assert.equal(rates.get(instances[1]), undefined);
   const count = db.prepare("UPDATE request_rates SET count = ? WHERE scope = ?");
@@ -893,7 +903,7 @@ test("relay persists room and instance rate limits with replay checks and atomic
   count.run(718, room.id);
   const nonce = db.prepare("SELECT 1 FROM nonces WHERE nonce = ?");
   const signed = await prepare(0, "pull", { after: 0 });
-  const pull = (actor, request) => actor.request(path("pull"), origin, request);
+  const pull = (actor, request) => actor.request(path("pull"), origin, request, client);
   assert.deepEqual(await pull(worker, signed), { status: 200, result: {} });
   assert.equal(rates.get(instances[0]).count, 240);
   assert.equal(rates.get(room.id).count, 719);

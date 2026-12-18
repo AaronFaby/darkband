@@ -72,8 +72,10 @@ must preserve the original Host including any nondefault port, overwrite
 `X-Forwarded-Proto` from the TLS connection, and pass WebSocket upgrades
 and subprotocols. Never forward cleartext client requests to the relay.
 Disable caching, content rewriting, and logging of bodies, authorization
-and WebSocket headers. Apply network access and resource limits at the
-edge. The [application limits](hosted-relay.md#request-limits) alone
+and WebSocket headers. Apply network access, per-client rate controls,
+and resource limits at the proxy. The relay ignores incoming IP headers
+for admission, so each room has one shared attempt allowance. Admission
+requires no changes to the proxy setup. The [application limits](hosted-relay.md#request-limits) alone
 cannot protect the host against denial of service.
 
 ## Create the organization
