@@ -269,6 +269,19 @@ test('custom creation times out on health alone after five minutes of retries', 
   assert.ok(!fetch.mock.calls.some(call => call.arguments[0] === `${customRelay}/web/`));
 });
 
+test('custom creation times out on an unavailable inbox even when health is ready', async (t) => {
+  const { state, scenario } = customSetup(t);
+  const delays = recordDelays(t);
+  scenario.unavailablePages = Infinity;
+  await assert.rejects(deploy(state, true), (error: Error) => {
+    assert.match(error.message, /timed out/i);
+    assert.match(error.message, /\/web\/.*DNS and TLS.*was deployed/);
+    assert.doesNotMatch(error.message, /pin/i);
+    return true;
+  });
+  assert.equal(delays.reduce((sum, ms) => sum + ms, 0), 300_000);
+});
+
 for (const status of [401, 403]) {
   test(`custom domain attach HTTP ${status} names account and zone permissions and omits secrets`, async (t) => {
     const { state, scenario, fetch, messages } = customSetup(t);
@@ -380,7 +393,7 @@ function existingRelay(t: TestContext, origin = relay) {
   const scenario = {
     mapping: { ...mapping }, remapAfterUpload: false,
     healthy: true, stagedNamespace: namespaceId, deployedNamespace: namespaceId,
-    drift: false, webPin: masterHash, deployedWebPin: masterHash,
+    drift: false, webPin: masterHash, deployedWebPin: masterHash, unavailablePages: 0,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
     recheckedMigration: undefined as string | undefined, deployedMigration: undefined as string | undefined,
     switchResponse: undefined as ((deployment: typeof deployments[number]) => object) | undefined,
@@ -397,6 +410,7 @@ function existingRelay(t: TestContext, origin = relay) {
       if (url === `${origin}/health`) return Response.json(scenario.healthOverride ?? (liveVersion === newVersion
         ? { ok: true, version, compatibility, workerVersionId: liveVersion } : { ok: true }));
       assert.equal(url, `${origin}/web/`);
+      if (scenario.unavailablePages-- > 0) return new Response(null, { status: 503 });
       const pin = liveVersion === newVersion ? scenario.deployedWebPin : scenario.webPin;
       return new Response(`<meta name="darkband-master" content="${pin}">`);
     }
@@ -499,6 +513,22 @@ test('a custom domain replaced during staging blocks the traffic switch', async 
   assert.deepEqual(posts, [`${versionsURL}?deploy=false`]);
 });
 
+test('upgrade and rollback retry an unavailable inbox after switching traffic', async (t) => {
+  const { state, scenario, deployments } = existingRelay(t, customRelay);
+  t.mock.method(console, 'log', () => {});
+  const delays = recordDelays(t);
+  scenario.switchResponse = (deployment) => {
+    scenario.unavailablePages = 1;
+    return deployment;
+  };
+  await deploy(state, true, true);
+  assert.equal(deployments[0].versions[0].version_id, newVersion);
+  assert.deepEqual(delays, [1000]);
+  await deploy(state, true, false, true);
+  assert.equal(deployments[0].versions[0].version_id, oldVersion);
+  assert.deepEqual(delays, [1000, 1000]);
+});
+
 test('upgrade and rollback tolerate an omitted deployed migration tag, even when upgraded health is broken', async (t) => {
   const fixture = existingRelay(t);
   const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = fixture;
@@ -567,16 +597,28 @@ for (const [label, field, value, message] of [
   test(`a wrong ${label} after the traffic switch reports both version IDs and leaves the new version active`, async (t) => {
     const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t);
     t.mock.method(console, 'log', () => {});
+    const delays = recordDelays(t);
     scenario[field] = value;
     await assert.rejects(deploy(state, true, true), (error: Error) => {
       assert.match(error.message, message);
       assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
       return true;
     });
+    assert.deepEqual(delays, []);
     assert.equal(deployments[0].versions[0].version_id, newVersion);
     assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
   });
 }
+
+test('upgrade preflight checks an unavailable inbox once before any write', async (t) => {
+  const { state, posts, scenario, fetch } = existingRelay(t);
+  const delays = recordDelays(t);
+  scenario.unavailablePages = 1;
+  await assert.rejects(deploy(state, true, true), /live origin/);
+  assert.equal(fetch.mock.calls.filter(call => call.arguments[0] === `${relay}/web/`).length, 1);
+  assert.deepEqual(delays, []);
+  assert.deepEqual(posts, []);
+});
 
 test('preflight blocks split traffic, foreign or unexpected bindings, and an unrecognized legacy web inbox', async (t) => {
   const { state, previous, config, deployments, posts, scenario } = existingRelay(t);
