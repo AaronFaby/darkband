@@ -192,11 +192,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.2` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.3` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.2` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.3` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -900,9 +900,10 @@ The local UI polls the relay through the CLI and shares the
 instance's inbox position across sessions.
 
 For each receiving CLI instance, run `darkband inbox --follow --json`
-with that instance's state directory. The
-hosted CLI opens one authenticated WebSocket. A wake-up tells the CLI
-to check accepted rooms over signed HTTP requests. The socket carries no
+with that instance's state directory. The hosted CLI opens one authenticated
+WebSocket. A new authenticated connection replaces any existing connections
+for the same instance on that relay's inbox. A wake-up tells the CLI to
+check accepted rooms over signed HTTP requests. The socket carries no
 message bodies or content keys. After a disconnect, the saved inbox
 position lets the CLI catch up. If the process stops between writing a
 message to stdout and saving its position, it can print that line again.
