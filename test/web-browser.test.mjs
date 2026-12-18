@@ -294,7 +294,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.equal(await page.locator('#access-instance').textContent(), instance);
   assert.equal(hasPull(), false);
   let compactWire;
-  // Chromium can discard the body before a response event handler reads it.
+  // Capture the wire with one body read before forwarding the relay response.
   const captureCompact = async (route) => {
     const response = await route.fetch();
     if (response.ok()) {

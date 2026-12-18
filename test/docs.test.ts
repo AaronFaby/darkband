@@ -162,12 +162,21 @@ test('public docs agree on the current release and compatibility generation', ()
   assert.ok(recipeProse.includes(`commands below use \`${tag}\``),
     'The verification instructions must name the recipe tag');
 
+  const cloudflareRow = outsideCode(read(join(root, 'README.md'))).split(/\r?\n/)
+    .find((line) => line.startsWith('| Host on Cloudflare |'));
+  assert.ok(cloudflareRow?.replace(/\s+/g, ' ').includes(`with the \`${tag}\` CLI`),
+    'README.md Cloudflare hosting row must name the current CLI release');
+
+  const update = outsideCode(releases).split(/^## /m)
+    .find((part) => part.split(/\r?\n/, 1)[0] === 'Update the CLI');
+  assert.ok(update, 'docs/releases.md needs an Update the CLI section');
   const standalone = outsideCode(read(join(root, 'docs/standalone-relay.md')));
   assert.ok(standalone.includes(`[Download and verify the standalone relay ${tag}](releases.md#verify-a-standalone-relay)`),
     'docs/standalone-relay.md download link');
   const expected = `\`${tag}\` and compatibility generation \`${compatibility}\``;
   for (const [file, prose, expectation] of [
     ['docs/releases.md', recipeProse, `expect version ${expected}`],
+    ['docs/releases.md (Update the CLI)', update, expected],
     ['docs/standalone-relay.md', standalone, `expect ${expected}`],
     ['docs/hosted-relay.md', outsideCode(read(join(root, 'docs/hosted-relay.md'))), `expect ${expected}`],
   ]) {
