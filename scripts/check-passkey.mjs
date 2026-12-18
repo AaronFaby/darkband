@@ -120,12 +120,15 @@ async function check(virtual) {
     await page.locator('#review-invitation').click();
     await waitForGate('#create-passkey');
 
-    phase = 'creating the passkey and verifying it with WebAuthn PRF';
+    phase = 'creating the passkey';
     if (!virtual) {
       console.log(`Complete both browser prompts for ${user} on localhost. Choose a PRF-capable provider.`);
       providerMayHaveSaved = true;
     }
     await page.locator('#create-passkey').click();
+    await waitForGate('#verify-passkey', virtual ? undefined : 75_000);
+    phase = 'verifying the passkey with WebAuthn PRF';
+    await page.locator('#verify-passkey').click();
     await waitForGate('#enrollment-fingerprint', virtual ? undefined : 135_000);
     const fingerprint = await page.locator('#enrollment-fingerprint').textContent();
     assert.match(fingerprint, /^[a-f0-9]{64}$/, 'The browser did not display a valid enrollment fingerprint.');

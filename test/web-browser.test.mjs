@@ -164,7 +164,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     let assertions = 0;
     navigator.credentials.get = async (options) => {
       assertions++;
-      if (failure === 'cancel') throw new DOMException('Canceled by user', 'NotAllowedError');
+      if (failure === 'cancel' && assertions === 1) throw new DOMException('Canceled by user', 'NotAllowedError');
       if (failure === 'challenge') {
         options = { ...options, publicKey: { ...options.publicKey, challenge: new Uint8Array(32) } };
       }
@@ -193,6 +193,11 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     await observeAssertion(failure);
     await invite(pin);
     await page.locator('#create-passkey').click();
+    await page.locator('#verify-passkey').waitFor();
+    assert.equal(await page.locator('#create-passkey').isVisible(), false);
+    assert.equal(await page.evaluate(() => window.assertionResult().assertions), 0);
+    assert.deepEqual(posts, []);
+    await page.locator('#verify-passkey').click();
     await page.getByText(message).waitFor();
     assert.deepEqual(await page.evaluate(() => window.assertionResult()),
       { assertions: 1, prf: failure === 'challenge' ? 2 : 0, wiped: true });
@@ -205,14 +210,18 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   }
 
   const { authenticatorId } = await authenticator(true);
-  await observeAssertion('');
+  await observeAssertion('cancel');
   await invite(pin);
   await page.locator('#create-passkey').click();
+  await page.locator('#verify-passkey').click();
+  await page.getByText('Passkey verification was canceled or timed out').waitFor();
+  assert.deepEqual(posts, []);
+  await page.locator('#verify-passkey').click();
   const fingerprintLabel = page.locator('#enrollment-fingerprint');
   await fingerprintLabel.waitFor();
   const fingerprint = await fingerprintLabel.textContent();
   assert.match(fingerprint, /^[a-f0-9]{64}$/);
-  assert.deepEqual(await page.evaluate(() => window.assertionResult()), { assertions: 1, prf: 2, wiped: true });
+  assert.deepEqual(await page.evaluate(() => window.assertionResult()), { assertions: 2, prf: 2, wiped: true });
   await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending']))
     .some((entry) => entry.instance_id === instance && entry.fingerprint === fingerprint && entry.kind === 'human'),
   'The browser did not submit its human enrollment proof');

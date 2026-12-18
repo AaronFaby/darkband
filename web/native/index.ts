@@ -1,4 +1,4 @@
-import { AccessDenied, forget, hasProfile, inspectInvite, register, unlock, type Access } from './access.ts';
+import { AccessDenied, forget, hasProfile, inspectInvite, prepareRegistration, unlock, type Access } from './access.ts';
 import { createClient, refreshProfile } from './messages.ts';
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -16,6 +16,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
   const fingerprintInput = $('org-fingerprint') as HTMLInputElement;
   let controller = new AbortController();
   let invitation: { value: unknown; pin: string } | undefined;
+  let verify: (() => Promise<Access>) | undefined;
   let access: Access | undefined;
   let approvalTimer: ReturnType<typeof setTimeout> | undefined;
   let delay = 5000;
@@ -34,6 +35,9 @@ export function setupNativeGate({ begin, check, review, lock }: {
 
   function clearInvitation() {
     invitation = undefined;
+    verify = undefined;
+    button('create-passkey').hidden = false;
+    button('verify-passkey').hidden = true;
     form.reset();
     for (const id of ['invitation-name', 'invitation-instance', 'invitation-relay', 'invitation-pin']) $(id).textContent = '';
   }
@@ -69,7 +73,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
     access = undefined;
     clearInvitation();
     clearEnrollment();
-    for (const id of ['review-invitation', 'create-passkey', 'cancel-invitation', 'unlock-passkey', 'forget-profile', 'confirm-forget', 'cancel-forget', 'check-approval']) button(id).disabled = false;
+    for (const id of ['review-invitation', 'create-passkey', 'verify-passkey', 'cancel-invitation', 'unlock-passkey', 'forget-profile', 'confirm-forget', 'cancel-forget', 'check-approval']) button(id).disabled = false;
     if (suspended) show('', 'Darkband is locked', 'Unlock this browser’s profile with your passkey.');
     else void profile(message);
   }
@@ -170,7 +174,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
       $('invitation-instance').textContent = inspected.instance;
       $('invitation-relay').textContent = location.origin;
       $('invitation-pin').textContent = pin;
-      show('invitation-review', 'Review invitation', 'Check these details before setting up this browser profile. You’ll create a passkey and verify it in a second prompt.');
+      show('invitation-review', 'Review invitation', 'Check these details before creating a passkey for this browser.');
       button('create-passkey').focus();
     });
   });
@@ -182,7 +186,19 @@ export function setupNativeGate({ begin, check, review, lock }: {
   $('create-passkey').addEventListener('click', () => {
     const reviewed = invitation;
     if (reviewed) void run(['create-passkey', 'cancel-invitation'], async (signal) => {
-      startApproval(await register(reviewed.value, reviewed.pin, signal), signal, true);
+      const pending = await prepareRegistration(reviewed.value, reviewed.pin, signal);
+      signal.throwIfAborted();
+      verify = pending;
+      button('create-passkey').hidden = true;
+      button('verify-passkey').hidden = false;
+      show('invitation-review', 'Verify your passkey', 'Use the passkey you just created to confirm it can unlock this browser profile.');
+      button('verify-passkey').focus();
+    });
+  });
+  $('verify-passkey').addEventListener('click', () => {
+    const pending = verify;
+    if (pending) void run(['verify-passkey', 'cancel-invitation'], async (signal) => {
+      startApproval(await pending(), signal, true);
     });
   });
   $('unlock-passkey').addEventListener('click', () => {
