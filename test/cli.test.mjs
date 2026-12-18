@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { post } from '../cli/relay.ts';
-import { openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
+import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
@@ -149,7 +149,28 @@ test('packaged CLI previews deployment without external tools', { skip: !process
     'the packaged Worker module must match the independently built module');
   assert.match(preview, /--apply/);
   assert.ok(!preview.includes('ab'.repeat(32)));
-  assert.deepEqual(readdirSync(cwd), ['admin', 'darkband']);
+
+  const customWorkspace = join(cwd, 'custom-admin');
+  const hostname = 'chat.example.com';
+  const customRelay = `https://${hostname}`;
+  cli(['init', '--remote', '--relay', customRelay, '--out', join(cwd, 'grants'), '--state-dir', customWorkspace]);
+  const customPreview = cli(['deploy', '--state-dir', customWorkspace]);
+  const customWorker = `darkband-${hash('sha256', hostname).slice(0, 24)}`;
+  const lines = customPreview.split('\n');
+  assert.ok(lines.includes(`Preview for ${customRelay}`));
+  assert.ok(lines.includes(`Worker ${customWorker} uses a SQLite Durable Object and bindings ROOMS, DARKBAND_MASTER_SHA256, DARKBAND_WORKER_VERSION.`));
+  assert.ok(lines.includes(`Custom domain ${hostname} (workers.dev and preview URLs disabled).`));
+  assert.ok(lines.includes(`Worker module SHA-256: ${expectedDigest}`));
+  {
+    using db = openState(customWorkspace);
+    const { masterHash, adminSeed, revokerSeed } = metadata(db, 'hosted:admin');
+    const { masterSeed } = JSON.parse(readFileSync(join(customWorkspace, 'master.json'), 'utf8'));
+    for (const value of [masterHash, masterSeed, adminSeed, revokerSeed]) {
+      assert.ok(typeof value === 'string' && value.length > 0);
+      assert.ok(!customPreview.includes(value));
+    }
+  }
+  assert.deepEqual(readdirSync(cwd).sort(), ['admin', 'custom-admin', 'darkband', 'grants']);
 });
 
 test('packaged web demo serves bundled assets without agent state or API', { skip: !process.env.DARKBAND_BIN }, async (t) => {

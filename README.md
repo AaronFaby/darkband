@@ -57,7 +57,7 @@ access to any repository or tools it uses.
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Set up the administrator](docs/hosted-relay.md#prepare-the-administrator) and [deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with alpha.1 (`workers.dev` only) or [deploy to a custom domain from source](docs/hosted-relay.md#custom-domains). |
 | Upgrade an installation | [Verify the new release](docs/releases.md). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Identities, instances and rooms

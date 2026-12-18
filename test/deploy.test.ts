@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { hash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,16 @@ const monitorToken = 'd'.repeat(64);
 const apiToken = 'synthetic-cloudflare-api-token';
 const relay = 'https://staging-darkband.example.workers.dev';
 const workers = `https://api.cloudflare.com/client/v4/accounts/${account}/workers`;
+const hostname = 'chat.example.com';
+const customRelay = `https://${hostname}`;
+const customName = `darkband-${hash('sha256', hostname).slice(0, 24)}`;
+const zone = { id: 'f'.repeat(32), name: 'example.com', status: 'active', account: { id: account } };
+const zones = 'https://api.cloudflare.com/client/v4/zones';
+const zoneURL = (name: string) => `${zones}?name=${name}&account.id=${account}`;
+const domainsURL = `${workers}/domains?hostname=${hostname}`;
+const dnsURL = `${zones}/${zone.id}/dns_records?name=${hostname}`;
+const domain = { hostname, zone_id: zone.id, service: customName, enabled: true, previews_enabled: false };
+const mapping = { ...domain, id: '1'.repeat(32), environment: 'production' };
 const oldVersion = '00000000-0000-0000-0000-000000000001';
 const newVersion = '00000000-0000-0000-0000-000000000002';
 const deploymentId = (n: number) => `10000000-0000-0000-0000-00000000000${n}`;
@@ -81,7 +92,9 @@ test('deployment validates hosted state before using credentials or the network'
   const absent = join(temporary(t), 'absent');
   await assert.rejects(deploy(absent, false), /init --remote/);
   assert.ok(!existsSync(absent));
-  for (const origin of ['http://127.0.0.1:5000', 'https://example.org', `${relay}/`, `${relay}:8443`, `${relay}\n`]) {
+  for (const origin of ['http://127.0.0.1:5000', 'https://127.0.0.1', 'https://localhost', 'https://workers.dev',
+    'https://a.workers.dev', 'https://a.b.c.workers.dev', 'https://bad_name.example.com', 'https://-a.example.com',
+    `${customRelay}:8443`, `${customRelay}/web`, `${relay}/`, `${relay}:8443`, `${relay}\n`]) {
     await assert.rejects(deploy(administrator(t, origin), false), /https:\/\/WORKER.SUBDOMAIN.workers.dev/);
   }
   await assert.rejects(deploy(administrator(t, relay, 'bad-pin'), false), /invalid master fingerprint/);
@@ -144,10 +157,133 @@ test('apply creates the named relay, deploys to the created ID, and waits for he
   assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
 });
 
-function existingRelay(t: TestContext) {
+function customSetup(t: TestContext) {
+  credentials(t);
+  const state = administrator(t, customRelay);
+  const messages = t.mock.method(console, 'log', () => {});
+  const writes: string[] = [];
+  const scenario = {
+    zones: [zone], occupied: false, dnsConflict: false, raced: false, workersDev: false,
+    attached: { ...mapping }, observed: { ...mapping }, pin: masterHash, active: newVersion,
+    dnsResponse: undefined as Response | undefined,
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, request: RequestInit) => {
+    assert.equal(request.redirect, 'error');
+    const headers = new Headers(request.headers);
+    if (url.startsWith(customRelay)) {
+      assert.ok(!headers.has('authorization'));
+      if (url === `${customRelay}/health`) return Response.json({ ok: true, workerVersionId: newVersion, version, compatibility });
+      assert.equal(url, `${customRelay}/web/`);
+      return new Response(`<meta name="darkband-master" content="${scenario.pin}">`);
+    }
+    assert.equal(headers.get('authorization'), `Bearer ${apiToken}`);
+    if (request.method === 'GET') {
+      if (url === zoneURL(hostname)) return success([]);
+      if (url === zoneURL(zone.name)) return success(scenario.zones);
+      if (url === domainsURL) return success(scenario.occupied || writes.includes('PUT') ? [scenario.observed] : []);
+      if (url === dnsURL) return scenario.dnsResponse
+        ?? success(scenario.dnsConflict || (scenario.raced && writes.length) ? [{ name: hostname }] : []);
+      if (url === `${workers}/scripts/${customName}/deployments?per_page=2`) {
+        return success({ deployments: [{ id: deploymentId(1), versions: [{ version_id: scenario.active, percentage: 100 }] }] });
+      }
+      assert.equal(url, `${workers}/workers/${customName}`);
+      return success({
+        id: workerId, name: customName, subdomain: { enabled: scenario.workersDev, previews_enabled: false },
+        observability: { redact_query_string: true },
+      });
+    }
+    writes.push(request.method!);
+    const body = JSON.parse(String(request.body));
+    if (url === `${workers}/workers`) {
+      assert.equal(body.name, customName);
+      assert.deepEqual(body.subdomain, { enabled: false, previews_enabled: false });
+      return success({ name: customName, id: workerId });
+    }
+    if (url === `${workers}/workers/${workerId}/versions?deploy=true`) {
+      assert.equal(body.bindings.find((b: { name: string }) => b.name === 'DARKBAND_MASTER_SHA256').text, masterHash);
+      return success({ id: newVersion });
+    }
+    assert.equal(url, `${workers}/domains`);
+    assert.deepEqual(body, domain);
+    return success(scenario.attached);
+  });
+  return { state, writes, scenario, messages, fetch };
+}
+
+test('custom domain deploy creates a private Worker before attaching and verifying the exact hostname', async (t) => {
+  const { state, writes, fetch, messages } = customSetup(t);
+  await deploy(state, false);
+  assert.equal(fetch.mock.callCount(), 0);
+  await deploy(state, true);
+  assert.deepEqual(writes, ['POST', 'POST', 'PUT']);
+  const urls = fetch.mock.calls.map(({ arguments: [url] }) => url);
+  assert.ok(!urls.includes(`${workers}/subdomain`));
+  assert.deepEqual(urls.filter(url => String(url).startsWith(customRelay)), [`${customRelay}/health`, `${customRelay}/web/`]);
+  assert.ok(urls.lastIndexOf(domainsURL) > urls.indexOf(`${workers}/domains`));
+  const output = messages.mock.calls.flatMap(({ arguments: args }) => args).join('\n');
+  assert.ok(output.includes(`Relay ready at ${customRelay}`));
+  assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
+});
+
+test('custom domain setup rejects ambiguous or foreign zones and occupied hostnames before any write', async (t) => {
+  const { state, writes, scenario } = customSetup(t);
+  for (const zones of [[], [zone, zone], [{ ...zone, status: 'pending' }], [{ ...zone, account: { id: workerId } }],
+    [{ ...zone, name: 'other.com' }]]) {
+    scenario.zones = zones;
+    await assert.rejects(deploy(state, true), /zone/i);
+  }
+  scenario.zones = [zone];
+  scenario.occupied = true;
+  await assert.rejects(deploy(state, true), /already in use/);
+  scenario.occupied = false;
+  scenario.dnsConflict = true;
+  await assert.rejects(deploy(state, true), /already in use/);
+  scenario.dnsResponse = Response.json({ success: true, result: [], result_info: { total_count: 1 } });
+  await assert.rejects(deploy(state, true), /incomplete results/);
+  scenario.dnsResponse = Response.json({ success: false, errors: [{ message: apiToken }] }, { status: 403 });
+  await assert.rejects(deploy(state, true), (error: Error) => {
+    assert.match(error.message, /DNS Read/);
+    return !error.message.includes(apiToken);
+  });
+  assert.deepEqual(writes, []);
+});
+
+test('custom domain setup stops before upload on workers.dev exposure and before attachment on a DNS race', async (t) => {
+  const { state, writes, scenario } = customSetup(t);
+  scenario.workersDev = true;
+  await assert.rejects(deploy(state, true), /workers.dev settings.*was created/);
+  assert.deepEqual(writes, ['POST']);
+  writes.length = 0;
+  scenario.workersDev = false;
+  scenario.raced = true;
+  await assert.rejects(deploy(state, true), /already in use.*was deployed/);
+  assert.deepEqual(writes, ['POST', 'POST']);
+  writes.length = 0;
+  scenario.raced = false;
+  scenario.active = oldVersion;
+  await assert.rejects(deploy(state, true), /version changed during setup/);
+  assert.deepEqual(writes, ['POST', 'POST']);
+});
+
+test('custom domain setup withholds readiness for a wrong mapping, inbox pin or changed domain ID', async (t) => {
+  const { state, writes, scenario, messages } = customSetup(t);
+  scenario.attached.service = 'wrong';
+  await assert.rejects(deploy(state, true), /did not confirm the custom domain.*was deployed/);
+  writes.length = 0;
+  scenario.attached.service = customName;
+  scenario.pin = '0'.repeat(64);
+  await assert.rejects(deploy(state, true), /web inbox pin.*was deployed/);
+  writes.length = 0;
+  scenario.pin = masterHash;
+  scenario.observed.id = '2'.repeat(32);
+  await assert.rejects(deploy(state, true), /domain changed during setup/);
+  assert.equal(messages.mock.callCount(), 0);
+});
+
+function existingRelay(t: TestContext, origin = relay) {
   credentials(t);
   delete process.env.DARKBAND_MONITOR_TOKEN;
-  const state = administrator(t);
+  const state = administrator(t, origin);
   const bindings: { name: string; type: string; namespace_id?: string; class_name?: string; text?: string }[] = [
     { name: 'ROOMS', type: 'durable_object_namespace', class_name: 'Room', namespace_id: namespaceId },
     { name: 'DARKBAND_MASTER_SHA256', type: 'plain_text', text: masterHash },
@@ -168,15 +304,16 @@ function existingRelay(t: TestContext) {
   };
   const config = {
     id: workerId,
-    name: 'staging-darkband',
-    subdomain: { enabled: true, previews_enabled: false, url: relay },
+    name: origin === customRelay ? customName : 'staging-darkband',
+    subdomain: { enabled: origin === relay, previews_enabled: false, url: relay },
     observability: { redact_query_string: true, logs: { enabled: false } },
   };
   const versionsURL = `${workers}/workers/${workerId}/versions`;
-  const deploymentsURL = `${workers}/scripts/staging-darkband/deployments`;
+  const deploymentsURL = `${workers}/scripts/${config.name}/deployments`;
   const deployments = [{ id: deploymentId(1), versions: [{ version_id: oldVersion, percentage: 100 }] }];
   const posts: string[] = [];
   const scenario = {
+    mapping: { ...mapping }, remapAfterUpload: false,
     healthy: true, stagedNamespace: namespaceId, deployedNamespace: namespaceId,
     drift: false, webPin: masterHash, deployedWebPin: masterHash,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
@@ -189,12 +326,12 @@ function existingRelay(t: TestContext) {
     const headers = new Headers(request.headers);
     assert.equal(request.redirect, 'error');
     const liveVersion = deployments[0].versions[0].version_id;
-    if (url.startsWith(relay)) {
+    if (url.startsWith(origin)) {
       assert.equal(headers.has('authorization'), false);
       if (!scenario.healthy && liveVersion === newVersion) return new Response(null, { status: 503 });
-      if (url === `${relay}/health`) return Response.json(scenario.healthOverride ?? (liveVersion === newVersion
+      if (url === `${origin}/health`) return Response.json(scenario.healthOverride ?? (liveVersion === newVersion
         ? { ok: true, version, compatibility, workerVersionId: liveVersion } : { ok: true }));
-      assert.equal(url, `${relay}/web/`);
+      assert.equal(url, `${origin}/web/`);
       const pin = liveVersion === newVersion ? scenario.deployedWebPin : scenario.webPin;
       return new Response(`<meta name="darkband-master" content="${pin}">`);
     }
@@ -225,6 +362,7 @@ function existingRelay(t: TestContext) {
           ],
         };
         stagedReads = 0;
+        if (scenario.remapAfterUpload) scenario.mapping.id = '2'.repeat(32);
         if (scenario.drift) deployments.unshift({ id: deploymentId(9), versions: deployments[0].versions });
         return success({ id: newVersion });
       }
@@ -237,14 +375,18 @@ function existingRelay(t: TestContext) {
       return success(scenario.switchResponse?.(deployment) ?? deployment);
     }
     assert.equal(request.method, 'GET');
-    if (url === `${workers}/subdomain`) return success({ subdomain: 'example' });
+    if (origin === customRelay) {
+      if (url === zoneURL(hostname)) return success([]);
+      if (url === zoneURL(zone.name)) return success([zone]);
+      if (url === domainsURL) return success([scenario.mapping]);
+    } else if (url === `${workers}/subdomain`) return success({ subdomain: 'example' });
     if (url === `${workers}/durable_objects/namespaces?per_page=100&page=1`) {
       return Response.json({
         success: true, result: [{ id: namespaceId, script: config.name, class: 'Room', use_sqlite: true }],
         result_info: { total_pages: 1 },
       });
     }
-    if (url === `${workers}/workers/staging-darkband`) return success(config);
+    if (url === `${workers}/workers/${config.name}`) return success(config);
     if (url === `${deploymentsURL}?per_page=2`) return success({ deployments: deployments.slice(0, 2) });
     if (url === `${versionsURL}/${oldVersion}`) return success(previous);
     assert.equal(url, `${versionsURL}/${newVersion}`);
@@ -261,6 +403,36 @@ function existingRelay(t: TestContext) {
   });
   return { state, previous, config, deployments, posts, scenario, fetch, versionsURL, deploymentsURL };
 }
+
+test('custom domain upgrade and rollback preserve routing and reject exposure or reassignment', async (t) => {
+  const { state, config, scenario, posts, versionsURL, deploymentsURL, fetch } = existingRelay(t, customRelay);
+  t.mock.method(console, 'log', () => {});
+  await deploy(state, false, true);
+  assert.deepEqual(posts, []);
+  await deploy(state, true, true);
+  await deploy(state, false, false, true);
+  config.subdomain.previews_enabled = true;
+  await assert.rejects(deploy(state, true, false, true), /workers.dev settings/);
+  config.subdomain.previews_enabled = false;
+  for (const change of [{ service: 'other' }, { hostname: 'other.example.com' }, { zone_id: workerId },
+    { enabled: false }, { previews_enabled: true }, { environment: 'staging' }]) {
+    scenario.mapping = { ...mapping, ...change };
+    await assert.rejects(deploy(state, true, false, true), /did not confirm the custom domain/);
+  }
+  scenario.mapping = { ...mapping };
+  await deploy(state, true, false, true);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL, deploymentsURL]);
+  assert.ok(fetch.mock.calls.every(({ arguments: [url, request] }) =>
+    url !== `${workers}/subdomain` && url !== dnsURL && request?.method !== 'PUT'));
+});
+
+test('a custom domain replaced during staging blocks the traffic switch', async (t) => {
+  const { state, posts, scenario, versionsURL } = existingRelay(t, customRelay);
+  t.mock.method(console, 'log', () => {});
+  scenario.remapAfterUpload = true;
+  await assert.rejects(deploy(state, true, true), /deployment changed during review/);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`]);
+});
 
 test('upgrade and rollback tolerate an omitted deployed migration tag, even when upgraded health is broken', async (t) => {
   const fixture = existingRelay(t);
