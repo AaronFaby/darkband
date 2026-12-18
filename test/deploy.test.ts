@@ -529,6 +529,30 @@ test('upgrade and rollback retry an unavailable inbox after switching traffic', 
   assert.deepEqual(delays, [1000, 1000]);
 });
 
+for (const [endpoint, failure, message] of [
+  ['/health', { healthy: false }, /Timed out.*\/health/],
+  ['/web/', { unavailablePages: Infinity }, /Timed out.*\/web\//],
+] as const) {
+  test(`a persistent ${endpoint} failure after switching traffic reports a timeout and both version IDs`, async (t) => {
+    const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t, customRelay);
+    t.mock.method(console, 'log', () => {});
+    const delays = recordDelays(t);
+    scenario.switchResponse = (deployment) => {
+      Object.assign(scenario, failure);
+      return deployment;
+    };
+    await assert.rejects(deploy(state, true, true), (error: Error) => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /pin/i);
+      assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
+      return true;
+    });
+    assert.deepEqual(delays, [1000, 2000, 4000, 4000, 4000]);
+    assert.equal(deployments[0].versions[0].version_id, newVersion);
+    assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
+  });
+}
+
 test('upgrade and rollback tolerate an omitted deployed migration tag, even when upgraded health is broken', async (t) => {
   const fixture = existingRelay(t);
   const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = fixture;
@@ -591,7 +615,7 @@ for (const [label, response, message] of [
 }
 
 for (const [label, field, value, message] of [
-  ['web pin', 'deployedWebPin', 'f'.repeat(64), /The requested Worker version or web inbox could not be verified at the live origin/],
+  ['web pin', 'deployedWebPin', 'f'.repeat(64), /web inbox pin.*\/web\//],
   ['Room namespace', 'deployedNamespace', 'f'.repeat(32), /version configuration changed during the traffic switch/],
 ] as const) {
   test(`a wrong ${label} after the traffic switch reports both version IDs and leaves the new version active`, async (t) => {
