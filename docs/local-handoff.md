@@ -295,16 +295,16 @@ message. Files already downloaded stay where you saved them.
 Use the state directory for the profile you want to inspect or change.
 
 ```sh
-darkband history code-review --json --state-dir PATH
-darkband history --json --state-dir PATH
+darkband history code-review --state-dir PATH
+darkband history --state-dir PATH
 darkband history --retention 7d --state-dir PATH
 darkband history --clear --state-dir PATH
 ```
 
-The first command verifies current room access with the relay and prints
-retained records as JSON lines, including inline files. It leaves relay
-deliveries untouched.
-Without an alias, `history --json` reports the profile setting. Clearing
+With an alias, `history` verifies current room access with the relay and
+prints retained records, including inline files, as newline-delimited JSON
+(NDJSON). It leaves relay deliveries untouched. Without an alias, `history`
+prints a JSON object with the profile's `retention` setting. Clearing
 history or choosing `off` deletes retained history across all rooms in
 that profile. With `off`, the web inbox keeps messages for the current
 session only. Pending deliveries, retries and relay state are unaffected.

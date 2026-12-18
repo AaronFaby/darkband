@@ -3,7 +3,7 @@ import { CertificateValidityError, RevocationListFreshnessError, RevokedCertific
 import type { Attachment } from '../src/crypto/pairwise-wire.ts';
 import { directoryMembers, NoEligibleRecipientsError, recipientEligibility } from '../src/directory.ts';
 import { encode, readRoomManifest } from '../src/local.ts';
-import { validChange, validIdleMinutes } from '../src/history.ts';
+import { historyView, validChange, validIdleMinutes } from '../src/history.ts';
 import { memberSince } from '../src/membership.ts';
 import { localHistory } from './history.ts';
 import { directoryAgents } from './hosted-admin.ts';
@@ -158,7 +158,10 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
           }
         }
         if (verified.length === 0) throw new WebClientError('No verified pinned rooms are available', 503);
-        if (action === 'history') return localHistory(db, enrollment, verified, input);
+        if (action === 'history') {
+          const { retention, entries } = localHistory(db, enrollment, verified, input);
+          return historyView(retention, entries);
+        }
         const { instanceId, relay } = enrollment.proof.grant;
         return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }

@@ -8,7 +8,6 @@ const maxSessionMessages = 400;
 const pageSize = 60;
 const filesPerPage = 8;
 const maxSessionBytes = 16 * 1024 * 1024;
-const historyDurations = { '24h': 86400000, '7d': 7 * 86400000, '30d': 30 * 86400000 };
 let idleMinutes = 10;
 const idleLabel = () => idleMinutes === 1 ? '1 minute' : idleMinutes + ' minutes';
 const sessionMs = 60 * 60 * 1000;
@@ -58,6 +57,7 @@ let roomDialogRevision = 0;
 let projectControls;
 let lostRoomRevision = 0;
 let historyRetention;
+let historyDurationMs;
 let historyTimer;
 let historyBusy = false;
 let historyConfirmation;
@@ -165,7 +165,7 @@ function lock(message, revoke = true) {
   unread.clear();
   joinedEpochs.clear();
   clearTimeout(historyTimer);
-  historyRetention = historyConfirmation = undefined;
+  historyRetention = historyDurationMs = historyConfirmation = undefined;
   historyBusy = false;
   idleMinutes = 10;
   $('lock-settings').hidden = true;
@@ -854,7 +854,7 @@ function pruneRetainedHistory(remove) {
 
 function scheduleHistoryExpiry() {
   clearTimeout(historyTimer);
-  const duration = historyDurations[historyRetention];
+  const duration = historyDurationMs;
   if (!duration || mode !== 'live') return;
   const next = entries.reduce((earliest, { retained, at }) => retained ? Math.min(earliest, at) : earliest, Infinity);
   if (next === Infinity) return;
@@ -869,7 +869,7 @@ function scheduleHistoryExpiry() {
 }
 
 function applyHistory(records) {
-  const cutoff = Date.now() - (historyDurations[historyRetention] ?? Infinity);
+  const cutoff = Date.now() - (historyDurationMs ?? Infinity);
   const memberships = new Map(workspace.rooms.map(({ id, joined }) => [id, joined]));
   const retained = new Map(records.filter(({ room_id, joined, at }) => memberships.has(room_id)
     && memberships.get(room_id) === joined && at > cutoff).map((record) => [messageKey(record), record]));
@@ -917,9 +917,10 @@ async function updateHistory(input = {}) {
   $('history-status').textContent = historyRetention === undefined ? 'Loading local history…' : '';
   $('clear-history-error').textContent = '';
   try {
-    const { retention, entries: records } = await api('history', input);
+    const { retention, durationMs, entries: records } = await api('history', input);
     if (signal.aborted || mode !== 'live') return;
     historyRetention = retention;
+    historyDurationMs = durationMs;
     if (input.clear || input.retention === 'off') pendingReceived = undefined;
     applyHistory(records);
     $('history-status').textContent = input.clear ? 'Local history cleared.'
@@ -1811,7 +1812,6 @@ function startApp(data) {
 function setIdleMinutes(minutes) {
   idleMinutes = [1, 5, 10, 15, 30].includes(minutes) ? minutes : 10;
   $('idle-minutes').value = String(idleMinutes);
-  checkIdle();
 }
 
 $('open-help').addEventListener('click', () => $('help-dialog').showModal());
@@ -1824,6 +1824,7 @@ $('idle-minutes').addEventListener('change', async ({ target }) => {
     const { minutes } = await api('idle', { minutes: Number(target.value) });
     if (signal.aborted) return;
     setIdleMinutes(minutes);
+    checkIdle();
     if (!signal.aborted) $('idle-status').textContent = 'Lock timer saved.';
   } catch {
     if (!signal.aborted) {
@@ -1846,7 +1847,11 @@ function showAccess(data) {
     $('access-scope').textContent = 'Read, acknowledge and send messages in verified rooms. Create projects or join with a signed invitation. Project admins can manage membership and sign invitations. Members can sign invitations for their own eligible instances.';
   }
   $('access-scope').textContent += ' This profile can save encrypted chat and files locally. Review or disable history in Room details.';
+  // Start the saved idle window after verification without extending the session deadline.
+  lastActivity = Date.now();
+  lastActivityMonotonic = performance.now();
   setIdleMinutes(data.idleMinutes);
+  checkIdle();
   if (mode !== 'confirming') return;
   $('access-session').textContent = `Up to 1 hour from ${native ? 'passkey unlock' : 'opening this link'}. Locks after ${idleLabel()} of inactivity.`;
   const identity = element('div', 'access-person');

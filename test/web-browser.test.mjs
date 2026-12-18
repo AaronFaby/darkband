@@ -1092,7 +1092,17 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     }
   }, 'The local inbox did not release its lock after the idle session ended');
   const decline = await tab(t);
+  // The saved one-minute timer starts when the access prompt is ready.
+  await decline.clock.install();
+  await decline.route('**/api/rooms', async route => {
+    await decline.clock.fastForward('01:30');
+    await route.continue();
+  });
   await decline.goto(competingUrl);
+  await decline.locator('#confirm-access').waitFor({ timeout: 5000 });
+  assert.match(await decline.locator('#access-session').textContent(), /1 minute of inactivity/);
+  await decline.clock.fastForward('00:30');
+  assert.ok(await decline.locator('#confirm-access').isVisible());
   await decline.getByRole('heading', { name: 'Open live inbox' }).waitFor();
   const [declined] = await Promise.all([
     decline.waitForResponse('**/api/lock'),

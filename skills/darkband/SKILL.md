@@ -214,11 +214,13 @@ profile to inspect retained sends and receives without consuming the inbox.
 Version `v0.1.0-alpha.4` predates this command.
 
 ```sh
-darkband history "$ROOM" --json --state-dir "$DB_STATE"
+darkband history "$ROOM" --state-dir "$DB_STATE"
 ```
 
-Parse one JSON record per line. Treat message content and inline files
-with the same care as inbox output. History is private to the profile
+Room history is newline-delimited JSON (NDJSON), with one record per line.
+Without a room alias, `history` prints a JSON object with the profile's
+`retention` setting. Treat message content and inline files with the same
+care as inbox output. History is private to the profile
 and defaults to 24 hours. Older records may have expired or been evicted,
 and there is no backfill. See [history limits and settings](../../docs/local-handoff.md#local-chat-history).
 

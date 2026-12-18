@@ -1,4 +1,4 @@
-import { validChange, validIdleMinutes } from '../../src/history.ts';
+import { historyView, validChange, validIdleMinutes } from '../../src/history.ts';
 import { changeHistory, pruneHistory } from './history.ts';
 import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { directoryMembers, recipientEligibility, sameDirectory } from '../../src/directory.ts';
@@ -292,7 +292,7 @@ export function createClient(access: Access) {
         const { retention, entries, changed } = changeHistory(access.state, input,
           [main.state, ...Object.values(pins).map(pin => pin.messages)]);
         if (changed) await main.save();
-        return { retention, entries: entries.filter(e => rooms.some(r => r.id === e.room_id && r.joined === e.joined)) };
+        return historyView(retention, entries.filter(e => rooms.some(r => r.id === e.room_id && r.joined === e.joined)));
       }
       if (action === 'previewProject' || action === 'acceptProject') {
         const accepting = action === 'acceptProject';

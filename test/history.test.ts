@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { localHistory, remember } from '../cli/history.ts';
-import { historyBytes, historyLimit, validChange, type HistoryEntry } from '../src/history.ts';
+import { cutoff, historyBytes, historyLimit, historyView, validChange, type HistoryEntry } from '../src/history.ts';
 import { changeHistory, remember as saveBrowser } from '../web/native/history.ts';
 // @ts-expect-error Shared CLI fixture.
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
@@ -13,6 +13,14 @@ function message(at: number): HistoryEntry {
     sender_instance: 'user', sender_agent: 'agent', sender_kind: 'agent', co_hosted: false,
     type: 'text/plain', body: 'confidential history' };
 }
+
+test('inbox expiry uses the storage window across JSON transport', () => {
+  for (const retention of ['24h', '7d', '30d', 'off', 'forever'] as const) {
+    const { durationMs } = JSON.parse(JSON.stringify(historyView(retention, [])));
+    const now = 4_000_000_000;
+    assert.equal(durationMs, retention === 'forever' ? null : now - cutoff(retention, now));
+  }
+});
 
 test('browser history expires before extension, respects both limits and never backfills off', () => {
   const state = {};

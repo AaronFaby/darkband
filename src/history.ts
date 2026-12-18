@@ -31,6 +31,10 @@ export function cutoff(retention: Retention, now: number) {
   return retention === 'forever' ? -1 : now - periods[retention];
 }
 
+export function historyView(retention: Retention, entries: HistoryEntry[]) {
+  return { retention, entries, durationMs: retention === 'forever' ? null : periods[retention] };
+}
+
 export function sentEntry(grant: Grant, room: string, joined: number, payload: Payload, receipt: Receipt): HistoryEntry {
   return { ...payload, record_type: 'message', room_id: room, joined, at: Date.now(),
     seq: receipt.seq, msg_id: receipt.msg_id, outgoing: true, receipt,
