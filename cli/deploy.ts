@@ -122,7 +122,7 @@ async function cloudflareResponse(
     if (url.startsWith(`${api}/zones`)) {
       permission = `Check ${url.includes('/dns_records') ? 'DNS' : 'Zone'} Read access to the relay zone`;
     } else if (method === 'PUT' && url.endsWith('/workers/domains')) {
-      permission = 'Check Workers Scripts Write on the account and Workers Routes Write on the relay zone to attach a Custom Domain';
+      permission = 'Check Workers Scripts Write on the account. If attachment is still denied, check whether Cloudflare requires Workers Routes Write on the relay zone';
     }
     const permissionHelp = response.status === 401 || response.status === 403 ? `. ${permission}` : '';
     throw new CloudflareError(`${operation} failed (HTTP ${response.status}${detail})${permissionHelp}`, response.status);
@@ -174,7 +174,9 @@ async function requireUnusedDomain(workers: string, token: string, { hostname, z
 }
 
 function domainId(record: Fields | undefined, { hostname, zoneId }: CustomDomain, name: string) {
-  if (!workerId(record?.id) || record.hostname !== hostname || record.zone_id !== zoneId
+  // Cloudflare documents 32-digit examples and returns 40-digit IDs on live attachments.
+  if (typeof record?.id !== 'string' || !/^[0-9a-f]{32}(?:[0-9a-f]{8})?$/.test(record.id)
+    || record.hostname !== hostname || record.zone_id !== zoneId
     || record.service !== name || (record.environment != null && record.environment !== 'production')
     || record.enabled !== true || record.previews_enabled !== false) {
     throw new Error(`Cloudflare did not confirm the custom domain ${hostname} for Worker ${name} with previews disabled`);
@@ -593,7 +595,8 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
       await requireUnusedDomain(workers, token, domain);
       await verifyCustomWorker(version.id);
       const attached = await cloudflareRequest(`${workers}/domains`, token, 'Custom domain attachment', {
-        hostname: domain.hostname, zone_id: domain.zoneId, service: name, enabled: true, previews_enabled: false,
+        hostname: domain.hostname, zone_id: domain.zoneId, service: name, environment: 'production',
+        enabled: true, previews_enabled: false,
       }, 'PUT');
       const id = domainId(attached, domain, name);
       await waitForCustomDomain(relay, version.id, masterHash);
