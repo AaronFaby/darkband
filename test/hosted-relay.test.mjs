@@ -1638,7 +1638,7 @@ test("hosted wake exhaustion reschedules past the closed socket cutoff and authe
   assert.deepEqual(reconnected.sends, ["wake"]);
 });
 
-test("hosted reconnect starts a fresh wake retry but an overlapping connection preserves retry work", async (t) => {
+test("hosted reconnect starts a fresh wake retry and replacement preserves bounded retry work", async (t) => {
   const { call, stage, subscribe, close, scheduled, alarm } = await hostedAlarmRoom(t);
   const old = await subscribe(1);
   old.failures = 5;
@@ -1665,12 +1665,13 @@ test("hosted reconnect starts a fresh wake retry but an overlapping connection p
 
   await close(old);
   assert.equal(scheduled(), retry);
-  const overlap = await subscribe(1);
+  const replacement = await subscribe(1);
   assert.equal(scheduled(), retry);
   assert.equal(reconnected.attempts, 2);
+  assert.equal(reconnected.closeCode, 1000);
   await alarm();
-  assert.deepEqual(reconnected.sends, ["wake", "wake"]);
-  assert.deepEqual(overlap.sends, ["wake"]);
+  assert.deepEqual(reconnected.sends, ["wake"]);
+  assert.deepEqual(replacement.sends, ["wake"]);
 });
 
 test("hosted reconnect after an interrupted renewal discards the old certificate's wake retry", async (t) => {
