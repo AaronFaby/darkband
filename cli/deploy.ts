@@ -13,6 +13,8 @@ const customHostname = new RegExp(`^(?:${dnsLabel}\\.)+${dnsLabel}$`);
 const api = 'https://api.cloudflare.com/client/v4';
 const hexSecret = /^[0-9a-f]{64}$/;
 const accountOrWorkerId = /^[0-9a-f]{32}$/;
+// Cloudflare's examples use 32 hex digits. Live domain attachments also return 40.
+const domainIdPattern = /^[0-9a-f]{32}(?:[0-9a-f]{8})?$/;
 const versionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const credentialHelp = 'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access to that account';
 const versionBinding = 'DARKBAND_WORKER_VERSION';
@@ -174,8 +176,7 @@ async function requireUnusedDomain(workers: string, token: string, { hostname, z
 }
 
 function domainId(record: Fields | undefined, { hostname, zoneId }: CustomDomain, name: string) {
-  // Cloudflare documents 32-digit examples and returns 40-digit IDs on live attachments.
-  if (typeof record?.id !== 'string' || !/^[0-9a-f]{32}(?:[0-9a-f]{8})?$/.test(record.id)
+  if (typeof record?.id !== 'string' || !domainIdPattern.test(record.id)
     || record.hostname !== hostname || record.zone_id !== zoneId
     || record.service !== name || (record.environment != null && record.environment !== 'production')
     || record.enabled !== true || record.previews_enabled !== false) {

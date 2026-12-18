@@ -27,8 +27,9 @@ const zones = 'https://api.cloudflare.com/client/v4/zones';
 const zoneURL = (name: string) => `${zones}?name=${name}&account.id=${account}`;
 const domainsURL = `${workers}/domains?hostname=${hostname}`;
 const dnsURL = `${zones}/${zone.id}/dns_records?name=${hostname}`;
-const domain = { hostname, zone_id: zone.id, service: customName, environment: 'production', enabled: true, previews_enabled: false };
-const mapping = { ...domain, id: '1'.repeat(40) };
+const domain = { hostname, zone_id: zone.id, service: customName, enabled: true, previews_enabled: false };
+const createdMapping = { ...domain, id: '1'.repeat(40) };
+const mapping = { ...createdMapping, environment: 'production' };
 const oldVersion = '00000000-0000-0000-0000-000000000001';
 const newVersion = '00000000-0000-0000-0000-000000000002';
 const deploymentId = (n: number) => `10000000-0000-0000-0000-00000000000${n}`;
@@ -176,7 +177,7 @@ function customSetup(t: TestContext) {
   const writes: string[] = [];
   const scenario = {
     zones: [zone], occupied: false, dnsConflict: false, raced: false, workersDev: false,
-    attached: { ...mapping }, observed: { ...mapping }, pin: masterHash, active: newVersion,
+    attached: { ...createdMapping }, observed: { ...createdMapping }, pin: masterHash, active: newVersion,
     unhealthyChecks: 0, unavailablePages: 0, attachStatus: 200,
     dnsResponse: undefined as Response | undefined,
   };
@@ -221,7 +222,7 @@ function customSetup(t: TestContext) {
       return success({ id: newVersion });
     }
     assert.equal(url, `${workers}/domains`);
-    assert.deepEqual(body, domain);
+    assert.deepEqual(body, { ...domain, environment: 'production' });
     if (scenario.attachStatus !== 200) {
       return Response.json({ success: false, errors: [{ message: `${apiToken} ${monitorToken}` }] }, { status: scenario.attachStatus });
     }
