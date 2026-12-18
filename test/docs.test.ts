@@ -135,14 +135,18 @@ test('README example use cases explain the enrollment and room prerequisites', (
   assert.match(prerequisites, /\bshared\s+room\b/);
 });
 
-test('README links to the named Darkband agent skill', () => {
-  const readme = outsideCode(read(join(root, 'README.md')));
-  const callout = (readme.match(/^>.*(?:\r?\n>.*)*/gm) ?? [])
+function assertSkillCallout(readme: string): void {
+  const callout = (outsideCode(readme).match(/^>.*(?:\r?\n>.*)*/gm) ?? [])
     .map((quote) => quote.replace(/^>[ \t]?/gm, '').replace(/\s+/g, ' '))
     .find((quote) => /\[[^\]]+\]\(skills\/darkband\/SKILL\.md\)/.test(quote));
   assert.ok(callout, 'README.md needs a callout linking to the Darkband agent skill');
-  assert.match(callout, /\bfile path\b/i);
-  assert.match(callout, /\bkeep the contents out of chat\b/i);
+  assert.match(callout, /\bfile path\b/i, 'The skill callout must ask for a file path');
+  assert.match(callout, /\bkeep the contents out of chat\b/i,
+    'The skill callout must keep invitation contents out of chat');
+}
+
+test('README links to the named Darkband agent skill', () => {
+  assertSkillCallout(read(join(root, 'README.md')));
   const skill = read(join(root, 'skills/darkband/SKILL.md'));
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skill)?.[1] ?? '';
   assert.match(frontmatter, /^name: darkband\r?$/m);
@@ -150,17 +154,66 @@ test('README links to the named Darkband agent skill', () => {
   assert.match(outsideCode(skill), /\bprivate\s+file\s+paths,\s+never\s+pasted\s+secrets\b/i);
 });
 
-test('agent skill explains how to use the original hosted room', () => {
-  const section = outsideCode(read(join(root, 'skills/darkband/SKILL.md'))).split(/^## /m)
+test('the README skill link and privacy guidance must share a callout', () => {
+  const link = '[Darkband agent skill](skills/darkband/SKILL.md)';
+  const filePath = 'Send the file path.';
+  const privacy = 'Keep the contents out of chat.';
+  assertSkillCallout(`> ${link}\n>\n> ${filePath}\n> ${privacy}`);
+  assert.throws(() => assertSkillCallout(`${link}\n\n> ${filePath} ${privacy}`), /needs a callout/);
+  for (const prefix of ['', '> ']) {
+    assert.throws(() => assertSkillCallout(`> ${link}\n> ${filePath}\n\n${prefix}${privacy}`),
+      /must keep invitation contents/);
+  }
+});
+
+function assertHostedRoomGuidance(skill: string): void {
+  const section = outsideCode(skill).split(/^## /m)
     .find((part) => part.split(/\r?\n/, 1)[0] === 'Select a hosted room');
   assert.ok(section, 'The agent skill needs a Select a hosted room section');
-  const originalRoom = section.split(/\r?\n[ \t]*\r?\n/)
-    .find((paragraph) => paragraph.startsWith('**Original room.**'));
+  const paragraphs = section.split(/\r?\n[ \t]*\r?\n/);
+  const originalRoom = paragraphs.find((paragraph) => paragraph.startsWith('**Original room.**'));
   assert.ok(originalRoom, 'The hosted section needs an Original room paragraph');
   const prose = originalRoom.replace(/\s+/g, ' ');
-  assert.match(prose, /\bif the user intends to reach the entire enrollment group\b/i);
+  assert.match(prose, /\bif the user intends to reach the entire enrollment group\b/i,
+    'The Original room paragraph must identify the intended enrollment audience');
   assert.match(prose, /`ROOM=code-review`/);
   assert.match(prose, /\bno project invitation is needed\b/i);
+
+  const projectRoom = paragraphs.find((paragraph) => paragraph.startsWith('**Project room.**'));
+  assert.ok(projectRoom, 'The hosted section needs a Project room paragraph');
+  assert.match(projectRoom.replace(/\s+/g, ' '), /\bnever fall back to the original room\b/i,
+    'The Project room paragraph must forbid falling back to the original room');
+}
+
+test('agent skill explains how to select the original and project hosted rooms', () => {
+  assertHostedRoomGuidance(read(join(root, 'skills/darkband/SKILL.md')));
+});
+
+test('hosted room guidance must appear in its own room paragraph', () => {
+  const heading = '## Select a hosted room';
+  const originalRoom = '**Original room.** If the user intends to reach the entire enrollment group,\n' +
+    'set `ROOM=code-review`. No project invitation is needed.';
+  const projectRoom = '**Project room.** Use the verified project alias.';
+  const noFallback = 'Never fall back to the original room.';
+  const projectWithRule = `${projectRoom} ${noFallback}`;
+  assertHostedRoomGuidance(`${heading}\n\n${originalRoom}\n\n${projectWithRule}`);
+
+  const previous = 'The original room, called `code-review` above, includes everyone approved in the organization.\n' +
+    'Its audience can grow. Never fall back to it for a project handoff.';
+  assert.throws(() => assertHostedRoomGuidance(`${heading}\n\n${previous}\n\n${projectWithRule}`),
+    /needs an Original room paragraph/);
+  const localOnly = [
+    '## Enroll locally',
+    originalRoom,
+    heading,
+    '**Original room.** Its audience can grow.',
+    projectWithRule,
+  ].join('\n\n');
+  assert.throws(() => assertHostedRoomGuidance(localOnly), /must identify the intended enrollment audience/);
+  for (const original of [originalRoom, `${originalRoom} ${noFallback}`]) {
+    assert.throws(() => assertHostedRoomGuidance(`${heading}\n\n${original}\n\n${projectRoom}`),
+      /must forbid falling back/);
+  }
 });
 
 test('agent skill examples select the profile and handoff room explicitly', () => {
