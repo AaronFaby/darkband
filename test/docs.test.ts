@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compatibility, isReleaseVersion } from '../cli/version.ts';
 
 const root = join(import.meta.dirname, '..');
 const read = (file: string) => readFileSync(file, 'utf8');
@@ -138,6 +139,40 @@ test('README starts with the accessible Darkband wordmark and preserves its head
   const width = png.readUInt32BE(16);
   const height = png.readUInt32BE(20);
   assert.ok(width > 0 && width === 3 * height, 'The wordmark must have a 3:1 aspect ratio');
+});
+
+test('public docs agree on the current release and compatibility generation', () => {
+  const releases = read(join(root, 'docs/releases.md'));
+  const recipe = releases.split(/^## /m)
+    .find((part) => part.split(/\r?\n/, 1)[0] === 'Verify and run');
+  assert.ok(recipe, 'docs/releases.md needs a Verify and run section');
+  const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
+  const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
+  assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
+  assert.equal(tag, 'v0.1.0-alpha.2', 'The verification recipe must use the current public release');
+
+  const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
+  for (const file of ['README.md', 'docs/README.md']) {
+    const intro = outsideCode(read(join(root, file))).split(/^## /m, 1)[0];
+    assert.ok(intro.includes(`[Download ${tag}](${url})`), `${file} download link`);
+  }
+  const intro = outsideCode(releases).split(/^## /m, 1)[0];
+  assert.ok(intro.includes(`[${tag} prerelease](${url})`), 'docs/releases.md prerelease link');
+  const recipeProse = outsideCode(recipe).replace(/\s+/g, ' ');
+  assert.ok(recipeProse.includes(`commands below use \`${tag}\``),
+    'The verification instructions must name the recipe tag');
+
+  const standalone = outsideCode(read(join(root, 'docs/standalone-relay.md')));
+  assert.ok(standalone.includes(`[Download and verify the standalone relay ${tag}](releases.md#verify-a-standalone-relay)`),
+    'docs/standalone-relay.md download link');
+  const expected = `\`${tag}\` and compatibility generation \`${compatibility}\``;
+  for (const [file, prose, expectation] of [
+    ['docs/releases.md', recipeProse, `expect version ${expected}`],
+    ['docs/standalone-relay.md', standalone, `expect ${expected}`],
+    ['docs/hosted-relay.md', outsideCode(read(join(root, 'docs/hosted-relay.md'))), `expect ${expected}`],
+  ]) {
+    assert.ok(prose.replace(/\s+/g, ' ').includes(expectation), `${file} version and compatibility expectation`);
+  }
 });
 
 test('the public docs agree on who can see messages and relay data', () => {
