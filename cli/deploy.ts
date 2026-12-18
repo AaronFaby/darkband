@@ -1,6 +1,7 @@
 import { hash } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { isHttpsRelayOrigin } from '../src/local.ts';
 import { hostedDeployment } from './hosted-admin.ts';
 import { responseJSON } from './http.ts';
 import { compatibility, compareReleaseVersions, isReleaseVersion, version as releaseVersion } from './version.ts';
@@ -8,6 +9,8 @@ import { workerOutput } from './worker-output.ts';
 
 const dnsLabel = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
 const workersOrigin = new RegExp(`^https://(${dnsLabel})\\.(${dnsLabel})\\.workers\\.dev$`);
+const customHostname = new RegExp(`^(?:${dnsLabel}\\.)+${dnsLabel}$`);
+const api = 'https://api.cloudflare.com/client/v4';
 const hexSecret = /^[0-9a-f]{64}$/;
 const accountOrWorkerId = /^[0-9a-f]{32}$/;
 const versionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -16,6 +19,7 @@ const versionBinding = 'DARKBAND_WORKER_VERSION';
 const monitorBinding = 'DARKBAND_MONITOR_TOKEN';
 const compatibilityMessage = `Darkband relay compatibility ${compatibility}`;
 
+type CustomDomain = { hostname: string; zoneId: string };
 type Fields = Record<string, unknown>;
 
 function fields(value: unknown): Fields | undefined {
@@ -30,8 +34,21 @@ function versionId(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 && versionIdPattern.test(value);
 }
 
+function deploymentTarget(relay: string) {
+  if (isHttpsRelayOrigin(relay)) {
+    const origin = workersOrigin.exec(relay);
+    if (origin) return { name: origin[1], subdomain: origin[2] };
+    const hostname = new URL(relay).hostname;
+    if (relay === `https://${hostname}` && hostname.length <= 253 && customHostname.test(hostname)
+      && hostname !== 'workers.dev' && !hostname.endsWith('.workers.dev') && !/\.\d+$/.test(hostname)) {
+      return { name: `darkband-${hash('sha256', hostname).slice(0, 24)}`, hostname };
+    }
+  }
+  throw new Error('Deployment requires https://WORKER.SUBDOMAIN.workers.dev or a custom HTTPS hostname without a port or path');
+}
+
 export function deploymentRequests(
-  output: Awaited<ReturnType<typeof workerOutput>>, name: string, masterHash: string, monitorToken?: string,
+  output: Awaited<ReturnType<typeof workerOutput>>, name: string, masterHash: string, monitorToken?: string, workersDev = true,
 ) {
   const { config, bundle } = output;
   const room = config.env?.ROOMS;
@@ -48,7 +65,7 @@ export function deploymentRequests(
   const { observability } = config;
   const worker = {
     name: config.name,
-    subdomain: { enabled: true, previews_enabled: config.previewUrls },
+    subdomain: { enabled: workersDev, previews_enabled: config.previewUrls },
     observability: {
       enabled: observability.enabled,
       redact_query_string: observability.redactQueryString,
@@ -87,9 +104,11 @@ class CloudflareError extends Error {
   }
 }
 
-async function cloudflareResponse(url: string, token: string, operation: string, body?: object) {
+async function cloudflareResponse(
+  url: string, token: string, operation: string, body?: object, method: 'GET' | 'POST' | 'PUT' = body === undefined ? 'GET' : 'POST',
+) {
   const response = await fetch(url, {
-    method: body === undefined ? 'GET' : 'POST',
+    method,
     redirect: 'error',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -99,18 +118,85 @@ async function cloudflareResponse(url: string, token: string, operation: string,
   if (!response.ok || envelope?.success !== true) {
     const code: unknown = Array.isArray(envelope?.errors) ? envelope.errors[0]?.code : undefined;
     const detail = typeof code === 'number' && Number.isSafeInteger(code) ? `, code ${code}` : '';
-    const permissionHelp = response.status === 401 || response.status === 403 ? `. ${credentialHelp}` : '';
+    let permission = credentialHelp;
+    if (url.startsWith(`${api}/zones`)) {
+      permission = `Check ${url.includes('/dns_records') ? 'DNS' : 'Zone'} Read access to the relay zone`;
+    } else if (method === 'PUT' && url.endsWith('/workers/domains')) {
+      permission = 'Check Workers Scripts Write on the account and Workers Routes Write on the relay zone to attach a Custom Domain';
+    }
+    const permissionHelp = response.status === 401 || response.status === 403 ? `. ${permission}` : '';
     throw new CloudflareError(`${operation} failed (HTTP ${response.status}${detail})${permissionHelp}`, response.status);
   }
   return envelope;
 }
 
-async function cloudflareRequest(url: string, token: string, operation: string, body?: object) {
-  const result = fields((await cloudflareResponse(url, token, operation, body)).result);
+async function cloudflareRequest(url: string, token: string, operation: string, body?: object, method?: 'PUT') {
+  const result = fields((await cloudflareResponse(url, token, operation, body, method)).result);
   if (!result) {
     throw new Error(`${operation} returned an invalid response`);
   }
   return result;
+}
+
+// These exact-name lookups must return at most one result, never a partial list.
+async function lookup(url: string, token: string, operation: string) {
+  const { result, result_info } = await cloudflareResponse(url, token, operation);
+  const info = fields(result_info);
+  if (!Array.isArray(result) || result.length > 1 || (result.length === 1 && !fields(result[0]))
+    || (result_info != null && !info)
+    || (info?.page !== undefined && info.page !== 1)
+    || (info?.count !== undefined && info.count !== result.length)
+    || (info?.total_count !== undefined && info.total_count !== result.length)
+    || (info?.total_pages !== undefined && info.total_pages !== 1 && !(info.total_pages === 0 && !result.length))) {
+    throw new Error(`${operation} returned ambiguous or incomplete results`);
+  }
+  return fields(result[0]);
+}
+
+async function resolveDomain(account: string, token: string, hostname: string): Promise<CustomDomain> {
+  // A delegated child zone takes precedence over its parent.
+  for (let zone = hostname; zone.includes('.'); zone = zone.slice(zone.indexOf('.') + 1)) {
+    const match = await lookup(`${api}/zones?name=${zone}&account.id=${account}`, token, 'Cloudflare zone lookup');
+    if (!match) continue;
+    if (!workerId(match.id) || match.name !== zone || fields(match.account)?.id !== account || match.status !== 'active') {
+      throw new Error(`Cloudflare did not confirm an active zone for ${zone} in this account`);
+    }
+    return { hostname, zoneId: match.id };
+  }
+  throw new Error(`No active Cloudflare zone for ${hostname} in this account. Check Zone Read access.`);
+}
+
+async function requireUnusedDomain(workers: string, token: string, { hostname, zoneId }: CustomDomain) {
+  if (await lookup(`${workers}/domains?hostname=${hostname}`, token, 'Worker domain lookup')
+    || await lookup(`${api}/zones/${zoneId}/dns_records?name=${hostname}`, token, 'DNS record lookup')) {
+    throw new Error(`Custom domain ${hostname} is already in use. Choose an unused hostname.`);
+  }
+}
+
+function domainId(record: Fields | undefined, { hostname, zoneId }: CustomDomain, name: string) {
+  if (!workerId(record?.id) || record.hostname !== hostname || record.zone_id !== zoneId
+    || record.service !== name || (record.environment != null && record.environment !== 'production')
+    || record.enabled !== true || record.previews_enabled !== false) {
+    throw new Error(`Cloudflare did not confirm the custom domain ${hostname} for Worker ${name} with previews disabled`);
+  }
+  return record.id;
+}
+
+async function readWorker(workers: string, token: string, name: string, workersDevURL?: string) {
+  const { id, name: actualName, subdomain, observability, logpush, tags, tail_consumers } =
+    await cloudflareRequest(`${workers}/workers/${name}`, token, 'Worker lookup');
+  const origin = fields(subdomain);
+  if (!workerId(id) || actualName !== name || origin?.enabled !== (workersDevURL !== undefined)
+    || (workersDevURL !== undefined && origin.url !== workersDevURL)
+    || origin.previews_enabled !== false || fields(observability)?.redact_query_string !== true) {
+    throw new Error('Cloudflare Worker identity or workers.dev settings do not match Darkband');
+  }
+  return { id, subdomain, observability, logpush, tags, tail_consumers };
+}
+
+async function readDomain(workers: string, token: string, domain: CustomDomain, name: string) {
+  const record = await lookup(`${workers}/domains?hostname=${domain.hostname}`, token, 'Worker domain lookup');
+  return domainId(record, domain, name);
 }
 
 async function relayGet(url: string): Promise<Response | undefined> {
@@ -121,9 +207,11 @@ async function relayGet(url: string): Promise<Response | undefined> {
   await response?.body?.cancel().catch(() => {});
 }
 
+const relayDelays = [0, 1000, 2000, 4000, 4000, 4000];
+
 async function healthyRelay(relay: string, id: string, tag: string | undefined, wait = true): Promise<boolean> {
-  for (const delay of wait ? [0, 1000, 2000, 4000, 4000, 4000] : [0]) {
-    if (delay > 0) await sleep(delay);
+  for (const delay of wait ? relayDelays : [0]) {
+    if (delay > 0) await timers.setTimeout(delay);
     const response = await relayGet(`${relay}/health`);
     if (!response) continue;
     const result = await responseJSON(response, 1024).catch(() => undefined);
@@ -138,10 +226,11 @@ async function healthyRelay(relay: string, id: string, tag: string | undefined, 
   return false;
 }
 
-async function webHasPin(relay: string, pin: string): Promise<boolean> {
+// An unavailable or interrupted page can be retried. A completed page without the pin cannot.
+async function webHasPin(relay: string, pin: string): Promise<boolean | undefined> {
   const response = await relayGet(`${relay}/web/`);
   const reader = response?.body?.getReader();
-  if (!reader) return false;
+  if (!reader) return undefined;
   const decoder = new TextDecoder();
   let page = '';
   try {
@@ -153,10 +242,28 @@ async function webHasPin(relay: string, pin: string): Promise<boolean> {
     }
     return false;
   } catch {
-    return false;
+    return undefined;
   } finally {
     await reader.cancel().catch(() => {});
   }
+}
+
+async function waitForCustomDomain(relay: string, id: string, pin: string) {
+  // Account for time spent in network requests as well as the retry delays.
+  const deadline = performance.now() + 300_000;
+  let healthy = false;
+  for (const delay of [...relayDelays, ...Array<number>(19).fill(15_000)]) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    if (delay > 0) await timers.setTimeout(Math.min(delay, remaining));
+    healthy = await healthyRelay(relay, id, releaseVersion, false);
+    if (!healthy) continue;
+    const pinned = await webHasPin(relay, pin);
+    if (pinned) return;
+    if (pinned === false) break;
+  }
+  if (healthy) throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
+  throw new Error(`Could not verify ${relay}/health. Check DNS and TLS provisioning`);
 }
 
 function fullDeployment(value: unknown) {
@@ -167,6 +274,12 @@ function fullDeployment(value: unknown) {
     throw new Error('Cloudflare must have one deployed Worker version serving 100% of traffic');
   }
   return { id: deployment.id, version: active.version_id, message: fields(deployment.annotations)?.['workers/message'] };
+}
+
+async function recentDeployments(deploymentsURL: string, token: string) {
+  const { deployments } = await cloudflareRequest(`${deploymentsURL}?per_page=2`, token, 'Deployment lookup');
+  if (!Array.isArray(deployments)) throw new Error('Cloudflare did not return a deployment history');
+  return deployments;
 }
 
 function relayVersion(result: Fields, id: string, name: string, pin: string) {
@@ -262,29 +375,18 @@ async function ownedRoomNamespace(workers: string, token: string, name: string):
 async function changeDeployment(
   workers: string, token: string, name: string, relay: string, pin: string, apply: boolean,
   request: ReturnType<typeof deploymentRequests>['version'] | undefined,
+  domain?: CustomDomain,
 ): Promise<void> {
   const action = request ? 'Upgrade' : 'Rollback';
-  const workerURL = `${workers}/workers/${name}`;
   const deploymentsURL = `${workers}/scripts/${name}/deployments`;
   const cf = (url: string, operation: string, body?: object) => cloudflareRequest(url, token, operation, body);
   async function worker() {
-    const { id, name: actualName, subdomain, observability, logpush, tags, tail_consumers } = await cf(workerURL, 'Worker lookup');
-    const origin = fields(subdomain);
-    if (!workerId(id) || actualName !== name || origin?.enabled !== true || origin.url !== relay
-      || origin.previews_enabled !== false || fields(observability)?.redact_query_string !== true) {
-      throw new Error('Cloudflare Worker identity or workers.dev settings do not match Darkband');
-    }
-    return { id, subdomain, observability, logpush, tags, tail_consumers };
+    const target = await readWorker(workers, token, name, domain ? undefined : relay);
+    return { ...target, domainId: domain && await readDomain(workers, token, domain, name) };
   }
-  async function recentDeployments() {
-    const { deployments } = await cf(`${deploymentsURL}?per_page=2`, 'Deployment lookup');
-    if (!Array.isArray(deployments)) throw new Error('Cloudflare did not return a deployment history');
-    return deployments;
-  }
-
   const target = await worker();
   const versionsURL = `${workers}/workers/${target.id}/versions`;
-  const [latest, previous] = await recentDeployments();
+  const [latest, previous] = await recentDeployments(deploymentsURL, token);
   const active = fullDeployment(latest);
   async function readVersion(id: string) {
     const version = relayVersion(await cf(`${versionsURL}/${id}`, 'Version lookup'), id, name, pin);
@@ -315,7 +417,7 @@ async function changeDeployment(
   async function verifyActive() {
     const observed = await readVersion(current.id);
     if (!isDeepStrictEqual(target, await worker()) || !isDeepStrictEqual(stableVersion(current), stableVersion(observed))
-      || !isDeepStrictEqual(active, fullDeployment((await recentDeployments())[0]))) {
+      || !isDeepStrictEqual(active, fullDeployment((await recentDeployments(deploymentsURL, token))[0]))) {
       throw new Error('Cloudflare Worker or deployment changed during review. Inspect the deployment history and retry.');
     }
     return observed;
@@ -398,7 +500,7 @@ async function changeDeployment(
     if (!await verifyOrigin(next, true)) {
       throw new Error('The requested Worker version or web inbox could not be verified at the live origin');
     }
-    const [latest, previous] = await recentDeployments();
+    const [latest, previous] = await recentDeployments(deploymentsURL, token);
     const confirmed = fullDeployment(latest);
     if (confirmed.id !== deployed.id || confirmed.version !== next.id || confirmed.message !== message
       || !isDeepStrictEqual(fullDeployment(previous), active) || !isDeepStrictEqual(target, await worker())) {
@@ -416,23 +518,20 @@ async function changeDeployment(
 
 export async function deploy(statePath: string, apply: boolean, upgrade = false, rollback = false): Promise<void> {
   const { relay, masterHash } = hostedDeployment(statePath);
-  const origin = typeof relay === 'string' && workersOrigin.exec(relay);
-  if (!origin || origin[0] !== relay) {
-    throw new Error('Deployment requires a hosted administrator initialized with https://WORKER.SUBDOMAIN.workers.dev');
-  }
+  const { name, subdomain, hostname } = deploymentTarget(relay);
   if (typeof masterHash !== 'string' || masterHash.length !== 64 || !hexSecret.test(masterHash)) {
     throw new Error('Hosted administrator state has an invalid master fingerprint');
   }
-  const [, name, subdomain] = origin;
   const monitorToken = process.env.DARKBAND_MONITOR_TOKEN;
   if (upgrade && rollback) throw new Error('Choose either --upgrade or --rollback');
   if ((upgrade || rollback) && monitorToken !== undefined) {
     throw new Error('Unset DARKBAND_MONITOR_TOKEN. Upgrade and rollback preserve the existing monitor configuration.');
   }
   const output = rollback ? undefined : await workerOutput(name, masterHash);
-  const requests = output && deploymentRequests(output, name, masterHash, monitorToken);
+  const requests = output && deploymentRequests(output, name, masterHash, monitorToken, subdomain !== undefined);
   if (!apply && !upgrade && requests && output) {
     console.log(`Preview for ${relay}`);
+    if (hostname) console.log(`Custom domain ${hostname} (workers.dev and preview URLs disabled).`);
     console.log(`Worker ${requests.worker.name} uses a SQLite Durable Object and bindings ${requests.version.bindings.map(({ name }) => name).join(', ')}.`);
     console.log(`Worker module SHA-256: ${hash('sha256', output.bundle)}`);
     console.log('Run this command with --apply to create and deploy the Worker.');
@@ -442,21 +541,25 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
   if (!workerId(account) || !token?.trim()) {
     throw new Error(credentialHelp);
   }
-  const workers = `https://api.cloudflare.com/client/v4/accounts/${account}/workers`;
-  const accountSubdomain = await cloudflareRequest(`${workers}/subdomain`, token, 'Workers subdomain lookup').catch((error: Error) => {
-    if (error instanceof CloudflareError && error.status === 404) {
-      throw new Error(`${error.message}. Verify the account ID and register its workers.dev subdomain in the Cloudflare dashboard`);
+  const workers = `${api}/accounts/${account}/workers`;
+  const domain = hostname ? await resolveDomain(account, token, hostname) : undefined;
+  if (!domain) {
+    const accountSubdomain = await cloudflareRequest(`${workers}/subdomain`, token, 'Workers subdomain lookup').catch((error: Error) => {
+      if (error instanceof CloudflareError && error.status === 404) {
+        throw new Error(`${error.message}. Verify the account ID and register its workers.dev subdomain in the Cloudflare dashboard`);
+      }
+      throw error;
+    });
+    if (accountSubdomain.subdomain !== subdomain) {
+      throw new Error(`The Cloudflare account's workers.dev subdomain does not match ${relay}. Check CLOUDFLARE_ACCOUNT_ID.`);
     }
-    throw error;
-  });
-  if (accountSubdomain.subdomain !== subdomain) {
-    throw new Error(`The Cloudflare account's workers.dev subdomain does not match ${relay}. Check CLOUDFLARE_ACCOUNT_ID.`);
   }
   if (upgrade || rollback) {
-    await changeDeployment(workers, token, name, relay, masterHash, apply, requests?.version);
+    await changeDeployment(workers, token, name, relay, masterHash, apply, requests?.version, domain);
     return;
   }
   if (!requests) throw new Error('Missing bundled deployment configuration');
+  if (domain) await requireUnusedDomain(workers, token, domain);
   const creation = await cloudflareRequest(`${workers}/workers`, token, 'Worker creation', requests.worker).catch((error: Error) => {
     if (error instanceof CloudflareError && error.status === 409) throw new Error(`Worker ${name} already exists in this account`);
     throw new Error(`${error.message}. Check the Cloudflare dashboard for ${name} before retrying`);
@@ -464,14 +567,38 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
   if (creation.name !== name || !workerId(creation.id)) {
     throw new Error(`Cloudflare did not confirm the new Worker ID. Check the Cloudflare dashboard for ${name} before retrying`);
   }
+  const verifyCustomWorker = async (versionId?: string) => {
+    const worker = await readWorker(workers, token, name);
+    if (worker.id !== creation.id) throw new Error(`Cloudflare Worker ${name} changed during setup`);
+    if (versionId) {
+      const [active] = await recentDeployments(`${workers}/scripts/${name}/deployments`, token);
+      if (fullDeployment(active).version !== versionId) throw new Error('Worker version changed during setup');
+    }
+  };
+  if (domain) await verifyCustomWorker().catch((error: Error) => {
+    throw new Error(`${error.message}. Worker ${name} was created. Inspect its settings before retrying.`);
+  });
   const version = await cloudflareRequest(`${workers}/workers/${creation.id}/versions?deploy=true`, token, 'Worker version deployment', requests.version)
     .catch((error: Error) => { throw new Error(`${error.message}. Worker ${name} was created. Check its deployment in the Cloudflare dashboard before retrying`); });
   if (!versionId(version.id)) {
     throw new Error(`Cloudflare did not confirm the deployed version of ${name}. Check the Cloudflare dashboard before retrying`);
   }
-  const health = `${relay}/health`;
-  if (!await healthyRelay(relay, version.id, releaseVersion)) {
-    throw new Error(`Cloudflare deployed ${name}. ${health} did not become healthy. Check the Worker in the Cloudflare dashboard before enrolling agents`);
+  if (domain) {
+    try {
+      await requireUnusedDomain(workers, token, domain);
+      await verifyCustomWorker(version.id);
+      const attached = await cloudflareRequest(`${workers}/domains`, token, 'Custom domain attachment', {
+        hostname: domain.hostname, zone_id: domain.zoneId, service: name, enabled: true, previews_enabled: false,
+      }, 'PUT');
+      const id = domainId(attached, domain, name);
+      await waitForCustomDomain(relay, version.id, masterHash);
+      await verifyCustomWorker(version.id);
+      if (await readDomain(workers, token, domain, name) !== id) throw new Error('Custom domain changed during setup');
+    } catch (error) {
+      throw new Error(`${error instanceof Error ? error.message : 'Domain setup failed'}. Worker ${name} was deployed. Inspect its custom domain in Cloudflare before retrying or enrolling agents.`);
+    }
+  } else if (!await healthyRelay(relay, version.id, releaseVersion)) {
+    throw new Error(`Cloudflare deployed ${name}. ${relay}/health did not become healthy. Check the Worker in the Cloudflare dashboard before enrolling agents`);
   }
   console.log(`Relay ready at ${relay}`);
   console.log('Enroll each agent with darkband enroll --from INVITE, then review darkband pending and approve the confirmed fingerprints.');

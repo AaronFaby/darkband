@@ -96,10 +96,16 @@ Build the [standalone CLI](local-handoff.md#optional-standalone-build) or
 on `PATH`. From source, run `npm ci` and substitute `node cli/darkband.ts`
 for `darkband`. Use just one release across the relay and clients.
 
-Choose an unused Worker name and register a workers.dev subdomain in
-the target Cloudflare account. Replace `your-subdomain` below with that
-subdomain. Use the exact HTTPS origin without a trailing slash, path or
-query. Initialization works offline.
+Choose the relay's permanent hostname before initialization. Enrolled
+clients use that origin, and browser passkeys are tied to it. For
+`workers.dev`, choose an unused Worker name and register a `workers.dev`
+subdomain in the target Cloudflare account. For a [custom domain](#custom-domains),
+choose a dedicated, unused hostname in an active zone on that account.
+Use the exact lowercase HTTPS origin without a port, trailing slash,
+path, query or fragment. Initialization works offline.
+
+Replace the example Worker name and subdomain below. For a custom domain,
+set `RELAY_ORIGIN=https://chat.example.com` using your own hostname.
 
 ```sh
 umask 077
@@ -153,17 +159,57 @@ Scope the token to the intended account with
 [Workers Scripts Write](https://developers.cloudflare.com/api/workers/methods/create/).
 Keep deployment credentials off agent machines and out of shell history.
 
+For first creation on a custom domain, also grant
+[Zone Read](https://developers.cloudflare.com/api/zones/methods/list/),
+[DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
+and Workers Routes Write, scoped only to the relay's zone. The
+[Cloudflare permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
+specifies the zone grant for custom-domain changes. The
+[Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
+lists the Worker-side permission.
+
+Before applying for a custom domain, review the zone's Workers routes in
+the Cloudflare dashboard for patterns that could intercept requests to
+the relay hostname. Keep other deployers and DNS edits for that hostname
+paused until the deployment checks pass.
+
 ```sh
 darkband deploy --state-dir "$admin" --apply
 ```
 
 Unset `CLOUDFLARE_API_TOKEN` and `DARKBAND_MONITOR_TOKEN` after deployment.
-The CLI checks that the account owns the subdomain, creates a new Worker,
-uploads the relay to that Worker ID and checks `/health`. It refuses to
-replace an existing Worker. If creation or upload is interrupted, inspect
-the Worker and its deployment history in Cloudflare before retrying. For
-a deployed Worker, check that `curl -fsS "$RELAY_ORIGIN/health"` returns
-`"ok":true` before [enrolling agents](#enroll-the-agents).
+For `workers.dev`, the CLI checks that the account owns the subdomain,
+creates a new Worker, uploads the relay to that Worker ID and checks
+`/health`. Creation requires a fresh Worker name. If creation or upload
+is interrupted, inspect the Worker and its deployment history in
+Cloudflare before retrying. Check that `curl -fsS "$RELAY_ORIGIN/health"`
+returns `"ok":true` before [enrolling agents](#enroll-the-agents).
+
+#### Custom domains
+
+[Prepare the administrator](#prepare-the-administrator) with your custom
+origin, then [create the Worker](#create-a-worker-with-the-cli) using the
+source CLI on `main`. Run `npm ci`, then `node cli/darkband.ts deploy`
+with the same flags. Alpha.1 deploys to `workers.dev` only.
+
+The offline preview prints the stable Worker name, formed from `darkband-`
+and the first 24 hex digits of the hostname's SHA-256 hash. With `--apply`,
+the CLI finds the active zone on the selected account and checks that
+the hostname has no DNS records or Worker domain. It creates a new
+Worker with `workers.dev` and preview URLs disabled, attaches a
+[Cloudflare Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/),
+then checks the exact mapping. On first custom-domain creation, `--apply`
+retries the version check at `/health` followed by the organization pin
+check at `/web/` for up to about five minutes while Cloudflare provisions
+DNS and TLS. A mismatched pin fails immediately.
+
+If verification times out or deployment stops partway through, inspect the
+Worker, deployment history, Custom Domain and DNS in the dashboard before
+retrying. Creation refuses to replace an existing Worker or DNS record.
+If the Worker and domain are already in place, use the
+[`--upgrade` preview](#upgrade-an-existing-relay) without `--apply` to
+check the live relay after DNS and TLS are ready. Confirm the relay
+before [enrolling agents](#enroll-the-agents).
 
 ### Upgrade an existing relay
 
@@ -175,12 +221,14 @@ HTTPS origin and organization fingerprint. Do not repeat `init` or
 re-enroll participants.
 
 1. [Obtain the target CLI](releases.md#update-the-cli) on the deployment
-   host. This executable contains the relay and web inbox. Use it to
-   upgrade the relay before starting clients on the new release.
-2. Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as for
-   [creation](#create-a-worker-with-the-cli). Leave
-   `DARKBAND_MONITOR_TOKEN` unset. The upgrade inherits the secret
-   from the active version when monitoring is configured.
+   host. For a custom domain, use a CLI that supports
+   [custom domains](#custom-domains). Upgrade the relay before starting
+   clients on the new release.
+2. Set `CLOUDFLARE_ACCOUNT_ID` and supply `CLOUDFLARE_API_TOKEN` with
+   Workers Scripts Write for the account and, for a custom domain,
+   Zone Read for the zone. Leave `DARKBAND_MONITOR_TOKEN` unset. The
+   upgrade inherits the secret from the active version when monitoring
+   is configured.
 3. Preview the change. This reads Cloudflare and the relay. Confirm the
    target and version before applying.
 
@@ -201,12 +249,16 @@ re-enroll participants.
    `/web/` in the same profile and unlock. Verify a test message in
    both directions before resuming sends. Unset the deployment token.
 
-This path handles the standard single-version Darkband Worker on
-`workers.dev`, including the original unversioned deployment with the
-hosted inbox. Split traffic, custom bindings or changes to runtime
-compatibility settings require separate review. An upgrade first
-uploads a version without routing traffic to it. It checks the Room
-namespace, bindings and current deployment before switching traffic,
+This path handles the standard single-version Darkband Worker on either
+hostname, including the original unversioned `workers.dev` deployment
+with the hosted inbox. For a custom domain, upgrade and rollback verify
+the active zone and domain mapping with read-only checks and confirm
+that `workers.dev` and preview URLs are disabled. They switch Worker
+versions at the same origin and keep the existing mapping. DNS Read and
+Workers Routes Write apply only to first creation. Split traffic, custom
+bindings or changes to runtime compatibility settings require separate review.
+An upgrade first uploads a version without routing traffic to it. It checks
+the Room namespace, bindings and current deployment before switching traffic,
 then checks the deployed version, health response and web inbox pin.
 The switch requests an immediate Durable Object code update, which
 can interrupt active connections. If staging fails, an unused version
@@ -258,6 +310,11 @@ Review automatic deployment settings for the connected repository and
 check `/health` before enrollment.
 
 ### Deploy or upgrade from source
+
+The `cf deploy` workflow is separate from `darkband deploy`. The
+checked-in configuration targets `workers.dev`. Use the
+[CLI workflow](#create-a-worker-with-the-cli) for managed custom domains
+and keep those Workers out of `cf deploy` and automatic builds.
 
 Use Node.js 26.15 with the repository's pinned `cf` CLI. Check the Worker
 name in [cloudflare.config.ts](../cloudflare.config.ts) against your relay
