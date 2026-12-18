@@ -16,7 +16,7 @@ import { DirectoryStore } from "./directory-store.mjs";
 import { HttpError, json, require, verified } from "./http.mjs";
 import { Inbox, WAKE_RECOVERY_DELAY_MS } from "./inbox.mjs";
 import { MAX_PREKEYS, PrekeyPool } from "./prekey-pool.mjs";
-import { first } from "./sql.mjs";
+import { deliveryUsage, first } from "./sql.mjs";
 
 const MAX_POST_BYTES = 1024 * 1024;
 const MAX_DIRECTORY_POST_BYTES = 2 * MAX_POST_BYTES;
@@ -1208,7 +1208,7 @@ export class Room extends DurableObject {
 
   #requireMessageCapacity(sender, recipients, wireBytes) {
     const usage = (where = "", ...bindings) => first(this.sql,
-      `SELECT COUNT(*) AS messages,COALESCE(SUM(length(CAST(wire AS BLOB))),0) AS bytes FROM messages${where}`,
+      `SELECT COUNT(*) AS messages,COALESCE(SUM(octet_length(wire)),0) AS bytes FROM messages${where}`,
       ...bindings,
     );
     const room = usage();
@@ -1218,11 +1218,7 @@ export class Room extends DurableObject {
     require(caller.messages < SENDER_MESSAGE_LIMIT && caller.bytes + wireBytes <= SENDER_WIRE_BYTES,
       507, "relay_storage_quota");
     const list = [...recipients];
-    const saved = new Map(this.sql.exec(
-      `SELECT recipient,COUNT(*) AS messages,COALESCE(SUM(length(CAST(messages.wire AS BLOB))),0) AS bytes
-        FROM deliveries JOIN messages USING (seq) WHERE recipient IN (${list.map(() => "?").join(",")}) GROUP BY recipient`,
-      ...list,
-    ).toArray().map((row) => [row.recipient, row]));
+    const saved = new Map(deliveryUsage(this.sql, list).map((row) => [row.recipient, row]));
     for (const recipient of list) {
       const current = saved.get(recipient);
       require((current?.messages ?? 0) < RECIPIENT_MESSAGE_LIMIT &&
