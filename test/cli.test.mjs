@@ -102,8 +102,8 @@ test('CLI reports the dev build and validates update and deployment flags withou
   const deployHelp = cli(['deploy', '--help']);
   assert.match(deployHelp, /Workers Scripts Write/);
   assert.match(deployHelp, /Zone Read/);
-  assert.match(deployHelp, /DNS Read/);
-  assert.match(deployHelp, /Workers Routes Write/);
+  assert.match(deployHelp, /first --apply on a custom domain, also grant DNS Read scoped to the relay zone/);
+  assert.match(deployHelp, /If Cloudflare denies attachment, .*consider Workers Routes Write scoped only to the relay zone/);
   cli(['deploy', '--upgrade', '--rollback'], { failure: /Usage: darkband deploy/ });
   assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
 });

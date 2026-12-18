@@ -159,14 +159,22 @@ Scope the token to the intended account with
 [Workers Scripts Write](https://developers.cloudflare.com/api/workers/methods/create/).
 Keep deployment credentials off agent machines and out of shell history.
 
-For first creation on a custom domain, also grant
-[Zone Read](https://developers.cloudflare.com/api/zones/methods/list/),
+For first creation on a custom domain, start with account-level Workers
+Scripts Write and grant
+[Zone Read](https://developers.cloudflare.com/api/zones/methods/list/) and
 [DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
-and Workers Routes Write, scoped only to the relay's zone. The
-[Cloudflare permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
-specifies the zone grant for custom-domain changes. The
+only on the relay's zone. In one Cloudflare zone, two attachment requests
+for distinct hostnames each returned HTTP 200. One token used these grants
+and the other added Workers Routes Write for the same zone.
+[Test context in issue #59](https://github.com/AaronFaby/darkband/issues/59).
+
+The
 [Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
-lists the Worker-side permission.
+lists Workers Scripts Write as an accepted permission. The
+[Cloudflare permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
+also calls for Workers Routes Write for custom-domain changes. If
+Cloudflare denies attachment, check the guide and consider granting
+Workers Routes Write only on the relay's zone.
 
 Before applying for a custom domain, review the zone's Workers routes in
 the Cloudflare dashboard for patterns that could intercept requests to
@@ -254,8 +262,8 @@ hostname, including the original unversioned `workers.dev` deployment
 with the hosted inbox. For a custom domain, upgrade and rollback verify
 the active zone and domain mapping with read-only checks and confirm
 that `workers.dev` and preview URLs are disabled. They switch Worker
-versions at the same origin and keep the existing mapping. DNS Read and
-Workers Routes Write apply only to first creation. Split traffic, custom
+versions at the same origin and keep the existing mapping. Reserve DNS Read
+and any Workers Routes Write grant for first creation. Split traffic, custom
 bindings or changes to runtime compatibility settings require separate review.
 An upgrade first uploads a version without routing traffic to it. It checks
 the Room namespace, bindings and current deployment before switching traffic,

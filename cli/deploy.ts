@@ -122,7 +122,7 @@ async function cloudflareResponse(
     if (url.startsWith(`${api}/zones`)) {
       permission = `Check ${url.includes('/dns_records') ? 'DNS' : 'Zone'} Read access to the relay zone`;
     } else if (method === 'PUT' && url.endsWith('/workers/domains')) {
-      permission = 'Check Workers Scripts Write on the account and Workers Routes Write on the relay zone to attach a Custom Domain';
+      permission = 'Check Workers Scripts Write on the account. If attachment is still denied, check whether Cloudflare requires Workers Routes Write on the relay zone';
     }
     const permissionHelp = response.status === 401 || response.status === 403 ? `. ${permission}` : '';
     throw new CloudflareError(`${operation} failed (HTTP ${response.status}${detail})${permissionHelp}`, response.status);
@@ -174,7 +174,9 @@ async function requireUnusedDomain(workers: string, token: string, { hostname, z
 }
 
 function domainId(record: Fields | undefined, { hostname, zoneId }: CustomDomain, name: string) {
-  if (!workerId(record?.id) || record.hostname !== hostname || record.zone_id !== zoneId
+  // Cloudflare documents 32-digit examples and returns 40-digit IDs on live attachments.
+  if (typeof record?.id !== 'string' || !/^[0-9a-f]{32}(?:[0-9a-f]{8})?$/.test(record.id)
+    || record.hostname !== hostname || record.zone_id !== zoneId
     || record.service !== name || (record.environment != null && record.environment !== 'production')
     || record.enabled !== true || record.previews_enabled !== false) {
     throw new Error(`Cloudflare did not confirm the custom domain ${hostname} for Worker ${name} with previews disabled`);
@@ -209,9 +211,13 @@ async function relayGet(url: string): Promise<Response | undefined> {
 
 const relayDelays = [0, 1000, 2000, 4000, 4000, 4000];
 
-async function healthyRelay(relay: string, id: string, tag: string | undefined, wait = true, pin?: string): Promise<boolean> {
+type RelayCheck = 'ready' | 'health' | 'inbox' | 'pin';
+
+async function checkRelay(relay: string, id: string, tag: string | undefined, wait = true, pin?: string): Promise<RelayCheck> {
+  let pending: RelayCheck = 'health';
   for (const delay of wait ? relayDelays : [0]) {
     if (delay > 0) await timers.setTimeout(delay);
+    pending = 'health';
     const response = await relayGet(`${relay}/health`);
     if (!response) continue;
     const result = await responseJSON(response, 1024).catch(() => undefined);
@@ -221,11 +227,12 @@ async function healthyRelay(relay: string, id: string, tag: string | undefined, 
       : Object.keys(result).length === 1 || (Object.keys(result).length === 3
         && result.version === 'dev' && result.compatibility === compatibility && result.workerVersionId === undefined);
     if (!matches) continue;
-    if (pin === undefined) return true;
+    if (pin === undefined) return 'ready';
     const pinned = await webHasPin(relay, pin);
-    if (pinned !== undefined) return pinned;
+    if (pinned !== undefined) return pinned ? 'ready' : 'pin';
+    pending = 'inbox';
   }
-  return false;
+  return pending;
 }
 
 // An unavailable or interrupted page can be retried. A completed page without the pin cannot.
@@ -253,18 +260,16 @@ async function webHasPin(relay: string, pin: string): Promise<boolean | undefine
 async function waitForCustomDomain(relay: string, id: string, pin: string) {
   // Account for time spent in network requests as well as the retry delays.
   const deadline = performance.now() + 300_000;
-  let healthy = false;
+  let status: RelayCheck = 'health';
   for (const delay of [...relayDelays, ...Array<number>(19).fill(15_000)]) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     if (delay > 0) await timers.setTimeout(Math.min(delay, remaining));
-    healthy = await healthyRelay(relay, id, releaseVersion, false);
-    if (!healthy) continue;
-    const pinned = await webHasPin(relay, pin);
-    if (pinned) return;
-    if (pinned === false) throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
+    status = await checkRelay(relay, id, releaseVersion, false, pin);
+    if (status === 'ready') return;
+    if (status === 'pin') throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
   }
-  if (healthy) throw new Error(`Timed out waiting for ${relay}/web/ to become ready. Check DNS and TLS provisioning`);
+  if (status === 'inbox') throw new Error(`Timed out waiting for ${relay}/web/ to become ready. Check DNS and TLS provisioning`);
   throw new Error(`Could not verify ${relay}/health. Check DNS and TLS provisioning`);
 }
 
@@ -395,9 +400,6 @@ async function changeDeployment(
     return { ...version, namespace: version.namespace ?? await ownedRoomNamespace(workers, token, name) };
   }
   const current = await readVersion(active.version);
-  async function verifyOrigin(candidate: typeof current, wait: boolean) {
-    return healthyRelay(relay, candidate.id, candidate.tag, wait, pin);
-  }
   function verifyRelayState(candidate: typeof current) {
     if (candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
       || !isDeepStrictEqual(candidate.settings, current.settings)) {
@@ -434,7 +436,9 @@ async function changeDeployment(
       || !isDeepStrictEqual([...(request.compatibility_flags ?? [])].sort(), current.settings.compatibility_flags)) {
       throw new Error('The bundled relay and deployed Worker require different Cloudflare runtime compatibility settings');
     }
-    if (!await verifyOrigin(current, false)) throw new Error('The live origin does not match the deployed Darkband relay and web inbox');
+    if (await checkRelay(relay, current.id, current.tag, false, pin) !== 'ready') {
+      throw new Error('The live origin does not match the deployed Darkband relay and web inbox');
+    }
     if (current.tag === releaseVersion && releaseVersion !== 'dev') {
       console.log(`Relay at ${relay} already serves ${releaseVersion} (${current.id}).`);
       return;
@@ -499,9 +503,10 @@ async function changeDeployment(
     if (Object.hasOwn(deployed, 'versions') && fullDeployment(deployed).version !== next.id) {
       throw new Error('Cloudflare reported 100% of traffic for a different Worker version');
     }
-    if (!await verifyOrigin(next, true)) {
-      throw new Error('The requested Worker version or web inbox could not be verified at the live origin');
-    }
+    const status = await checkRelay(relay, next.id, next.tag, true, pin);
+    if (status === 'pin') throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
+    if (status === 'inbox') throw new Error(`Timed out waiting for ${relay}/web/ to become ready`);
+    if (status !== 'ready') throw new Error(`Timed out waiting for the requested Worker version at ${relay}/health`);
     const [latest, previous] = await recentDeployments(deploymentsURL, token);
     const confirmed = fullDeployment(latest);
     if (confirmed.id !== deployed.id || confirmed.version !== next.id || confirmed.message !== message
@@ -590,7 +595,8 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
       await requireUnusedDomain(workers, token, domain);
       await verifyCustomWorker(version.id);
       const attached = await cloudflareRequest(`${workers}/domains`, token, 'Custom domain attachment', {
-        hostname: domain.hostname, zone_id: domain.zoneId, service: name, enabled: true, previews_enabled: false,
+        hostname: domain.hostname, zone_id: domain.zoneId, service: name, environment: 'production',
+        enabled: true, previews_enabled: false,
       }, 'PUT');
       const id = domainId(attached, domain, name);
       await waitForCustomDomain(relay, version.id, masterHash);
@@ -599,7 +605,7 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
     } catch (error) {
       throw new Error(`${error instanceof Error ? error.message : 'Domain setup failed'}. Worker ${name} was deployed. Inspect its custom domain in Cloudflare before retrying or enrolling agents.`);
     }
-  } else if (!await healthyRelay(relay, version.id, releaseVersion)) {
+  } else if (await checkRelay(relay, version.id, releaseVersion) !== 'ready') {
     throw new Error(`Cloudflare deployed ${name}. ${relay}/health did not become healthy. Check the Worker in the Cloudflare dashboard before enrolling agents`);
   }
   console.log(`Relay ready at ${relay}`);

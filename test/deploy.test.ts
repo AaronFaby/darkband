@@ -27,8 +27,8 @@ const zones = 'https://api.cloudflare.com/client/v4/zones';
 const zoneURL = (name: string) => `${zones}?name=${name}&account.id=${account}`;
 const domainsURL = `${workers}/domains?hostname=${hostname}`;
 const dnsURL = `${zones}/${zone.id}/dns_records?name=${hostname}`;
-const domain = { hostname, zone_id: zone.id, service: customName, enabled: true, previews_enabled: false };
-const mapping = { ...domain, id: '1'.repeat(32), environment: 'production' };
+const domain = { hostname, zone_id: zone.id, service: customName, environment: 'production', enabled: true, previews_enabled: false };
+const mapping = { ...domain, id: '1'.repeat(40) };
 const oldVersion = '00000000-0000-0000-0000-000000000001';
 const newVersion = '00000000-0000-0000-0000-000000000002';
 const deploymentId = (n: number) => `10000000-0000-0000-0000-00000000000${n}`;
@@ -288,7 +288,7 @@ for (const status of [401, 403]) {
     scenario.attachStatus = status;
     await assert.rejects(deploy(state, true), (error: Error) => {
       assert.ok(error.message.includes(`Custom domain attachment failed (HTTP ${status})`));
-      assert.match(error.message, /Workers Scripts Write on the account.*Workers Routes Write on the relay zone/);
+      assert.match(error.message, /Workers Scripts Write on the account.*whether Cloudflare requires Workers Routes Write on the relay zone/);
       assert.ok(!error.message.includes(apiToken) && !error.message.includes(monitorToken));
       return true;
     });
@@ -493,8 +493,9 @@ test('custom domain upgrade and rollback preserve routing and reject exposure or
   config.subdomain.previews_enabled = true;
   await assert.rejects(deploy(state, true, false, true), /workers.dev settings/);
   config.subdomain.previews_enabled = false;
-  for (const change of [{ service: 'other' }, { hostname: 'other.example.com' }, { zone_id: workerId },
-    { enabled: false }, { previews_enabled: true }, { environment: 'staging' }]) {
+  for (const change of [{ id: '1'.repeat(39) }, { id: 'z'.repeat(40) }, { service: 'other' },
+    { hostname: 'other.example.com' }, { zone_id: workerId }, { enabled: false },
+    { previews_enabled: true }, { environment: 'staging' }]) {
     scenario.mapping = { ...mapping, ...change };
     await assert.rejects(deploy(state, true, false, true), /did not confirm the custom domain/);
   }
@@ -528,6 +529,30 @@ test('upgrade and rollback retry an unavailable inbox after switching traffic', 
   assert.equal(deployments[0].versions[0].version_id, oldVersion);
   assert.deepEqual(delays, [1000, 1000]);
 });
+
+for (const [endpoint, failure, message] of [
+  ['/health', { healthy: false }, /Timed out.*\/health/],
+  ['/web/', { unavailablePages: Infinity }, /Timed out.*\/web\//],
+] as const) {
+  test(`a persistent ${endpoint} failure after switching traffic reports a timeout and both version IDs`, async (t) => {
+    const { state, posts, deployments, scenario, versionsURL, deploymentsURL } = existingRelay(t, customRelay);
+    t.mock.method(console, 'log', () => {});
+    const delays = recordDelays(t);
+    scenario.switchResponse = (deployment) => {
+      Object.assign(scenario, failure);
+      return deployment;
+    };
+    await assert.rejects(deploy(state, true, true), (error: Error) => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /pin/i);
+      assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
+      return true;
+    });
+    assert.deepEqual(delays, [1000, 2000, 4000, 4000, 4000]);
+    assert.equal(deployments[0].versions[0].version_id, newVersion);
+    assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
+  });
+}
 
 test('upgrade and rollback tolerate an omitted deployed migration tag, even when upgraded health is broken', async (t) => {
   const fixture = existingRelay(t);
@@ -591,7 +616,7 @@ for (const [label, response, message] of [
 }
 
 for (const [label, field, value, message] of [
-  ['web pin', 'deployedWebPin', 'f'.repeat(64), /The requested Worker version or web inbox could not be verified at the live origin/],
+  ['web pin', 'deployedWebPin', 'f'.repeat(64), /web inbox pin.*\/web\//],
   ['Room namespace', 'deployedNamespace', 'f'.repeat(32), /version configuration changed during the traffic switch/],
 ] as const) {
   test(`a wrong ${label} after the traffic switch reports both version IDs and leaves the new version active`, async (t) => {
