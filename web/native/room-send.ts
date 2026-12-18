@@ -1,3 +1,4 @@
+import { mentionFields } from '../../src/mentions.ts';
 import { memberSince } from '../../src/membership.ts';
 import { sentEntry } from '../../src/history.ts';
 import { remember } from './history.ts';
@@ -159,7 +160,8 @@ export async function send(context: Context, { requestId, type, text, attachment
     if (accepted.msg_id !== record.id || !positiveSequence(accepted.seq)) throw new Error('Invalid relay acceptance');
     const receipt = saveAcceptance(context, record, requestId, accepted.seq);
     const { room, own, directory, access } = context;
-    remember(access.state, sentEntry(directoryMembers(directory)[own].grant, room.id, memberSince(room, own)!, payload, receipt));
+    const entry = sentEntry(directoryMembers(directory)[own].grant, room.id, memberSince(room, own)!, payload, receipt);
+    remember(access.state, { ...entry, ...mentionFields(context, payload, room.membership?.epoch ?? 1, true) });
     await context.save();
     return receipt;
   }

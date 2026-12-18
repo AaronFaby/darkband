@@ -6,7 +6,7 @@ import { historyBytes, historyLimit, validRetention,
 import { decode, encode } from '../src/local.ts';
 import { memberSince } from '../src/membership.ts';
 import type { Enrollment, PinnedRoom } from './provision.ts';
-import { requireOperational, resolveRoom } from './relay.ts';
+import { ProjectUnavailableError, requireOperational, resolveRoom, type PreparedRoom, type RoomCache } from './relay.ts';
 import { historyPreference, pruneHistory, readDocument, setMetadata, transaction, writeDocument } from './state.ts';
 
 function keyFor(db: DatabaseSync, create: boolean) {
@@ -90,21 +90,33 @@ export function localHistory(db: DatabaseSync, enrollment: Enrollment, rooms: { 
   });
 }
 
-export async function historyCommand(db: DatabaseSync, enrollment: Enrollment, alias?: string, retention?: string, clear?: boolean) {
-  if (alias === undefined) {
+export async function historyCommand(db: DatabaseSync, enrollment: Enrollment, alias?: string, retention?: string, clear?: boolean, mentionsOnly = false) {
+  if (alias === undefined && !mentionsOnly) {
     if (retention !== undefined && (!validRetention(retention) || clear)) throw new Error('Choose one history retention setting or --clear');
     const result = localHistory(db, enrollment, [], clear ? { clear } : retention ? { retention } : {});
     console.log(JSON.stringify({ retention: result.retention }));
     return;
   }
   if (clear || retention !== undefined) throw new Error('History settings apply to the whole profile. Omit the room alias.');
-  const pin = db.prepare('SELECT * FROM rooms WHERE alias=?').get(alias) as unknown as PinnedRoom | undefined;
-  if (!pin) throw new Error('No room is pinned under that alias');
-  const context = await resolveRoom(db, pin, enrollment);
-  requireOperational(context);
-  const joined = memberSince(context.room, context.own);
-  if (!joined) throw new Error('Room unavailable');
-  const { entries } = localHistory(db, enrollment, [{ id: pin.id, joined }], {});
-  requireOperational(context);
-  for (const entry of entries) console.log(JSON.stringify(entry));
+  const pins = (alias === undefined ? db.prepare('SELECT * FROM rooms ORDER BY id').all()
+    : db.prepare('SELECT * FROM rooms WHERE alias=?').all(alias)) as unknown as PinnedRoom[];
+  if (alias !== undefined && !pins.length) throw new Error('No room is pinned under that alias');
+  const cache: RoomCache = {};
+  const rooms: { id: string; joined: number; context: PreparedRoom }[] = [];
+  for (const pin of pins) {
+    try {
+      const context = await resolveRoom(db, pin, enrollment, cache);
+      requireOperational(context);
+      const joined = memberSince(context.room, context.own);
+      if (!joined) throw new ProjectUnavailableError('Room unavailable');
+      rooms.push({ id: pin.id, joined, context });
+    } catch (error) {
+      if (alias !== undefined || !(error instanceof ProjectUnavailableError)) throw error;
+    }
+  }
+  const { entries } = localHistory(db, enrollment, rooms, {});
+  for (const { context } of rooms) requireOperational(context);
+  for (const entry of entries) {
+    if (!mentionsOnly || (!entry.outgoing && entry.mentioned_me)) console.log(JSON.stringify(entry));
+  }
 }

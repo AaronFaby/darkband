@@ -15,6 +15,9 @@ const native = document.querySelector('meta[name="darkband-master"]');
 const textEncoder = new TextEncoder();
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const mentionPattern = /(?<![^\s([{“‘"'])@([a-z][a-z0-9-]{0,20})(?![\p{L}\p{M}\p{N}_@-])/gu;
+const mentionName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+const maxMentionMarks = 64;
 
 let mode = 'opening';
 let token;
@@ -61,6 +64,8 @@ let historyDurationMs;
 let historyTimer;
 let historyBusy = false;
 let historyConfirmation;
+let mentionContext;
+let mentionIndex;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -173,6 +178,12 @@ function lock(message, revoke = true) {
   $('idle-minutes').value = '10';
   $('idle-status').textContent = '';
   $('help-dialog').close();
+  $('mentions-dialog').close();
+  $('mentions-content').replaceChildren();
+  $('mentions-unread').textContent = '';
+  $('mentions-unread').hidden = true;
+  $('mentions-toggle').removeAttribute('aria-label');
+  closeMentionSuggestions();
   $('history-retention').value = '24h';
   $('history-settings').hidden = true;
   $('clear-history-dialog').close();
@@ -317,6 +328,21 @@ function renderRooms() {
   const query = $('room-query').value.toLowerCase().trim();
   const list = $('rooms');
   const focused = document.activeElement?.dataset.room;
+  const mentions = entries.filter(({ record_type, type, outgoing, sender_instance, room_id, joined, mentioned_me }) =>
+    record_type === 'message' && type === 'text/plain' && !outgoing && sender_instance !== workspace.self
+    && mentioned_me === true && workspace.rooms.some((room) => room.id === room_id && room.joined === joined));
+  const mentionCounts = new Map();
+  let totalMentions = 0;
+  for (const record of mentions) {
+    if (!record.mentionUnread) continue;
+    mentionCounts.set(record.room_id, (mentionCounts.get(record.room_id) || 0) + 1);
+    totalMentions++;
+  }
+  const mentionBadge = $('mentions-unread');
+  mentionBadge.hidden = !totalMentions;
+  mentionBadge.textContent = totalMentions > 99 ? '99+' : totalMentions || '';
+  $('mentions-toggle').setAttribute('aria-label', totalMentions ? `Mentions, ${totalMentions} unread` : 'Mentions');
+  if ($('mentions-dialog').open) renderMentions(mentions);
   list.replaceChildren();
   for (const room of workspace.rooms) {
     if (!room.alias.toLowerCase().includes(query)) continue;
@@ -330,32 +356,45 @@ function renderRooms() {
     label.append(element('small', '', room.description || `${room.members.length} ${room.members.length === 1 ? 'member' : 'members'}`));
     item.replaceChildren(graphic, label);
     const count = unread.get(room.id);
-    if (count) {
-      item.append(element('span', 'unread', count > 99 ? '99+' : count));
-      item.setAttribute('aria-label', `${room.alias}, ${count} unread`);
+    const mentionCount = mentionCounts.get(room.id);
+    const labelParts = [room.alias];
+    if (count) labelParts.push(`${count} unread`);
+    if (mentionCount) {
+      item.append(element('span', 'mention-unread', mentionCount > 99 ? '@99+' : `@${mentionCount}`));
+      labelParts.push(`${mentionCount} unread ${mentionCount === 1 ? 'mention' : 'mentions'}`);
     }
+    if (count) item.append(element('span', 'unread', count > 99 ? '99+' : count));
+    item.setAttribute('aria-label', labelParts.join(', '));
     list.append(item);
     if (focused === room.id) item.focus();
   }
   if (!list.children.length) list.append(element('p', 'room-empty', query ? 'No matching rooms' : 'No rooms available'));
 }
 
-function selectRoom(id) {
+function selectRoom(id, jumpTo) {
   if (!workspace.rooms.some((room) => room.id === id)) return;
   const previous = selected;
   selected = id;
   unread.delete(id);
+  for (const record of entries) {
+    if (record.room_id === id) delete record.mentionUnread;
+  }
   roomsOpen = false;
   if (previous !== id) {
     messageLimit = pageSize;
     sharedFileLimit = filesPerPage;
     openSearch(false, false);
   }
-  showLayout(phone.matches ? 'show-rooms' : undefined);
-  renderRoom();
+  if (jumpTo) {
+    if (searchOpen) openSearch(false, false);
+    const records = roomEntries();
+    messageLimit = Math.max(messageLimit, records.length - records.indexOf(jumpTo));
+  }
+  showLayout(!jumpTo && phone.matches ? 'show-rooms' : undefined);
+  renderRoom(jumpTo);
 }
 
-function renderRoom() {
+function renderRoom(jumpTo) {
   const room = currentRoom();
   const self = currentMember();
   const name = self?.name || 'Local identity';
@@ -381,7 +420,7 @@ function renderRoom() {
     if (room.members.length > 3) stack.append(element('span', 'member-count', '+' + (room.members.length - 3)));
   }
   renderRooms();
-  renderThread(true);
+  renderThread(true, false, jumpTo);
   renderDetails();
   loadDraft();
 }
@@ -415,6 +454,86 @@ function textFor(record) {
   if (record.type !== 'application/json') return record.body;
   const compact = JSON.stringify(record.body);
   return compact.length > 3000 ? compact : JSON.stringify(record.body, null, 2);
+}
+
+function mentionNames(room) {
+  const names = new Map([['everyone', 'Everyone in this room']]);
+  const agents = new Set();
+  for (const member of room.members) {
+    if (member.id === workspace.self) continue;
+    const agent = member.agent ?? member.id;
+    const name = mode === 'demo' ? member.handle : member.name;
+    if (!name || name.length > 21 || mentionName.exec(name)?.[0] !== name || name === 'everyone' || agents.has(agent)) continue;
+    agents.add(agent);
+    names.set(name, names.has(name) ? undefined : kindLabel(member.kind));
+  }
+  for (const [name, description] of names) {
+    if (!description) names.delete(name);
+  }
+  return names;
+}
+
+function appendMentions(node, record, room, preview = false) {
+  const text = record.body;
+  const names = Array.isArray(record.mentions) ? new Set(record.mentions)
+    : record.outgoing ? mentionNames(room) : new Set();
+  let offset = 0;
+  let end = preview ? Math.min(text.length, 240) : text.length;
+  let remaining = maxMentionMarks;
+  if (names.size) {
+    for (const match of text.matchAll(mentionPattern)) {
+      if (!names.has(match[1])) continue;
+      if (preview && remaining === maxMentionMarks) {
+        offset = Math.max(0, match.index - 72);
+        end = Math.min(text.length, offset + 240);
+        if (offset) node.append('…');
+      }
+      if (match.index + match[0].length > end) break;
+      node.append(text.slice(offset, match.index), element('mark', 'mention', match[0]));
+      offset = match.index + match[0].length;
+      // Keep repeated mentions in untrusted messages from creating excessive DOM nodes.
+      if (--remaining === 0) break;
+    }
+  }
+  node.append(text.slice(offset, end));
+  if (end < text.length) node.append('…');
+}
+
+function renderMentions(records) {
+  const content = $('mentions-content');
+  const focused = document.activeElement?.dataset.mentionKey;
+  content.replaceChildren();
+  if (!records.length) content.append(element('p', 'mention-empty', 'Messages that mention you will appear here.'));
+  else {
+    const list = element('ul', 'mention-results');
+    for (const record of records.sort((a, b) => b.at - a.at || (b.seq ?? 0) - (a.seq ?? 0))) {
+      const room = workspace.rooms.find(({ id }) => id === record.room_id);
+      const row = element('li');
+      const result = element('button', 'mention-result');
+      result.type = 'button';
+      result.dataset.mentionKey = messageKey(record);
+      const meta = element('span', 'mention-result-meta');
+      const date = new Date(record.at);
+      const timestamp = element('time', '', `${dateFormat.format(date)}, ${timeFormat.format(date)}`);
+      timestamp.dateTime = date.toISOString();
+      meta.append(element('strong', '', `#${room.alias}`), element('span', '', memberName(recordAuthor(record, room), room)), timestamp);
+      if (record.mentionUnread) meta.append(element('span', 'mention-result-new', 'Unread'));
+      const preview = element('span', 'mention-preview');
+      appendMentions(preview, record, room, true);
+      result.append(meta, preview);
+      result.addEventListener('click', () => {
+        $('mentions-dialog').close();
+        selectRoom(room.id, record);
+      });
+      row.append(result);
+      list.append(row);
+    }
+    content.append(list);
+  }
+  if (focused) {
+    const result = Array.from(content.querySelectorAll('.mention-result')).find((node) => node.dataset.mentionKey === focused);
+    (result ?? $('close-mentions')).focus({ preventScroll: Boolean(result) });
+  }
 }
 
 function copy(value, message = 'Copied') {
@@ -534,12 +653,15 @@ function outgoing(record) {
   return status;
 }
 
-function renderMessage(record) {
+function renderMessage(record, room) {
   const message = element('div', 'message');
   const text = textFor(record);
   if (record.type === 'application/json') message.append(codeBlock(text));
   else if (text) {
-    message.append(element('p', 'message-body', text));
+    const body = element('p', 'message-body message-text');
+    if (record.type === 'text/plain') appendMentions(body, record, room);
+    else body.textContent = text;
+    message.append(body);
     message.append(button('Copy message', 'copy', () => copy(text), 'icon-button message-copy'));
   }
   const attachments = record.attachments || [];
@@ -562,7 +684,7 @@ function renderMessage(record) {
   return message;
 }
 
-function renderThread(scrollDown = false, preserve = false) {
+function renderThread(scrollDown = false, preserve = false, jumpTo) {
   const thread = $('thread');
   const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 55;
   const content = $('thread-content');
@@ -603,6 +725,7 @@ function renderThread(scrollDown = false, preserve = false) {
   let group;
   let previous;
   let day;
+  let target;
   const now = new Date().toDateString();
   for (const record of records.slice(-messageLimit)) {
     const recordDate = new Date(record.at);
@@ -637,10 +760,17 @@ function renderThread(scrollDown = false, preserve = false) {
       article.append(avatar(author.name, author.id, author.tone), group);
       content.append(article);
     }
-    group.append(renderMessage(record));
+    const message = renderMessage(record, room);
+    group.append(message);
+    if (record === jumpTo) target = message;
     previous = record;
   }
-  if (!preserve && (scrollDown || (nearBottom && !query))) stayAtBottom();
+  if (target) {
+    target.classList.add('mention-jump');
+    target.tabIndex = -1;
+    target.scrollIntoView({ block: 'center' });
+    target.focus({ preventScroll: true });
+  } else if (!preserve && (scrollDown || (nearBottom && !query))) stayAtBottom();
 }
 
 function detailsSection(title, count) {
@@ -753,6 +883,72 @@ function updateSendButton() {
   $('send').disabled = busy || (!draft.text.trim() && !draft.files.length);
 }
 
+function closeMentionSuggestions(dismiss = false) {
+  if (!dismiss) mentionContext = undefined;
+  const list = $('mention-suggestions');
+  list.hidden = true;
+  list.replaceChildren();
+  $('message-input').removeAttribute('aria-activedescendant');
+  $('mention-status').textContent = '';
+}
+
+function activateMentionOption(index) {
+  const options = $('mention-suggestions').children;
+  options[mentionIndex]?.setAttribute('aria-selected', 'false');
+  mentionIndex = (index + options.length) % options.length;
+  const option = options[mentionIndex];
+  option.setAttribute('aria-selected', 'true');
+  $('message-input').setAttribute('aria-activedescendant', option.id);
+  option.scrollIntoView({ block: 'nearest' });
+}
+
+function updateMentionSuggestions() {
+  const input = $('message-input');
+  const room = currentRoom();
+  if (!room || document.activeElement !== input || input.selectionStart !== input.selectionEnd || localDraft().type !== 'text/plain') {
+    closeMentionSuggestions();
+    return;
+  }
+  const caret = input.selectionStart;
+  const prefix = /(?<![^\s([{“‘"'])@([a-z][a-z0-9-]{0,20}|)$/.exec(input.value.slice(0, caret));
+  const tail = /^[a-z0-9-]*(?![\p{L}\p{M}\p{N}_@-])/u.exec(input.value.slice(caret));
+  if (!prefix || !tail) {
+    closeMentionSuggestions();
+    return;
+  }
+  const end = caret + tail[0].length;
+  const context = { start: prefix.index, prefix: prefix[1], end };
+  if (mentionContext?.start === context.start && mentionContext.prefix === context.prefix && mentionContext.end === end) return;
+  closeMentionSuggestions();
+  mentionContext = context;
+  const matches = [...mentionNames(room)].filter(([name]) => name.startsWith(context.prefix))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (!matches.length) return;
+  const list = $('mention-suggestions');
+  for (const [name, description] of matches) {
+    const option = element('li', 'mention-option');
+    option.id = `mention-option-${list.children.length}`;
+    option.dataset.name = name;
+    option.setAttribute('role', 'option');
+    option.setAttribute('aria-selected', 'false');
+    option.append(element('strong', '', `@${name}`), element('small', '', description));
+    option.addEventListener('mousedown', (event) => event.preventDefault());
+    option.addEventListener('click', () => insertMention(name));
+    list.append(option);
+  }
+  list.hidden = false;
+  activateMentionOption(0);
+  $('mention-status').textContent = `${matches.length} mention ${matches.length === 1 ? 'suggestion' : 'suggestions'}. Use the arrow keys and Enter to choose.`;
+}
+
+function insertMention(name) {
+  const input = $('message-input');
+  const { start, end } = mentionContext;
+  input.setRangeText(`@${name}${end === input.value.length ? ' ' : ''}`, start, end, 'end');
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  closeMentionSuggestions(true);
+}
+
 function renderChips() {
   const chips = $('chips');
   const draft = localDraft();
@@ -772,6 +968,7 @@ function renderChips() {
 }
 
 function loadDraft() {
+  closeMentionSuggestions();
   $('composer-error').textContent = '';
   const room = currentRoom();
   if (!room) {
@@ -861,6 +1058,7 @@ function scheduleHistoryExpiry() {
   historyTimer = setTimeout(() => {
     const cutoff = Date.now() - duration;
     if (pruneRetainedHistory(({ at }) => at <= cutoff)) {
+      renderRooms();
       renderThread();
       renderDetails();
     }
@@ -895,6 +1093,7 @@ function applyHistory(records) {
   entries = [...restoredEntries, ...entries];
   trimEntries();
   scheduleHistoryExpiry();
+  renderRooms();
   renderThread();
   renderDetails();
 }
@@ -1008,6 +1207,7 @@ async function submitMessage(event) {
     };
     if (native && room.alias !== 'main') record.input.joined = room.joined;
     remember(record);
+    renderRooms();
     if (drafts.get(room.id) === draft && draft.text === text && draft.type === type
       && draft.ttl === ttl && draft.files.length === files.length && files.every((file, index) => draft.files[index] === file)) {
       drafts.delete(room.id);
@@ -1061,6 +1261,7 @@ async function sendRecord(record, retry = false) {
           applyRooms(await api('rooms'));
         } catch {
           // Keep the rejection visible if the room list could not refresh.
+          if (!signal.aborted) renderRooms();
         }
         if (!signal.aborted) toast(error.message);
         return;
@@ -1704,6 +1905,7 @@ async function poll() {
       const key = messageKey(entry);
       if (!messagesSeen.has(key)) {
         if (!entries.some((existing) => messageKey(existing) === key)) {
+          if (entry.mentioned_me === true && selected !== record.room_id) entry.mentionUnread = true;
           remember(entry);
           if (entry.record_type === 'message') pendingReceived = entry;
           if (selected === record.room_id) {
@@ -1711,8 +1913,8 @@ async function poll() {
             renderDetails();
           } else {
             unread.set(record.room_id, (unread.get(record.room_id) || 0) + (record.record_type === 'message' ? 1 : 0));
-            renderRooms();
           }
+          renderRooms();
         }
         messagesSeen.add(key);
         if (messagesSeen.size > 2048) messagesSeen.delete(messagesSeen.values().next().value);
@@ -1738,11 +1940,11 @@ async function poll() {
 
 function demoWorkspace() {
   const people = {
-    mira: { name: 'Mira Chen', id: 'demo-mi_3a72d6c2224', kind: 'human', admin: true, tone: 0 },
-    jules: { name: 'Jules Park', id: 'demo-ju_a016c590e85', kind: 'human', admin: false, tone: 1 },
-    relay: { name: 'Relay Watch', id: 'demo-rw_766b6d8e751', kind: 'agent', admin: false, tone: 2 },
-    ines: { name: 'Inés Vale', id: 'demo-iv_88e733b1512', kind: 'human', admin: false, tone: 3 },
-    drew: { name: 'Drew Okafor', id: 'demo-do_6b15a0d2f53', kind: 'human', admin: false, tone: 4 },
+    mira: { name: 'Mira Chen', handle: 'mira-chen', id: 'demo-mi_3a72d6c2224', kind: 'human', admin: true, tone: 0 },
+    jules: { name: 'Jules Park', handle: 'jules-park', id: 'demo-ju_a016c590e85', kind: 'human', admin: false, tone: 1 },
+    relay: { name: 'Relay Watch', handle: 'relay-watch', id: 'demo-rw_766b6d8e751', kind: 'agent', admin: false, tone: 2 },
+    ines: { name: 'Inés Vale', handle: 'ines-vale', id: 'demo-iv_88e733b1512', kind: 'human', admin: false, tone: 3 },
+    drew: { name: 'Drew Okafor', handle: 'drew-okafor', id: 'demo-do_6b15a0d2f53', kind: 'human', admin: false, tone: 4 },
   };
   const room = (id, alias, description, members) => ({
     id, alias, description, members, epoch: 3, retention: 'ephemeral', cutoff: 0, allowHumans: true,
@@ -1754,10 +1956,11 @@ function demoWorkspace() {
     room('r_bi8q7ybHnpxALIEo6E4TcQ', 'relay-ops', 'Network maintenance', [people.mira, people.relay, people.drew]),
     room('r_OM2A3t7flkFCDgCuZUtbgQ', 'off-air', 'The quiet room', [people.mira, people.jules, people.ines, people.drew]),
   ];
-  function message(index, author, minute, body, attachments, type = 'text/plain') {
+  function message(index, author, minute, body, attachments, type = 'text/plain', mentions) {
     const at = Date.now() - (24 - minute) * 60000;
     const record = { record_type: 'message', room_id: rooms[index].id, sender_instance: author.id, msg_id: 'demo-' + (++serial),
       type, body, attachments, at };
+    if (mentions) Object.assign(record, { mentions, mentioned_me: true, mentionUnread: index !== 0 });
     remember(record);
   }
   const log = [
@@ -1784,7 +1987,7 @@ function demoWorkspace() {
   message(0, people.mira, 18, 'Let’s keep the receiver on the ridge for one more pass. If it holds, I’ll send the raw capture to the morning crew.');
   message(0, people.ines, 21, 'On it. I’ll be on the desk through the next window.');
   message(1, people.drew, 12, 'I left the receiver at 12 dB after the bench run. The reference trace is in the handoff.');
-  message(1, people.ines, 18, 'The quieter feed looks good. I’ll compare it against last night’s trace before we change anything.');
+  message(1, people.ines, 18, '@mira-chen The quieter feed looks good. I’ll compare it against last night’s trace before we change anything.', undefined, 'text/plain', ['mira-chen']);
   message(2, people.jules, 5, 'Sight line from the lower turnout is clear. The temporary mast should be easy to pick out after sunset.');
   message(3, people.relay, 9, { relay: 'ridge-west', maintenance: 'complete', queued: 0 }, undefined, 'application/json');
   message(4, people.jules, 1, 'There’s another flask in the field kit if the night runs long.');
@@ -1956,6 +2159,14 @@ $('room-query').addEventListener('input', renderRooms);
 $('message-query').addEventListener('input', () => renderThread());
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
 $('close-search').addEventListener('click', () => openSearch(false));
+$('mentions-toggle').addEventListener('click', () => {
+  $('mentions-dialog').showModal();
+  renderRooms();
+});
+$('close-mentions').addEventListener('click', () => $('mentions-dialog').close());
+$('mentions-dialog').addEventListener('close', () => {
+  if (!$('mentions-dialog').open) $('mentions-content').replaceChildren();
+});
 $('show-rooms').addEventListener('click', () => {
   roomsOpen = true;
   detailsOpen = false;
@@ -2042,14 +2253,40 @@ $('format').addEventListener('click', () => {
   loadDraft();
   $('message-input').focus();
 });
-$('message-input').addEventListener('input', () => {
+$('message-input').addEventListener('input', (event) => {
   if (!currentRoom()) return;
   localDraft().text = $('message-input').value;
   $('composer-error').textContent = '';
   updateSendButton();
+  if (!event.isComposing) updateMentionSuggestions();
 });
+$('message-input').addEventListener('click', updateMentionSuggestions);
+$('message-input').addEventListener('selectionchange', updateMentionSuggestions);
+$('message-input').addEventListener('compositionend', updateMentionSuggestions);
+$('message-input').addEventListener('blur', () => closeMentionSuggestions());
 $('message-input').addEventListener('keydown', (event) => {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  if (event.isComposing) return;
+  const suggestions = $('mention-suggestions');
+  if (!suggestions.hidden) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeMentionSuggestions(true);
+      return;
+    }
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        activateMentionOption(mentionIndex + (event.key === 'ArrowUp' ? -1 : 1));
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        insertMention(suggestions.children[mentionIndex].dataset.name);
+        return;
+      }
+    }
+  }
+  if (event.key !== 'Enter' || event.shiftKey) return;
   event.preventDefault();
   if (!$('send').disabled) $('composer').requestSubmit();
 });
@@ -2060,7 +2297,7 @@ $('lock-app').addEventListener('click', () => {
 });
 for (const event of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) document.addEventListener(event, activity, { passive: true });
 document.addEventListener('keydown', (event) => {
-  if (!active() || document.querySelector('dialog[open]')) return;
+  if (event.defaultPrevented || !active() || document.querySelector('dialog[open]')) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (phone.matches) {

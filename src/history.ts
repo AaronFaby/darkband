@@ -1,4 +1,5 @@
 import type { Payload } from './crypto/pairwise-wire.ts';
+import type { MentionFields } from './mentions.ts';
 import type { Grant } from './local.ts';
 import type { Receipt } from './room-send.ts';
 
@@ -8,7 +9,7 @@ export type Retention = keyof typeof periods;
 export const defaultRetention: Retention = '24h';
 export const historyLimit = 400;
 export const historyBytes = 4 * 1024 * 1024;
-export type HistoryEntry = Payload & {
+export type HistoryEntry = Payload & MentionFields & {
   record_type: 'message'; room_id: string; joined: number; seq: number; msg_id: string; at: number;
   sender_instance: string; sender_agent: string; sender_kind: string; co_hosted: boolean;
   outgoing?: true; receipt?: Receipt;

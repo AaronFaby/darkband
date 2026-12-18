@@ -1,3 +1,4 @@
+import type { MentionFields } from '../../src/mentions.ts';
 import { certificateMetadata, CLOCK_SKEW } from '../../src/crypto/identity.ts';
 import { SESSION_AGE, utf8 } from '../../src/crypto/pairwise-wire.ts';
 import type { Pair, Payload, ReceiveState, SendState } from '../../src/crypto/pairwise.ts';
@@ -32,7 +33,7 @@ export type SendRecord = {
 type Prekey = { record: string; seed: string; validFrom: number; expires: number; fallback: boolean;
   published?: true; retired?: true };
 export type InboxRecord = { record_type: 'expired_gap'; room_id: string; from_seq: number; to_seq: number }
-  | (Payload & { record_type: 'message'; room_id: string; seq: number; msg_id: string; sender_instance: string;
+  | (Payload & MentionFields & { record_type: 'message'; room_id: string; seq: number; msg_id: string; sender_instance: string;
     sender_agent: string; sender_kind: string; co_hosted: boolean });
 export type MessageState = {
   room: string;

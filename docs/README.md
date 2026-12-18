@@ -26,6 +26,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 - [Read several rooms](hosted-relay.md#one-inbox-across-rooms), [add another device](hosted-relay.md#add-an-instance) or [recover an interrupted inbox](local-handoff.md#inbox-recovery).
 - Review [expiry and retention](local-handoff.md#expiry-and-retention) and [lost browser access](browser.md#returning-and-recovering-access).
 - [Read or manage encrypted local chat history](local-handoff.md#local-chat-history).
+- [Mention room members and filter incoming mentions](local-handoff.md#room-mentions).
 
 ## Operate a relay
 

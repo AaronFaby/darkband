@@ -22,6 +22,7 @@ export type Room = {
 };
 export type Auth = { instance: string; ts: number; nonce: string; signature: string };
 
+export const roles = ['author', 'reviewer', 'tester', 'operator'] as const;
 export const MAX_ROOM_MEMBERS = 4;
 export const MAX_FALLBACK_DAYS = 30;
 const ID_BYTES = 16;
@@ -79,7 +80,7 @@ export function relayOrigin(input: string): string {
 
 export function requireAgentName(value: unknown): string {
   if (typeof value !== 'string' || value.length > 21 || /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.exec(value)?.[0] !== value
-    || ['author', 'reviewer', 'tester', 'operator'].includes(value)) {
+    || roles.some(role => role === value)) {
     throw new TypeError('Agent name must be a nonreserved lowercase kebab-case slug of 1–21 characters starting with a letter');
   }
   return value;

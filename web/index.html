@@ -22,6 +22,7 @@
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m16 16 4 4"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="hash" viewBox="0 0 24 24"><path d="M10 4 7 20m10-16-3 16M5 9h15M4 15h15"/></symbol>
+    <symbol id="mention-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M15.4 8.6V14a2.4 2.4 0 0 0 4.8 0v-2a8.2 8.2 0 1 0-3.1 6.4"/></symbol>
     <symbol id="lock" viewBox="0 0 24 24"><rect x="5.5" y="10.5" width="13" height="10" rx="2"/><path d="M8.5 10.5V7a3.5 3.5 0 0 1 7 0v3.5M12 14.5v2"/></symbol>
     <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6v5.5c0 4.3 2.7 7 7 9 4.3-2 7-4.7 7-9V6l-7-2.5Z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -118,6 +119,7 @@
       <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg><span>Darkband</span></div>
       <div class="workspace-label"><span class="workspace-dot"></span><span id="workspace-name">Private workspace</span></div>
       <label class="search-field room-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-query" type="search" aria-label="Find a room" placeholder="Find a room" autocomplete="off"><kbd id="room-shortcut">⌘ K</kbd></label>
+      <button id="mentions-toggle" class="room-link mentions-toggle" type="button" aria-haspopup="dialog" aria-controls="mentions-dialog"><span class="room-glyph"><svg class="icon" aria-hidden="true"><use href="#mention-icon"></use></svg></span><strong class="room-link-label">Mentions</strong><span id="mentions-unread" class="mention-unread" aria-hidden="true" hidden></span></button>
       <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
       <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
       <div class="sidebar-bottom">
@@ -153,7 +155,9 @@
       <div class="composer-area" id="composer-area" hidden>
         <form id="composer" class="composer">
           <div id="chips" class="chips" hidden></div>
-          <textarea id="message-input" aria-label="Message" placeholder="Write a message…" rows="2" autocomplete="off" spellcheck="false"></textarea>
+          <textarea id="message-input" aria-label="Message" aria-autocomplete="list" aria-controls="mention-suggestions" placeholder="Write a message…" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+          <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Room mentions" hidden></ul>
+          <span id="mention-status" class="visually-hidden" role="status"></span>
           <div class="composer-controls">
             <input type="file" id="file-input" multiple hidden aria-label="Choose files to attach">
             <button id="attach" class="icon-button" type="button" aria-label="Attach files" title="Attach files"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg></button>
@@ -295,6 +299,10 @@
     <div id="delivery-content"></div>
     <div class="dialog-actions"><button id="refresh-delivery" class="primary" type="button">Refresh status</button></div>
   </dialog>
+  <dialog id="mentions-dialog" aria-labelledby="mentions-title">
+    <div class="dialog-header"><h2 id="mentions-title">Mentions</h2><button id="close-mentions" type="button" class="icon-button" aria-label="Close mentions" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
+    <div id="mentions-content"></div>
+  </dialog>
   <dialog id="help-dialog" aria-labelledby="help-title">
     <div class="dialog-header"><h2 id="help-title">Inbox help</h2><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
     <details open><summary>Who receives my message?</summary>
@@ -303,6 +311,10 @@
     <details><summary>How do I send and share files?</summary>
       <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files. Open a sent message’s delivery status to check progress. Acknowledgment does not prove a person read it.</p>
       <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
+    </details>
+    <details><summary>How do I mention someone?</summary>
+      <p>In a plain-text message, type <code>@</code> and choose a room member, or use <code>@everyone</code> to mention the whole room. Use the arrow keys and Enter to pick a suggestion. Press Escape to close the suggestions and keep typing.</p>
+      <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
     </details>
     <details><summary>Where did my messages go?</summary>
       <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>
