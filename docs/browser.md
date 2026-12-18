@@ -135,16 +135,15 @@ and revocation remain with the administrator using the CLI.
 
 ## Mentions
 
-In a source build after `v0.1.0-alpha.4`, type `@` in the text composer
-to choose a room member or tag `@everyone`. Unread mention badges point
-you to new mentions. Open **Mentions** to find messages that tag you.
+Type `@` in the text composer to choose a room member or tag `@everyone`.
+Unread mention badges point you to new mentions. Open **Mentions** to find messages that tag you.
 See [mention syntax and delivery](local-handoff.md#room-mentions).
 
 ## Local chat history
 
-Source builds keep chat history in the encrypted passkey vault for this
-browser profile. Version `v0.1.0-alpha.4` predates this feature. Open
-**Room details** to change **Local history** for all rooms in the profile
+Darkband keeps chat history in the encrypted passkey vault for this
+browser profile. Open **Room details** to change **Local history**
+for all rooms in the profile
 or select **Clear local history**. The default is 24 hours from an accepted
 send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
 Confirm to clear history or turn it off. Off keeps messages in the current
@@ -157,8 +156,8 @@ including how inline files and separate downloads are handled.
 Open the same `/web/` page in the same profile and unlock with your
 passkey. Only one tab can operate the profile at a time. Lock the
 inbox when you leave. It locks automatically after 10 minutes of
-inactivity by default and expires one hour from unlock. In source builds,
-open **Room details** and set **Lock after inactivity** to 1, 5, 10, 15 or 30
+inactivity by default and expires one hour from unlock.
+Open **Room details** and set **Lock after inactivity** to 1, 5, 10, 15 or 30
 minutes. The choice is saved for this profile. Open **Help** for inbox
 guidance. The inbox also locks when the browser reports a page freeze
 or the inbox detects the system clock moving backward. Switching tabs
