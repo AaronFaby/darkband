@@ -208,12 +208,14 @@ test('sibling roster is append-only and accepts only distinct proofs of an exist
 test('only delegated enrollment can name an agent and the first signed name remains bound to its new ID', async () => {
   for (const name of ['a', 'qa-2', 'a'.repeat(21)]) assert.equal(requireAgentName(name), name);
   for (const name of [null, '', '2qa', 'QA', 'qa-', 'qa--team', 'qa_team', 'qa\n', 'a'.repeat(22),
-    'author', 'reviewer', 'tester', 'operator']) assert.throws(() => requireAgentName(name), /Agent name/);
+    'author', 'reviewer', 'tester', 'operator', 'everyone']) assert.throws(() => requireAgentName(name), /Agent name/);
 
   const initial = await fixture;
   const grant = { ...grants[0], agentId: encode(id(50)), instanceId: encode(id(51)), nonce: encode(id(52)), name: 'qa-2' };
   assert.throws(() => invite(grant, master.privateSeed), /delegated admin/);
   const { admin } = readRoomManifest(initial.manifest).data;
+  const reserved = { ...grant, name: 'everyone' };
+  assert.throws(() => invite(reserved, seed(2), admin), /Agent name/);
   const delegated = invite(grant, seed(2), admin);
   assert.deepEqual(await verifyInvite(delegated, masterHash, now), grant);
   await assert.rejects(verifyInvite({ ...delegated, grant: { ...grant, name: 'new-name' } }, masterHash, now), /signature/);
@@ -225,6 +227,10 @@ test('only delegated enrollment can name an agent and the first signed name rema
   await assert.rejects(enroll(initial, { ...proof, grant: { ...grant, name: 'substituted' } }), /enrollment proof signature/);
   await assert.rejects(enroll(initial, sibling(54, { ...grants[1], name: grant.name })), /existing agent/);
   const first = await enroll(initial, proof);
+  const legacyProof = prove(reserved, seed(53), now);
+  await assert.rejects(enroll(initial, legacyProof), /Agent name/);
+  const legacy = resign(first, body => { body.enrollments![0].proof = legacyProof; });
+  assert.equal((await verifyDirectory(legacy, masterHash, now + 1, undefined, legacyProof)).peers.length, 3);
   await assert.rejects(enroll(first, sibling(54, grant)), /existing agent/);
   await assert.rejects(enroll(first, sibling(55, { ...grant, agentId: encode(id(56)) })), /name is already registered/);
   const second = await enroll(first, sibling(54, { ...grants[0], agentId: grant.agentId }));

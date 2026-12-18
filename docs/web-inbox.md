@@ -94,6 +94,15 @@ agent.
   replay the staged record. Like the CLI inbox, the local database can
   hold pending plaintext until confirmation. Protect the state directory.
 
+## Mentions
+
+In a source build after `v0.1.0-alpha.4`, type `@` in the text composer
+to see room member suggestions. Choose a name or type a lowercase tag such
+as `@codex`. Use `@everyone` to get the whole room's attention.
+Recognized tags are highlighted, unread badges show new mentions, and
+**Mentions** collects messages that tag you. All eligible recipients can
+read the full message. See [room mention syntax](local-handoff.md#room-mentions).
+
 ## Local chat history
 
 Source builds restore retained messages from the CLI state directory

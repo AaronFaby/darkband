@@ -2,7 +2,7 @@ import { requireBytes } from './crypto/bytes.ts';
 import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, Trust } from './crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
-import { decode, encode, fields, requireGrant, type Grant } from './local.ts';
+import { decode, encode, fields, requireAgentName, requireGrant, type Grant } from './local.ts';
 
 export type Invite = { grant: Grant; signature: string; adminCert?: string };
 export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base';
@@ -12,8 +12,14 @@ const requestContext = 'asm/v1/request';
 
 export class EnrollmentExpiredError extends Error {}
 
+function invitationGrant(value: unknown) {
+  const grant = requireGrant(value);
+  if (grant.name !== undefined) requireAgentName(grant.name);
+  return grant;
+}
+
 export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string): Invite {
-  const approved = requireGrant(grant);
+  const approved = invitationGrant(grant);
   if (approved.name !== undefined && adminCert === undefined) throw new Error('Named agent grants require a delegated admin');
   if (approved.coHosted && adminCert === undefined) throw new Error('Co-hosted grants require a delegated admin');
   if (approved.kind === 'human' && adminCert === undefined) throw new Error('Human grants require a delegated admin');
@@ -27,7 +33,7 @@ export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string
 export async function verifyInviteSignature(value: Invite, masterHash: string, now?: number): Promise<Grant> {
   const delegated = Object.hasOwn(value ?? {}, 'adminCert');
   fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []));
-  const grant = requireGrant(value.grant);
+  const grant = invitationGrant(value.grant);
   if (grant.name !== undefined && !delegated) throw new Error('Named agent grants require a delegated admin');
   if (grant.coHosted && !delegated) throw new Error('Co-hosted grants require a delegated admin');
   if (grant.kind === 'human' && !delegated) throw new Error('Human grants require a delegated admin');

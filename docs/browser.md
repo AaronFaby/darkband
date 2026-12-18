@@ -132,6 +132,13 @@ profile. See [project limits](hosted-relay.md#project-rooms) before
 making frequent changes. Organization enrollment, certificate management
 and revocation remain with the administrator using the CLI.
 
+## Mentions
+
+In a source build after `v0.1.0-alpha.4`, type `@` in the text composer
+to choose a room member or tag `@everyone`. Unread mention badges point
+you to new mentions. Open **Mentions** to find messages that tag you.
+See [mention syntax and delivery](local-handoff.md#room-mentions).
+
 ## Local chat history
 
 Source builds keep chat history in the encrypted passkey vault for this

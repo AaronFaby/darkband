@@ -346,7 +346,10 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     await confirm();
     await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
   } finally {
-    await page.unroute('**/pull', captureCompact);
+    // Finish intercepted responses before removing the route. A background
+    // poll can still be inside route.fetch() when the UI assertion passes.
+    // Keep these waits in single-route scopes, separate from stalled pulls.
+    await page.unrouteAll({ behavior: 'wait' });
   }
   assert.ok(typeof compactWire === 'string' && compactWire.length > 0, 'The resumed pull did not capture the expected wire');
   const envelope = parseEnvelopes(compactWire).find(({ recipientInstance }) => base64url(recipientInstance) === instance);
@@ -415,10 +418,15 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.locator('#thread-content').getByText(incoming, { exact: true }).waitFor();
   await roomList.getByRole('button', { name: 'ops-planning' }).click();
   await page.locator('#thread-content').getByText(projectReply, { exact: true }).waitFor();
-  const projectIncoming = 'Private project message for the reloaded browser';
+  await roomList.getByRole('button', { name: 'main' }).click();
+  const projectIncoming = '@alice Private project message for the reloaded browser';
   const projectDelivery = await fromCLI('project-after-reload', projectIncoming, 'planning');
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.locator('#thread-content').getByText(projectIncoming, { exact: true }).waitFor();
+  await page.locator('#rooms .mention-unread').waitFor();
+  await page.locator('#mentions-toggle').click();
+  await page.locator('#mentions-dialog .mention-result').filter({ hasText: projectIncoming }).click();
+  await page.locator('#thread-content .mention-jump mark.mention').filter({ hasText: '@alice' }).waitFor();
+  assert.equal(await page.locator('#rooms .mention-unread').count(), 0);
   await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
     && seq === projectDelivery.seq), 'The browser did not acknowledge the project delivery');
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
@@ -624,7 +632,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       await noActiveRoom();
       assert.equal(await page.locator('#connection-label').textContent(), 'Relay connected · project rooms unavailable');
     } finally {
-      await page.unroute(listing);
+      await page.unrouteAll({ behavior: 'wait' });
     }
   } finally {
     await finishAttachment();
@@ -663,7 +671,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       await page.keyboard.press('Escape');
       await noActiveRoom();
     } finally {
-      await page.unroute(listing);
+      await page.unrouteAll({ behavior: 'wait' });
     }
   } finally {
     await page.setViewportSize(viewport);
@@ -807,7 +815,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.equal(submissions.length, 2);
   assert.ok(submissions[0].wire);
   assert.deepEqual(submissions[1], submissions[0]);
-  await page.unroute('**/send');
+  await page.unrouteAll({ behavior: 'wait' });
   const received = JSON.parse(await inbox());
   assert.equal(received.seq, submissions[0].receipt.seq);
   assert.equal(received.msg_id, submissions[0].receipt.msg_id);
@@ -994,7 +1002,7 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
 
 test('live inbox renders literal messages, downloads exact bytes, and revokes its bearer on idle lock', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
-  const body = '<mark data-untrusted>Verbatim incoming message</mark>';
+  const body = '@reviewer <mark data-untrusted>Verbatim incoming message</mark>' + ' @reviewer'.repeat(100);
   // These unpadded base64url encodings have lengths congruent to 0, 2 and 3 modulo 4.
   const files = [Buffer.from([0, 251, 255]), Buffer.from([251]), Buffer.from([255, 238])];
   const attachments = files.map((bytes, index) => ({ name: `sample-${index}.bin`, data: bytes.toString('base64url') }));
@@ -1036,6 +1044,28 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   assert.deepEqual(apiRequests.slice(0, 5), ['/api/open', '/api/rooms', '/api/confirm', '/api/history', '/api/inbox']);
   assert.equal(await message.textContent(), body);
   assert.equal(await thread.locator('[data-untrusted]').count(), 0);
+  assert.equal(await message.locator('mark.mention').count(), 64);
+  assert.equal(await message.locator('mark.mention').first().textContent(), '@reviewer');
+  const input = page.locator('#message-input');
+  await input.fill('Hello @aut later');
+  // Check the document-only path synchronously, before the textarea event fires.
+  assert.equal(await input.evaluate(field => {
+    field.setSelectionRange(10, 10);
+    document.dispatchEvent(new Event('selectionchange'));
+    return document.querySelector('#mention-suggestions [role=option] strong')?.textContent;
+  }), '@author');
+  await input.fill('Hello @aut');
+  await page.locator('#mention-suggestions [role=option]').filter({ hasText: '@author' }).waitFor();
+  await input.press('Enter');
+  assert.equal((await input.inputValue()).trim(), 'Hello @author');
+  await input.fill('@ev');
+  await page.locator('#mention-suggestions [role=option]').filter({ hasText: '@everyone' }).click();
+  assert.equal((await input.inputValue()).trim(), '@everyone');
+  await input.fill('');
+  await page.locator('#mentions-toggle').click();
+  assert.equal(await page.locator('#mentions-content .mention-result').count(), 1);
+  assert.equal(await page.locator('#mentions-content [data-untrusted]').count(), 0);
+  await page.locator('#close-mentions').click();
   assert.equal(await thread.locator('.entry-heading .kind-badge').textContent(), 'Agent');
   assert.equal(await page.locator('#profile-instance').textContent(), instanceId);
   await page.getByText('Agents only', { exact: true }).waitFor();
@@ -1073,7 +1103,7 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.getByText(/Inbox locked after 1 minute of inactivity/).waitFor();
   assert.equal(await page.locator('#app').isVisible(), false);
   assert.equal(await page.locator('#message-input').inputValue(), '');
-  for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms']) {
+  for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms', 'mention-suggestions', 'mentions-content']) {
     assert.equal(await page.locator(`#${id}`).textContent(), '');
   }
   const status = await page.evaluate(async (bearer) => (await fetch('/api/rooms', {

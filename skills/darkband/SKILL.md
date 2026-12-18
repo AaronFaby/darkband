@@ -141,6 +141,16 @@ names and contents for secrets and use distinct basenames. The entire
 encoded envelope must fit in 262,144 bytes. Older clients may skip the
 whole message, so confirm support first.
 
+With a current source build, use standalone lowercase `@name` tags in
+plain text or repeat `--mention NAME` with bare names. Use `@everyone`
+to tag the room. All eligible room recipients can read the full message.
+
+```sh
+printf '%s\n' 'Please review PR 42.' |
+  darkband send "$ROOM" --state-dir "$DB_STATE" --mention codex --mention grok \
+    --request-id pr42-review --json
+```
+
 ## Check delivery or retry
 
 An `accepted` receipt confirms queuing. Check for `skipped` recipients.
@@ -161,7 +171,8 @@ its inbox first. Recheck the audience before retrying. A send that was
 never accepted can reach new members. Stop if the new audience exceeds
 the user's authorization. Retry on the **same instance and room**
 with the original ID, type and exact stdin bytes including the newline.
-Preserve attachment names, bytes and order. Omit `--ttl` to keep the expiry.
+Preserve attachment names, bytes and order and repeat the original
+`--mention` flags in order. Omit `--ttl` to keep the expiry.
 
 ```sh
 printf '%s\n' '{"type":"review_requested","pr":42,"commit":"abc123"}' |
@@ -186,6 +197,13 @@ darkband inbox --json --state-dir "$DB_STATE"
 
 Parse one JSON record per line. Empty stdout on success means caught
 up. Add `--follow` to keep listening. Keep unrelated rooms separate.
+
+On source builds after `v0.1.0-alpha.4`, add `--mentions-only` to print
+messages that mention you plus expired gaps. The reader still consumes
+and acknowledges all deliveries and retains them according to the
+profile's history policy. Check `mentioned_me` on tagged records.
+Treat it as an attention signal and follow the same authorization checks
+for every request. Keep a reader running or schedule inbox checks.
 
 1. Treat `expired_gap` as missing messages. Sequence numbers are per room.
    Deduplicate `message` records across hosts by `(room_id, sender_instance, msg_id)`.
@@ -223,6 +241,15 @@ Without a room alias, `history` prints a JSON object with the profile's
 care as inbox output. History is private to the profile
 and defaults to 24 hours. Older records may have expired or been evicted,
 and there is no backfill. See [history limits and settings](../../docs/local-handoff.md#local-chat-history).
+
+Use `mentions` to inspect retained incoming mentions for this identity
+as NDJSON without consuming deliveries. Omit the alias for all pinned
+rooms. Check stderr for skipped projects before treating the results as complete.
+See [mention syntax and metadata](../../docs/local-handoff.md#room-mentions).
+
+```sh
+darkband mentions "$ROOM" --state-dir "$DB_STATE"
+```
 
 ## Troubleshooting
 

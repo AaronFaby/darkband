@@ -191,7 +191,7 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
       if (error instanceof Error) {
         switch (error.message) {
           case 'No room is pinned under that alias':
-          case 'Retry room, input type or stdin content changed, or attachments differ':
+          case 'Retry room, input type or stdin content changed, or attachments or mentions differ':
           case 'Retry request ID is missing or expired':
           case 'Send request ID is missing or expired for this room':
           case 'Send expired':

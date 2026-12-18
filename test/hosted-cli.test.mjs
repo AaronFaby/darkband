@@ -847,7 +847,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     // The failed publication leaves the relay on the old directory for both paused requests.
     if (clock) await failPublication(approveSibling(siblingId, siblingFp));
     const [sendDuringApproval, pullDuringApproval] = clock ? await Promise.all([
-      pause(send(author, 'joining'), 'claim', 'From before approval'),
+      pause(send(author, 'joining'), 'claim', '@reviewer @tester From before approval'),
       pause(inbox(reviewer), 'pull'),
     ]) : [];
     if (clock) {
@@ -865,7 +865,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     assert.equal(deliveredFromSibling.body, 'Hello from sibling');
     // The pull drains the reviewer's inbox, so wait for it to exit before releasing the claim.
     const rootReceipt = JSON.parse(sendDuringApproval ? await sendDuringApproval()
-      : await run(send(author, 'after-approval'), { input: 'From before approval' }));
+      : await run(send(author, 'after-approval'), { input: '@reviewer @tester From before approval' }));
     assert.deepEqual(rootReceipt.recipients.map(({ instance_id }) => instance_id), [reviewerInstance.instance_id, siblingId]);
 
     if (clock) await run(approveSibling(siblingId, siblingFp));
@@ -883,7 +883,10 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
       clock ? 'joining' : 'after-approval').wire);
     assert.equal(wraps.length, 2);
     assert.notDeepEqual(wraps[0].sessionId, wraps[1].sessionId);
-    assert.equal(JSON.parse(await run(inbox(sibling))).msg_id, rootReceipt.msg_id);
+    const siblingMention = JSON.parse(await run([...inbox(sibling), '--mentions-only']));
+    assert.equal(siblingMention.msg_id, rootReceipt.msg_id);
+    assert.deepEqual(siblingMention.mentions, ['reviewer']);
+    assert.deepEqual(siblingMention.mention_ids, [reviewerInstance.agent_id]);
     await run([...author, 'room', 'invite', 'project', 'tester', '--out', 'invalid.json'],
       { failure: /configured organization role/ });
     await run([...sibling, 'room', 'accept', '--from', 'reviewer-project.json', '--as', 'project'],
@@ -891,10 +894,14 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     await run([...reviewer, 'room', 'invite', 'project', '--out', 'sibling-project.json', '--', siblingId]);
     await run([...sibling, 'room', 'accept', '--from', 'sibling-project.json', '--as', 'project']);
     await run([...sibling, 'room', 'create', 'sibling-created', '--members', 'author,reviewer']);
-    const projectSent = JSON.parse(await run([...sibling, 'send', 'project', '--json'], { input: 'Project message' }));
+    const projectSent = JSON.parse(await run([...sibling, 'send', 'project', '--mention', 'everyone', '--json'], { input: 'Project message' }));
     assert.deepEqual(projectSent.recipients.map(({ instance_id }) => instance_id), [authorInstance.instance_id, reviewerInstance.instance_id]);
-    assert.deepEqual((await run(inbox(reviewer))).trim().split('\n').map((line) => JSON.parse(line).msg_id).sort(),
-      [rootReceipt.msg_id, projectSent.msg_id].sort());
+    const reviewerRecords = (await run(inbox(reviewer))).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(reviewerRecords.map(record => record.msg_id).sort(), [rootReceipt.msg_id, projectSent.msg_id].sort());
+    assert.deepEqual(reviewerRecords.find(record => record.msg_id === rootReceipt.msg_id), siblingMention);
+    const mentions = (await run([...reviewer, 'mentions'])).trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(mentions.map(record => record.msg_id), reviewerRecords.map(record => record.msg_id));
+    assert.equal(JSON.parse(await run([...reviewer, 'mentions', 'project'])).msg_id, projectSent.msg_id);
 
     await run([...admin, 'renew', '--out', 'sibling-renewal.json', '--', siblingId]);
     await run(install(sibling, 'sibling-renewal.json'));
@@ -2131,12 +2138,16 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const afterRemoval = await projectSend('after-removal', 'The project excludes the removed tester');
   assert.deepEqual(afterRemoval.recipients, [{ instance_id: instances[1], status: 'queued' }]);
   await followed(afterRemoval, project, 'The project excludes the removed tester');
-  const rootBody = 'The tester still receives root handoffs';
+  const rootBody = '@tester still receives root handoffs';
   const rootReceipt = JSON.parse(await cli(send(author, 'root-after-remove'), { input: rootBody, clock }));
   const rootDelivery = JSON.parse(await cli(inbox(states[2]), { clock }));
   assert.equal(rootDelivery.msg_id, rootReceipt.msg_id);
   assert.equal(rootDelivery.body, rootBody);
   await followed(rootReceipt, rootDelivery.room_id, rootBody);
+  const partial = await launch([...states[2], 'mentions'], { clock }).done;
+  assert.equal(partial.status, 0, partial.stderr);
+  assert.equal(JSON.parse(partial.stdout).msg_id, rootReceipt.msg_id);
+  assert.match(partial.stderr, /project.*unavailable/i);
 
   assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, secondProject.seq);
   await membership('add');

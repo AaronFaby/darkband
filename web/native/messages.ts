@@ -2,7 +2,7 @@ import { historyView, validChange, validIdleMinutes } from '../../src/history.ts
 import { changeHistory, pruneHistory } from './history.ts';
 import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { directoryMembers, recipientEligibility, sameDirectory } from '../../src/directory.ts';
-import { encode } from '../../src/local.ts';
+import { encode, roles } from '../../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, memberSince, membershipAgent, membershipId, verifyLiveAgents, verifyMembership, verifyRoomInvite, type RoomLog } from '../../src/membership.ts';
 import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
@@ -12,7 +12,6 @@ import { type Context, MessageError, type MessageState, nowSeconds, positiveSequ
   requireCurrent } from './room-state.ts';
 
 const mainAlias = 'main';
-const roles = ['author', 'reviewer', 'tester', 'operator'];
 const validAlias = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 type Verified = NonNullable<Awaited<ReturnType<Access['refresh']>>>;
 

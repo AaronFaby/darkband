@@ -44,11 +44,12 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
-  send: 'send ALIAS [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
+  send: 'send ALIAS [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
-  inbox: 'inbox [--json] [--follow]',
+  inbox: 'inbox [--json] [--follow] [--mentions-only]',
+  mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH | --demo}',
   'self-test': 'self-test',
 };
@@ -59,8 +60,8 @@ const allowed: Record<string, string[]> = {
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
-  send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl'], status: ['request-id', 'json'],
-  'session-reset': ['sender', 'session'], inbox: ['json', 'follow'],
+  send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
+  'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only'], mentions: [],
   history: ['retention', 'clear'], web: ['demo'],
   'self-test': [],
 };
@@ -85,6 +86,7 @@ const optionDefinitions = {
   as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
   retention: { type: 'string' }, ttl: { type: 'string' },
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
+  mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' },
   sender: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
@@ -201,6 +203,7 @@ function help(command?: string) {
   }
   if (command === 'send' || !command) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
+    console.log('Repeat --mention NAME to prefix text with @name or @everyone. All eligible room members receive it. Repeat the flags on retry.');
     console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
     console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit. Older clients skip messages with attachments.`);
     console.log(`New messages expire after seven days by default. --ttl accepts 1 through ${MAX_MESSAGE_TTL} seconds. Retries keep the original expiry.`);
@@ -227,7 +230,11 @@ function help(command?: string) {
     console.log('Without an alias, inspect or change local history and get the profile retention setting (default 24h) as a JSON object.');
     console.log('Off and --clear erase saved history across rooms.');
   }
+  if (command === 'mentions' || !command) {
+    console.log('\nMentions prints retained incoming mentions for this identity as NDJSON across verified pinned rooms or one alias. It does not consume the inbox.');
+  }
   if (command === 'inbox' || !command) {
+    console.log('\n--mentions-only prints mentions of this identity, @everyone and expiry gaps. It still acknowledges all messages, including when history is off.');
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
     console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
@@ -273,7 +280,7 @@ async function main() {
     if (token.kind !== 'option') continue;
     const permitted = commandOptions.includes(token.name)
       || (token.name === 'state-dir' && command !== 'self-test' && command !== 'update');
-    if ((options.has(token.name) && token.name !== 'attach') || !permitted) {
+    if ((options.has(token.name) && token.name !== 'attach' && token.name !== 'mention') || !permitted) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
     options.add(token.name);
@@ -284,7 +291,7 @@ async function main() {
   const subcommandOperands = ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
-    : extra.length > 0 || (command !== 'history' && (hasOperand ? operand === undefined : operand !== undefined))) {
+    : extra.length > 0 || (command !== 'history' && command !== 'mentions' && (hasOperand ? operand === undefined : operand !== undefined))) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
@@ -425,16 +432,16 @@ async function main() {
           ttl = Number(values.ttl);
           if (String(ttl) !== values.ttl) ttl = NaN;
         }
-        const accepted = await sendMessage(db, enrollment, operand!, requestId, values.retry, values.json === true, type, values.attach, ttl);
+        const accepted = await sendMessage(db, enrollment, operand!, requestId, values.retry, values.json === true, type, values.attach, ttl, values.mention);
         if (!accepted) process.exitCode = 1;
-      } else if (command === 'history') {
-        await historyCommand(db, enrollment, operand, values.retention, values.clear);
+      } else if (command === 'history' || command === 'mentions') {
+        await historyCommand(db, enrollment, operand, values.retention, values.clear, command === 'mentions');
       } else if (command === 'status') {
         await sendStatus(db, enrollment, operand!, requestId!, values.json === true);
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
       } else {
-        await inbox(db, workspace, enrollment, values.follow === true);
+        await inbox(db, workspace, enrollment, values.follow === true, values['mentions-only']);
       }
     }
   } finally {

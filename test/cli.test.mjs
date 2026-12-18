@@ -700,7 +700,7 @@ test('local CLI persistent rooms retain ciphertext after the last ACK and report
   approveAndAccept();
   const [author, ...recipients] = members;
   const send = (id, input, ...options) => JSON.parse(cli(['send', 'group', ...author.state, `--request-id=${id}`, '--json', ...options], { input }));
-  const inbox = ({ state }) => cli(['inbox', ...state, '--json']).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const inbox = ({ state }, ...options) => cli(['inbox', ...state, '--json', ...options]).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
   const retained = send('retained', 'Retain this ciphertext after delivery');
   const storage = join(cwd, 'relay/darkband-room-v1');
   const shard = readdirSync(storage).find((name) => /^[0-9a-f]{64}\.sqlite$/.test(name));
@@ -729,15 +729,16 @@ test('local CLI persistent rooms retain ciphertext after the last ACK and report
   assert.ok(stored.get(expired.seq)?.wire === null, 'An idle room must clear expired ciphertext');
   assert.equal(stored.get(retained.seq).wire, originalWire);
 
-  const live = send('live', 'Deliver the next live message');
+  const live = send('live', 'Deliver the next live message', '--mention', 'everyone');
   assert.equal(live.seq, expired.seq + 1);
   for (const recipient of recipients) {
-    const [gap, message, ...other] = inbox(recipient);
+    const [gap, message, ...other] = inbox(recipient, '--mentions-only');
     assert.deepEqual(gap, { record_type: 'expired_gap', room_id: roomId, from_seq: expired.seq, to_seq: expired.seq });
     assert.equal(message.record_type, 'message');
     assert.equal(message.seq, live.seq);
     assert.equal(message.msg_id, live.msg_id);
-    assert.equal(message.body, 'Deliver the next live message');
+    assert.equal(message.body, '@everyone Deliver the next live message');
+    assert.equal(message.mentioned_me, true);
     assert.deepEqual(other, []);
     assert.deepEqual(inbox(recipient), []);
   }
