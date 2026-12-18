@@ -29,8 +29,13 @@ function headingIds(markdown: string): Set<string> {
   const ids = new Set<string>();
   const prose = outsideCode(markdown);
   for (const [, heading] of prose.matchAll(/^ {0,3}#{1,6}[ \t]+(.+)$/gm)) {
-    const slug = heading.replace(/[ \t]+#+[ \t]*$/, '').trim().toLowerCase()
+    // shortcut: inline images cover the docs' headings, extend if reference images are added.
+    const slug = heading.replace(/[ \t]+#+[ \t]*$/, '')
+      .replace(/!\[[^\]]*\]\((?:<[^>]*>|[^)]*)\)/g, '')
+      .replace(/<\/?a(?=\s|>)(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .trim().toLowerCase()
       .replace(/[^\p{L}\p{M}\p{N}_ -]/gu, '').replaceAll(' ', '-');
+    if (!slug) continue;
     let id = slug;
     for (let suffix = 1; ids.has(id); suffix++) id = `${slug}-${suffix}`;
     ids.add(id);
@@ -112,6 +117,27 @@ test('HTML anchors resolve as Markdown link fragments outside code samples', () 
   ].join('\n');
   assert.deepEqual(headingIds(markdown), new Set(['legacy', 'current']));
   assert.deepEqual(brokenLinks(join(root, 'README.md'), markdown), []);
+});
+
+test('heading slugs skip images and inline anchor tags', () => {
+  assert.deepEqual(headingIds('# ![Preview](preview.png)'), new Set());
+  assert.deepEqual(headingIds('## <a id="marker">Title ![Preview](preview.png)</a>'),
+    new Set(['title', 'marker']));
+});
+
+test('README starts with the accessible Darkband wordmark and preserves its heading anchor', () => {
+  const readme = read(join(root, 'README.md'));
+  const wordmarkPath = 'docs/images/darkband-wordmark.png';
+  assert.equal(readme.split(/\r?\n/, 1)[0], `# <a id="darkband" href="#darkband">![Darkband](${wordmarkPath})</a>`);
+  assert.ok(headingIds(readme).has('darkband'));
+
+  const png = readFileSync(join(root, wordmarkPath));
+  assert.ok(png.length <= 160 * 1024, 'The wordmark must fit within 160 KiB');
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(png.toString('ascii', 12, 16), 'IHDR');
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  assert.ok(width > 0 && width === 3 * height, 'The wordmark must have a 3:1 aspect ratio');
 });
 
 test('the public docs agree on who can see messages and relay data', () => {
