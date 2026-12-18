@@ -93,14 +93,15 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   };
   const unlock = () => page.locator('#unlock-passkey').click();
   const confirm = () => page.locator('#confirm-access').click();
+  const assertVaultReleased = () => eventually(() => page.evaluate(async () => !(await navigator.locks.query()).held
+    .some(({ name }) => name === 'darkband-browser-vault')), 'The locked vault did not release its Web Lock');
   const assertLocked = async (reason) => {
     await page.locator('#unlock-passkey').waitFor();
     if (reason) await page.getByText(reason).waitFor();
     assert.equal(await page.locator('#app').isVisible(), false);
     assert.equal(await page.locator('#thread-content').textContent(), '');
     assert.equal(await page.locator('#message-input').inputValue(), '');
-    await eventually(() => page.evaluate(async () => !(await navigator.locks.query()).held
-      .some(({ name }) => name === 'darkband-browser-vault')), 'The locked vault did not release its Web Lock');
+    await assertVaultReleased();
   };
 
   const document = await page.goto(`${origin}/web/`);
@@ -143,6 +144,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.getByText('This invitation is for an agent. A human invitation is required').waitFor();
   assert.equal(await page.locator('#create-passkey').isVisible(), false);
   const tampered = JSON.parse(await readFile(join(cwd, invitation), 'utf8'));
+  const expiresAt = new Date(tampered.grant.expiresAt * 1000);
   tampered.grant.name = 'different-name';
   await invite(pin, {
     name: 'tampered.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(tampered)),
@@ -152,6 +154,19 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.deepEqual((await cdp.send('WebAuthn.getCredentials', unsupported)).credentials, []);
   assert.deepEqual(posts, []);
   await invite(pin);
+  await page.evaluate(() => {
+    const create = navigator.credentials.create;
+    navigator.credentials.create = async () => {
+      navigator.credentials.create = create;
+      throw new DOMException('Canceled by user', 'NotAllowedError');
+    };
+  });
+  await page.locator('#create-passkey').click();
+  await page.getByText('Passkey creation was canceled or timed out. Try again', { exact: true }).waitFor();
+  assert.equal(await page.locator('#gate-title').textContent(), 'Review invitation');
+  assert.equal(await page.locator('#create-passkey').isVisible(), true);
+  assert.equal(await page.locator('#verify-passkey').isVisible(), false);
+  assert.deepEqual(posts, []);
   await page.locator('#create-passkey').click();
   await page.getByText('This passkey does not support WebAuthn PRF').waitFor();
   assert.deepEqual(posts, []);
@@ -164,11 +179,19 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     let assertions = 0;
     navigator.credentials.get = async (options) => {
       assertions++;
-      if (failure === 'cancel') throw new DOMException('Canceled by user', 'NotAllowedError');
+      if (failure === 'cancel' && assertions === 1) throw new DOMException('Canceled by user', 'NotAllowedError');
       if (failure === 'challenge') {
         options = { ...options, publicKey: { ...options.publicKey, challenge: new Uint8Array(32) } };
       }
       const value = await get(options);
+      if (failure === 'expired') {
+        // prove() also checks expiry, but only after the signing seed has been generated.
+        crypto.getRandomValues = () => { throw new Error('Requested randomness after invitation expiry'); };
+      }
+      if (failure === 'freeze') {
+        document.dispatchEvent(new Event('freeze'));
+        window.verificationAborted = options.signal.aborted;
+      }
       const extensions = value.getClientExtensionResults.bind(value);
       value.getClientExtensionResults = () => {
         const result = extensions();
@@ -188,14 +211,25 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   for (const [failure, message] of [
     ['cancel', 'Passkey verification was canceled or timed out'],
     ['challenge', 'The passkey response did not verify for this relay and device user'],
+    ['expired', 'Enrollment grant has expired'],
+    ['freeze', 'Darkband is locked'],
   ]) {
     const rejected = await authenticator(true);
     await observeAssertion(failure);
     await invite(pin);
     await page.locator('#create-passkey').click();
+    await page.locator('#verify-passkey').waitFor();
+    assert.equal(await page.locator('#create-passkey').isVisible(), false);
+    assert.equal(await page.evaluate(() => window.assertionResult().assertions), 0);
+    assert.deepEqual(posts, []);
+    if (failure === 'expired') await page.clock.setSystemTime(expiresAt);
+    await page.locator('#verify-passkey').click();
     await page.getByText(message).waitFor();
+    await assertVaultReleased();
+    if (failure === 'expired') await page.clock.setSystemTime(new Date());
+    if (failure === 'freeze') assert.equal(await page.evaluate(() => window.verificationAborted), true);
     assert.deepEqual(await page.evaluate(() => window.assertionResult()),
-      { assertions: 1, prf: failure === 'challenge' ? 2 : 0, wiped: true });
+      { assertions: 1, prf: failure === 'cancel' ? 0 : 2, wiped: true });
     assert.equal((await cdp.send('WebAuthn.getCredentials', rejected)).credentials.length, 1);
     assert.deepEqual(posts, []);
     await cdp.send('WebAuthn.removeVirtualAuthenticator', rejected);
@@ -205,14 +239,18 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   }
 
   const { authenticatorId } = await authenticator(true);
-  await observeAssertion('');
+  await observeAssertion('cancel');
   await invite(pin);
   await page.locator('#create-passkey').click();
+  await page.locator('#verify-passkey').click();
+  await page.getByText('Passkey verification was canceled or timed out').waitFor();
+  assert.deepEqual(posts, []);
+  await page.locator('#verify-passkey').click();
   const fingerprintLabel = page.locator('#enrollment-fingerprint');
   await fingerprintLabel.waitFor();
   const fingerprint = await fingerprintLabel.textContent();
   assert.match(fingerprint, /^[a-f0-9]{64}$/);
-  assert.deepEqual(await page.evaluate(() => window.assertionResult()), { assertions: 1, prf: 2, wiped: true });
+  assert.deepEqual(await page.evaluate(() => window.assertionResult()), { assertions: 2, prf: 2, wiped: true });
   await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending']))
     .some((entry) => entry.instance_id === instance && entry.fingerprint === fingerprint && entry.kind === 'human'),
   'The browser did not submit its human enrollment proof');

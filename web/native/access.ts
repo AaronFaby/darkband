@@ -3,7 +3,7 @@ import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../../src/crypto/mlds
 import { sameDirectory, verifyDirectory, type Directory } from '../../src/directory.ts';
 import { EnrollmentExpiredError, signHostedRequest, verifyInvite, type Invite } from '../../src/enrollment.ts';
 import { decode, encode, fields, prove, requireGrant, requireProof, type Proof, type Room } from '../../src/local.ts';
-import { useVault } from './vault.ts';
+import { preparePasskey, useVault } from './vault.ts';
 
 export { forget, hasProfile } from './vault.ts';
 
@@ -218,19 +218,22 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
   }) };
 }
 
-function passkeyError(error: unknown, signal: AbortSignal): never {
+function passkeyError(error: unknown, signal: AbortSignal, step = 'verification'): never {
   signal.throwIfAborted();
   if (error instanceof DOMException && ['NotAllowedError', 'AbortError'].includes(error.name)) {
-    throw new Error('Passkey verification was canceled or timed out. Try again');
+    throw new Error(`Passkey ${step} was canceled or timed out. Try again`);
   }
   if (error instanceof AccessDenied || error instanceof EnrollmentExpiredError
     || (error instanceof Error && Object.getPrototypeOf(error) === Error.prototype)) throw error;
   throw new Error('The browser could not open the encrypted Darkband vault');
 }
 
-export async function register(value: unknown, pin: string, signal: AbortSignal) {
+export async function prepareRegistration(value: unknown, pin: string, createSignal: AbortSignal) {
   const { grant, invite, master, name } = await checkedInvite(value, pin);
-  return useVault(name, signal, async ({ write }) => {
+  const pending = await preparePasskey(name, createSignal).catch((error: unknown) => passkeyError(error, createSignal, 'creation'));
+  return (signal: AbortSignal) => useVault(pending, signal, async ({ write }) => {
+    await verifyInvite(invite, master, now());
+    signal.throwIfAborted();
     const seed = crypto.getRandomValues(new Uint8Array(ML_DSA_SEED_BYTES));
     try {
       const profile: Profile = { pin: master, proof: prove(grant, seed, now()), invite, state: {} };

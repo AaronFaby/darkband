@@ -197,8 +197,7 @@ async function createPasskey(name: string, signal: AbortSignal) {
   }
   if (prf?.enabled !== true) throw new Error('This passkey does not support WebAuthn PRF');
   signal.throwIfAborted();
-  const passkey = { id: value.id, spki: encode(new Uint8Array(publicKey)), salt: encode(random()), user: encode(user) };
-  return { passkey, key: await assertPasskey(passkey, signal) };
+  return { id: value.id, spki: encode(new Uint8Array(publicKey)), salt: encode(random()), user: encode(user) };
 }
 
 export function sealedRecord(value: unknown): Ciphertext {
@@ -213,18 +212,29 @@ export function sealedRecord(value: unknown): Ciphertext {
   return { passkey: passkey as Passkey, iv: new Uint8Array(iv), data };
 }
 
-export function useVault<T>(name: string | undefined, signal: AbortSignal, open: (vault: Vault) => Promise<T>): Promise<T> {
+async function readVault(db: IDBDatabase, enrolling: boolean, signal: AbortSignal) {
+  if (!isSecureContext || location.protocol !== 'https:' || window.top !== window || !window.PublicKeyCredential
+    || !navigator.credentials) throw new Error('Darkband requires a browser with passkeys on the relay’s HTTPS page');
+  const saved: unknown = await record(db, 'readonly', (entries) => entries.get(recordKey), signal);
+  if (enrolling && saved !== undefined) throw new Error('This browser already has a Darkband profile');
+  return saved === undefined ? undefined : sealedRecord(saved);
+}
+
+export function preparePasskey(name: string, signal: AbortSignal): Promise<Passkey> {
+  return exclusive(async (db) => {
+    await readVault(db, true, signal);
+    return createPasskey(name, signal);
+  });
+}
+
+export function useVault<T>(pending: Passkey | undefined, signal: AbortSignal, open: (vault: Vault) => Promise<T>): Promise<T> {
   const ready = Promise.withResolvers<T>();
   void exclusive(async (db) => {
-    if (!isSecureContext || location.protocol !== 'https:' || window.top !== window || !window.PublicKeyCredential
-      || !navigator.credentials) throw new Error('Darkband requires a browser with passkeys on the relay’s HTTPS page');
-    const saved: unknown = await record(db, 'readonly', (entries) => entries.get(recordKey), signal);
-    if (name !== undefined && saved !== undefined) throw new Error('This browser already has a Darkband profile');
-    if (name === undefined && saved === undefined) throw new Error('This browser has no Darkband profile');
-    const ciphertext = saved === undefined ? undefined : sealedRecord(saved);
-    let { passkey: metadata, key }: { passkey: Passkey; key: CryptoKey | undefined } = ciphertext
-      ? { passkey: ciphertext.passkey, key: await assertPasskey(ciphertext.passkey, signal) }
-      : await createPasskey(name!, signal);
+    // Another tab may have saved a profile between creation and verification.
+    const ciphertext = await readVault(db, pending !== undefined, signal);
+    const metadata = pending ?? ciphertext?.passkey;
+    if (!metadata) throw new Error('This browser has no Darkband profile');
+    let key: CryptoKey | undefined = await assertPasskey(metadata, signal);
     const aad = utf8.encode(JSON.stringify(['darkband/browser-vault/v1', location.origin, metadata.id,
       metadata.spki, metadata.salt, metadata.user]));
     const closed = Promise.withResolvers<void>();

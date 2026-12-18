@@ -38,12 +38,14 @@ invitation file alone is insufficient.*
    device you intend to use. Check the exact hostname before loading
    the invitation. Choose the JSON file and enter the fingerprint.
    Check your identity and the relay before creating a passkey.
-3. Create the passkey, then verify it when prompted. Darkband checks
-   that the new credential can unlock the vault before saving your
-   profile or submitting an enrollment request. If you cancel this
-   check, the provider may still keep the passkey. Retry from the
-   invitation. If your provider lacks PRF support, use a compatible
-   provider or the CLI enrollment path with an unused invitation.
+3. Select **Create passkey** and complete the browser prompt. Then
+   select **Verify passkey** and complete the second prompt. Darkband
+   checks that the new credential can unlock the vault before saving
+   your profile or submitting an enrollment request. If you cancel the
+   second prompt, stay on the same screen and select **Verify passkey**
+   again to reuse the passkey you just created. If your provider lacks
+   PRF support, use a compatible provider or the CLI enrollment path
+   with an unused invitation.
    There is no password fallback.
 4. Send the **enrollment key fingerprint** and instance ID to your
    administrator through the trusted channel. This second fingerprint
