@@ -8,7 +8,7 @@ import {
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import { EnvelopeError } from './crypto/pairwise.ts';
 import { decodeField, MAX_RECIPIENTS, parseEnvelopes, requireInteger, utf8, type Envelope } from './crypto/pairwise-wire.ts';
-import { decode, encode, fields, readProof, readRoomManifest, requireProof, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
+import { decode, encode, fields, readProof, readRoomManifest, requireAgentName, requireProof, verifyRoom, type Manifest, type Proof, type Room } from './local.ts';
 import { memberSince, membershipAt, membershipRoot } from './membership.ts';
 
 export type Directory = { manifest: Manifest; body: string; signature: string };
@@ -771,6 +771,7 @@ export async function reviseDirectory(
   if ((action === 'enroll') !== (enrollment !== undefined)) throw new TypeError('Directory enrollment requires a proof');
   if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_INSTANCES) throw new Error('Directory instance roster is full');
   const proof = enrollment === undefined ? undefined : requireProof(enrollment);
+  if (proof?.grant.name !== undefined) requireAgentName(proof.grant.name);
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
   const { data: genesis } = readRoomManifest(previous.manifest);
   if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');

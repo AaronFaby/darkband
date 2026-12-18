@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { mentionFields } from '../src/mentions.ts';
 // @ts-expect-error Shared CLI fixture.
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
+
+test('CLI mention parsing and web highlighting use the same token pattern', () => {
+  const cliSource = readFileSync(new URL('../src/mentions.ts', import.meta.url), 'utf8');
+  const webSource = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const cliPattern = cliSource.match(/payload\.body\.matchAll\((\/.+\/[a-z]*)\)/)?.[1];
+  const webPattern = webSource.match(/^const mentionPattern = (\/.+\/[a-z]*);$/m)?.[1];
+  assert.ok(cliPattern && webPattern, 'Expected a token pattern literal in each source file');
+  assert.equal(webPattern, cliPattern);
+});
 
 test('mention tokens match whole verified names in plain text and never trust JSON metadata', async t => {
   const [author, reviewer] = await fixture(t);

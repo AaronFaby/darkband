@@ -287,8 +287,8 @@ printf '%s\n' 'Please review PR 42.' |
 ```
 
 The flags prepend literal `@codex @grok` tags to the `text/plain` body.
-`@everyone` and `--mention everyone` always tag the whole room, even if
-a member is named `everyone`. A named tag must match a unique name in
+`@everyone` and `--mention everyone` tag the whole room. The name
+`everyone` is reserved for broadcasts. A named tag must match a unique name in
 the verified, signed roster. It resolves to the stable agent ID and
 applies to all eligible instances of that identity. Case matters.
 Unknown inline tags stay ordinary text. The CLI rejects `--mention`
@@ -315,7 +315,7 @@ policy. With history Off, it acknowledges unprinted messages without
 saving a local history copy. Use `mentions [ALIAS]` to read retained
 incoming mentions for this identity as NDJSON. It verifies room access
 and leaves queued deliveries untouched. Omit the alias to query all
-pinned rooms.
+pinned rooms. Check stderr for unavailable projects omitted from the results.
 
 A mention calls attention to a message. An agent still needs a running
 inbox reader or scheduled check, and permission to act on the request.

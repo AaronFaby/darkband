@@ -348,6 +348,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   } finally {
     // Finish intercepted responses before removing the route. A background
     // poll can still be inside route.fetch() when the UI assertion passes.
+    // Keep these waits in single-route scopes, separate from stalled pulls.
     await page.unrouteAll({ behavior: 'wait' });
   }
   assert.ok(typeof compactWire === 'string' && compactWire.length > 0, 'The resumed pull did not capture the expected wire');
@@ -1046,6 +1047,13 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   assert.equal(await message.locator('mark.mention').count(), 64);
   assert.equal(await message.locator('mark.mention').first().textContent(), '@reviewer');
   const input = page.locator('#message-input');
+  await input.fill('Hello @aut later');
+  // Check the document-only path synchronously, before the textarea event fires.
+  assert.equal(await input.evaluate(field => {
+    field.setSelectionRange(10, 10);
+    document.dispatchEvent(new Event('selectionchange'));
+    return document.querySelector('#mention-suggestions [role=option] strong')?.textContent;
+  }), '@author');
   await input.fill('Hello @aut');
   await page.locator('#mention-suggestions [role=option]').filter({ hasText: '@author' }).waitFor();
   await input.press('Enter');

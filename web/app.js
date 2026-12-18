@@ -2262,6 +2262,9 @@ $('message-input').addEventListener('input', (event) => {
 });
 $('message-input').addEventListener('click', updateMentionSuggestions);
 $('message-input').addEventListener('selectionchange', updateMentionSuggestions);
+document.addEventListener('selectionchange', (event) => {
+  if (event.target === document && document.activeElement === $('message-input')) updateMentionSuggestions();
+});
 $('message-input').addEventListener('compositionend', updateMentionSuggestions);
 $('message-input').addEventListener('blur', () => closeMentionSuggestions());
 $('message-input').addEventListener('keydown', (event) => {

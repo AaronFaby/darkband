@@ -244,7 +244,8 @@ and there is no backfill. See [history limits and settings](../../docs/local-han
 
 Use `mentions` to inspect retained incoming mentions for this identity
 as NDJSON without consuming deliveries. Omit the alias for all pinned
-rooms. See [mention syntax and metadata](../../docs/local-handoff.md#room-mentions).
+rooms. Check stderr for skipped projects before treating the results as complete.
+See [mention syntax and metadata](../../docs/local-handoff.md#room-mentions).
 
 ```sh
 darkband mentions "$ROOM" --state-dir "$DB_STATE"

@@ -2138,12 +2138,16 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   const afterRemoval = await projectSend('after-removal', 'The project excludes the removed tester');
   assert.deepEqual(afterRemoval.recipients, [{ instance_id: instances[1], status: 'queued' }]);
   await followed(afterRemoval, project, 'The project excludes the removed tester');
-  const rootBody = 'The tester still receives root handoffs';
+  const rootBody = '@tester still receives root handoffs';
   const rootReceipt = JSON.parse(await cli(send(author, 'root-after-remove'), { input: rootBody, clock }));
   const rootDelivery = JSON.parse(await cli(inbox(states[2]), { clock }));
   assert.equal(rootDelivery.msg_id, rootReceipt.msg_id);
   assert.equal(rootDelivery.body, rootBody);
   await followed(rootReceipt, rootDelivery.room_id, rootBody);
+  const partial = await launch([...states[2], 'mentions'], { clock }).done;
+  assert.equal(partial.status, 0, partial.stderr);
+  assert.equal(JSON.parse(partial.stdout).msg_id, rootReceipt.msg_id);
+  assert.match(partial.stderr, /project.*unavailable/i);
 
   assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, secondProject.seq);
   await membership('add');

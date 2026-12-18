@@ -112,6 +112,7 @@ export async function historyCommand(db: DatabaseSync, enrollment: Enrollment, a
       rooms.push({ id: pin.id, joined, context });
     } catch (error) {
       if (alias !== undefined || !(error instanceof ProjectUnavailableError)) throw error;
+      console.error(`${pin.alias}. ${error.message}`);
     }
   }
   const { entries } = localHistory(db, enrollment, rooms, {});

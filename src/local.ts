@@ -78,12 +78,18 @@ export function relayOrigin(input: string): string {
   return input;
 }
 
-export function requireAgentName(value: unknown): string {
+// Existing signed proofs predate the broadcast name. Keep their original syntax valid.
+function readAgentName(value: unknown): string {
   if (typeof value !== 'string' || value.length > 21 || /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.exec(value)?.[0] !== value
     || roles.some(role => role === value)) {
     throw new TypeError('Agent name must be a nonreserved lowercase kebab-case slug of 1–21 characters starting with a letter');
   }
   return value;
+}
+
+export function requireAgentName(value: unknown): string {
+  if (value === 'everyone') throw new TypeError('Agent name "everyone" is reserved for room mentions');
+  return readAgentName(value);
 }
 
 export function requireGrant(value: unknown): Grant {
@@ -100,7 +106,7 @@ export function requireGrant(value: unknown): Grant {
   return {
     master: encodedField(master, KEY_BYTES), relay: relayOrigin(relay), agentId: encodedField(agentId, ID_BYTES),
     instanceId: encodedField(instanceId, ID_BYTES), nonce: encodedField(nonce, ID_BYTES), expiresAt,
-    ...(named ? { name: requireAgentName(name) } : {}),
+    ...(named ? { name: readAgentName(name) } : {}),
     ...(hasHosting ? { coHosted: true } : {}),
     ...(hasKind ? { kind: 'human' } : {}),
   };
