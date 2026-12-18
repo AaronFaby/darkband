@@ -1,3 +1,5 @@
+import { validChange, validIdleMinutes } from '../../src/history.ts';
+import { changeHistory, pruneHistory } from './history.ts';
 import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { directoryMembers, recipientEligibility, sameDirectory } from '../../src/directory.ts';
 import { encode } from '../../src/local.ts';
@@ -64,7 +66,7 @@ export async function refreshProfile(access: Pick<Access, 'state' | 'save' | 're
   const projects: Record<string, ProjectPin> = access.state.projects ?? {};
   const states = [access.state.messages as MessageState | undefined,
     ...Object.values(projects).map(({ messages }) => messages)];
-  let changed = false;
+  let changed = pruneHistory(access.state);
   for (const state of states) {
     if (state && pruneReceiveState(state)) changed = true;
   }
@@ -135,6 +137,7 @@ export function createClient(access: Access) {
     if (previous?.log.length === log.length) return previous.messages;
     let messages = previous?.messages ?? messageState(room.id);
     if (previous && memberSince(room, main.own)! > previous.log.length) {
+      pruneHistory(access.state, Date.now(), room.id);
       const { prekeys, seen, sends, quarantined } = messages;
       messages = { ...messageState(room.id), prekeys, seen, quarantined: quarantined ?? {},
         sends: Object.fromEntries(Object.entries(sends).filter(([, record]) => record.receipt)),
@@ -197,6 +200,7 @@ export function createClient(access: Access) {
         }
       };
       let main = mainContext(await beforeSend(verifyMain));
+      if (action === 'inbox' && pruneHistory(access.state)) await main.save();
       let listed: ReturnType<typeof projectListing> | undefined;
       let listedFor: Context['directory'] | undefined;
       const listing = () => {
@@ -273,7 +277,22 @@ export function createClient(access: Access) {
       };
       if (action === 'rooms') {
         request(input, []);
-        return await workspace();
+        return { ...await workspace(), idleMinutes: access.state.idleMinutes ?? 10 };
+      }
+      if (action === 'idle') {
+        const { minutes } = request(input, ['minutes']);
+        if (!validIdleMinutes(minutes)) throw new MessageError('Invalid lock timer');
+        access.state.idleMinutes = minutes;
+        await main.save();
+        return { minutes };
+      }
+      if (action === 'history') {
+        if (!validChange(input)) throw new MessageError('Invalid history setting');
+        const { rooms } = await workspace();
+        const { retention, entries, changed } = changeHistory(access.state, input,
+          [main.state, ...Object.values(pins).map(pin => pin.messages)]);
+        if (changed) await main.save();
+        return { retention, entries: entries.filter(e => rooms.some(r => r.id === e.room_id && r.joined === e.joined)) };
       }
       if (action === 'previewProject' || action === 'acceptProject') {
         const accepting = action === 'acceptProject';

@@ -37,7 +37,7 @@ export type InboxRecord = { record_type: 'expired_gap'; room_id: string; from_se
 export type MessageState = {
   room: string;
   cursor: number;
-  pending?: { ack: string; seq: number; record: InboxRecord };
+  pending?: { omitHistory?: true; ack: string; seq: number; record: InboxRecord };
   prekeys: Record<string, Prekey>;
   sends: Record<string, SendRecord>;
   outgoing: Record<string, { state: SendState; acknowledged: boolean; openingExpiry?: number; acceptedSeq?: number }>;

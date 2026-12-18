@@ -12,6 +12,7 @@ import { memberSince } from '../src/membership.ts';
 import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type Delivery, type WireDelivery } from '../src/room-inbox.ts';
 import { makeControl, type SessionControl } from '../src/session-control.ts';
+import { remember } from './history.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
 import { expectOK, pairFor, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
   requireOperational, resolveRoom, subscribeRoom, type Prekey, type PreparedRoom, type RoomCache, type RoomEvents } from './relay.ts';
@@ -106,6 +107,11 @@ function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pen
     const deleted = db.prepare('DELETE FROM pending_output WHERE room_id = ? AND seq = ? AND line = ?')
       .run(roomId, pending.seq, pending.line);
     if (deleted.changes !== 1) throw new Error('Pending inbox output changed');
+    const omitted = db.prepare('DELETE FROM history_omissions WHERE room_id = ? AND seq = ?').run(roomId, pending.seq);
+    const message = JSON.parse(pending.line);
+    if (!omitted.changes && message.record_type === 'message') {
+      remember(db, context.enrollment, { ...message, at: Date.now(), joined: joinedAt(context) });
+    }
     advance(db, roomId, cursor, pending.seq);
   });
 }

@@ -89,6 +89,8 @@ function storeProjectLog(db: DatabaseSync, own: number, room: Room, log: RoomLog
   if (previous && (joined === undefined || joined > previous.length)) {
     db.prepare('UPDATE rooms SET cursor = 0 WHERE id = ?').run(room.id);
     db.prepare('DELETE FROM pending_output WHERE room_id = ?').run(room.id);
+    db.prepare('DELETE FROM history WHERE room_id = ?').run(room.id);
+    db.prepare('DELETE FROM history_omissions WHERE room_id = ?').run(room.id);
     db.prepare('DELETE FROM session_acks WHERE room_id = ?').run(room.id);
   }
   setMetadata(db, key, log);

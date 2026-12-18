@@ -1,3 +1,5 @@
+import { memberSince } from '../../src/membership.ts';
+import { remember } from './history.ts';
 import { CertificateValidityError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { Receiver } from '../../src/crypto/pairwise.ts';
 import { decode, encode } from '../../src/local.ts';
@@ -155,6 +157,10 @@ export async function confirmDelivery(context: Context, poll: PollState, ack: st
   await verifyPending(context);
   if (state.pending && state.pending.ack === ack) {
     await postSessionAcks(context);
+    const { record, omitHistory } = state.pending;
+    if (!omitHistory && record.record_type === 'message') {
+      remember(context.access.state, { ...record, joined: memberSince(context.room, context.own)!, at: Date.now() });
+    }
     state.cursor = state.pending.seq;
     delete state.pending;
     await context.save();

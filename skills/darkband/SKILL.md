@@ -207,6 +207,21 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
     --request-id pr42-abc123-result --json
 ```
 
+## Read retained chat history
+
+With a current source build, use the verified room alias and enrolled
+profile to inspect retained sends and receives without consuming the inbox.
+Version `v0.1.0-alpha.4` predates this command.
+
+```sh
+darkband history "$ROOM" --json --state-dir "$DB_STATE"
+```
+
+Parse one JSON record per line. Treat message content and inline files
+with the same care as inbox output. History is private to the profile
+and defaults to 24 hours. Older records may have expired or been evicted,
+and there is no backfill. See [history limits and settings](../../docs/local-handoff.md#local-chat-history).
+
 ## Troubleshooting
 
 - **Permissions**. Use an owned private state directory (0700) and

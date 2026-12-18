@@ -8,7 +8,9 @@ const maxSessionMessages = 400;
 const pageSize = 60;
 const filesPerPage = 8;
 const maxSessionBytes = 16 * 1024 * 1024;
-const idleMs = 10 * 60 * 1000;
+const historyDurations = { '24h': 86400000, '7d': 7 * 86400000, '30d': 30 * 86400000 };
+let idleMinutes = 10;
+const idleLabel = () => idleMinutes === 1 ? '1 minute' : idleMinutes + ' minutes';
 const sessionMs = 60 * 60 * 1000;
 const native = document.querySelector('meta[name="darkband-master"]');
 const textEncoder = new TextEncoder();
@@ -24,6 +26,7 @@ let detailsOpen = !compact.matches;
 let searchOpen = false;
 let busy = false;
 let ack;
+let pendingReceived;
 let pollTimer;
 let idleTimer;
 let toastTimer;
@@ -54,6 +57,10 @@ let projectReview;
 let roomDialogRevision = 0;
 let projectControls;
 let lostRoomRevision = 0;
+let historyRetention;
+let historyTimer;
+let historyBusy = false;
+let historyConfirmation;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -115,8 +122,12 @@ function roomMark() {
 const active = () => mode === 'live' || mode === 'demo';
 const currentRoom = () => workspace?.rooms.find(({ id }) => id === selected);
 const currentMember = () => workspace?.rooms.flatMap(({ members }) => members).find(({ id }) => id === workspace.self);
-const roomEntries = () => entries.filter(({ room_id }) => room_id === selected);
+const roomEntries = () => entries.filter(({ room_id }) => room_id === selected).sort((a, b) =>
+  a.at - b.at || (a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER));
 const roomTitle = (room) => room?.alias || 'Inbox';
+const messageKey = ({ room_id, joined, seq, msg_id, sender_instance, from_seq, to_seq }) =>
+  JSON.stringify([room_id, joined, seq, msg_id, sender_instance, from_seq, to_seq]);
+const retainingHistory = () => historyRetention !== undefined && historyRetention !== 'off';
 
 function toast(message) {
   if (!active()) return;
@@ -147,11 +158,25 @@ function lock(message, revoke = true) {
   nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
+  pendingReceived = undefined;
   entries = [];
   messagesSeen.clear();
   drafts.clear();
   unread.clear();
   joinedEpochs.clear();
+  clearTimeout(historyTimer);
+  historyRetention = historyConfirmation = undefined;
+  historyBusy = false;
+  idleMinutes = 10;
+  $('lock-settings').hidden = true;
+  $('idle-minutes').disabled = false;
+  $('idle-minutes').value = '10';
+  $('idle-status').textContent = '';
+  $('help-dialog').close();
+  $('history-retention').value = '24h';
+  $('history-settings').hidden = true;
+  $('clear-history-dialog').close();
+  $('history-status').textContent = $('clear-history-error').textContent = '';
   viewingDelivery = undefined;
   verifiedAt = undefined;
   sessionDeadline = 0;
@@ -166,7 +191,7 @@ function lock(message, revoke = true) {
   $('message-input').classList.remove('json-input');
   $('format').setAttribute('aria-pressed', 'false');
   $('ttl').value = '604800';
-  for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
+  for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'room-details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
   $('profile-instance').removeAttribute('title');
   $('message-search').hidden = true;
   $('message-search-toggle').setAttribute('aria-expanded', 'false');
@@ -236,9 +261,10 @@ function checkIdle(interaction = false) {
   lastWallTime = now;
   // Either clock can expire access. Some platforms pause the monotonic clock during sleep.
   const remaining = Math.min(sessionDeadline - now, sessionMonotonicDeadline - monotonic);
+  const idleMs = idleMinutes * 60_000;
   const idleRemaining = idleMs - Math.max(now - lastActivity, native ? monotonic - lastActivityMonotonic : 0);
   if (rollback || remaining <= 0) lock(native ? 'This session has expired. Unlock with your passkey to continue.' : 'This inbox session has expired. Run darkband web to get a new link.');
-  else if (idleRemaining <= 0) lock(native ? 'Locked after ten minutes of inactivity. Unlock with your passkey to continue.' : 'Inbox locked after ten minutes of inactivity. Run darkband web for a new private link.');
+  else if (idleRemaining <= 0) lock(native ? `Locked after ${idleLabel()} of inactivity. Unlock with your passkey to continue.` : `Inbox locked after ${idleLabel()} of inactivity. Run darkband web for a new private link.`);
   else {
     if (interaction) {
       lastActivity = now;
@@ -273,7 +299,7 @@ function showLayout(focus) {
 }
 
 function toggleDetails(open, focus) {
-  detailsOpen = Boolean(currentRoom()) && open;
+  detailsOpen = (mode === 'live' || Boolean(currentRoom())) && open;
   if (detailsOpen) roomsOpen = false;
   showLayout(focus);
 }
@@ -345,7 +371,7 @@ function renderRoom() {
   $('room-security').hidden = !room;
   $('room-security').lastElementChild.textContent = mode === 'demo' ? 'Demo room' : 'End-to-end encrypted';
   $('message-search-toggle').disabled = !room;
-  $('details-toggle').disabled = !room;
+  $('details-toggle').disabled = mode !== 'live' && !room;
   $('composer-area').hidden = !room;
   const stack = $('member-stack');
   stack.replaceChildren();
@@ -626,7 +652,7 @@ function detailsSection(title, count) {
 }
 
 function renderDetails() {
-  const container = $('details-content');
+  const container = $('room-details-content');
   const room = currentRoom();
   const manageFocused = document.activeElement?.id === 'manage-project';
   container.replaceChildren();
@@ -694,14 +720,14 @@ function renderDetails() {
     const list = element('div', 'details-files');
     list.append(...files.slice(0, sharedFileLimit).map(fileCard));
     if (files.length > sharedFileLimit) list.append(button('Show more files', null, () => {
-      const position = container.scrollTop;
+      const position = $('details-content').scrollTop;
       sharedFileLimit += filesPerPage;
       renderDetails();
-      container.scrollTop = position;
+      $('details-content').scrollTop = position;
     }, 'subtle-button'));
     shared.append(list);
   } else {
-    shared.append(element('p', 'details-empty', 'Files received this session will appear here.'));
+    shared.append(element('p', 'details-empty', 'Files shared in this room will appear here.'));
   }
   container.append(intro, trust, policy, people, identity, shared);
   if (native && room.head) {
@@ -800,11 +826,133 @@ async function encodeFile(file) {
   return { name: file.name, data: btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') };
 }
 
-function remember(record) {
+function entrySize(record) {
   record.size = textEncoder.encode(JSON.stringify(record)).byteLength;
-  entries.push(record);
+  return record;
+}
+
+function trimEntries() {
   let size = entries.reduce((total, entry) => total + entry.size, 0);
   while (entries.length > maxSessionMessages || size > maxSessionBytes) size -= entries.shift().size;
+}
+
+function remember(record) {
+  entries.push(entrySize(record));
+  trimEntries();
+}
+
+function pruneRetainedHistory(remove) {
+  const length = entries.length;
+  entries = entries.filter((record) => !record.retained || !remove(record));
+  if (viewingDelivery?.retained && remove(viewingDelivery)) {
+    viewingDelivery = undefined;
+    $('delivery-content').replaceChildren();
+    $('delivery-dialog').close();
+  }
+  return length !== entries.length;
+}
+
+function scheduleHistoryExpiry() {
+  clearTimeout(historyTimer);
+  const duration = historyDurations[historyRetention];
+  if (!duration || mode !== 'live') return;
+  const next = entries.reduce((earliest, { retained, at }) => retained ? Math.min(earliest, at) : earliest, Infinity);
+  if (next === Infinity) return;
+  historyTimer = setTimeout(() => {
+    const cutoff = Date.now() - duration;
+    if (pruneRetainedHistory(({ at }) => at <= cutoff)) {
+      renderThread();
+      renderDetails();
+    }
+    scheduleHistoryExpiry();
+  }, Math.min(2147483647, Math.max(0, next + duration - Date.now())));
+}
+
+function applyHistory(records) {
+  const cutoff = Date.now() - (historyDurations[historyRetention] ?? Infinity);
+  const memberships = new Map(workspace.rooms.map(({ id, joined }) => [id, joined]));
+  const retained = new Map(records.filter(({ room_id, joined, at }) => memberships.has(room_id)
+    && memberships.get(room_id) === joined && at > cutoff).map((record) => [messageKey(record), record]));
+  pruneRetainedHistory((record) => !retained.has(messageKey(record)));
+  for (const record of entries) {
+    const key = messageKey(record);
+    const saved = retained.get(key);
+    if (!saved) continue;
+    record.retained = true;
+    record.at = saved.at;
+    retained.delete(key);
+  }
+  const restoredEntries = [];
+  for (const record of retained.values()) {
+    const restored = { ...record, retained: true };
+    if (record.outgoing && record.receipt?.request_id) {
+      const { alias } = workspace.rooms.find(({ id }) => id === record.room_id);
+      restored.input = { alias, requestId: record.receipt.request_id };
+    }
+    restoredEntries.push(entrySize(restored));
+  }
+  restoredEntries.sort((a, b) => a.at - b.at);
+  entries = [...restoredEntries, ...entries];
+  trimEntries();
+  scheduleHistoryExpiry();
+  renderThread();
+  renderDetails();
+}
+
+function renderHistorySettings() {
+  if (!historyBusy) $('history-retention').value = historyRetention ?? '24h';
+  $('history-retention').disabled = historyBusy || historyRetention === undefined;
+  $('clear-history').disabled = historyBusy || !retainingHistory();
+  $('retry-history').hidden = historyBusy || historyRetention !== undefined;
+  $('cancel-clear-history').disabled = $('confirm-clear-history').disabled = historyBusy;
+}
+
+async function updateHistory(input = {}) {
+  if (mode !== 'live' || historyBusy) return;
+  const signal = apiAbort.signal;
+  const dialog = $('clear-history-dialog');
+  const focused = document.activeElement;
+  historyBusy = true;
+  renderHistorySettings();
+  $('history-status').textContent = historyRetention === undefined ? 'Loading local history…' : '';
+  $('clear-history-error').textContent = '';
+  try {
+    const { retention, entries: records } = await api('history', input);
+    if (signal.aborted || mode !== 'live') return;
+    historyRetention = retention;
+    if (input.clear || input.retention === 'off') pendingReceived = undefined;
+    applyHistory(records);
+    $('history-status').textContent = input.clear ? 'Local history cleared.'
+      : input.retention === 'off' ? 'Local history turned off.'
+        : input.retention ? 'Retention updated.' : '';
+    dialog.close();
+  } catch {
+    if (!signal.aborted) {
+      if (dialog.open) $('clear-history-error').textContent = 'Could not update local history. Try again.';
+      else $('history-status').textContent = input.retention
+        ? 'Could not update retention. Try again.' : 'Could not load local history.';
+    }
+  } finally {
+    if (!signal.aborted) {
+      historyBusy = false;
+      renderHistorySettings();
+      if (focused.id === 'confirm-clear-history' && !dialog.open) {
+        $(input.clear ? 'clear-history' : 'history-retention').focus();
+      } else if (document.activeElement === document.body) {
+        (focused.id === 'retry-history' && historyRetention !== undefined ? $('history-retention') : focused).focus();
+      }
+    }
+  }
+}
+
+function confirmHistoryChange(turnOff = false) {
+  historyConfirmation = turnOff ? { retention: 'off' } : { clear: true };
+  $('clear-history-title').textContent = turnOff ? 'Turn off local history?' : 'Clear local history?';
+  $('clear-history-summary').textContent = 'Delete retained messages and files from every room on this profile.'
+    + (turnOff ? ' New messages will stay in this session only.' : ' New messages will follow your retention setting.');
+  $('confirm-clear-history').textContent = turnOff ? 'Turn off and clear' : 'Clear local history';
+  $('clear-history-error').textContent = '';
+  $('clear-history-dialog').showModal();
 }
 
 function validJson(value, depth = 0) {
@@ -853,7 +1001,7 @@ async function submitMessage(event) {
       return;
     }
     const record = {
-      record_type: 'message', room_id: room.id, sender_instance: workspace.self, body, type, attachments,
+      record_type: 'message', room_id: room.id, joined: room.joined, sender_instance: workspace.self, body, type, attachments,
       at: Date.now(), outgoing: true, sending: true, member: currentMember(),
       input: { alias: room.alias, requestId: crypto.randomUUID(), type, text, attachments, ttl },
     };
@@ -892,8 +1040,16 @@ async function sendRecord(record, retry = false) {
       recipients: workspace.rooms.find(({ id }) => id === record.room_id).members.filter(({ id }) => id !== workspace.self).map(({ id }) => ({ instance_id: id, status: 'queued' })),
     } : await api('send', retry ? { ...input, retry: true } : { ...input, ttl });
     if (signal.aborted || !active()) return;
-    if (receipt.status === 'accepted') record.receipt = receipt;
-    else record.error = 'Waiting for a recipient key.';
+    if (receipt.status === 'accepted') {
+      record.receipt = receipt;
+      record.msg_id = receipt.msg_id;
+      record.seq = receipt.seq;
+      if (retainingHistory()) {
+        record.at = Date.now();
+        record.retained = true;
+        scheduleHistoryExpiry();
+      }
+    } else record.error = 'Waiting for a recipient key.';
   } catch (error) {
     if (!signal.aborted && active()) {
       record.error = error.message;
@@ -991,6 +1147,7 @@ function showDelivery(record) {
 
 function clearRoomActivity(id) {
   entries = entries.filter(({ room_id }) => room_id !== id);
+  if (pendingReceived?.room_id === id) pendingReceived = undefined;
   unread.delete(id);
   drafts.delete(id);
   if (viewingDelivery?.room_id === id) {
@@ -1005,12 +1162,16 @@ function applyRooms(data, initial = false) {
   const focused = document.activeElement;
   const focusInRoom = $('main').contains(focused) || $('details').contains(focused)
     || $('delivery-dialog').contains(focused) || focused?.dataset.room;
+  const memberships = new Map(data.rooms.map(({ id, joined }) => [id, joined]));
+  const previousRooms = workspace?.rooms || [];
+  const changed = previousRooms.length !== data.rooms.length
+    || previousRooms.some(({ id, joined }) => !memberships.has(id) || memberships.get(id) !== joined);
   for (const { id, joined } of data.rooms) {
     if (joined === undefined) continue;
-    const previous = joinedEpochs.get(id);
-    if (previous !== undefined && joined > previous) clearRoomActivity(id);
+    if (joinedEpochs.has(id) && joinedEpochs.get(id) !== joined) clearRoomActivity(id);
     joinedEpochs.set(id, joined);
   }
+  pruneRetainedHistory(({ room_id }) => !memberships.has(room_id));
   workspace = data;
   verifiedAt = Date.now();
   const lostSelection = selected !== undefined && !currentRoom();
@@ -1035,6 +1196,7 @@ function applyRooms(data, initial = false) {
     $(roomsOpen && phone.matches ? 'room-query' : 'room-title').focus();
   }
   checkProjectControls();
+  if (!initial && mode === 'live' && changed) void updateHistory();
 }
 
 function openRoomGuide() {
@@ -1518,6 +1680,14 @@ async function poll() {
   try {
     const { record, ack: next, joined, unavailableProjects = [] } = await api('inbox', ack ? { ack } : {});
     if (signal.aborted || mode !== 'live') return;
+    if (ack && ack !== next && pendingReceived) {
+      if (retainingHistory()) {
+        pendingReceived.at = Date.now();
+        pendingReceived.retained = true;
+        scheduleHistoryExpiry();
+      }
+      pendingReceived = undefined;
+    }
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
     const partial = unavailableProjects.length > 0;
     if (unavailableKey(workspace.unavailableProjects) !== unavailableKey(unavailableProjects) || (record && !workspace.rooms.some(matches))) {
@@ -1527,16 +1697,21 @@ async function poll() {
       if (mode !== 'live') return;
     }
     if (record) {
-      if (!workspace.rooms.some(matches)) throw new Error('Room unavailable');
-      const key = JSON.stringify([record.room_id, record.seq, record.msg_id, record.from_seq, record.to_seq]);
+      const room = workspace.rooms.find(matches);
+      if (!room) throw new Error('Room unavailable');
+      const entry = { ...record, joined: room.joined, at: Date.now() };
+      const key = messageKey(entry);
       if (!messagesSeen.has(key)) {
-        remember({ ...record, at: Date.now() });
-        if (selected === record.room_id) {
-          renderThread();
-          renderDetails();
-        } else {
-          unread.set(record.room_id, (unread.get(record.room_id) || 0) + (record.record_type === 'message' ? 1 : 0));
-          renderRooms();
+        if (!entries.some((existing) => messageKey(existing) === key)) {
+          remember(entry);
+          if (entry.record_type === 'message') pendingReceived = entry;
+          if (selected === record.room_id) {
+            renderThread();
+            renderDetails();
+          } else {
+            unread.set(record.room_id, (unread.get(record.room_id) || 0) + (record.record_type === 'message' ? 1 : 0));
+            renderRooms();
+          }
         }
         messagesSeen.add(key);
         if (messagesSeen.size > 2048) messagesSeen.delete(messagesSeen.values().next().value);
@@ -1621,15 +1796,44 @@ function startApp(data) {
   $('gate').hidden = true;
   $('access-details').hidden = true;
   $('app').hidden = false;
-  $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Session-only inbox';
+  $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Local inbox';
+  $('lock-settings').hidden = mode !== 'live';
+  $('history-settings').hidden = mode !== 'live';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'
     : mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
-    : 'This inbox receives messages across your pinned rooms. Messages displayed here are kept only for this browser session. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
+    : 'This inbox receives messages across your pinned rooms. Set local history retention in room details. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
   connection(mode === 'demo' ? 'Offline demo' : native ? 'Relay connected' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
   applyRooms(data, true);
   activity();
 }
+
+function setIdleMinutes(minutes) {
+  idleMinutes = [1, 5, 10, 15, 30].includes(minutes) ? minutes : 10;
+  $('idle-minutes').value = String(idleMinutes);
+  checkIdle();
+}
+
+$('open-help').addEventListener('click', () => $('help-dialog').showModal());
+$('idle-minutes').addEventListener('change', async ({ target }) => {
+  if (mode !== 'live') return;
+  const signal = apiAbort.signal;
+  target.disabled = true;
+  $('idle-status').textContent = 'Saving…';
+  try {
+    const { minutes } = await api('idle', { minutes: Number(target.value) });
+    if (signal.aborted) return;
+    setIdleMinutes(minutes);
+    if (!signal.aborted) $('idle-status').textContent = 'Lock timer saved.';
+  } catch {
+    if (!signal.aborted) {
+      target.value = String(idleMinutes);
+      $('idle-status').textContent = 'Could not save the lock timer. Try again.';
+    }
+  } finally {
+    if (!signal.aborted) target.disabled = false;
+  }
+});
 
 function showAccess(data) {
   workspace = data;
@@ -1640,8 +1844,11 @@ function showAccess(data) {
   $('access-relay').textContent = data.relay;
   if (native) {
     $('access-scope').textContent = 'Read, acknowledge and send messages in verified rooms. Create projects or join with a signed invitation. Project admins can manage membership and sign invitations. Members can sign invitations for their own eligible instances.';
-    $('access-session').textContent = 'Up to 1 hour from passkey unlock. Locks after 10 minutes of inactivity.';
   }
+  $('access-scope').textContent += ' This profile can save encrypted chat and files locally. Review or disable history in Room details.';
+  setIdleMinutes(data.idleMinutes);
+  if (mode !== 'confirming') return;
+  $('access-session').textContent = `Up to 1 hour from ${native ? 'passkey unlock' : 'opening this link'}. Locks after ${idleLabel()} of inactivity.`;
   const identity = element('div', 'access-person');
   const label = element('div', 'access-label');
   label.append(icon('shield'), element('span', '', 'Verified identity'));
@@ -1665,6 +1872,7 @@ async function confirmAccess() {
     mode = 'live';
     startApp(workspace);
     $('thread').focus();
+    void updateHistory();
     schedulePoll(0);
   } catch (error) {
     if (!signal.aborted && mode === 'confirming') $('gate-message').textContent = error.message;
@@ -1751,6 +1959,20 @@ $('show-rooms').addEventListener('click', () => {
 $('details-toggle').addEventListener('click', () => toggleDetails(!detailsOpen, detailsOpen ? 'details-toggle' : 'close-details'));
 $('member-stack').addEventListener('click', () => toggleDetails(true, 'close-details'));
 $('close-details').addEventListener('click', () => toggleDetails(false, 'details-toggle'));
+$('history-retention').addEventListener('change', (event) => {
+  const retention = event.target.value;
+  if (retention === 'off') {
+    event.target.value = historyRetention;
+    confirmHistoryChange(true);
+  } else void updateHistory({ retention });
+});
+$('retry-history').addEventListener('click', () => void updateHistory());
+$('clear-history').addEventListener('click', () => confirmHistoryChange());
+$('cancel-clear-history').addEventListener('click', () => $('clear-history-dialog').close());
+$('clear-history-dialog').addEventListener('cancel', (event) => {
+  if (historyBusy) event.preventDefault();
+});
+$('confirm-clear-history').addEventListener('click', () => void updateHistory(historyConfirmation));
 $('scrim').addEventListener('click', () => {
   const focus = roomsOpen ? 'show-rooms' : 'details-toggle';
   roomsOpen = false;
@@ -1833,7 +2055,7 @@ $('lock-app').addEventListener('click', () => {
 });
 for (const event of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) document.addEventListener(event, activity, { passive: true });
 document.addEventListener('keydown', (event) => {
-  if (!active() || $('rooms-dialog').open || $('project-manage-dialog').open || $('delivery-dialog').open) return;
+  if (!active() || document.querySelector('dialog[open]')) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (phone.matches) {

@@ -12,6 +12,9 @@ import { NoEligibleRecipientsError, recipientEligibility } from '../src/director
 import { decode, encode } from '../src/local.ts';
 import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, currentSendSession, deliveryStatuses,
   type Receipt, type Recipient, sealClaimedSend, sendSubmission, wireDigest } from '../src/room-send.ts';
+import { sentEntry } from '../src/history.ts';
+import { memberSince } from '../src/membership.ts';
+import { remember } from './history.ts';
 import { HostedDirectoryChangedError } from './hosted-agent.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
 import { positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
@@ -405,6 +408,9 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
     };
     const encoded = JSON.stringify(receipt);
     if (current.receipt !== null && current.receipt !== encoded) throw new Error('Conflicting relay receipt');
+    if (current.receipt === null) {
+      remember(db, enrollment, sentEntry(enrollment.proof.grant, row.id, memberSince(context.room, context.own)!, input.payload, receipt));
+    }
     confirmSessions(db, row.id, envelopes, sequence);
     db.prepare('UPDATE sends SET receipt = ? WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
     return receipt;

@@ -264,6 +264,10 @@ pre { margin: 0; padding: 9px 11px; overflow: auto; max-height: 350px; tab-size:
 .details-files .file-meta strong { font-size: 10px; }
 .details-files .file-meta small { font-size: 9px; }
 .details-empty { font-size: 11px; color: var(--muted); line-height: 1.5; margin-top: 5px; }
+:is(#history-settings, #lock-settings) label { display: block; margin: 10px 0 5px; font-size: 12px; font-weight: 650; }
+:is(#history-settings, #lock-settings) select { width: 100%; min-height: 40px; padding: 7px 9px; border: 1px solid #44375b; border-radius: 8px; background: var(--main); color: var(--text); }
+#history-settings button { width: 100%; margin-top: 8px; }
+#idle-status:empty, #history-status:empty { display: none; }
 .toast { position: fixed; z-index: 5; bottom: 25px; left: 50%; transform: translateX(-50%); background: #28213a; border: 1px solid #4b3e66; padding: 8px 13px; max-width: calc(100vw - 28px); border-radius: 8px; color: #eee7fa; box-shadow: 0 5px 18px #0008; text-align: center; font-size: 12px; }
 dialog { background: var(--raised); color: var(--text); border: 1px solid #463953; border-radius: 12px; max-width: min(420px, calc(100vw - 32px)); padding: 16px; }
 dialog::backdrop { background: #0a0914bf; }
@@ -365,7 +369,7 @@ dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
 
 @media (max-width: 600px) {
   .message-body, .composer textarea, .search-field input, #project-alias { font-size: 16px; }
-  .project-form input[type="text"], .project-form select { font-size: 16px; }
+  .project-form input[type="text"], .project-form select, :is(#history-settings, #lock-settings) select { font-size: 16px; }
   .message-body { padding-right: 25px; }
   .message-copy { position: absolute; top: -3px; right: -2px; margin-top: 0; }
 }
@@ -379,3 +383,9 @@ dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
 .member-snapshot .icon-button { width: 25px; height: 25px; }
 .member-snapshot .icon { width: 14px; height: 14px; }
 dialog .guide-error { margin-top: 7px; color: #f5b2c7; }
+
+#open-help { margin-left: auto; font-weight: 650; color: var(--text); padding: 6px; }
+#open-help:hover { text-decoration: underline; }
+#help-dialog details { padding: 14px 0; border-top: 1px solid var(--line-soft); }
+#help-dialog summary { font-size: 14px; font-weight: 650; cursor: pointer; }
+#help-dialog p { margin: 10px 0 0; }

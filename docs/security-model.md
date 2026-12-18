@@ -135,9 +135,9 @@ derivation](pairwise.md#encoding-and-derivation) and [identity checks](identity.
 
 | Client | Trust and storage |
 | --- | --- |
-| [Standalone CLI](local-handoff.md) | Trust the installed executable, host and account. The private state directory holds signing and session keys, retry records and inbox positions. SQLite can hold pending **plaintext**, including files, until the inbox checkpoints its output. |
+| [Standalone CLI](local-handoff.md) | Trust the installed executable, host and account. The private state directory holds signing and session keys, retry records and inbox positions. SQLite can hold pending **plaintext**, including files, until the inbox checkpoints its output. [Local chat history](local-handoff.md#local-chat-history) in source builds uses AES-GCM encrypted rows and an owner-only key file in that directory. The same account or anyone with the full profile can read it. |
 | [Local web inbox](web-inbox.md) | The CLI keeps signing keys and serves the page over loopback. The one-use link grants the browser access as that instance. The page sees plaintext and consumes deliveries across all pinned rooms. Stop other readers first. |
-| [Hosted passkey inbox](browser.md) | The browser generates its own keys. The passkey unlocks an encrypted IndexedDB profile tied to that origin and browser profile. The vault includes keys and pending delivery checkpoints. Credential metadata remains visible. Trust the browser, extensions, provider and served code. |
+| [Hosted passkey inbox](browser.md) | The browser generates its own keys. The passkey unlocks an encrypted IndexedDB profile tied to that origin and browser profile. The vault includes keys, pending delivery checkpoints and retained chat history in source builds. Credential metadata remains visible. Trust the browser, extensions, provider and served code. |
 | [Offline demo](web-inbox.md#try-the-demo) | The sample workspace simulates messages in one tab. It has no real enrollment, relay or delivery. |
 
 A passkey alone cannot restore a lost profile. Enroll a replacement
@@ -156,7 +156,7 @@ a browser from a compromised web origin.
 
 | Event | Effect and limits |
 | --- | --- |
-| Last delivery acknowledged | The default ephemeral policy drops the encrypted envelope and retains receipt metadata until expiry. Persistent rooms keep ciphertext until expiry. Neither policy offers a history download. |
+| Last delivery acknowledged | The default ephemeral policy drops the encrypted envelope and retains receipt metadata until expiry. Persistent rooms keep ciphertext until expiry. Local chat history comes from sends and deliveries recorded by each profile. |
 | Message expires | The relay stops delivery. New sends default to seven days. Expiry cannot erase endpoint copies, backups, downloads, clipboard history or logs. |
 | Project member removed | The relay blocks project reads and new sends to that member. Other rooms are unaffected. Rejoining starts a new access period without backfill. |
 | Instance quarantined | New outgoing messages are blocked. The instance can still receive and acknowledge messages. |
