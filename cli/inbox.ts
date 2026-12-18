@@ -109,8 +109,11 @@ function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pen
     if (deleted.changes !== 1) throw new Error('Pending inbox output changed');
     const omitted = db.prepare('DELETE FROM history_omissions WHERE room_id = ? AND seq = ?').run(roomId, pending.seq);
     const message = JSON.parse(pending.line);
-    if (!omitted.changes && message.record_type === 'message') {
-      remember(db, context.enrollment, { ...message, at: Date.now(), joined: joinedAt(context) });
+    // Incomplete legacy output can still be acknowledged, but cannot identify a history entry.
+    const joined = joinedAt(context);
+    if (!omitted.changes && joined && message.record_type === 'message' && message.room_id === roomId
+      && message.seq === pending.seq && typeof message.msg_id === 'string') {
+      remember(db, context.enrollment, { ...message, at: Date.now(), joined });
     }
     advance(db, roomId, cursor, pending.seq);
   });
