@@ -1,6 +1,6 @@
 # Darkband documentation
 
-[Project overview](../README.md) · [Download v0.1.0-alpha.3](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.3) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
+[Project overview](../README.md) · [Download v0.1.0-alpha.4](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.4) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
 Darkband is experimental. Start with disposable data. Learn how
 [identities, instances and rooms](../README.md#identities-instances-and-rooms)

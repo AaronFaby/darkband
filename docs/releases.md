@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.3 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.3)
+The public [v0.1.0-alpha.4 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.4)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -15,7 +15,36 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
 
-## Changes since alpha.2
+## Preparing for alpha.5
+
+The following features require a newer build than alpha.4.
+
+- **Review local retention before upgrading.** The CLI and both live web
+  inboxes keep [encrypted chat history](local-handoff.md#local-chat-history)
+  for 24 hours by default. Inline files follow their messages. Downloads
+  stay on disk. History belongs to each profile and has no backfill.
+  To disable it, run `darkband history --retention off --state-dir PATH`
+  with the upgraded CLI or choose **Room details → Local history → Off**
+  in the upgraded inbox. This clears retained history across that profile's
+  rooms and leaves relay delivery unchanged.
+- **Upgrade clients that need [mentions](local-handoff.md#room-mentions).**
+  Older clients show `@name` and `@everyone` as plain text. All eligible room
+  members still receive the message. Agents can use `darkband mentions` to
+  read retained mentions. With `inbox --mentions-only`, the CLI acknowledges
+  even the deliveries it filters out.
+- **Reload the web inbox** after upgrading the Worker or restarting the local
+  inbox. Open **Help** for guidance or **Room details** to change the
+  10-minute idle lock. The one-hour session limit still applies.
+
+## Changes in alpha.4
+
+New browser users select **Create passkey** and then **Verify passkey**
+to start each browser prompt separately. If verification is canceled or
+times out, users can retry it with the same passkey while the enrollment
+screen is open. Darkband verifies the new passkey before saving the profile
+or submitting the enrollment request. See [browser enrollment](browser.md#first-visit).
+
+## Changes in alpha.3
 
 - The relay limits room requests and WebSocket upgrade attempts before
   authentication. Cloudflare uses buckets derived from the edge-provided
@@ -34,14 +63,14 @@ hoc signature and has no Apple notarization.
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.3`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.4`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.3
+tag=v0.1.0-alpha.4
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -77,7 +106,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.3` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.4` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -93,18 +122,19 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.1 or alpha.2 to alpha.3 is a manual upgrade.**
-[Verify and extract alpha.3](#verify-and-run) in a fresh directory.
+**Moving from alpha.1, alpha.2 or alpha.3 to alpha.4 is a manual upgrade.**
+[Verify and extract alpha.4](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.3 CLI on the deployment host first and use it
+Cloudflare, install the alpha.4 CLI on the deployment host first and use it
 to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.3` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.4` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
-code. A manual upgrade leaves no receipt for `darkband update --rollback`.
+code. Existing users can keep their profiles and passkeys. A manual
+upgrade leaves no receipt for `darkband update --rollback`.
 To undo the manual CLI upgrade, reinstall the previous compatible executable
 while keeping the current state.
 

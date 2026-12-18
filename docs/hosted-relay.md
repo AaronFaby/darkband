@@ -192,11 +192,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.3` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.4` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.3` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.4` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -568,8 +568,9 @@ alex_id=$(darkband agent invite alex --human --state-dir "$admin" --out "$invite
 Choose one enrollment method per invitation. For a
 [browser profile](browser.md), give Alex the relay's HTTPS address and
 confirm the organization master fingerprint through an independent
-channel. Alex opens `/web/`, checks the invitation and creates a passkey.
-The page displays the enrollment key fingerprint for the approval below.
+channel. Alex opens `/web/`, checks the invitation and selects
+**Create passkey**, then **Verify passkey**. After verification,
+the page displays the enrollment key fingerprint for the approval below.
 
 For a CLI profile, check the master fingerprint and relay with the
 administrator. Use a fresh private directory and the invitation within
