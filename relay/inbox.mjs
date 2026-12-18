@@ -75,6 +75,9 @@ export class Inbox {
   subscribe(attachment) {
     // A reconnect starts with a pull. Preserve any wake another open listener still needs.
     this.#clearWakeIfOffline(attachment.caller);
+    for (const socket of this.#openSockets()) {
+      if (socket.deserializeAttachment()?.caller === attachment.caller) socket.close(1000, "replaced");
+    }
     const { 0: client, 1: server } = new WebSocketPair();
     this.#ctx.acceptWebSocket(server);
     server.serializeAttachment(attachment);
