@@ -1182,6 +1182,23 @@ separate limits on new prekey claims (120 per sender and recipient per
 ten-minute window) and session resets (one per pair per minute) still
 apply.
 
+## Relay storage limits
+
+Each room object accepts at most 4,096 retained message records and 32 MiB
+of live ciphertext. One sender can retain at most 1,024 records and 8 MiB;
+one recipient can have at most 2,048 delivery records and 16 MiB of live
+ciphertext addressed to it. The relay checks all applicable limits in the
+same transaction that appends a message and returns HTTP 507 with
+`relay_storage_quota` before changing queue or session state when a limit
+would be exceeded.
+
+Acknowledgment in an ephemeral room and message expiry release ciphertext
+capacity when the relay clears the wire. Retained rows continue to count
+until expiry pruning removes them so delivery gaps and accepted-send
+receipts keep their existing semantics. Retrying an already accepted send
+still returns its original receipt without reserving capacity again. These
+bounds leave hosted directory and inbox writes outside the message budget.
+
 ## Pause or resume sends
 
 If a reviewer keeps sending duplicate tasks, pause its outgoing messages

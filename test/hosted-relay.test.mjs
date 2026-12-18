@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { deliveryUsage } from "../relay/sql.mjs";
 import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
@@ -1498,6 +1499,74 @@ test("a quiet project recovers a committed append after timestamp and membership
   assert.deepEqual(await call(1, "pull", { after: 0 }, current), [200, {}]);
   assert.equal(db.prepare("SELECT count(*) AS count FROM messages").get().count, 1);
   assert.equal(db.prepare("SELECT count(*) AS count FROM deliveries").get().count, 1);
+});
+
+test("recipient quotas measure each stored wire once before fan-out", async (t) => {
+  const { db } = await hostedAlarmRoom(t);
+  const wire = "é".repeat(32768);
+  db.prepare(`INSERT INTO messages (seq,sender,msg_id,digest,expires,wire,epoch)
+    VALUES (1,0,'live','digest',?,?,1),(2,0,'cleared','digest',?,NULL,1)`).run(now() + 120, wire, now() + 120);
+  const recipients = Array.from({ length: 31 }, (_, i) => i + 1);
+  const deliver = db.prepare("INSERT INTO deliveries (seq,recipient) VALUES (1,?),(2,?)");
+  for (const recipient of recipients) deliver.run(recipient, recipient);
+  const { sql } = sqliteRoomContext(db).storage;
+  const usage = deliveryUsage(sql, recipients);
+  assert.equal(usage.length, recipients.length);
+  for (const row of usage) assert.deepEqual([row.messages, row.bytes], [2, Buffer.byteLength(wire)]);
+
+  let measured = 0;
+  db.function("octet_length", (value) => {
+    if (value === null) return null;
+    measured++;
+    return Buffer.byteLength(value);
+  });
+  assert.deepEqual(deliveryUsage(sql, recipients), usage);
+  assert.equal(measured, 1);
+});
+
+test("relay storage quotas bound every queue scope while preserving directory writes and acknowledgments", async (t) => {
+  const { authority, call, db, directory, publish, stage } = await hostedAlarmRoom(t);
+  const message = await stage(now() + 120);
+  const quota = [507, { error: "relay_storage_quota" }];
+  const reset = () => db.exec("DELETE FROM deliveries; DELETE FROM messages");
+  const fillMessages = (count, sender, recipient) => {
+    db.prepare(`WITH RECURSIVE counter(value) AS (VALUES(1) UNION ALL SELECT value + 1 FROM counter WHERE value < 64)
+      INSERT INTO messages (sender,msg_id,digest,expires,wire,epoch)
+      SELECT ?,printf('quota-%d',(outer_count.value - 1) * 64 + inner_count.value),'digest',?,NULL,1
+      FROM counter AS outer_count CROSS JOIN counter AS inner_count LIMIT ?`).run(sender, now() + 120, count);
+    if (recipient !== undefined) db.prepare("INSERT INTO deliveries SELECT seq,?,0,0 FROM messages").run(recipient);
+  };
+  const fillBytes = (bytes, sender, recipient) => {
+    const { lastInsertRowid } = db.prepare(
+      "INSERT INTO messages (sender,msg_id,digest,expires,wire,epoch) VALUES (?,'quota','digest',?,zeroblob(?),1)",
+    ).run(sender, now() + 120, bytes);
+    if (recipient !== undefined) db.prepare("INSERT INTO deliveries VALUES (?,?,0,0)").run(lastInsertRowid, recipient);
+  };
+
+  for (const [count, sender, recipient] of [[4096, 2], [1024, 0], [2048, 2, 1]]) {
+    fillMessages(count, sender, recipient);
+    assert.deepEqual(await call(0, "send", { wire: message.wire }), quota);
+    reset();
+  }
+  const incoming = Buffer.byteLength(message.wire);
+  for (const [bytes, sender, recipient] of [[32 * 1024 * 1024, 2], [8 * 1024 * 1024, 0], [16 * 1024 * 1024, 2, 1]]) {
+    fillBytes(bytes - incoming + 1, sender, recipient);
+    assert.deepEqual(await call(0, "send", { wire: message.wire }), quota);
+    if (bytes === 32 * 1024 * 1024) {
+      const refreshed = await reviseDirectory(directory, authority, "refresh", undefined, now());
+      assert.deepEqual(await publish(refreshed), { status: 200, result: { ok: true, version: 2 } });
+    }
+    reset();
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sessions").get().count, 0);
+  fillBytes(32 * 1024 * 1024 - incoming, 2);
+  const [status, receipt] = await call(0, "send", { wire: message.wire });
+  assert.deepEqual([status, receipt.msg_id], [200, message.msg_id]);
+  assert.deepEqual(await call(0, "send", { wire: message.wire }), [status, receipt]);
+  db.prepare("DELETE FROM messages WHERE sender = 2").run();
+  assert.deepEqual(await call(1, "pull", { after: 0 }), [200, { seq: receipt.seq, wire: message.wire }]);
+  assert.deepEqual(await call(1, "ack", { seq: receipt.seq }), [200, { ok: true }]);
+  assert.equal(db.prepare("SELECT wire FROM messages WHERE seq = ?").get(receipt.seq).wire, null);
 });
 
 test("hosted multi-agent room upgrades an unread delivery on restart", async (t) => {
