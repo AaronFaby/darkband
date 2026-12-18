@@ -26,6 +26,12 @@ const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
+const ROOM_MESSAGE_LIMIT = 4096;
+const ROOM_WIRE_BYTES = 32 * 1024 * 1024;
+const SENDER_MESSAGE_LIMIT = 1024;
+const SENDER_WIRE_BYTES = 8 * 1024 * 1024;
+const RECIPIENT_MESSAGE_LIMIT = 2048;
+const RECIPIENT_WIRE_BYTES = 16 * 1024 * 1024;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
@@ -1176,6 +1182,30 @@ export class Room extends DurableObject {
     return { seq: saved.seq, msg_id: id, expires_at: saved.expires, recipients };
   }
 
+  #requireMessageCapacity(sender, recipients, wireBytes) {
+    const usage = (where = "", ...bindings) => first(this.sql,
+      `SELECT COUNT(*) AS messages,COALESCE(SUM(length(CAST(wire AS BLOB))),0) AS bytes FROM messages${where}`,
+      ...bindings,
+    );
+    const room = usage();
+    require(room.messages < ROOM_MESSAGE_LIMIT && room.bytes + wireBytes <= ROOM_WIRE_BYTES,
+      507, "relay_storage_quota");
+    const caller = usage(" WHERE sender = ?", sender);
+    require(caller.messages < SENDER_MESSAGE_LIMIT && caller.bytes + wireBytes <= SENDER_WIRE_BYTES,
+      507, "relay_storage_quota");
+    const list = [...recipients];
+    const saved = new Map(this.sql.exec(
+      `SELECT recipient,COUNT(*) AS messages,COALESCE(SUM(length(CAST(messages.wire AS BLOB))),0) AS bytes
+        FROM deliveries JOIN messages USING (seq) WHERE recipient IN (${list.map(() => "?").join(",")}) GROUP BY recipient`,
+      ...list,
+    ).toArray().map((row) => [row.recipient, row]));
+    for (const recipient of list) {
+      const current = saved.get(recipient);
+      require((current?.messages ?? 0) < RECIPIENT_MESSAGE_LIMIT &&
+        (current?.bytes ?? 0) + wireBytes <= RECIPIENT_WIRE_BYTES, 507, "relay_storage_quota");
+    }
+  }
+
   async send(wire, room, caller, now, hosted, checkAccess) {
     require(typeof wire === "string", 400, "invalid_request");
     const wireBytes = utf8.encode(wire);
@@ -1251,6 +1281,7 @@ export class Room extends DurableObject {
       } else {
         require(addressed.size === recipients.length, group ? 409 : 403, group ? "recipients_changed" : "invalid_envelope_parties");
       }
+      this.#requireMessageCapacity(caller, addressed.keys(), wireBytes.length);
       const results = [];
       for (const recipient of recipients) {
         const envelope = addressed.get(recipient);
