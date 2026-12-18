@@ -6,7 +6,7 @@ import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDe
 import { makeControl } from '../../src/session-control.ts';
 import { BrowserResponseError } from './access.ts';
 import { type Context, DAY, expectOK, MessageError, nowSeconds, pairFor,
-  post, randomId, refill, requireCurrent } from './room-state.ts';
+  post, quarantineReceiveSender, randomId, receiveStateWithinBudget, refill, requireCurrent } from './room-state.ts';
 
 export type PollState = { acked?: number; refilledAt?: number };
 
@@ -66,8 +66,9 @@ async function confirmRejected(context: Context, delivery: WireDelivery) {
 
 async function receive(context: Context, delivery: WireDelivery, poll: PollState, retry = true): Promise<void> {
   const { room, state, own, access } = context;
-  const reject = async () => {
+  const reject = async (beforeSave?: () => void) => {
     await confirmRejected(context, delivery);
+    beforeSave?.();
     state.cursor = delivery.seq;
     await context.save();
     await acknowledge(context, poll);
@@ -82,6 +83,9 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   }
   if (prepared.status === 'rejected') return reject();
   const { parsed, senderIndex, senderId, senderAgent, messageId, sessionId, verifiedRoom, now } = prepared;
+  if ((state.quarantined?.[senderId] ?? 0) > now) {
+    return reject(() => quarantineReceiveSender(state, senderId, parsed.exp));
+  }
   const seenKey = senderId + ':' + messageId;
   const stored = state.incoming[senderId]?.[sessionId];
   const prekeyId = parsed.hasSetup ? encode(parsed.prekeyId) : undefined;
@@ -101,14 +105,17 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   const sender = room.peers[senderIndex];
   const certificate = await room.trust.verify(sender.chain, sender.agentId, sender.instanceId, now);
   requireCurrent(context);
-  if (!payload) await confirmRejected(context, delivery);
-  requireCurrent(context);
   const controlKey = senderId + ':' + sessionId;
   const at = nowSeconds();
   const ack = needsSessionAck(room, parsed, () => (state.sessionAcks[controlKey]?.statement.exp ?? 0) > at)
     ? makeControl('ack', {
       room: room.id, sender: senderId, recipient: access.instance, session_id: sessionId, iat: at, exp: at + DAY,
     }, access.seed) : undefined;
+  if (!receiveStateWithinBudget(state, senderId, messageId, sessionId, snapshot, parsed.exp, ack)) {
+    return reject(() => quarantineReceiveSender(state, senderId, parsed.exp));
+  }
+  if (!payload) await confirmRejected(context, delivery);
+  requireCurrent(context);
   if (key?.fallback) {
     if (!key.retired) {
       key.retired = true;

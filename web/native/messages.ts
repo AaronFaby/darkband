@@ -6,7 +6,8 @@ import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
 import { confirmDelivery, ensurePrekeys, inbox, type PollState } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
-import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, requireCurrent } from './room-state.ts';
+import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, pruneReceiveState,
+  requireCurrent } from './room-state.ts';
 
 const mainAlias = 'main';
 const roles = ['author', 'reviewer', 'tester', 'operator'];
@@ -55,7 +56,7 @@ function sendTarget({ alias, requestId }: Record<string, unknown>) {
 }
 
 function messageState(room: string): MessageState {
-  return { room, cursor: 0, prekeys: {}, sends: {}, outgoing: {}, incoming: {}, seen: {}, sessionAcks: {} };
+  return { room, cursor: 0, prekeys: {}, sends: {}, outgoing: {}, incoming: {}, seen: {}, sessionAcks: {}, quarantined: {} };
 }
 
 export function createClient(access: Access) {
@@ -68,6 +69,19 @@ export function createClient(access: Access) {
   let nextRoom = 0;
   let serial: Promise<unknown> = Promise.resolve();
   let unusable = false;
+  let receiveStateChecked = false;
+
+  async function recoverReceiveState() {
+    if (receiveStateChecked) return;
+    let changed = false;
+    const states = [access.state.messages as MessageState | undefined,
+      ...Object.values(pins).map(({ messages }) => messages)];
+    for (const state of states) {
+      if (state && pruneReceiveState(state)) changed = true;
+    }
+    if (changed) await access.save();
+    receiveStateChecked = true;
+  }
 
   function pollState(id: string) {
     let poll = polls.get(id);
@@ -121,8 +135,8 @@ export function createClient(access: Access) {
     if (previous?.log.length === log.length) return previous.messages;
     let messages = previous?.messages ?? messageState(room.id);
     if (previous && memberSince(room, main.own)! > previous.log.length) {
-      const { prekeys, seen, sends } = messages;
-      messages = { ...messageState(room.id), prekeys, seen,
+      const { prekeys, seen, sends, quarantined } = messages;
+      messages = { ...messageState(room.id), prekeys, seen, quarantined: quarantined ?? {},
         sends: Object.fromEntries(Object.entries(sends).filter(([, record]) => record.receipt)),
       };
       polls.delete(room.id);
@@ -171,6 +185,7 @@ export function createClient(access: Access) {
     access.signal.throwIfAborted();
     if (unusable) throw new AccessDenied('Unlock the profile again to resume messaging.');
     try {
+      await recoverReceiveState();
       const starting = action === 'send' && !(input as { retry?: boolean })?.retry;
       const beforeSend = async <T>(operation: () => Promise<T>) => {
         try {
