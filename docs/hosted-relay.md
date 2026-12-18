@@ -163,10 +163,7 @@ For first creation on a custom domain, start with account-level Workers
 Scripts Write and grant
 [Zone Read](https://developers.cloudflare.com/api/zones/methods/list/) and
 [DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
-only on the relay's zone. In one Cloudflare zone, two attachment requests
-for distinct hostnames each returned HTTP 200. One token used these grants
-and the other added Workers Routes Write for the same zone.
-[Test context in issue #59](https://github.com/AaronFaby/darkband/issues/59).
+only on the relay's zone.
 
 The
 [Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
