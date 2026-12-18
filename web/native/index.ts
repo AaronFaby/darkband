@@ -1,5 +1,5 @@
 import { AccessDenied, forget, hasProfile, inspectInvite, register, unlock, type Access } from './access.ts';
-import { createClient } from './messages.ts';
+import { createClient, refreshProfile } from './messages.ts';
 
 const $ = (id: string) => document.getElementById(id)!;
 const button = (id: string) => $(id) as HTMLButtonElement;
@@ -99,7 +99,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
     await run(['check-approval'], async (signal) => {
       check(signal);
       try {
-        const context = await activeAccess.refresh().finally(() => check(signal));
+        const context = await refreshProfile(activeAccess).finally(() => check(signal));
         if (!context) {
           show('approval-pending', 'Waiting for approval', 'Share this fingerprint and instance ID with your administrator for approval. You can lock this profile and check again later.');
           $('enrollment-details').hidden = false;

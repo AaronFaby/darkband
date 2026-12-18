@@ -23,7 +23,7 @@ import { invite, signHostedRequest } from '../src/enrollment.ts';
 import { authenticate, encode, issue, prove, readRoomManifest, type Grant } from '../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, membershipId, verifyMembership, verifyRoomInvite, type RoomLog } from '../src/membership.ts';
 import { createClient } from '../web/native/messages.ts';
-import { type InboxRecord, MessageError, type MessageState, type Receipt } from '../web/native/room-state.ts';
+import { type InboxRecord, MAX_RECEIVE_RECORDS_PER_SENDER, MessageError, type MessageState, type Receipt } from '../web/native/room-state.ts';
 // @ts-expect-error Reuse the untyped SQLite Durable Object fixture.
 import { sqliteRoomContext } from './fixtures/sqlite-room.mjs';
 
@@ -185,7 +185,7 @@ async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
       createProject: async (input: unknown) => await action('createProject', input) as Workspace,
       changeProject: async (input: unknown) => await action('changeProject', input) as Workspace,
       inviteProject: (input: unknown) => action('inviteProject', input) as Promise<{ id: string; invite: unknown }>,
-      dispatch, inbox,
+      dispatch, inbox, stateFor,
     } satisfies Client & Record<string, unknown>;
   }
 
@@ -419,6 +419,34 @@ async function rejectsMalformedClaim(fixture: Awaited<ReturnType<typeof hosted>>
   assert.equal(sender.savedWire(alias, request), undefined);
   await sender.send(alias, request, text, true);
 }
+
+test('a full browser room defers another sender without acknowledging or quarantining them', async (t) => {
+  Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const fixture = await hosted(t, true);
+  const sender = fixture.browserClient(0);
+  const reviewer = fixture.browserClient(1);
+  await reviewer.warm();
+  await sender.send(alias, 'deferred', 'Still queued');
+  const saved = reviewer.stateFor(alias)!;
+  const until = nowSeconds() + 600;
+  for (const other of [randomId(), randomId()]) {
+    for (let i = 0; i < MAX_RECEIVE_RECORDS_PER_SENDER; i++) saved.seen[other + ':' + i] = until;
+  }
+  const before = structuredClone(saved);
+  reviewer.reopen();
+  await assert.rejects(reviewer.inbox(), { status: 503, message: /receive storage is full/ });
+  assert.deepEqual(reviewer.stateFor(alias), before);
+  assert.equal((await sender.status(alias, 'deferred')).recipients[0].status, 'pulled');
+
+  for (const key in saved.seen) saved.seen[key] = nowSeconds() - 1;
+  reviewer.reopen();
+  const delivery = await reviewer.inbox();
+  assert.ok('ack' in delivery && delivery.record.record_type === 'message');
+  assert.equal(delivery.record.body, 'Still queued');
+  await reviewer.inbox(delivery.ack);
+  assert.equal((await sender.status(alias, 'deferred')).recipients[0].status, 'acknowledged');
+});
 
 test('native browser client verifies project invitations and scopes delivery across room membership changes', { timeout: 120_000 }, async (t) => {
   Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });

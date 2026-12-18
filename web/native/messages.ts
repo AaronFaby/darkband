@@ -4,9 +4,10 @@ import { encode } from '../../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, memberSince, membershipAgent, membershipId, verifyLiveAgents, verifyMembership, verifyRoomInvite, type RoomLog } from '../../src/membership.ts';
 import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
-import { confirmDelivery, ensurePrekeys, inbox, type PollState } from './room-inbox.ts';
+import { confirmDelivery, ensurePrekeys, inbox, type PollState, ReceiveCapacityError } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
-import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, requireCurrent } from './room-state.ts';
+import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, pruneReceiveState,
+  requireCurrent } from './room-state.ts';
 
 const mainAlias = 'main';
 const roles = ['author', 'reviewer', 'tester', 'operator'];
@@ -55,7 +56,20 @@ function sendTarget({ alias, requestId }: Record<string, unknown>) {
 }
 
 function messageState(room: string): MessageState {
-  return { room, cursor: 0, prekeys: {}, sends: {}, outgoing: {}, incoming: {}, seen: {}, sessionAcks: {} };
+  return { room, cursor: 0, prekeys: {}, sends: {}, outgoing: {}, incoming: {}, seen: {}, sessionAcks: {}, quarantined: {} };
+}
+
+export async function refreshProfile(access: Pick<Access, 'state' | 'save' | 'refresh'>) {
+  // Refresh may write a new signed directory before the inbox client is created.
+  const projects: Record<string, ProjectPin> = access.state.projects ?? {};
+  const states = [access.state.messages as MessageState | undefined,
+    ...Object.values(projects).map(({ messages }) => messages)];
+  let changed = false;
+  for (const state of states) {
+    if (state && pruneReceiveState(state)) changed = true;
+  }
+  if (changed) await access.save();
+  return access.refresh();
 }
 
 export function createClient(access: Access) {
@@ -121,8 +135,8 @@ export function createClient(access: Access) {
     if (previous?.log.length === log.length) return previous.messages;
     let messages = previous?.messages ?? messageState(room.id);
     if (previous && memberSince(room, main.own)! > previous.log.length) {
-      const { prekeys, seen, sends } = messages;
-      messages = { ...messageState(room.id), prekeys, seen,
+      const { prekeys, seen, sends, quarantined } = messages;
+      messages = { ...messageState(room.id), prekeys, seen, quarantined: quarantined ?? {},
         sends: Object.fromEntries(Object.entries(sends).filter(([, record]) => record.receipt)),
       };
       polls.delete(room.id);
@@ -415,6 +429,11 @@ export function createClient(access: Access) {
             return result;
           } catch (error) {
             access.signal.throwIfAborted();
+            if (error instanceof ReceiveCapacityError) {
+              failed.add(id);
+              failure ??= error;
+              return;
+            }
             if (id === main.room.id || error instanceof AccessDenied) throw error;
             failed.add(id);
             unavailable.add(id);
