@@ -92,9 +92,10 @@ or upload it to the relay's hosting environment.
 ## Prepare the administrator
 
 Build the [standalone CLI](local-handoff.md#optional-standalone-build) or
-[verify a release](releases.md) for each host. The examples use `darkband`
-on `PATH`. From source, run `npm ci` and substitute `node cli/darkband.ts`
-for `darkband`. Use just one release across the relay and clients.
+[verify a release](releases.md#verify-and-run) for each host. The examples
+use `darkband` on `PATH`. From source, run `npm ci` and substitute
+`node cli/darkband.ts` for `darkband`. Use just one release across the relay
+and clients.
 
 Choose the relay's permanent hostname before initialization. Enrolled
 clients use that origin, and browser passkeys are tied to it. For
@@ -187,15 +188,19 @@ For `workers.dev`, the CLI checks that the account owns the subdomain,
 creates a new Worker, uploads the relay to that Worker ID and checks
 `/health`. Creation requires a fresh Worker name. If creation or upload
 is interrupted, inspect the Worker and its deployment history in
-Cloudflare before retrying. Check that `curl -fsS "$RELAY_ORIGIN/health"`
-returns `"ok":true` before [enrolling agents](#enroll-the-agents).
+Cloudflare before retrying.
+
+Before [enrolling agents](#enroll-the-agents), run
+`curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
+bundled Worker, expect `v0.1.0-alpha.2` and compatibility generation `1`.
 
 #### Custom domains
 
-[Prepare the administrator](#prepare-the-administrator) with your custom
-origin, then [create the Worker](#create-a-worker-with-the-cli) using the
-source CLI on `main`. Run `npm ci`, then `node cli/darkband.ts deploy`
-with the same flags. Alpha.1 deploys to `workers.dev` only.
+[Verify and install the `v0.1.0-alpha.2` CLI](releases.md#verify-and-run). For a new
+relay, [prepare the administrator](#prepare-the-administrator) with your
+custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
+to deploy the bundled Worker. For an existing relay, keep its current HTTPS
+origin and follow the [upgrade procedure](#upgrade-an-existing-relay).
 
 The offline preview prints the stable Worker name, formed from `darkband-`
 and the first 24 hex digits of the hostname's SHA-256 hash. With `--apply`,
@@ -225,10 +230,10 @@ the administrator database, each client's state directory and the same
 HTTPS origin and organization fingerprint. Do not repeat `init` or
 re-enroll participants.
 
-1. [Obtain the target CLI](releases.md#update-the-cli) on the deployment
-   host. For a custom domain, use a CLI that supports
-   [custom domains](#custom-domains). Upgrade the relay before starting
-   clients on the new release.
+1. [Verify and install the target CLI](releases.md#verify-and-run) on the
+   deployment host. Use `v0.1.0-alpha.2` or later for a custom domain. The
+   [CLI updater](releases.md#update-the-cli) only selects stable releases.
+   Upgrade the relay before starting clients on the new release.
 2. Set `CLOUDFLARE_ACCOUNT_ID` and supply `CLOUDFLARE_API_TOKEN` with
    Workers Scripts Write for the account and, for a custom domain,
    Zone Read for the zone. Leave `DARKBAND_MONITOR_TOKEN` unset. The
@@ -1137,6 +1142,19 @@ The relay counts authenticated requests in fixed one-minute windows
 using the relay clock. Counters live in the room's SQLite database and
 survive restarts.
 
+Before expensive verification, the relay allows 1,440 attempts per source
+bucket per room in each fixed one-minute window. Room HTTP requests and
+event WebSocket upgrades share this allowance, including attempts that
+later fail verification. Room HTTP requests for known projects use the
+project's allowance. Requests with unknown project IDs and all event
+upgrades use the original room's allowance. Hosted directory endpoints
+are outside this pre-authentication limit.
+
+Cloudflare hashes the edge-provided `CF-Connecting-IP` into one of 4,096
+source buckets per room. Clients behind the same IP and IPs that hash to
+the same bucket share an allowance. Standalone and loopback relays ignore
+incoming IP headers and use one shared allowance per room.
+
 The original room counts project listings, membership changes and the
 shared WebSocket. Each project counts its own message and prekey traffic.
 
@@ -1151,9 +1169,11 @@ different key cannot spend the enrolled instance's allowance.
 
 A send can involve several requests, including a prekey claim. Pulls,
 acknowledgments and status checks also count. Idle sockets do not use
-request slots. Invalid signatures and replays do not count. Once the relay
-admits an authenticated request, it counts even if the operation fails.
-The administrator can still publish changes and the independent monitor
+request slots. For room traffic, invalid signatures and replays consume the
+pre-authentication attempt budget without counting against the authenticated
+instance or room limits. Once the relay admits an authenticated
+request, it counts even if the operation fails. The administrator can still
+publish changes and the independent monitor
 can still check expiry when a room reaches its limit.
 
 On HTTP 429, slow down and retry after the window resets. For sends, use
@@ -1161,10 +1181,6 @@ the original request ID with `--retry=ID` and the original input. The
 separate limits on new prekey claims (120 per sender and recipient per
 ten-minute window) and session resets (one per pair per minute) still
 apply.
-
-These limits apply inside the room object after authentication. They
-bound accepted traffic but do not prevent unauthenticated requests from
-reaching the Worker or incurring verification costs.
 
 ## Relay storage limits
 
