@@ -36,6 +36,44 @@ async function loadWorker(t) {
   return import("../relay/worker.mjs");
 }
 
+test("pre-auth budgets ignore untrusted proxy headers and unknown room IDs across HTTP and events", async (t) => {
+  const { Room, default: worker } = await loadWorker(t);
+  const origin = "https://relay.example";
+  const id = () => encode(crypto.getRandomValues(new Uint8Array(32)));
+  const project = id();
+  let clock = now();
+  t.mock.method(Date, "now", () => clock * 1000);
+  for (const flag of ["DARKBAND_STANDALONE_RELAY", "DARKBAND_LOOPBACK_RELAY"]) {
+    const db = new DatabaseSync(":memory:");
+    globalThis[flag] = true;
+    try {
+      const env = { DARKBAND_MASTER_SHA256: "ab".repeat(32), DARKBAND_RELAY_ORIGIN: origin };
+      const room = new Room(sqliteRoomContext(db), env);
+      env.ROOMS = { getByName: () => room };
+      const attempt = (roomId, source, event = false) => {
+        const headers = { "CF-Connecting-IP": source, "X-Forwarded-For": source };
+        return worker.fetch(new Request(`${origin}/v1/${roomId}/${event ? "events" : "pull"}`, event
+          ? { headers: { ...headers, Upgrade: "websocket" } }
+          : { method: "POST", headers, body: "{}" }), env);
+      };
+      assert.equal((await attempt(id(), "192.0.2.1")).status, 400);
+      db.exec("UPDATE request_rates SET count = 1439");
+      assert.equal((await attempt(id(), "192.0.2.2", true)).status, 401);
+      assert.equal((await attempt(id(), "192.0.2.3")).status, 429);
+      assert.equal((await attempt(id(), "192.0.2.4", true)).status, 429);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 1);
+      db.prepare("INSERT INTO projects VALUES (?, '[]', 1)").run(project);
+      assert.equal((await attempt(project, "192.0.2.1")).status, 400);
+      clock += 60;
+      assert.equal((await attempt(id(), "192.0.2.1")).status, 400);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 1);
+    } finally {
+      delete globalThis[flag];
+      db.close();
+    }
+  }
+});
+
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");

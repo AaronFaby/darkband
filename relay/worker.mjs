@@ -52,6 +52,13 @@ function hexSecret(value) {
   return typeof value === "string" && value.length === 64 && !/[^0-9a-f]/.test(value) ? value : undefined;
 }
 
+function edgeSource(request) {
+  // Only Cloudflare supplies a trusted client address. Existing reverse proxies may pass arbitrary headers.
+  if ((typeof DARKBAND_STANDALONE_RELAY !== "undefined" && DARKBAND_STANDALONE_RELAY) ||
+      (typeof DARKBAND_LOOPBACK_RELAY !== "undefined" && DARKBAND_LOOPBACK_RELAY)) return null;
+  return request.headers.get("CF-Connecting-IP");
+}
+
 function fields(value, names) {
   require(value !== null && typeof value === "object" && !Array.isArray(value) &&
     Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name)),
@@ -372,7 +379,7 @@ export class Room extends DurableObject {
       const route = eventRoutes.exec(url.pathname);
       require(this.pin && request.method === "GET" && route && !url.search, 404, "not_found");
       require(request.headers.get("Upgrade")?.toLowerCase() === "websocket", 426, "upgrade_required");
-      await this.#acceptRequestAttempt(route[1], request.headers.get("CF-Connecting-IP"));
+      await this.#acceptRequestAttempt(edgeSource(request));
       const [protocol, encodedAuth, extra] = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((value) => value.trim()) ?? [];
       require(protocol === EVENTS_PROTOCOL && encodedAuth && encodedAuth.length <= 8192 && extra === undefined, 401, "invalid_auth");
       const auth = await verified(() => JSON.parse(decoder.decode(decode(encodedAuth))), 401, "invalid_auth");
@@ -523,15 +530,17 @@ export class Room extends DurableObject {
     require(count <= limit, 429, error);
   }
 
-  async #acceptRequestAttempt(room, source) {
-    const identity = await hash(utf8.encode(source ?? ""));
+  async #acceptRequestAttempt(source, roomId) {
+    // Two base64url digits bound each room to 4,096 source buckets. Never allocate a scope for an unknown path.
+    const bucket = source ? (await hash(utf8.encode(source))).slice(0, 2) : "shared";
+    const project = roomId && this.pin && first(this.sql, "SELECT id FROM projects WHERE id = ?", roomId);
     const now = nowSeconds();
     const window = Math.floor(now / 60);
     if (this.#preauthWindow !== window) {
       this.sql.exec("DELETE FROM request_rates WHERE scope LIKE 'preauth:%' AND window < ?", window);
       this.#preauthWindow = window;
     }
-    this.#limitRequest(`preauth:${room}:${identity}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+    this.#limitRequest(`preauth:${project?.id ?? "root"}:${bucket}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
   }
 
   #acceptRoomRequest(room, caller, auth, now) {
@@ -883,7 +892,7 @@ export class Room extends DurableObject {
   async request(path, origin, envelope, { project, source } = {}) {
     try {
       const [, roomId, operation] = routes.exec(path);
-      if (!project) await this.#acceptRequestAttempt(roomId, source);
+      if (!project) await this.#acceptRequestAttempt(source, roomId);
       const { auth, body } = fields(envelope, ["auth", "body"]);
       const input = json(body);
       const saved = first(this.sql, "SELECT manifest FROM room WHERE singleton = 1");
@@ -1420,7 +1429,7 @@ export default {
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
         ? await stub.directoryRequest(hosted[1], url.origin, envelope)
-        : await stub.request(path, url.origin, envelope, { source: request.headers.get("CF-Connecting-IP") });
+        : await stub.request(path, url.origin, envelope, { source: edgeSource(request) });
       return Response.json(result, { status, headers });
     } catch (error) {
       const { status, result } = failure(error, "worker");
