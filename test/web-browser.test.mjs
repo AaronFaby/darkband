@@ -293,13 +293,26 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.deepEqual(await page.evaluate(() => window.accessTitles), ['Checking access', 'Open live inbox']);
   assert.equal(await page.locator('#access-instance').textContent(), instance);
   assert.equal(hasPull(), false);
-  const compact = page.waitForResponse(async (response) => response.ok() && new URL(response.url()).pathname.endsWith('/pull')
-    && (await response.json()).seq === secondSequence);
-  await confirm();
-  const { wire } = await (await compact).json();
-  const envelope = parseEnvelopes(wire).find(({ recipientInstance }) => base64url(recipientInstance) === instance);
+  let compactWire;
+  // Chromium can discard the body before a response event handler reads it.
+  const captureCompact = async (route) => {
+    const response = await route.fetch();
+    if (response.ok()) {
+      const { seq, wire } = await response.json();
+      if (seq === secondSequence) compactWire = wire;
+    }
+    await route.fulfill({ response });
+  };
+  await page.route('**/pull', captureCompact);
+  try {
+    await confirm();
+    await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
+  } finally {
+    await page.unroute('**/pull', captureCompact);
+  }
+  assert.ok(typeof compactWire === 'string' && compactWire.length > 0, 'The resumed pull did not capture the expected wire');
+  const envelope = parseEnvelopes(compactWire).find(({ recipientInstance }) => base64url(recipientInstance) === instance);
   assert.equal(envelope?.hasSetup, false);
-  await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
   await toCLI(secondReply);
   assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
   assert.ok(posts.some((request) => new URL(request.url()).pathname.endsWith('/send')));
