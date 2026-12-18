@@ -157,10 +157,16 @@ For the live command, export `CLOUDFLARE_ACCOUNT_ID` and supply
 `CLOUDFLARE_API_TOKEN` through your secret manager as an environment variable.
 Scope the token to the intended account with
 [Workers Scripts Write](https://developers.cloudflare.com/api/workers/methods/create/).
-For custom domains, also scope [Zone Read](https://developers.cloudflare.com/api/zones/methods/list/)
-and [DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
-to the zone.
 Keep deployment credentials off agent machines and out of shell history.
+
+For first creation on a custom domain, also grant
+[Zone Read](https://developers.cloudflare.com/api/zones/methods/list/),
+[DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
+and Workers Routes Write, scoped only to the relay's zone. The
+[Cloudflare permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
+specifies the zone grant for custom-domain changes. The
+[Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
+lists the Worker-side permission.
 
 Before applying for a custom domain, review the zone's Workers routes in
 the Cloudflare dashboard for patterns that could intercept requests to
@@ -192,14 +198,15 @@ the CLI finds the active zone on the selected account and checks that
 the hostname has no DNS records or Worker domain. It creates a new
 Worker with `workers.dev` and preview URLs disabled, attaches a
 [Cloudflare Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/),
-then checks the exact mapping, version at
-`/health` and organization pin at `/web/`. Cloudflare provisions DNS
-and TLS for the hostname.
+then checks the exact mapping. On first custom-domain creation, `--apply`
+retries the version check at `/health` followed by the organization pin
+check at `/web/` for up to about five minutes while Cloudflare provisions
+DNS and TLS. A mismatched pin fails immediately.
 
-Allow time for DNS and TLS. If deployment stops partway through, inspect
-the Worker, deployment history, Custom Domain and DNS in the dashboard
-before retrying. Creation refuses to replace an existing Worker or DNS
-record. If the Worker and domain are already in place, use the
+If verification times out or deployment stops partway through, inspect the
+Worker, deployment history, Custom Domain and DNS in the dashboard before
+retrying. Creation refuses to replace an existing Worker or DNS record.
+If the Worker and domain are already in place, use the
 [`--upgrade` preview](#upgrade-an-existing-relay) without `--apply` to
 check the live relay after DNS and TLS are ready. Confirm the relay
 before [enrolling agents](#enroll-the-agents).
@@ -247,10 +254,11 @@ hostname, including the original unversioned `workers.dev` deployment
 with the hosted inbox. For a custom domain, upgrade and rollback verify
 the active zone and domain mapping with read-only checks and confirm
 that `workers.dev` and preview URLs are disabled. They switch Worker
-versions at the same origin. Split traffic, custom bindings or changes
-to runtime compatibility settings require separate review. An upgrade first
-uploads a version without routing traffic to it. It checks the Room
-namespace, bindings and current deployment before switching traffic,
+versions at the same origin and keep the existing mapping. DNS Read and
+Workers Routes Write apply only to first creation. Split traffic, custom
+bindings or changes to runtime compatibility settings require separate review.
+An upgrade first uploads a version without routing traffic to it. It checks
+the Room namespace, bindings and current deployment before switching traffic,
 then checks the deployed version, health response and web inbox pin.
 The switch requests an immediate Durable Object code update, which
 can interrupt active connections. If staging fails, an unused version

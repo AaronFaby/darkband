@@ -1,5 +1,5 @@
 import { hash } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { isHttpsRelayOrigin } from '../src/local.ts';
 import { hostedDeployment } from './hosted-admin.ts';
@@ -118,8 +118,12 @@ async function cloudflareResponse(
   if (!response.ok || envelope?.success !== true) {
     const code: unknown = Array.isArray(envelope?.errors) ? envelope.errors[0]?.code : undefined;
     const detail = typeof code === 'number' && Number.isSafeInteger(code) ? `, code ${code}` : '';
-    const permission = url.startsWith(`${api}/zones`)
-      ? `Check ${url.includes('/dns_records') ? 'DNS' : 'Zone'} Read access to the relay zone` : credentialHelp;
+    let permission = credentialHelp;
+    if (url.startsWith(`${api}/zones`)) {
+      permission = `Check ${url.includes('/dns_records') ? 'DNS' : 'Zone'} Read access to the relay zone`;
+    } else if (method === 'PUT' && url.endsWith('/workers/domains')) {
+      permission = 'Check Workers Scripts Write on the account and Workers Routes Write on the relay zone to attach a Custom Domain';
+    }
     const permissionHelp = response.status === 401 || response.status === 403 ? `. ${permission}` : '';
     throw new CloudflareError(`${operation} failed (HTTP ${response.status}${detail})${permissionHelp}`, response.status);
   }
@@ -203,9 +207,11 @@ async function relayGet(url: string): Promise<Response | undefined> {
   await response?.body?.cancel().catch(() => {});
 }
 
+const relayDelays = [0, 1000, 2000, 4000, 4000, 4000];
+
 async function healthyRelay(relay: string, id: string, tag: string | undefined, wait = true): Promise<boolean> {
-  for (const delay of wait ? [0, 1000, 2000, 4000, 4000, 4000] : [0]) {
-    if (delay > 0) await sleep(delay);
+  for (const delay of wait ? relayDelays : [0]) {
+    if (delay > 0) await timers.setTimeout(delay);
     const response = await relayGet(`${relay}/health`);
     if (!response) continue;
     const result = await responseJSON(response, 1024).catch(() => undefined);
@@ -220,10 +226,11 @@ async function healthyRelay(relay: string, id: string, tag: string | undefined, 
   return false;
 }
 
-async function webHasPin(relay: string, pin: string): Promise<boolean> {
+// An unavailable or interrupted page can be retried. A completed page without the pin cannot.
+async function webHasPin(relay: string, pin: string): Promise<boolean | undefined> {
   const response = await relayGet(`${relay}/web/`);
   const reader = response?.body?.getReader();
-  if (!reader) return false;
+  if (!reader) return undefined;
   const decoder = new TextDecoder();
   let page = '';
   try {
@@ -235,10 +242,28 @@ async function webHasPin(relay: string, pin: string): Promise<boolean> {
     }
     return false;
   } catch {
-    return false;
+    return undefined;
   } finally {
     await reader.cancel().catch(() => {});
   }
+}
+
+async function waitForCustomDomain(relay: string, id: string, pin: string) {
+  // Account for time spent in network requests as well as the retry delays.
+  const deadline = performance.now() + 300_000;
+  let healthy = false;
+  for (const delay of [...relayDelays, ...Array<number>(19).fill(15_000)]) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    if (delay > 0) await timers.setTimeout(Math.min(delay, remaining));
+    healthy = await healthyRelay(relay, id, releaseVersion, false);
+    if (!healthy) continue;
+    const pinned = await webHasPin(relay, pin);
+    if (pinned) return;
+    if (pinned === false) break;
+  }
+  if (healthy) throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
+  throw new Error(`Could not verify ${relay}/health. Check DNS and TLS provisioning`);
 }
 
 function fullDeployment(value: unknown) {
@@ -566,9 +591,7 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
         hostname: domain.hostname, zone_id: domain.zoneId, service: name, enabled: true, previews_enabled: false,
       }, 'PUT');
       const id = domainId(attached, domain, name);
-      if (!await healthyRelay(relay, version.id, releaseVersion) || !await webHasPin(relay, masterHash)) {
-        throw new Error(`Could not verify ${relay}/health and the web inbox pin. Check DNS and TLS provisioning`);
-      }
+      await waitForCustomDomain(relay, version.id, masterHash);
       await verifyCustomWorker(version.id);
       if (await readDomain(workers, token, domain, name) !== id) throw new Error('Custom domain changed during setup');
     } catch (error) {

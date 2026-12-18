@@ -99,6 +99,11 @@ test('CLI reports the dev build and validates update and deployment flags withou
   cli(['update', '--state-dir', 'state'], { failure: /Unexpected or repeated option --state-dir/ });
   cli(['update', '--check', '--check'], { failure: /Unexpected or repeated option --check/ });
   cli(['update', '--check', '--rollback'], { failure: /Usage: darkband update/ });
+  const deployHelp = cli(['deploy', '--help']);
+  assert.match(deployHelp, /Workers Scripts Write/);
+  assert.match(deployHelp, /Zone Read/);
+  assert.match(deployHelp, /DNS Read/);
+  assert.match(deployHelp, /Workers Routes Write/);
   cli(['deploy', '--upgrade', '--rollback'], { failure: /Usage: darkband deploy/ });
   assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
 });

@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import timers from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { deploy } from '../cli/deploy.ts';
 import { openState, setMetadata } from '../cli/state.ts';
@@ -103,8 +104,15 @@ test('deployment validates hosted state before using credentials or the network'
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('apply creates the named relay, deploys to the created ID, and waits for health', async (t) => {
+function recordDelays(t: TestContext) {
+  const delays: number[] = [];
+  t.mock.method(timers, 'setTimeout', async (ms = 0) => { delays.push(ms); });
+  return delays;
+}
+
+test('apply creates the named relay, deploys to the created ID, and keeps the short workers.dev wait', async (t) => {
   credentials(t);
+  const delays = recordDelays(t);
   const state = administrator(t);
   const stateFile = join(state, 'state.sqlite');
   const before = readFileSync(stateFile);
@@ -117,7 +125,7 @@ test('apply creates the named relay, deploys to the created ID, and waits for he
     if (url === `${relay}/health`) {
       assert.ok(!headers.has('authorization'));
       healthChecks++;
-      return healthChecks === 1 ? Response.json({ ok: false }, { status: 503 })
+      return healthChecks !== 2 ? Response.json({ ok: false }, { status: 503 })
         : Response.json({ ok: true, version, compatibility, workerVersionId: oldVersion });
     }
     assert.equal(headers.get('authorization'), `Bearer ${apiToken}`);
@@ -155,6 +163,10 @@ test('apply creates the named relay, deploys to the created ID, and waits for he
   assert.match(output, /Relay ready.*staging-darkband/);
   assert.match(output, /darkband enroll --from INVITE/);
   assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
+
+  delays.length = 0;
+  await assert.rejects(deploy(state, true), /did not become healthy/);
+  assert.deepEqual(delays, [1000, 2000, 4000, 4000, 4000]);
 });
 
 function customSetup(t: TestContext) {
@@ -165,6 +177,7 @@ function customSetup(t: TestContext) {
   const scenario = {
     zones: [zone], occupied: false, dnsConflict: false, raced: false, workersDev: false,
     attached: { ...mapping }, observed: { ...mapping }, pin: masterHash, active: newVersion,
+    unhealthyChecks: 0, unavailablePages: 0, attachStatus: 200,
     dnsResponse: undefined as Response | undefined,
   };
   const fetch = t.mock.method(globalThis, 'fetch', async (url: string, request: RequestInit) => {
@@ -172,8 +185,12 @@ function customSetup(t: TestContext) {
     const headers = new Headers(request.headers);
     if (url.startsWith(customRelay)) {
       assert.ok(!headers.has('authorization'));
-      if (url === `${customRelay}/health`) return Response.json({ ok: true, workerVersionId: newVersion, version, compatibility });
+      if (url === `${customRelay}/health`) {
+        if (scenario.unhealthyChecks-- > 0) return new Response(null, { status: 503 });
+        return Response.json({ ok: true, workerVersionId: newVersion, version, compatibility });
+      }
       assert.equal(url, `${customRelay}/web/`);
+      if (scenario.unavailablePages-- > 0) return new Response(null, { status: 503 });
       return new Response(`<meta name="darkband-master" content="${scenario.pin}">`);
     }
     assert.equal(headers.get('authorization'), `Bearer ${apiToken}`);
@@ -205,6 +222,9 @@ function customSetup(t: TestContext) {
     }
     assert.equal(url, `${workers}/domains`);
     assert.deepEqual(body, domain);
+    if (scenario.attachStatus !== 200) {
+      return Response.json({ success: false, errors: [{ message: `${apiToken} ${monitorToken}` }] }, { status: scenario.attachStatus });
+    }
     return success(scenario.attached);
   });
   return { state, writes, scenario, messages, fetch };
@@ -224,6 +244,45 @@ test('custom domain deploy creates a private Worker before attaching and verifyi
   assert.ok(output.includes(`Relay ready at ${customRelay}`));
   assert.ok(!output.includes(apiToken) && !output.includes(monitorToken));
 });
+
+test('custom creation waits past the workers.dev budget for health and a reachable inbox without reattaching', async (t) => {
+  const { state, scenario, writes, messages } = customSetup(t);
+  const delays = recordDelays(t);
+  scenario.unhealthyChecks = 6;
+  scenario.unavailablePages = 1;
+  await deploy(state, true);
+  assert.ok(delays.reduce((sum, ms) => sum + ms, 0) > 15_000);
+  assert.deepEqual(writes, ['POST', 'POST', 'PUT']);
+  assert.ok(messages.mock.calls.some(call => call.arguments[0] === `Relay ready at ${customRelay}`));
+});
+
+test('custom creation times out on health alone after five minutes of retries', async (t) => {
+  const { state, scenario, fetch } = customSetup(t);
+  const delays = recordDelays(t);
+  scenario.unhealthyChecks = Infinity;
+  await assert.rejects(deploy(state, true), (error: Error) => {
+    assert.match(error.message, /\/health.*DNS and TLS.*was deployed/);
+    assert.doesNotMatch(error.message, /pin/);
+    return true;
+  });
+  assert.equal(delays.reduce((sum, ms) => sum + ms, 0), 300_000);
+  assert.ok(!fetch.mock.calls.some(call => call.arguments[0] === `${customRelay}/web/`));
+});
+
+for (const status of [401, 403]) {
+  test(`custom domain attach HTTP ${status} names account and zone permissions and omits secrets`, async (t) => {
+    const { state, scenario, fetch, messages } = customSetup(t);
+    scenario.attachStatus = status;
+    await assert.rejects(deploy(state, true), (error: Error) => {
+      assert.ok(error.message.includes(`Custom domain attachment failed (HTTP ${status})`));
+      assert.match(error.message, /Workers Scripts Write on the account.*Workers Routes Write on the relay zone/);
+      assert.ok(!error.message.includes(apiToken) && !error.message.includes(monitorToken));
+      return true;
+    });
+    assert.ok(!fetch.mock.calls.some(call => String(call.arguments[0]).startsWith(customRelay)));
+    assert.equal(messages.mock.callCount(), 0);
+  });
+}
 
 test('custom domain setup rejects ambiguous or foreign zones and occupied hostnames before any write', async (t) => {
   const { state, writes, scenario } = customSetup(t);
@@ -272,7 +331,13 @@ test('custom domain setup withholds readiness for a wrong mapping, inbox pin or 
   writes.length = 0;
   scenario.attached.service = customName;
   scenario.pin = '0'.repeat(64);
-  await assert.rejects(deploy(state, true), /web inbox pin.*was deployed/);
+  const delays = recordDelays(t);
+  await assert.rejects(deploy(state, true), (error: Error) => {
+    assert.match(error.message, /web inbox pin.*was deployed/);
+    assert.doesNotMatch(error.message, /\/health|DNS|TLS/);
+    return true;
+  });
+  assert.deepEqual(delays, []);
   writes.length = 0;
   scenario.pin = masterHash;
   scenario.observed.id = '2'.repeat(32);

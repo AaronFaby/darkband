@@ -138,8 +138,9 @@ function help(command?: string) {
     console.log('For a custom domain, deploy names the Worker darkband- followed by the first 24 hex characters of the hostname SHA-256 and disables workers.dev and preview URLs.');
     console.log('Use --upgrade to deploy the bundled version to an existing relay or --rollback to restore its previous Worker version.');
     console.log('Upgrade and rollback previews and all --apply operations require CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.');
-    console.log('Use a token with Workers Scripts Write for --apply. Custom domains also require Zone Read for --apply and for upgrade and rollback previews.');
-    console.log('The first --apply for a custom domain also requires DNS Read.');
+    console.log('Scope Workers Scripts Write to the Cloudflare account for --apply. Custom domains also require Zone Read scoped to the relay zone for --apply and for upgrade and rollback previews.');
+    console.log('The first --apply for a custom domain also requires DNS Read and Workers Routes Write scoped to the relay zone.');
+    console.log('First custom-domain creation retries /health and /web/ verification for up to about five minutes while DNS and TLS become ready. A mismatched organization pin fails immediately.');
     console.log('For the first deployment, set DARKBAND_MONITOR_TOKEN to a 32-byte lowercase hex secret to enable the independent monitor.');
     console.log('Unset DARKBAND_MONITOR_TOKEN when upgrading or rolling back.');
   }
