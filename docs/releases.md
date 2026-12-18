@@ -81,10 +81,12 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 **Moving from alpha.1 to alpha.2 is a manual upgrade.** [Verify and extract
 alpha.2](#verify-and-run) in a fresh directory. Keep your previous executable
-and existing state directories. For hosted rooms, upgrade the
-[Cloudflare Worker](hosted-relay.md#upgrade-an-existing-relay) or
-[standalone relay](standalone-relay.md#operate-and-upgrade) at the same
-origin before switching clients. Replace the CLI on each host, restart
+and existing state directories. For Cloudflare, install the alpha.2 CLI on
+the deployment host first and use that binary to [upgrade the bundled
+Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
+relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
+the relay archive. Keep the same HTTPS origin and check relay health
+before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
 `v0.1.0-alpha.2` and compatibility `1`. A manual replacement does not
 create an update receipt for `darkband update --rollback`.

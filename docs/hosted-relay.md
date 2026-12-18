@@ -192,11 +192,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-Alpha 2 Worker, expect `v0.1.0-alpha.2` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.2` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the Alpha 2 CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.2` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS

@@ -120,7 +120,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-For the Alpha 2 archive, expect `v0.1.0-alpha.2` and compatibility generation `1`.
+For the published archive, expect `v0.1.0-alpha.2` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical
