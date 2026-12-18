@@ -217,7 +217,6 @@ async function readVault(db: IDBDatabase, enrolling: boolean, signal: AbortSigna
     || !navigator.credentials) throw new Error('Darkband requires a browser with passkeys on the relay’s HTTPS page');
   const saved: unknown = await record(db, 'readonly', (entries) => entries.get(recordKey), signal);
   if (enrolling && saved !== undefined) throw new Error('This browser already has a Darkband profile');
-  if (!enrolling && saved === undefined) throw new Error('This browser has no Darkband profile');
   return saved === undefined ? undefined : sealedRecord(saved);
 }
 
@@ -233,7 +232,8 @@ export function useVault<T>(pending: Passkey | undefined, signal: AbortSignal, o
   void exclusive(async (db) => {
     // Another tab may have saved a profile between creation and verification.
     const ciphertext = await readVault(db, pending !== undefined, signal);
-    const metadata = pending ?? ciphertext!.passkey;
+    const metadata = pending ?? ciphertext?.passkey;
+    if (!metadata) throw new Error('This browser has no Darkband profile');
     let key: CryptoKey | undefined = await assertPasskey(metadata, signal);
     const aad = utf8.encode(JSON.stringify(['darkband/browser-vault/v1', location.origin, metadata.id,
       metadata.spki, metadata.salt, metadata.user]));

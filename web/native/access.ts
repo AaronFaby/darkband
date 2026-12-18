@@ -228,10 +228,10 @@ function passkeyError(error: unknown, signal: AbortSignal, step = 'verification'
   throw new Error('The browser could not open the encrypted Darkband vault');
 }
 
-export async function prepareRegistration(value: unknown, pin: string, signal: AbortSignal) {
+export async function prepareRegistration(value: unknown, pin: string, createSignal: AbortSignal) {
   const { grant, invite, master, name } = await checkedInvite(value, pin);
-  const pending = await preparePasskey(name, signal).catch((error: unknown) => passkeyError(error, signal, 'creation'));
-  return () => useVault(pending, signal, async ({ write }) => {
+  const pending = await preparePasskey(name, createSignal).catch((error: unknown) => passkeyError(error, createSignal, 'creation'));
+  return (signal: AbortSignal) => useVault(pending, signal, async ({ write }) => {
     await verifyInvite(invite, master, now());
     signal.throwIfAborted();
     const seed = crypto.getRandomValues(new Uint8Array(ML_DSA_SEED_BYTES));

@@ -16,7 +16,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
   const fingerprintInput = $('org-fingerprint') as HTMLInputElement;
   let controller = new AbortController();
   let invitation: { value: unknown; pin: string } | undefined;
-  let verify: (() => Promise<Access>) | undefined;
+  let verify: ((signal: AbortSignal) => Promise<Access>) | undefined;
   let access: Access | undefined;
   let approvalTimer: ReturnType<typeof setTimeout> | undefined;
   let delay = 5000;
@@ -198,7 +198,7 @@ export function setupNativeGate({ begin, check, review, lock }: {
   $('verify-passkey').addEventListener('click', () => {
     const pending = verify;
     if (pending) void run(['verify-passkey', 'cancel-invitation'], async (signal) => {
-      startApproval(await pending(), signal, true);
+      startApproval(await pending(signal), signal, true);
     });
   });
   $('unlock-passkey').addEventListener('click', () => {
