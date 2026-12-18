@@ -346,7 +346,9 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     await confirm();
     await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
   } finally {
-    await page.unroute('**/pull', captureCompact);
+    // Finish intercepted responses before removing the route. A background
+    // poll can still be inside route.fetch() when the UI assertion passes.
+    await page.unrouteAll({ behavior: 'wait' });
   }
   assert.ok(typeof compactWire === 'string' && compactWire.length > 0, 'The resumed pull did not capture the expected wire');
   const envelope = parseEnvelopes(compactWire).find(({ recipientInstance }) => base64url(recipientInstance) === instance);
@@ -629,7 +631,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       await noActiveRoom();
       assert.equal(await page.locator('#connection-label').textContent(), 'Relay connected · project rooms unavailable');
     } finally {
-      await page.unroute(listing);
+      await page.unrouteAll({ behavior: 'wait' });
     }
   } finally {
     await finishAttachment();
@@ -668,7 +670,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
       await page.keyboard.press('Escape');
       await noActiveRoom();
     } finally {
-      await page.unroute(listing);
+      await page.unrouteAll({ behavior: 'wait' });
     }
   } finally {
     await page.setViewportSize(viewport);
@@ -812,7 +814,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.equal(submissions.length, 2);
   assert.ok(submissions[0].wire);
   assert.deepEqual(submissions[1], submissions[0]);
-  await page.unroute('**/send');
+  await page.unrouteAll({ behavior: 'wait' });
   const received = JSON.parse(await inbox());
   assert.equal(received.seq, submissions[0].receipt.seq);
   assert.equal(received.msg_id, submissions[0].receipt.msg_id);
