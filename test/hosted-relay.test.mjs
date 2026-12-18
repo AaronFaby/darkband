@@ -396,17 +396,21 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await room.directoryRequest("directory", origin, unusedLookup), { status: 404, result: { error: "unknown_enrollment" } });
 
   const events = `/v1/${initial.id}/events`;
-  const handshake = (auth) => new Request(origin + events, { headers: {
+  const handshake = (auth, source = "192.0.2.1") => new Request(origin + events, { headers: {
     upgrade: "websocket",
+    "cf-connecting-ip": source,
     "sec-websocket-protocol": `darkband.v1, ${encode(Buffer.from(JSON.stringify(auth)))}`,
   } });
   clock = activeAt;
   const socketAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
   const limited = await room.fetch(handshake(socketAuth));
   assert.deepEqual([limited.status, await limited.json()], [429, { error: "instance_rate_limited" }]);
+  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope LIKE 'preauth:%'").run();
+  const attemptLimited = await room.fetch(handshake(socketAuth));
+  assert.deepEqual([attemptLimited.status, await attemptLimited.json()], [429, { error: "request_rate_limited" }]);
   rate.run(author.grant.instanceId, window, 239);
   rate.run(initial.id, window, 720);
-  const limitedRoom = await room.fetch(handshake(socketAuth));
+  const limitedRoom = await room.fetch(handshake(socketAuth, "192.0.2.2"));
   assert.deepEqual([limitedRoom.status, await limitedRoom.json()], [429, { error: "room_rate_limited" }]);
   const directPublish = (directory) => room.directoryRequest("publish", origin, { directory });
   const monitor = () => room.directoryRequest("monitor", origin, {});

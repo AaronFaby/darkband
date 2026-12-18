@@ -1137,6 +1137,11 @@ The relay counts authenticated requests in fixed one-minute windows
 using the relay clock. Counters live in the room's SQLite database and
 survive restarts.
 
+Before room, certificate and request-signature verification, the relay also
+allows 1,440 attempts per edge source and room in each fixed one-minute
+window. Accepted and rejected attempts consume this budget. Source identities
+are hashed before they are stored.
+
 The original room counts project listings, membership changes and the
 shared WebSocket. Each project counts its own message and prekey traffic.
 
@@ -1151,9 +1156,11 @@ different key cannot spend the enrolled instance's allowance.
 
 A send can involve several requests, including a prekey claim. Pulls,
 acknowledgments and status checks also count. Idle sockets do not use
-request slots. Invalid signatures and replays do not count. Once the relay
-admits an authenticated request, it counts even if the operation fails.
-The administrator can still publish changes and the independent monitor
+request slots. Invalid signatures and replays do not count against the
+authenticated instance or room limits, but they do consume the
+pre-authentication attempt budget. Once the relay admits an authenticated
+request, it counts even if the operation fails. The administrator can still
+publish changes and the independent monitor
 can still check expiry when a room reaches its limit.
 
 On HTTP 429, slow down and retry after the window resets. For sends, use
@@ -1162,9 +1169,9 @@ separate limits on new prekey claims (120 per sender and recipient per
 ten-minute window) and session resets (one per pair per minute) still
 apply.
 
-These limits apply inside the room object after authentication. They
-bound accepted traffic but do not prevent unauthenticated requests from
-reaching the Worker or incurring verification costs.
+The pre-authentication budget applies inside the room object before expensive
+verification. It bounds forged traffic reaching certificate-chain and ML-DSA
+verification while retaining the authenticated limits for accepted traffic.
 
 ## Pause or resume sends
 

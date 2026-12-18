@@ -26,6 +26,7 @@ const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
+const PREAUTH_REQUESTS_PER_MINUTE = 1440;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
@@ -105,6 +106,7 @@ export class Room extends DurableObject {
   #directory;
   #inbox;
   #prekeys;
+  #preauthWindow;
   #projectOrder = Promise.resolve();
 
   constructor(ctx, env) {
@@ -288,7 +290,7 @@ export class Room extends DurableObject {
           "root = excluded.root,ticket = excluded.ticket,epoch = excluded.epoch", id, root.id, ticket, roomEpoch(room));
         this.sql.exec("INSERT OR IGNORE INTO room VALUES (1,?)", JSON.stringify(directory.manifest));
       });
-      const response = await this.request(path, origin, envelope, { room, directory, ticket });
+      const response = await this.request(path, origin, envelope, { project: { room, directory, ticket } });
       return { response, notices: this.sql.exec("SELECT recipient,ticket,epoch,seq,seq_epoch FROM project_notices").toArray() };
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
@@ -370,6 +372,7 @@ export class Room extends DurableObject {
       const route = eventRoutes.exec(url.pathname);
       require(this.pin && request.method === "GET" && route && !url.search, 404, "not_found");
       require(request.headers.get("Upgrade")?.toLowerCase() === "websocket", 426, "upgrade_required");
+      await this.#acceptRequestAttempt(route[1], request.headers.get("CF-Connecting-IP"));
       const [protocol, encodedAuth, extra] = request.headers.get("Sec-WebSocket-Protocol")?.split(",").map((value) => value.trim()) ?? [];
       require(protocol === EVENTS_PROTOCOL && encodedAuth && encodedAuth.length <= 8192 && extra === undefined, 401, "invalid_auth");
       const auth = await verified(() => JSON.parse(decoder.decode(decode(encodedAuth))), 401, "invalid_auth");
@@ -518,6 +521,17 @@ export class Room extends DurableObject {
       scope, Math.floor(now / 60),
     );
     require(count <= limit, 429, error);
+  }
+
+  async #acceptRequestAttempt(room, source) {
+    const identity = await hash(utf8.encode(source ?? ""));
+    const now = nowSeconds();
+    const window = Math.floor(now / 60);
+    if (this.#preauthWindow !== window) {
+      this.sql.exec("DELETE FROM request_rates WHERE scope LIKE 'preauth:%' AND window < ?", window);
+      this.#preauthWindow = window;
+    }
+    this.#limitRequest(`preauth:${room}:${identity}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
   }
 
   #acceptRoomRequest(room, caller, auth, now) {
@@ -866,9 +880,10 @@ export class Room extends DurableObject {
       AND NOT ${PrekeyPool.hasLiveClaim("messages.sender", "messages.msg_id")}`, now, ...bindings, now, now);
   }
 
-  async request(path, origin, envelope, project) {
+  async request(path, origin, envelope, { project, source } = {}) {
     try {
       const [, roomId, operation] = routes.exec(path);
+      if (!project) await this.#acceptRequestAttempt(roomId, source);
       const { auth, body } = fields(envelope, ["auth", "body"]);
       const input = json(body);
       const saved = first(this.sql, "SELECT manifest FROM room WHERE singleton = 1");
@@ -1405,7 +1420,7 @@ export default {
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
         ? await stub.directoryRequest(hosted[1], url.origin, envelope)
-        : await stub.request(path, url.origin, envelope);
+        : await stub.request(path, url.origin, envelope, { source: request.headers.get("CF-Connecting-IP") });
       return Response.json(result, { status, headers });
     } catch (error) {
       const { status, result } = failure(error, "worker");
