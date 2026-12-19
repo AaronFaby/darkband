@@ -149,7 +149,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.5', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.6', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -203,7 +203,8 @@ test('public docs agree on the current release and compatibility generation', ()
 
 test('published client features no longer carry source-only caveats', () => {
   for (const file of ['README.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
-    'docs/web-inbox.md', 'docs/security-model.md', 'skills/darkband/SKILL.md']) {
+    'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md',
+    'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
     const relevant = file === 'docs/security-model.md'
       ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
@@ -212,6 +213,7 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\bpredates this (?:feature|command)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:in|on|with) (?:a )?(?:current )?source builds?\b/i, file);
     assert.doesNotMatch(prose, /\bsource builds (?:after|include|keep|restore|can restore)\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
   }
 });
 

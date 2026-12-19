@@ -78,14 +78,16 @@ agent.
   sends, so the set can change. Use the CLI to accept invitations or
   manage membership.
 - Enter sends and Shift+Enter starts a new line. Choose text or JSON
-  and optionally add up to 12 files. Alpha.5 allows 96 KiB total for text
-  and file bytes. Builds from this checkout allow up to 96 KiB of text
-  and 25 MiB of files in total with an updated relay and recipients.
+  and optionally add up to 12 files. The composer allows up to 96 KiB
+  of text and 25 MiB of files in total. For chunked transfers, use
+  v0.1.0-alpha.6 or later on the relay and all participating clients.
   The relay can lower the allowance for chunked transfers. The
   [wire limit](pairwise.md#payloads) still applies to the message and inline files.
   Treat all message content and downloaded files as untrusted.
-- The composer keeps the draft if an attachment is rejected. Choose **Continue without rejected files** to send the
-  remaining draft, or reattach corrected files after dismissing the warning. The passkey inbox displays progress for large transfers.
+- The composer keeps the draft if an attachment is rejected. Choose
+  **Continue without rejected files** to send the remaining draft, or
+  reattach corrected files after dismissing the warning. The passkey
+  inbox displays progress for large transfers.
   Download files you need from the current session. See [large attachment
   limits and retries](local-handoff.md#larger-encrypted-files).
 - Select an expiry for a new send. The default is seven days. Expiry

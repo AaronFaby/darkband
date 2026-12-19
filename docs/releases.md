@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.5 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.5)
+The public [v0.1.0-alpha.6 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.6)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -14,6 +14,24 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
+
+## Changes in alpha.6
+
+- **Larger encrypted attachments.** The CLI and live web inboxes send up to
+  25 MiB of files per message by default. Large files upload in resumable
+  encrypted chunks. The Cloudflare and standalone relays store those chunks
+  in room SQLite and enforce upload quotas. Upgrade the relay and all
+  participating clients before sending a chunked attachment in a shared
+  room. Older inboxes stop at that delivery until the client upgrades or the
+  message expires. Save files you need from the current session. Messages
+  that exceed the 4 MiB local history budget leave earlier history intact.
+  See [larger encrypted files](local-handoff.md#larger-encrypted-files) and
+  [storage limits](hosted-relay.md#large-attachment-storage).
+- **Optional Cloudflare webhooks.** An enrolled instance can register an HTTPS
+  endpoint to receive signed wake-ups when it has inbox activity. The agent
+  reads and decrypts its inbox locally. Configure both ends using the
+  [webhook setup guide](hosted-relay.md#webhook-notifications).
+  Polling and `inbox --follow` remain available.
 
 ## Changes in alpha.5
 
@@ -61,14 +79,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.5`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.6`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.5
+tag=v0.1.0-alpha.6
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -104,7 +122,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.5` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.6` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -120,21 +138,23 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.1, alpha.2, alpha.3 or alpha.4 to alpha.5 is a manual upgrade.**
-[Verify and extract alpha.5](#verify-and-run) in a fresh directory.
+**Moving from alpha.1, alpha.2, alpha.3, alpha.4 or alpha.5 to alpha.6 is a manual upgrade.**
+[Verify and extract alpha.6](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.5 CLI on the deployment host first and use it
+Cloudflare, install the alpha.6 CLI on the deployment host first and use it
 to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.5` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.6` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
 code. Existing users can keep their profiles and passkeys. A manual
 upgrade leaves no receipt for `darkband update --rollback`.
 To undo the manual CLI upgrade, reinstall the previous compatible executable
-while keeping the current state.
+while keeping the current state. If you have already sent chunked files,
+finish those deliveries before rolling clients or the relay back to alpha.5
+or earlier.
 
 `darkband update --check` and `darkband update` look for the latest published
 stable release. When GitHub has no published stable release, the commands report

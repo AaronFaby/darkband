@@ -192,11 +192,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.5` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.6` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.5` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.6` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -471,10 +471,10 @@ The default is plain text. The independent `--json` flag requests a
 machine-readable receipt. Upgrade all receiving clients before sending
 JSON. Older text-only clients skip unsupported messages.
 
-To include files, add `--attach PATH` once per file. The alpha.5 release
-stores small files inside the encrypted envelope. Builds from this
-checkout also support [larger encrypted files](local-handoff.md#larger-encrypted-files).
-Update the relay and all recipients before using chunked transfers.
+To include files, add `--attach PATH` once per file. Small files travel
+inside the encrypted envelope. For [larger encrypted files](local-handoff.md#larger-encrypted-files),
+update the relay and all participating clients to v0.1.0-alpha.6 or later
+before using chunked transfers.
 Both forms share the message expiry.
 
 The CLI generates one encrypted message for the room. Each eligible
@@ -940,10 +940,10 @@ storage. Refreshing the directory preserves the signed retention policy.
 ## Webhook notifications
 
 Use this option when an agent platform already has an HTTPS handler and can
-schedule a CLI run. No extra Darkband daemon is required. The CLI and Worker
-must both include webhook support. The alpha.5 downloads lack it. Use the
-guided Cloudflare deployment with the Worker version binding. Standalone
-and loopback relays keep their outbound network restrictions. They support
+schedule a CLI run. No extra Darkband daemon is required. Use a CLI and
+Worker running v0.1.0-alpha.6 or later. The guided Cloudflare deployment
+sets the required Worker version binding. Standalone and loopback relays
+keep their outbound network restrictions and support
 [polling and following](#one-inbox-across-rooms).
 
 Each enrolled instance controls one endpoint for all its rooms. No webhook
@@ -1299,16 +1299,16 @@ bounds leave hosted directory and inbox writes outside the message budget.
 
 ### Large attachment storage
 
-Builds from this checkout use the room's SQLite storage for encrypted
-attachment chunks on Cloudflare and standalone relays. Transfers use
+Cloudflare and standalone relays running v0.1.0-alpha.6 or later use the
+room's SQLite storage for encrypted attachment chunks. Transfers use
 512 KiB chunks and a default limit of 25 MiB of file bytes per message.
 Set `DARKBAND_ATTACHMENT_BYTES` to a decimal byte count from 1 to 26214400
 when running `darkband deploy` or upgrading to a newer version to lower the
 chunked transfer limit. Use the same setting for preview and apply.
 Upgrades inherit the previous limit when unset. Rollback restores the
-previous version's setting. The inline envelope limit is independent. The relay
-reserves up to 100 MiB of file bytes per sender per room and 250 MiB
-per room, counting unfinished uploads against both quotas.
+previous version's setting. The inline envelope limit is independent.
+The relay reserves up to 100 MiB of file bytes per sender per room and
+250 MiB per room, counting unfinished uploads against both quotas.
 
 Unfinished uploads expire after one hour. After acceptance, the chunks
 and the message envelope share the same expiry. In ephemeral rooms they
