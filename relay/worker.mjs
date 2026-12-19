@@ -14,6 +14,7 @@ import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, mem
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 import { DirectoryStore } from "./directory-store.mjs";
 import { HttpError, json, require, verified } from "./http.mjs";
+import { Webhooks } from "./webhooks.mjs";
 import { Inbox, WAKE_RECOVERY_DELAY_MS } from "./inbox.mjs";
 import { MAX_PREKEYS, PrekeyPool } from "./prekey-pool.mjs";
 import { deliveryUsage, first } from "./sql.mjs";
@@ -33,7 +34,7 @@ const SENDER_MESSAGE_LIMIT = 1024;
 const SENDER_WIRE_BYTES = 8 * 1024 * 1024;
 const RECIPIENT_MESSAGE_LIMIT = 2048;
 const RECIPIENT_WIRE_BYTES = 16 * 1024 * 1024;
-const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership)$/;
+const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
@@ -118,6 +119,7 @@ async function hash(value) {
 export class Room extends DurableObject {
   #directory;
   #inbox;
+  #hooks;
   #prekeys;
   #preauthWindow;
   #projectOrder = Promise.resolve();
@@ -129,6 +131,8 @@ export class Room extends DurableObject {
     this.sql = ctx.storage.sql;
     this.#directory = new DirectoryStore(this.sql, this.pin);
     this.#inbox = new Inbox(ctx, Boolean(this.pin));
+    // Only the guided Cloudflare deployment has edge-protected outbound fetch.
+    if (this.pin && env.DARKBAND_WORKER_VERSION?.id) this.#hooks = new Webhooks(this.sql);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS nonces (
@@ -371,7 +375,7 @@ export class Room extends DurableObject {
   #nextAlarm() {
     const expires = first(this.sql, "SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
     const notice = first(this.sql, "SELECT MIN(due) AS due FROM project_notices").due;
-    return Math.min((expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline());
+    return Math.min((expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline(), this.#hooks?.nextDeadline() ?? Infinity);
   }
 
   #scheduleAlarm() {
@@ -440,7 +444,9 @@ export class Room extends DurableObject {
 
   #queueNotices(room, recipients, seq = 0) {
     if (!room.membership) {
-      this.#inbox.queue(recipients);
+      const targets = Array.from(recipients);
+      this.#inbox.queue(targets);
+      if (seq && this.#hooks) for (const recipient of targets) this.#hooks.queue(recipient);
       return;
     }
     const { ticket } = this.#projectState();
@@ -459,9 +465,12 @@ export class Room extends DurableObject {
       const recipients = [];
       for (const { recipient, ticket, epoch, seq, seq_epoch } of notices) {
         const saved = first(this.sql, `UPDATE project_members SET ticket = ?, seq = MAX(seq,CASE WHEN ? >= joined THEN ? ELSE 0 END)
-          WHERE room = ? AND recipient = ? AND ? >= joined AND ticket < ? RETURNING recipient`,
+          WHERE room = ? AND recipient = ? AND ? >= joined AND ticket < ? RETURNING recipient,joined`,
         ticket, seq_epoch, seq, id, recipient, epoch, ticket);
-        if (saved) recipients.push(recipient);
+        if (saved) {
+          recipients.push(recipient);
+          if (seq && seq_epoch >= saved.joined) this.#hooks?.queue(recipient);
+        }
       }
       this.#inbox.queue(recipients);
       return recipients.length > 0;
@@ -492,7 +501,8 @@ export class Room extends DurableObject {
   }
 
   async #dispatchWakes(fast = false) {
-    const revision = this.#inbox.hasListeners() && this.#directory.revision();
+    const hooksDue = !fast && this.#hooks && this.#hooks.nextDeadline() <= Date.now();
+    const revision = (hooksDue || this.#inbox.hasListeners()) && this.#directory.revision();
     let room;
     try {
       if (revision) ({ room } = await this.#directory.verifiedRoom(revision.version, nowSeconds()));
@@ -501,6 +511,7 @@ export class Room extends DurableObject {
     }
     if (revision && this.#directory.revision()?.version !== revision.version) return this.#scheduleAlarm();
     this.#inbox.dispatch(room, nowSeconds(), fast);
+    if (hooksDue) await this.#hooks.dispatch(room, () => this.#directory.revision()?.version === revision?.version);
     await this.#scheduleAlarm();
   }
 
@@ -699,6 +710,7 @@ export class Room extends DurableObject {
       if (!current) this.sql.exec("INSERT INTO room VALUES (1, ?)", genesis);
       this.#directory.publish(version, origin, snapshot);
       if (current) this.#pruneExpired(committedAt, room);
+      this.#hooks?.revoke(room);
       this.#inbox.queue(room.peers.keys());
       return { ok: true, version };
     });
@@ -919,7 +931,7 @@ export class Room extends DurableObject {
       const directory = hosted?.directory;
       const room = hosted?.room ?? await verified(() => verifyRoom(json(saved?.manifest ?? candidate), now),
         saved ? 403 : 400, "invalid_room");
-      const management = operation === "rooms" || operation === "membership";
+      const management = operation === "webhook" || operation === "rooms" || operation === "membership";
       if (revision && room.id !== roomId && !management) {
         return await this.#orderedProject(() => this.#forwardProject(path, origin, envelope, roomId));
       }
@@ -943,6 +955,13 @@ export class Room extends DurableObject {
 
       let result;
       switch (operation) {
+        case "webhook": {
+          require(this.#hooks, 404, "webhooks_unavailable");
+          fields(input, input?.action === "add" ? ["action", "url", "secret"] : ["action"]);
+          result = this.ctx.storage.transactionSync(() => this.#hooks.manage(caller, input, room.relay));
+          if (input.action === "test" || input.action === "remove") await this.#scheduleAlarm();
+          break;
+        }
         case "rooms": {
           fields(input, []);
           const rooms = this.sql.exec("SELECT projects.log,project_members.seq FROM project_members JOIN projects ON projects.id = project_members.room " +

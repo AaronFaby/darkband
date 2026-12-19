@@ -22,6 +22,7 @@ import { directory, openState } from './state.ts';
 import { update } from './update.ts';
 import { compatibility, version } from './version.ts';
 import { startWeb } from './web.ts';
+import { webhookCommand } from './webhook.ts';
 
 const usage: Record<string, string> = {
   init: 'init [--remote [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
@@ -44,6 +45,7 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
+  webhook: 'webhook {add URL --out KEY_FILE|list|test|remove} [--json]',
   send: 'send ALIAS [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
@@ -76,6 +78,7 @@ const agentOptions: Record<string, string[]> = { ...instanceOptions, invite: [..
 const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
 const adminOptions: Record<string, string[]> = { prepare: ['out'], sign: ['from', 'master', 'fingerprint', 'out'], install: ['from'] };
 const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['follow'] };
+const webhookOptions: Record<string, string[]> = { add: ['out', 'json'], list: ['json'], test: ['json'], remove: ['json'] };
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
@@ -239,6 +242,12 @@ function help(command?: string) {
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
     console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
   }
+  if (command === 'webhook' || !command) {
+    console.log('\nOptional Cloudflare webhooks wake this instance without sending message contents or acknowledging deliveries.');
+    console.log('Use webhook add with a public HTTPS URL free of tokens. --out writes an owner-only key file.');
+    console.log('Configure the receiver with that key, run webhook test to activate it, then check status with webhook list.');
+    console.log('Use webhook remove to stop notifications. Run inbox to retrieve messages.');
+  }
   if (command === 'self-test') {
     console.log('\nCheck the X-Wing implementation offline against the draft-11 Appendix C vectors.');
     console.log('From the extracted release, run sh ./verify-release.sh to check the embedded Cloudflare Worker with an offline deployment preview.');
@@ -272,7 +281,8 @@ async function main() {
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
   const subcommands = command === 'room' ? roomOptions : command === 'agent' ? agentOptions
     : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions
-    : command === 'admin' ? adminOptions : command === 'signer' ? signerOptions : undefined;
+    : command === 'admin' ? adminOptions : command === 'signer' ? signerOptions
+    : command === 'webhook' ? webhookOptions : undefined;
   const commandOptions = subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
   if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
@@ -288,13 +298,15 @@ async function main() {
   const hasTarget = command === 'deny' || (command === 'renew' && !values.due) || command === 'revoke'
     || command === 'quarantine' || command === 'release';
   const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
-  const subcommandOperands = ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
+  const subcommandOperands = command === 'webhook' ? (operand === 'add' ? 1 : 0)
+    : ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
     : extra.length > 0 || (command !== 'history' && command !== 'mentions' && (hasOperand ? operand === undefined : operand !== undefined))) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
+  if (command === 'webhook' && operand === 'add') required(values.out, 'out');
   if (command === 'update') {
     if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
     return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
@@ -407,6 +419,8 @@ async function main() {
         if (!enrollment.hosted) throw new Error('Certificate installation requires hosted enrollment');
         if (operand === 'auto') setCertificateAutoRenew(db, enrollment, values.enable === true);
         else await installCertificate(db, enrollment, required(values.from, 'from'));
+      } else if (command === 'webhook') {
+        await webhookCommand(db, enrollment, operand!, extra[0], values.out, values.json === true);
       } else if (command === 'room') {
         if (operand === 'accept') {
           const source = required(values.from, 'from');

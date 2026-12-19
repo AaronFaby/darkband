@@ -17,6 +17,9 @@ test('guided deployment prepares the bundled relay and binds it to the supplied 
   assert.deepEqual(config.exports, { Room: { type: 'durable-object', storage: 'sqlite' } });
   assert.deepEqual(config.manifest, { type: 'partial', mainModule: 'index.js', modules: {} });
   assert.equal(config.previewUrls, false);
+  assert.deepEqual(config.compatibilityFlags, ['global_fetch_strictly_public']);
+  assert.throws(() => deploymentRequests({ config: { ...config, compatibilityFlags: [] }, bundle }, workerName, pin),
+    /Invalid bundled deployment configuration/);
   assert.equal(config.observability?.redactQueryString, true);
   assert.match(bundle, /DARKBAND_MASTER_SHA256/);
   assert.doesNotMatch(bundle, /sourceMappingURL/);

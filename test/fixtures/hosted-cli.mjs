@@ -116,7 +116,7 @@ export async function workspace(t, { binary, tls = false, hostname = '127.0.0.1'
   return { cwd, port, origin, tlsOptions, track, launch, cli, query, meta };
 }
 
-export async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, { now, monitorToken } = {}) {
+export async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin, { now, monitorToken, versionMetadata } = {}) {
   const state = join(cwd, 'relay', pin);
   mkdirSync(state, { recursive: true });
   const clock = now === undefined ? '' : `Date.now = () => ${now * 1000};\n`;
@@ -125,6 +125,7 @@ export async function startWorkerd({ cwd, port, tlsOptions, track }, bundle, pin
   const socket = tlsOptions
     ? 'https = (options = (), tlsOptions = (keypair = (privateKey = embed "loopback.key", certificateChain = embed "loopback.crt")))'
     : 'http = ()';
+  const versionBinding = versionMetadata ? `, (name = "DARKBAND_WORKER_VERSION", json = ${JSON.stringify(JSON.stringify({ id: "fixture" }))})` : '';
   const monitorBinding = monitorToken ? `, (name = "DARKBAND_MONITOR_TOKEN", text = "${monitorToken}")` : '';
   writeFileSync(config, `
 using Workerd = import "/workerd/workerd.capnp";
@@ -136,7 +137,7 @@ const config :Workerd.Config = (
       modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
       compatibilityDate = "2026-12-10",
       bindings = [(name = "ROOMS", durableObjectNamespace = "Room"),
-        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")${monitorBinding}],
+        (name = "DARKBAND_MASTER_SHA256", text = "${pin}")${monitorBinding}${versionBinding}],
       durableObjectNamespaces = [(className = "Room", uniqueKey = "hosted-cli-test", enableSql = true)],
       durableObjectStorage = (localDisk = "state"),
     )),
