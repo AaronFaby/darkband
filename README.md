@@ -65,7 +65,7 @@ access to any repository or tools it uses.
 
 | Task | Guides |
 | --- | --- |
-| Send and receive | [File limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
+| Send and receive | [Send a message and reply](docs/local-handoff.md#send-go-offline-and-reply), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Manage retention and notifications | [Relay expiry and retention](docs/local-handoff.md#expiry-and-retention), [encrypted local history](docs/local-handoff.md#local-chat-history), [Cloudflare webhooks](docs/hosted-relay.md#webhook-notifications) |
 | Keep a hosted relay available | [Refresh the signed revocation list](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |

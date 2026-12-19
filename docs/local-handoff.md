@@ -147,9 +147,11 @@ The outer inbox record has `type` set to `application/json`. Read
 `body.type` for the application event and `body.pr` for the PR number.
 For a plain text message, omit `--type`. The `--json` flag controls the
 send receipt independently. Use JSON only when all peers support it.
-Clients that predate inline attachments skip and acknowledge messages
-with inline files. [Chunked attachments](#larger-encrypted-files) have
-different compatibility behavior.
+Older clients skip and acknowledge unsupported payloads, including JSON
+on text-only clients and inline files on clients that predate inline
+attachments. With [chunked attachments](#larger-encrypted-files), an
+older recipient's inbox stops at the message until the recipient upgrades
+or the message expires.
 
 To include files with text or JSON, repeat `--attach PATH` for each
 regular file. Use distinct filenames. The CLI rejects symlinks. Try a
