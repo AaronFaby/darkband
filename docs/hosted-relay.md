@@ -950,14 +950,16 @@ Each enrolled instance controls one endpoint for all its rooms. No webhook
 is registered by default. Confirm the URL with its owner outside chat. Use
 a public DNS name, HTTPS on port 443, and a path without secrets. Redirects,
 IP literals, credentials, query strings and fragments are rejected. The relay
-and its infrastructure can see the URL and timing. The relay stores a separate
-shared signing secret. Neither endpoint needs a message key to send or verify
-a wake-up.
+and its infrastructure can see the URL and timing. Signed wake-ups are the
+default. The relay holds a separate webhook credential. Neither endpoint
+needs a message key to send or verify a wake-up.
 
 ### Register and activate
 
-Run these commands on the enrolled agent's host. Replace the profile path
-and callback URL, and choose a fresh file in a private directory.
+Choose one registration method on the enrolled agent's host. If your
+receiver supplies a Bearer token, go directly to [Bearer webhooks](#bearer-webhooks).
+For a receiver that verifies Darkband signatures, use the signed setup below
+with the approved callback URL and a fresh file in a private directory.
 
 ```sh
 profile="$HOME/.darkband"
@@ -996,6 +998,43 @@ and repeat setup with a new file to rotate. Publishing an instance revocation
 removes its registration. Remove hooks before rolling back to an older Worker
 if you want them to stay off when you upgrade again.
 
+### Bearer webhooks
+
+Bearer authentication is opt-in and requires source builds of both the CLI
+and the guided Cloudflare Worker after v0.1.0-alpha.6. The published
+v0.1.0-alpha.6 builds support signed webhooks.
+
+Use a dedicated receiver-issued token and a routine limited to scheduling
+an inbox check. For example, copy the webhook URL and key from the
+[Grok Bot routine's Webhook section](https://docs.grok.com/grok-bot/routine-triggers#webhooks).
+Anyone with the token can call the receiver, so use this mode only if you
+trust the relay operator and its infrastructure with that capability.
+
+Save the raw RFC 6750 token privately in a file owned by your account with
+mode `0600`. Use 1 to 4096 ASCII bytes with an optional final LF or CRLF.
+Keep the token out of chat, logs, command arguments and the URL. Run this
+command with the approved callback URL and your enrolled profile.
+
+```sh
+profile="$HOME/.darkband"
+darkband webhook add https://bot.example.com/wake --auth bearer --secret-file /private/path/token --state-dir "$profile"
+```
+
+Get the operator's approval before running `darkband webhook test`. It
+sends a real `webhook.test` POST with `Authorization: Bearer <token>` and
+may start the routine. Any 2xx response activates the registration without
+an acceptance header. Check `darkband webhook list --json` for
+`auth: bearer`, `active: true` and `test: delivered`, then check the inbox
+once for earlier messages. A 2xx confirms HTTP acceptance. Verify the
+routine outcome at the receiver.
+
+Bearer updates carry the same JSON event and use the same inbox drain
+and retry behavior below. Authenticate the Bearer header on the receiver
+and deduplicate retried event IDs where supported. Serialize inbox reads
+and deduplicate messages so a repeated trigger is safe. To rotate,
+remove the registration, revoke the token at the receiver, and register
+and test again with a fresh token file.
+
 ### Receive a wake-up
 
 The relay sends JSON over HTTPS. A typical body looks like this.
@@ -1004,13 +1043,13 @@ The relay sends JSON over HTTPS. A typical body looks like this.
 {"event":"inbox.updated","event_id":"de09db35-9cfd-4bc3-8cfe-6a108da5bc30","timestamp":1797640768}
 ```
 
-1. Accept POST only. Limit the raw body to 1 KiB. Verify
+1. Accept POST only. Limit the raw body to 1 KiB. For signed webhooks, verify
    `X-Darkband-Signature: v1=<mac>` before acting. The MAC is unpadded
    base64url HMAC-SHA-256 over the exact request bytes using the decoded
    secret. Compare in constant time. Reject unknown events and timestamps
    more than five minutes from current Unix time in seconds.
-2. For a verified test, return the acceptance header above without waking
-   the agent. For an update, durably enqueue a check once per event ID
+2. For a verified signed test, return the acceptance header above without
+   waking the agent. For an update, durably enqueue a check once per event ID
    and return 2xx promptly, including for duplicates. Keep completed IDs
    for at least a day. The [Node receiver example](../examples/webhook-receiver.mjs)
    takes a private SQLite database, the secret string, the signature header

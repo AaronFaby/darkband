@@ -1,12 +1,15 @@
 import { certificateMetadata } from "../src/crypto/identity.ts";
 import { decode, encode } from "../src/local.ts";
-import { webhookURL } from "../src/webhook.ts";
+import { bearerToken, webhookURL } from "../src/webhook.ts";
 import { HttpError, require } from "./http.mjs";
 import { first } from "./sql.mjs";
 
 const test = "webhook.test";
 const update = "inbox.updated";
 const maxAttempts = 6;
+// A space cannot occur in a base64url signing key. Older Workers also
+// reject this tagged value on rollback instead of signing with the token.
+const bearerPrefix = "Bearer ";
 
 export class Webhooks {
   #sql;
@@ -45,13 +48,16 @@ export class Webhooks {
 
   manage(recipient, { action, url, secret }, relay) {
     const sql = this.#sql;
-    const saved = first(sql, "SELECT url,active,test,delivery FROM webhooks WHERE recipient = ?", recipient);
-    if (action === "add") {
+    const status = () => first(sql, `SELECT url,active,test,delivery,instr(secret,?) = 1 AS bearer
+      FROM webhooks WHERE recipient = ?`, bearerPrefix, recipient);
+    const saved = status();
+    if (action === "add" || action === "add-bearer") {
       require(!saved, 409, "webhook_exists");
       let endpoint;
       try {
         endpoint = webhookURL(url, relay).href;
-        decode(secret, 32);
+        if (action === "add-bearer") secret = bearerPrefix + bearerToken(secret);
+        else decode(secret, 32);
       } catch { throw new HttpError(400, "invalid_webhook"); }
       sql.exec("INSERT INTO webhooks(recipient,url,secret) VALUES (?,?,?)", recipient, endpoint, secret);
     } else if (action === "remove") {
@@ -65,9 +71,9 @@ export class Webhooks {
       sql.exec("INSERT OR REPLACE INTO webhook_jobs(recipient,event,id,due) VALUES (?,?,?,?)",
         recipient, test, crypto.randomUUID(), Date.now());
     } else require(action === "list", 400, "invalid_request");
-    const row = action === "list" ? saved : first(sql, "SELECT url,active,test,delivery FROM webhooks WHERE recipient = ?", recipient);
+    const row = action === "list" ? saved : status();
     return row ? { configured: true, origin: new URL(row.url).origin, active: Boolean(row.active),
-      test: row.test, delivery: row.delivery } : { configured: false };
+      test: row.test, delivery: row.delivery, ...(row.bearer && { auth: "bearer" }) } : { configured: false };
   }
 
   queue(recipient) {
@@ -100,8 +106,15 @@ export class Webhooks {
       if (!peer || timestamp >= room.cutoff) throw new Error();
       const member = await room.trust.verify(peer.chain, peer.agentId, peer.instanceId, timestamp);
       const body = JSON.stringify({ event, event_id: id, timestamp });
-      const key = await crypto.subtle.importKey("raw", decode(secret, 32), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-      const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+      const headers = { "Content-Type": "application/json" };
+      const bearer = secret.startsWith(bearerPrefix);
+      if (bearer) {
+        headers.Authorization = secret;
+      } else {
+        const key = await crypto.subtle.importKey("raw", decode(secret, 32), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+        headers["X-Darkband-Signature"] = "v1=" + encode(new Uint8Array(mac));
+      }
       // Recheck after asynchronous verification and signing, immediately before starting the POST.
       if (!current()) return;
       if (Date.now() >= Math.min(room.cutoff, member.expiresAt) * 1000) throw new Error();
@@ -109,10 +122,9 @@ export class Webhooks {
         attempt, recipient, event, id)) return;
       const response = await fetch(url, {
         method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
-        headers: { "Content-Type": "application/json", "X-Darkband-Signature": "v1=" + encode(new Uint8Array(mac)) },
-        body,
+        headers, body,
       });
-      success = response.ok && (!isTest || response.headers.get("X-Darkband-Accept") === "v1");
+      success = response.ok && (!isTest || bearer || response.headers.get("X-Darkband-Accept") === "v1");
       response.body?.cancel().catch(() => {});
     } catch {
       // Never log the endpoint, request or response. Inboxes recover independently.

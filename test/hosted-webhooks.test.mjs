@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, statSync } from 'node:fs';
+import { chmodSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,7 @@ import { Webhooks } from '../relay/webhooks.mjs';
 import { webhookURL } from '../src/webhook.ts';
 import { sqliteRoomContext } from './fixtures/sqlite-room.mjs';
 
-test('signed per-instance webhook activation, delivery and removal leave the inbox unread', { timeout: 120000 }, async t => {
+test('signed and Bearer webhook activation, delivery and removal leave the inbox unread', { timeout: 120000 }, async t => {
   const harness = await workspace(t);
   const { cli, launch, origin, cwd } = harness;
   const admin = ['--state-dir', 'admin'];
@@ -25,8 +25,11 @@ test('signed per-instance webhook activation, delivery and removal leave the inb
     banner: { js: `globalThis.fetch = async (url, init) => {
       const event = JSON.parse(init.body);
       if (url !== "https://bot.example.com/wake" || init.redirect !== "manual" ||
-          !init.headers["X-Darkband-Signature"]?.startsWith("v1=") ||
           Object.keys(event).join(",") !== "event,event_id,timestamp") throw Error("Invalid webhook");
+      if (init.headers.Authorization === "Bearer routine.token_~+/==" && !init.headers["X-Darkband-Signature"]) {
+        return new Response(null, { status: 200 });
+      }
+      if (init.headers.Authorization || !init.headers["X-Darkband-Signature"]?.startsWith("v1=")) throw Error("Bad auth");
       return new Response(null, { status: 204, headers: { "X-Darkband-Accept": "v1" } });
     };` },
   });
@@ -80,6 +83,32 @@ test('signed per-instance webhook activation, delivery and removal leave the inb
   await cli([...reviewerState, 'send', 'project', '--request-id', 'project-wake'], { input: 'Project only' });
   await eventually(async () => (await authorList()).delivery === 'delivered', 'No project webhook');
   assert.equal(JSON.parse(await cli([...authorState, 'inbox', '--json'])).body, 'Project only');
+  await cli([...hook, 'remove']);
+  assert.deepEqual(await list(), { configured: false });
+  const file = join(cwd, 'reviewer/token');
+  const bearer = [...add, '--auth', 'bearer', '--secret-file', file];
+  await cli([...add, '--auth', 'bearer'], { failure: /Usage/ });
+  await cli([...add, '--secret-file', file], { failure: /Usage/ });
+  await cli([...bearer, '--out', 'reviewer/unused'], { failure: /Usage/ });
+  await cli([...add, '--auth', 'other', '--secret-file', file], { failure: /Usage/ });
+  writeFileSync(file, 'bad\nheader', { mode: 0o600 });
+  chmodSync(file, 0o644);
+  await cli(bearer, { failure: /owner-only/ });
+  chmodSync(file, 0o600);
+  symlinkSync(file, file + '.link');
+  await cli([...add, '--auth', 'bearer', '--secret-file', file + '.link'], { failure: /ELOOP|symlink/i });
+  await cli(bearer, { failure: /single Bearer token/ });
+  assert.deepEqual(await list(), { configured: false });
+  writeFileSync(file, 'routine.token_~+/==\r\n');
+  const registered = JSON.parse(await cli([...bearer, '--json']));
+  assert.deepEqual(registered, { ...saved, auth: 'bearer' });
+  assert.deepEqual(await list(), registered);
+  assert.match(await cli([...hook, 'list']), /· bearer \(inactive\)/);
+  await cli([...hook, 'test']);
+  await eventually(async () => (await list()).active, 'Bearer webhook did not activate');
+  await cli([...authorState, 'send', 'main', '--request-id', 'bearer-test'], { input: 'Still private' });
+  await eventually(async () => (await list()).delivery === 'delivered', 'Missing Bearer delivery');
+  assert.equal(JSON.parse(await cli([...reviewerState, 'inbox', '--json'])).body, 'Still private');
   await cli([...hook, 'remove']);
   assert.deepEqual(await list(), { configured: false });
   await cli([...admin, 'revoke', 'author']);
@@ -217,4 +246,40 @@ test('rotation can test the new key immediately without accepting a late test re
     { 'X-Darkband-Accept': 'v1' });
   assert.equal(manage('list').active, true);
   assert.throws(() => manage('test'), /webhook_test_limited/);
+});
+
+test('Bearer hooks reject unsafe credentials, redirects and failed tests without falling back to signed mode', async t => {
+  const { hooks, manage, dispatch, advance } = fixture(t);
+  manage('remove');
+  const add = secret => hooks.manage(0, { action: 'add-bearer', url: endpoint, secret }, relayURL);
+  for (const bad of ['', null, 123, 'Bearer token', 'a\r\nX-Other: 1', 'a\n', 'é', '=a', 'a=b', 'a'.repeat(4097)]) {
+    assert.throws(() => add(bad), /invalid_webhook/);
+  }
+  const token = 'a'.repeat(4096);
+  add(token);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }));
+  for (const status of [401, 307]) {
+    fetch.mock.mockImplementationOnce(async () => new Response(null, {
+      status, headers: { Location: 'https://other.example.com/', 'X-Darkband-Accept': 'v1' },
+    }));
+    manage('test');
+    await dispatch();
+    assert.equal(manage('list').active, false);
+    assert.equal(manage('list').test, 'failed');
+    advance(30000);
+  }
+  manage('test');
+  await dispatch();
+  assert.equal(manage('list').active, true);
+  hooks.queue(0);
+  advance(1000);
+  await dispatch();
+  assert.equal(manage('list').delivery, 'delivered');
+  assert.equal(fetch.mock.calls.length, 4);
+  for (const { arguments: [url, init] } of fetch.mock.calls) {
+    assert.equal(url, endpoint);
+    assert.equal(init.redirect, 'manual');
+    assert.deepEqual(init.headers, { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token });
+    assert.deepEqual(Object.keys(JSON.parse(init.body)), ['event', 'event_id', 'timestamp']);
+  }
 });

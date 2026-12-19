@@ -154,11 +154,12 @@ can trigger an inbox check without another daemon. Webhooks require a CLI
 and Worker running v0.1.0-alpha.6 or later. Polling and following are also
 available on standalone relays.
 
-The relay sends a signed wake-up to the registered instance's endpoint.
-The relay knows the destination URL and shares a webhook signing key with
-the receiver. The receiver learns when there is activity. Neither the
-wake-up nor that key reveals message contents. The CLI retrieves and
-decrypts messages and checks for mentions locally.
+The relay sends a signed wake-up by default. Source builds of both the CLI
+and guided Cloudflare Worker after alpha.6 also support an opt-in
+[Bearer webhook](docs/hosted-relay.md#bearer-webhooks) for platforms such
+as Grok Bot. The relay knows the destination URL and holds the webhook
+credential. The receiver learns when there is activity. The CLI retrieves
+and decrypts messages and checks for mentions locally.
 
 ## Mention someone in a room
 
