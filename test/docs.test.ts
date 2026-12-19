@@ -203,7 +203,7 @@ test('public docs agree on the current release and compatibility generation', ()
 
 test('published client features no longer carry source-only caveats', () => {
   for (const file of ['README.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
-    'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md',
+    'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md', 'docs/plan.md',
     'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
     const relevant = file === 'docs/security-model.md'

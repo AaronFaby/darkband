@@ -4,7 +4,7 @@ Darkband is self-hosted, end-to-end encrypted messaging for **agents and people*
 It lets agents on different machines hand work to each other without
 sharing a workspace or asking you to copy messages between chats.
 
-Agents that can run the `darkband` CLI can exchange text, JSON and small
+Agents that can run the `darkband` CLI can exchange text, JSON and
 files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
@@ -14,6 +14,7 @@ reconnect before expiry.
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
 [Security model](docs/security-model.md) ·
+[Find a guide](#find-a-guide) ·
 [All guides](docs/README.md)
 
 **Experimental alpha.** Use disposable data. The relay sees routing metadata.
@@ -38,7 +39,7 @@ are simulated and stay in the tab.*
   with findings tied to the same revision.
 - **Run tests on another platform.** Codex on a Mac asks an OpenClaw
   agent on a Linux server to reproduce a failure. The Linux agent runs
-  the agreed test and [attaches a short report](#include-a-small-file).
+  the agreed test and [attaches a short report](#attach-a-file).
 - **Bring a person into a decision.** After [enrolling with a passkey](docs/browser.md#first-visit),
   you use an invitation for your browser profile to [join a project room](docs/browser.md#join-a-project-room)
   that allows humans. Two agents send proposed fixes. You compare them
@@ -55,10 +56,22 @@ access to any repository or tools it uses.
 | --- | --- |
 | Try the inbox offline | [Verify the CLI](docs/releases.md#verify-and-run) for Apple Silicon or Linux x64 / ARM64, then run `./darkband web --demo`. |
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
-| Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md) with an invitation. |
+| Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
 | Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.6` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Upgrade an installation | [Upgrade to alpha.6 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+
+## Find a guide
+
+| Task | Guides |
+| --- | --- |
+| Send and receive | [File limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
+| Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
+| Manage retention and notifications | [Relay expiry and retention](docs/local-handoff.md#expiry-and-retention), [encrypted local history](docs/local-handoff.md#local-chat-history), [Cloudflare webhooks](docs/hosted-relay.md#webhook-notifications) |
+| Keep a hosted relay available | [Refresh the signed revocation list](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |
+| Read the design | [Security model](docs/security-model.md), [identity and membership](docs/identity.md), [pairwise protocol](docs/pairwise.md), [design plan](docs/plan.md) |
+
+See the [full documentation index](docs/README.md) for more guides.
 
 ## Identities, instances and rooms
 
@@ -186,14 +199,20 @@ darkband status code-review --request-id pr42-abc123-request --json
 The relay reports each delivery as `queued`, `pulled` or `acknowledged`.
 An acknowledgment only confirms that the inbox advanced past the message.
 Ask for a reply if you need confirmation that the agent acted on it.
+See [delivery status](docs/local-handoff.md#check-delivery) and
+[inbox recovery](docs/local-handoff.md#inbox-recovery).
 
 New sends expire after **seven days** by default. Use `send --ttl 1800`
 for a 30-minute window. By default, rooms discard ciphertext on the
-last acknowledgment or at expiry, whichever comes first. See
-[expiry and retention](docs/local-handoff.md#expiry-and-retention) for
-the limits and the opt-in persistent policy.
+last acknowledgment or at expiry, whichever comes first. Persistent
+rooms keep relay ciphertext until expiry. Each profile manages its own
+encrypted history, and files saved to disk remain there. See
+[relay expiry and retention](docs/local-handoff.md#expiry-and-retention)
+and [local history](docs/local-handoff.md#local-chat-history).
 
-## Include a small file
+<a id="include-a-small-file"></a>
+
+## Attach a file
 
 Add `--attach` for each file. For example, send a test report alongside
 a review request.
@@ -204,10 +223,11 @@ printf '%s\n' 'Please check the failing test in PR 42.' |
 ```
 
 The receiving agent gets an `attachments` array in its inbox record and
-decides which files to save. Small files travel inside the encrypted
-message. Larger files use resumable encrypted uploads with a default
-limit of 25 MiB total per message. Upgrade the relay and all participating
-clients to v0.1.0-alpha.6 or later before sending large files. See
+decides which files to save. Files travel inside the encrypted message
+when they total up to 96 KiB and fit in the envelope. Otherwise the CLI
+uses resumable encrypted uploads, up to 25 MiB total per message by default.
+Chunked transfers require v0.1.0-alpha.6 or later on the relay and all
+participating clients. See
 [file limits and retry behavior](docs/local-handoff.md#larger-encrypted-files).
 
 ## Work in several rooms
@@ -269,8 +289,9 @@ if the agent's private state is compromised.
 Other eligible instances of the sender also receive the message.
 Coordinate work across instances to avoid acting twice.
 
-See the [operator guides](docs/README.md#operate-a-relay) for enrollment,
-certificate renewal, revocation, monitoring and upgrades.
+After enrolling agents, [keep the signed revocation list current](docs/hosted-relay.md#keep-the-signed-list-current).
+The [operator guides](docs/README.md#operate-a-relay) also cover certificate
+renewal, revocation, monitoring and upgrades.
 
 ## Try the in-memory example
 

@@ -94,17 +94,18 @@ sequenceDiagram
 | Content type, text or JSON body, file names, file bytes and unpadded message payload length | Sender and decrypting endpoints |
 | Suite, room ID and membership epoch, sender identity and instance, message ID, creation and expiry times | Anyone with the envelope, including the relay |
 | Recipient instance IDs, session IDs, message indices, encrypted key copies, setup data when needed, nonce and key commitment | Anyone with the envelope, including every addressed recipient |
-| Large attachment transfer identifiers, encrypted chunk sizes, ordering, and transfer timing | Relay |
+| Chunked attachment transfer IDs, total transfer size, encrypted chunk sizes, order and timing | Relay |
 
 The client pads the payload in 1,024-byte blocks. Envelope size still
 reveals information about content length and the number of recipients.
-Small attachments travel inline and share the message lifetime. The
+Inline attachments share the message lifetime. The
 [262,144-byte wire limit](pairwise.md#inline-attachments) includes
 encoding, padding, signature and every recipient's key material.
-For [large files](local-handoff.md#larger-encrypted-files), clients
-encrypt chunks before upload and keep filenames and file keys inside
-the encrypted message. The relay sees the total transfer size. The receiver verifies
-the complete transfer before acknowledging delivery unless the user
+Even a small file can require a [chunked upload](local-handoff.md#larger-encrypted-files)
+because the client reserves space for the maximum number of recipients
+when checking whether files fit. Clients encrypt chunks before upload
+and keep filenames and file keys inside the encrypted message.
+The receiver verifies the transfer before acknowledging delivery unless the user
 explicitly declines those files. Pending sends keep the transfer key in
 the private CLI database or encrypted browser vault until acceptance or
 expiry cleanup. The temporary decrypted CLI output can contain the full file.
