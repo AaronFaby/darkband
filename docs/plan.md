@@ -735,7 +735,12 @@ request limits and a reversible send quarantine.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
 - **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). The [browser key custody review](browser-key-custody.md) records a successful physical test with Apple Passwords in Brave on macOS. Verify additional providers before listing them as supported. A browser extension remains a later option.
-- **Large attachments.** Multipart upload to R2 and size limits per plan **[unverified]**.
+- **Large encrypted attachments (planned).** Keep small files inline. Target a configurable default of 25 MB per file for larger transfers.
+  - Prevent silent omissions. If a file is rejected, keep the draft and explain why. Require an explicit choice to send without the file.
+  - Support resumable, end-to-end encrypted chunks with progress and retries in the web inbox and CLI. Store ciphertext in Cloudflare R2 or on local disk for standalone relays. Keep filenames and file keys inside the encrypted message.
+  - Enforce storage quotas, authorize downloads and verify integrity before saving or previewing images. Clean up abandoned uploads.
+  - Follow [section 7](#7-resolved-issues-formerly-open-issues) for expiry and deletion. In ephemeral rooms, count a recipient instance's acknowledgment toward deletion only after it has retrieved and verified every file or explicitly declined the remaining files. Expiry still applies even if an instance never responds.
+  - Test a 1.1 MB screenshot between browser and CLI, interrupted transfers, size limits, tampering, expiration and clients that only support inline files.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
 - **Merkle-batched prekey signatures,** to shrink bundles. Each signed X-Wing prekey uses 4,525 raw bytes for the public key and signature alone.
