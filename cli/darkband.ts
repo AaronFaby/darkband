@@ -45,7 +45,7 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
-  webhook: 'webhook {add URL --out KEY_FILE|list|test|remove} [--json]',
+  webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|remove} [--json]',
   send: 'send ALIAS [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
@@ -78,11 +78,12 @@ const agentOptions: Record<string, string[]> = { ...instanceOptions, invite: [..
 const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
 const adminOptions: Record<string, string[]> = { prepare: ['out'], sign: ['from', 'master', 'fingerprint', 'out'], install: ['from'] };
 const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['follow'] };
-const webhookOptions: Record<string, string[]> = { add: ['out', 'json'], list: ['json'], test: ['json'], remove: ['json'] };
+const webhookOptions: Record<string, string[]> = { add: ['out', 'auth', 'secret-file', 'json'], list: ['json'], test: ['json'], remove: ['json'] };
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
+  auth: { type: 'string' }, 'secret-file': { type: 'string' },
   relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
   'master-sha256': { type: 'string' }, master: { type: 'string' },
   author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
@@ -248,6 +249,8 @@ function help(command?: string) {
     console.log('\nOptional Cloudflare webhooks wake this instance without sending message contents or acknowledging deliveries.');
     console.log('Use webhook add with a public HTTPS URL free of tokens. --out writes an owner-only key file.');
     console.log('Configure the receiver with that key, run webhook test to activate it, then check status with webhook list.');
+    console.log('Alternatively, --auth bearer --secret-file PATH reads a dedicated token (0600). The relay stores it.');
+    console.log('Bearer tests can trigger real routines. Any 2xx activates the endpoint.');
     console.log('Use webhook remove to stop notifications. Run inbox to retrieve messages.');
   }
   if (command === 'self-test') {
@@ -308,7 +311,12 @@ async function main() {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
   if (command === 'self-test') return selfTest();
-  if (command === 'webhook' && operand === 'add') required(values.out, 'out');
+  if (command === 'webhook' && operand === 'add') {
+    if (values.auth === undefined && values['secret-file'] === undefined) required(values.out, 'out');
+    else if (values.auth !== 'bearer' || !values['secret-file'] || values.out !== undefined) {
+      throw new Error(`Usage: darkband ${usage.webhook}`);
+    }
+  }
   if (command === 'update') {
     if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
     return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
@@ -422,7 +430,7 @@ async function main() {
         if (operand === 'auto') setCertificateAutoRenew(db, enrollment, values.enable === true);
         else await installCertificate(db, enrollment, required(values.from, 'from'));
       } else if (command === 'webhook') {
-        await webhookCommand(db, enrollment, operand!, extra[0], values.out, values.json === true);
+        await webhookCommand(db, enrollment, operand!, extra[0], values.out, values['secret-file'], values.json === true);
       } else if (command === 'room') {
         if (operand === 'accept') {
           const source = required(values.from, 'from');

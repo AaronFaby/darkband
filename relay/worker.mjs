@@ -982,7 +982,7 @@ export class Room extends DurableObject {
         }
         case "webhook": {
           require(this.#hooks, 404, "webhooks_unavailable");
-          fields(input, input?.action === "add" ? ["action", "url", "secret"] : ["action"]);
+          fields(input, input?.action === "add" || input?.action === "add-bearer" ? ["action", "url", "secret"] : ["action"]);
           result = this.ctx.storage.transactionSync(() => {
             // Allow an immediate key rotation without making re-registration a throttle bypass.
             if (input.action === "test") this.#limitRequest(`webhook-test:${caller}`, authenticatedAt, 2, "webhook_test_limited");

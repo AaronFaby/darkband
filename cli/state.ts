@@ -73,8 +73,12 @@ function readOwnerFile(path: string, limit = readLimit): Buffer {
   }
 }
 
+export function readPrivateFile(path: string, limit: number): Buffer {
+  return readOwnerFile(join(directory(dirname(path)), basename(path)), limit);
+}
+
 export function readDocument<T>(path: string, limit = readLimit): T {
-  const bytes = readOwnerFile(join(directory(dirname(path)), basename(path)), limit);
+  const bytes = readPrivateFile(path, limit);
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)) as T;
   } catch {

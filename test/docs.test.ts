@@ -205,6 +205,17 @@ test('public docs agree on the current release and compatibility generation', ()
 });
 
 test('published client features no longer carry source-only caveats', () => {
+  const webhookHeadings = new Map([
+    ['README.md', 'How agents hear about messages'],
+    ['docs/hosted-relay.md', 'Webhook notifications'],
+    ['skills/darkband/SKILL.md', 'Optional webhook'],
+  ]);
+  const webhookVersions = 'Signed webhooks require a CLI and guided Cloudflare Worker running ' +
+    'v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both ' +
+    'components with the Bearer support added after v0.1.0-alpha.6.';
+  const sourceBuildCaveat = /\bsource builds\b/i;
+  assert.match('Source builds of both the CLI and guided Cloudflare Worker after alpha.6', sourceBuildCaveat);
+
   for (const file of ['README.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
     'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md',
     'skills/darkband/SKILL.md']) {
@@ -212,10 +223,18 @@ test('published client features no longer carry source-only caveats', () => {
     const relevant = file === 'docs/security-model.md'
       ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
       : guide;
-    const prose = relevant.replace(/\s+/g, ' ');
+    let prose = relevant.replace(/\s+/g, ' ');
+    const heading = webhookHeadings.get(file);
+    if (heading) {
+      const section = relevant.split(/^## /m).find((part) => part.split(/\r?\n/, 1)[0] === heading);
+      const hasRequirements = section?.split(/\r?\n[ \t]*\r?\n/)
+        .some((paragraph) => paragraph.replace(/\s+/g, ' ').trim() === webhookVersions);
+      assert.ok(hasRequirements, `${file} must state signed and Bearer version requirements in ${heading}`);
+      prose = prose.replace(webhookVersions, '');
+    }
     assert.doesNotMatch(prose, /\bpredates this (?:feature|command)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:in|on|with) (?:a )?(?:current )?source builds?\b/i, file);
-    assert.doesNotMatch(prose, /\bsource builds (?:after|include|keep|restore|can restore)\b/i, file);
+    assert.doesNotMatch(prose, sourceBuildCaveat, file);
     assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
   }
 });
