@@ -1,3 +1,4 @@
+import { relayRequestTimeout } from '../src/attachment-limits.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signHostedRequest, type HostedOperation } from '../src/enrollment.ts';
 import { decode } from '../src/local.ts';
@@ -54,7 +55,7 @@ export async function request(origin: string, path: string, input: object, autho
   if (authorization !== undefined) headers.authorization = authorization;
   const response = await fetch(origin + path, {
     method: 'POST', redirect: 'error', headers,
-    body: JSON.stringify(input), signal: AbortSignal.timeout(10000),
+    body: JSON.stringify(input), signal: AbortSignal.timeout(relayRequestTimeout(path)),
   }).catch((error: unknown) => { throw new RelayUnavailableError(error); });
   if (response.status >= 500 || response.status === 408 || response.status === 429) {
     await response.body?.cancel().catch(() => {});

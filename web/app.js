@@ -3,12 +3,12 @@ const namespace = 'http://www.w3.org/2000/svg';
 const phone = matchMedia('(max-width: 600px)');
 const compact = matchMedia('(max-width: 860px)');
 const maxBytes = 96 * 1024;
-const maxAttachmentBytes = 25 * 1024 * 1024;
+const maxAttachmentBytes = 25 * 1024 * 1024; // Match FILE_BYTES in src/attachment-limits.ts when serving this script directly.
 const maxInviteBytes = 64 * 1024;
 const maxSessionMessages = 400;
 const pageSize = 60;
 const filesPerPage = 8;
-const maxSessionBytes = 72 * 1024 * 1024;
+const maxSessionBytes = 72 * 1024 * 1024; // Leave room for two maximum-size base64url file payloads and their message fields.
 let idleMinutes = 10;
 const idleLabel = () => idleMinutes === 1 ? '1 minute' : idleMinutes + ' minutes';
 const sessionMs = 60 * 60 * 1000;

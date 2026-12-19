@@ -35,10 +35,11 @@ export class Files {
       413, "attachment_size_limit");
     require(Number.isSafeInteger(expires) && expires > now, 400, "expired_message");
     if (first(this.sql, "SELECT 1 FROM messages WHERE sender=? AND msg_id=?", sender, id)) return { accepted: true };
-    const saved = first(this.sql, "SELECT size FROM uploads WHERE sender=? AND id=?", sender, id);
-    if (saved) {
+    const saved = first(this.sql, "SELECT size,expires FROM uploads WHERE sender=? AND id=?", sender, id);
+    if (saved && saved.expires > now) {
       require(saved.size === size, 409, "attachment_conflict");
     } else {
+      if (saved) this.expire(now);
       const usage = first(this.sql, `SELECT COALESCE(SUM(size),0) AS total, COUNT(*) AS n,
         COALESCE(SUM(size) FILTER (WHERE sender=?),0) AS own, COUNT(*) FILTER (WHERE sender=?) AS count FROM uploads`, sender, sender);
       require(usage.n < 1024 && usage.count < 128 && usage.total + size <= 10 * FILE_BYTES && usage.own + size <= 4 * FILE_BYTES,

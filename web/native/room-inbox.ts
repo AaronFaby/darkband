@@ -111,8 +111,6 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   const opened = await openDelivery(receiver, delivery.wire, now);
   if (!opened) return reject();
   const { payload, snapshot } = opened;
-  const declined = await receiveFiles(payload, room.id, messageId, delivery, data => post(context, 'files', data),
-    transferProgress, decline);
   const sender = room.peers[senderIndex];
   const certificate = await room.trust.verify(sender.chain, sender.agentId, sender.instanceId, now);
   requireCurrent(context);
@@ -130,6 +128,8 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   if (limit === 'sender') {
     return reject(() => quarantineReceiveSender(state, senderId, parsed.exp));
   }
+  const declined = await receiveFiles(payload, room.id, messageId, delivery, data => post(context, 'files', data),
+    transferProgress, decline);
   if (!payload) await confirmRejected(context, delivery);
   requireCurrent(context);
   if (key?.fallback) {

@@ -154,8 +154,8 @@ async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
       Object.values(saved.projects ?? {}).find((project) => project.alias === room)?.messages;
     const inbox = async (ack?: string) => await action('inbox', { ack }) as Delivery;
     const dispatch = (room: string, requestId: string, text: string, retry?: true,
-      membership: { joined?: unknown } = room === alias ? {} : { joined: 1 }) =>
-      action('send', { alias: room, requestId, type: textType, text, retry, ...membership });
+      options: { joined?: unknown; attachments?: { name: string; data: string }[] } = room === alias ? {} : { joined: 1 }) =>
+      action('send', { alias: room, requestId, type: textType, text, retry, ...options });
     return {
       send: async (room, requestId, text, retry?: true) => {
         const receipt = await dispatch(room, requestId, text, retry) as Receipt;
@@ -452,7 +452,13 @@ test('a full browser room defers another sender without acknowledging or quarant
   const sender = fixture.browserClient(0);
   const reviewer = fixture.browserClient(1);
   await reviewer.warm();
-  await sender.send(alias, 'deferred', 'Still queued');
+  const attachments = [{ name: 'queued.bin', data: Buffer.alloc(128 * 1024, 7).toString('base64url') }];
+  await sender.dispatch(alias, 'deferred', 'Still queued', undefined, { attachments });
+  let downloads = 0;
+  fixture.transport.intercept = (request, forward) => {
+    if (request.operation === 'files') downloads++;
+    return forward();
+  };
   const saved = reviewer.stateFor(alias)!;
   const until = nowSeconds() + 600;
   for (const other of [randomId(), randomId()]) {
@@ -461,6 +467,7 @@ test('a full browser room defers another sender without acknowledging or quarant
   const before = structuredClone(saved);
   reviewer.reopen();
   await assert.rejects(reviewer.inbox(), { status: 503, message: /receive storage is full/ });
+  assert.equal(downloads, 0);
   assert.deepEqual(reviewer.stateFor(alias), before);
   assert.equal((await sender.status(alias, 'deferred')).recipients[0].status, 'pulled');
 
@@ -469,6 +476,8 @@ test('a full browser room defers another sender without acknowledging or quarant
   const delivery = await reviewer.inbox();
   assert.ok('ack' in delivery && delivery.record.record_type === 'message');
   assert.equal(delivery.record.body, 'Still queued');
+  assert.equal(downloads, 1);
+  assert.deepEqual(delivery.record.attachments, attachments);
   await reviewer.inbox(delivery.ack);
   assert.equal((await sender.status(alias, 'deferred')).recipients[0].status, 'acknowledged');
 });

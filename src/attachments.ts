@@ -75,8 +75,12 @@ export async function uploadFiles(payload: Payload, room: string, id: string, ex
   const count = Math.ceil(size / CHUNK_BYTES);
   const status = await request(post, { action: 'begin', id, expires, size });
   if (status.accepted === true) return wire; // Lost send response. The sender still verifies the original wire receipt.
-  if (!Array.isArray(status.present) || status.present.length > count) throw new Error('Invalid upload response');
+  if (!Array.isArray(status.present) || status.present.length > count ||
+    status.present.some(index => !Number.isSafeInteger(index) || index < 0 || index >= count)) {
+    throw new Error('Invalid upload response');
+  }
   const present = new Set(status.present);
+  if (present.size !== status.present.length) throw new Error('Invalid upload response');
   const key = await importKey(secret);
   const bytes = new Uint8Array(size);
   try {
