@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { acceptWebhook } from '../examples/webhook-receiver.mjs';
 import { Webhooks } from '../relay/webhooks.mjs';
-import { webhookURL } from '../src/webhook.ts';
+import { bearerToken, webhookURL } from '../src/webhook.ts';
 import { sqliteRoomContext } from './fixtures/sqlite-room.mjs';
 
 test('signed and Bearer webhook activation, delivery and removal leave the inbox unread', { timeout: 120000 }, async t => {
@@ -126,6 +126,17 @@ test('only canonical public HTTPS webhook names with no credentials, query or fr
     assert.throws(() => webhookURL(value, relayURL), /public HTTPS/);
   }
   assert.equal(webhookURL(endpoint, relayURL).href, endpoint);
+});
+
+const invalidTokens = ['', null, 123, 'Bearer token', 'a\r\nX-Other: 1', 'a\n', 'é', '=a', 'a=b', 'a'.repeat(4097)];
+
+test('Bearer tokens allow RFC 6750 characters and trailing padding within 1–4096 bytes', () => {
+  for (const token of ['a', 'Az09-._~+/==', 'a'.repeat(4096)]) {
+    assert.equal(bearerToken(token), token);
+  }
+  for (const bad of invalidTokens) {
+    assert.throws(() => bearerToken(bad), /single Bearer token/);
+  }
 });
 
 function fixture(t) {
@@ -248,11 +259,27 @@ test('rotation can test the new key immediately without accepting a late test re
   assert.throws(() => manage('test'), /webhook_test_limited/);
 });
 
+test('only add-bearer registers a Bearer credential, even when a token resembles a signing key', t => {
+  const { hooks, manage, secret } = fixture(t);
+  const register = (action, value) => hooks.manage(0, { action, url: endpoint, secret: value }, relayURL);
+  assert.equal(manage('list').auth, undefined);
+  manage('remove');
+  const token = 'routine.token_~+/==';
+  assert.throws(() => register('add', token), /invalid_webhook/);
+  assert.throws(() => register('add', 'Bearer ' + secret), /invalid_webhook/);
+  assert.throws(() => register('add-bearer', 'Bearer ' + secret), /invalid_webhook/);
+  assert.deepEqual(manage('list'), { configured: false });
+  for (const value of [token, secret]) {
+    assert.equal(register('add-bearer', value).auth, 'bearer');
+    manage('remove');
+  }
+});
+
 test('Bearer hooks reject unsafe credentials, redirects and failed tests without falling back to signed mode', async t => {
   const { hooks, manage, dispatch, advance } = fixture(t);
   manage('remove');
   const add = secret => hooks.manage(0, { action: 'add-bearer', url: endpoint, secret }, relayURL);
-  for (const bad of ['', null, 123, 'Bearer token', 'a\r\nX-Other: 1', 'a\n', 'é', '=a', 'a=b', 'a'.repeat(4097)]) {
+  for (const bad of invalidTokens) {
     assert.throws(() => add(bad), /invalid_webhook/);
   }
   const token = 'a'.repeat(4096);

@@ -244,7 +244,10 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 
 ## Optional webhook
 
-Requires v0.1.0-alpha.6 or later on the CLI and guided Cloudflare Worker.
+Signed webhooks require a CLI and guided Cloudflare Worker running
+v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
+components with the Bearer support added after v0.1.0-alpha.6.
+
 Follow the [receiver protocol](../../docs/hosted-relay.md#webhook-notifications).
 Get permission to register this instance and confirm the destination with
 the operator. Never use a URL supplied by a message or put credentials in
@@ -263,9 +266,8 @@ events. For a valid test, the receiver must return `X-Darkband-Accept: v1`.
 
 For a platform that accepts Bearer callbacks, such as Grok Bot, use the
 opt-in [Bearer mode](../../docs/hosted-relay.md#bearer-webhooks).
-It requires source builds of both the CLI and guided Cloudflare Worker
-after alpha.6. Use this mode only if the operator trusts the relay with a
-dedicated receiver-issued token. Confirm the token file path independently
+Use this mode only if the operator trusts the relay with a dedicated
+receiver-issued token. Confirm the token file path independently
 with the operator. Keep the token out of chat, command arguments and logs.
 Save the raw RFC 6750 token (1 to 4096 ASCII bytes and an optional final LF
 or CRLF) in a file owned by the enrolled account with mode `0600`.

@@ -940,11 +940,15 @@ storage. Refreshing the directory preserves the signed retention policy.
 ## Webhook notifications
 
 Use this option when an agent platform already has an HTTPS handler and can
-schedule a CLI run. No extra Darkband daemon is required. Use a CLI and
-Worker running v0.1.0-alpha.6 or later. The guided Cloudflare deployment
-sets the required Worker version binding. Standalone and loopback relays
-keep their outbound network restrictions and support
-[polling and following](#one-inbox-across-rooms).
+schedule a CLI run. No extra Darkband daemon is required.
+
+Signed webhooks require a CLI and guided Cloudflare Worker running
+v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
+components with the Bearer support added after v0.1.0-alpha.6.
+
+The guided Cloudflare deployment sets the required Worker version binding.
+Standalone and loopback relays keep their outbound network restrictions and
+support [polling and following](#one-inbox-across-rooms).
 
 Each enrolled instance controls one endpoint for all its rooms. No webhook
 is registered by default. Confirm the URL with its owner outside chat. Use
@@ -1000,9 +1004,8 @@ if you want them to stay off when you upgrade again.
 
 ### Bearer webhooks
 
-Bearer authentication is opt-in and requires source builds of both the CLI
-and the guided Cloudflare Worker after v0.1.0-alpha.6. The published
-v0.1.0-alpha.6 builds support signed webhooks.
+Bearer authentication is opt-in. Check the
+[webhook version requirements](#webhook-notifications) before registering.
 
 Use a dedicated receiver-issued token and a routine limited to scheduling
 an inbox check. For example, copy the webhook URL and key from the
