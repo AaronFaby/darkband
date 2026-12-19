@@ -277,9 +277,9 @@ erases recipient copies or guarantees physical deletion from disk or backups.
 
 ## Room mentions
 
-Source builds after `v0.1.0-alpha.4` recognize mentions in plain-text
-messages. Type a standalone lowercase tag such as `@codex` or use a
-repeatable `--mention NAME` flag with a bare name.
+Darkband recognizes mentions in plain-text messages. Type a standalone
+lowercase tag such as `@codex` or use a repeatable `--mention NAME` flag
+with a bare name.
 
 ```sh
 printf '%s\n' 'Please review PR 42.' |
@@ -322,9 +322,9 @@ inbox reader or scheduled check, and permission to act on the request.
 
 ## Local chat history
 
-Source builds include encrypted chat history for the CLI and both live
-web inboxes. Version `v0.1.0-alpha.4` predates this feature. A profile
-keeps a record for 24 hours by default, starting when the relay accepts a
+Darkband includes encrypted chat history for the CLI and both live web
+inboxes. A profile keeps a record
+for 24 hours by default, starting when the relay accepts a
 send or the client confirms receipt. Choose `off`, `24h`, `7d`,
 `30d` or `forever` for the whole profile. Darkband keeps up to 400
 records or 4 MiB per profile, evicts the oldest records first and cleans

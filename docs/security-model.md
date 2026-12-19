@@ -135,9 +135,9 @@ derivation](pairwise.md#encoding-and-derivation) and [identity checks](identity.
 
 | Client | Trust and storage |
 | --- | --- |
-| [Standalone CLI](local-handoff.md) | Trust the installed executable, host and account. The private state directory holds signing and session keys, retry records and inbox positions. SQLite can hold pending **plaintext**, including files, until the inbox checkpoints its output. [Local chat history](local-handoff.md#local-chat-history) in source builds uses AES-GCM encrypted rows and an owner-only key file in that directory. The same account or anyone with the full profile can read it. |
+| [Standalone CLI](local-handoff.md) | Trust the installed executable, host and account. The private state directory holds signing and session keys, retry records and inbox positions. SQLite can hold pending **plaintext**, including files, until the inbox checkpoints its output. [Local chat history](local-handoff.md#local-chat-history) uses AES-GCM encrypted rows and an owner-only key file in that directory. The same account or anyone with the full profile can read it. |
 | [Local web inbox](web-inbox.md) | The CLI keeps signing keys and serves the page over loopback. The one-use link grants the browser access as that instance. The page sees plaintext and consumes deliveries across all pinned rooms. Stop other readers first. |
-| [Hosted passkey inbox](browser.md) | The browser generates its own keys. The passkey unlocks an encrypted IndexedDB profile tied to that origin and browser profile. The vault includes keys, pending delivery checkpoints and retained chat history in source builds. Credential metadata remains visible. Trust the browser, extensions, provider and served code. |
+| [Hosted passkey inbox](browser.md) | The browser generates its own keys. The passkey unlocks an encrypted IndexedDB profile tied to that origin and browser profile. The vault includes keys, pending delivery checkpoints and retained chat history. Credential metadata remains visible. Trust the browser, extensions, provider and served code. |
 | [Offline demo](web-inbox.md#try-the-demo) | The sample workspace simulates messages in one tab. It has no real enrollment, relay or delivery. |
 
 A passkey alone cannot restore a lost profile. Enroll a replacement

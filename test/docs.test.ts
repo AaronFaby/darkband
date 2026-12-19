@@ -149,14 +149,15 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.4', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.5', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
     const intro = outsideCode(read(join(root, file))).split(/^## /m, 1)[0];
     assert.ok(intro.includes(`[Download ${tag}](${url})`), `${file} download link`);
   }
-  const intro = outsideCode(releases).split(/^## /m, 1)[0];
+  const sections = outsideCode(releases).split(/^## /m);
+  const intro = sections[0];
   assert.ok(intro.includes(`[${tag} prerelease](${url})`), 'docs/releases.md prerelease link');
   const recipeProse = outsideCode(recipe).replace(/\s+/g, ' ');
   assert.ok(recipeProse.includes(`commands below use \`${tag}\``),
@@ -175,9 +176,17 @@ test('public docs agree on the current release and compatibility generation', ()
   assert.ok(customDomains?.replace(/\s+/g, ' ').includes(`Verify and install the \`${tag}\` CLI`),
     'docs/hosted-relay.md custom domains must name the current CLI release');
 
-  const update = outsideCode(releases).split(/^## /m)
-    .find((part) => part.split(/\r?\n/, 1)[0] === 'Update the CLI');
+  const headings = sections.slice(1).map((part) => part.split(/\r?\n/, 1)[0].trim());
+  assert.ok(headings.includes(`Changes in ${shortTag}`), 'The current release needs published change notes');
+  assert.ok(!headings.includes(`Preparing for ${shortTag}`), 'The current release is already published');
+  const update = sections.find((part) => part.split(/\r?\n/, 1)[0] === 'Update the CLI');
   assert.ok(update, 'docs/releases.md needs an Update the CLI section');
+  const alpha = Number(shortTag.match(/^alpha\.(\d+)$/)?.[1]);
+  if (alpha > 1) {
+    const moving = update.replace(/\s+/g, ' ').match(/Moving from ([\w., ]+) to (alpha\.\d+)\b/);
+    assert.equal(moving?.[2], shortTag, 'Manual upgrade must target the current alpha');
+    assert.ok(moving?.[1].split(/[, ]+/).includes(`alpha.${alpha - 1}`), 'Manual upgrade must cover the previous alpha');
+  }
   const standalone = outsideCode(read(join(root, 'docs/standalone-relay.md')));
   assert.ok(standalone.includes(`[Download and verify the standalone relay ${tag}](releases.md#verify-a-standalone-relay)`),
     'docs/standalone-relay.md download link');
@@ -189,6 +198,20 @@ test('public docs agree on the current release and compatibility generation', ()
     ['docs/hosted-relay.md', hosted, `expect ${expected}`],
   ]) {
     assert.ok(prose.replace(/\s+/g, ' ').includes(expectation), `${file} version and compatibility expectation`);
+  }
+});
+
+test('published client features no longer carry source-only caveats', () => {
+  for (const file of ['README.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
+    'docs/web-inbox.md', 'docs/security-model.md', 'skills/darkband/SKILL.md']) {
+    const guide = outsideCode(read(join(root, file)));
+    const relevant = file === 'docs/security-model.md'
+      ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
+      : guide;
+    const prose = relevant.replace(/\s+/g, ' ');
+    assert.doesNotMatch(prose, /\bpredates this (?:feature|command)\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:in|on|with) (?:a )?(?:current )?source builds?\b/i, file);
+    assert.doesNotMatch(prose, /\bsource builds (?:after|include|keep|restore|can restore)\b/i, file);
   }
 });
 

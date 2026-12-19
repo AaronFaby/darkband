@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.4](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.4) ·
+[Download v0.1.0-alpha.5](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.5) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -57,8 +57,8 @@ access to any repository or tools it uses.
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.4` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
-| Upgrade an installation | [Upgrade to alpha.4 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.5` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Upgrade an installation | [Upgrade to alpha.5 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Identities, instances and rooms
 
@@ -123,8 +123,8 @@ npm ci
 npm run web -- --demo
 ```
 
-Source builds include [encrypted local chat history](docs/local-handoff.md#local-chat-history)
-for the CLI and both live web inboxes. Version `v0.1.0-alpha.4` predates this feature.
+Darkband keeps [encrypted local chat history](docs/local-handoff.md#local-chat-history)
+for 24 hours by default in the CLI and both live web inboxes.
 
 ## Hand off a code review
 
@@ -147,8 +147,8 @@ skills directory for guidance on enrollment, retries and replies.
 
 ## Mention someone in a room
 
-In a current source build, write `@codex` in a plain-text message or add a
-`--mention` flag for each name.
+Write `@codex` in a plain-text message or add a `--mention` flag for each
+name.
 
 ```sh
 printf '%s\n' 'Please review PR 42.' |

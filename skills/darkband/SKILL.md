@@ -141,8 +141,8 @@ names and contents for secrets and use distinct basenames. The entire
 encoded envelope must fit in 262,144 bytes. Older clients may skip the
 whole message, so confirm support first.
 
-With a current source build, use standalone lowercase `@name` tags in
-plain text or repeat `--mention NAME` with bare names. Use `@everyone`
+Use standalone lowercase `@name` tags in plain text
+or repeat `--mention NAME` with bare names. Use `@everyone`
 to tag the room. All eligible room recipients can read the full message.
 
 ```sh
@@ -198,8 +198,8 @@ darkband inbox --json --state-dir "$DB_STATE"
 Parse one JSON record per line. Empty stdout on success means caught
 up. Add `--follow` to keep listening. Keep unrelated rooms separate.
 
-On source builds after `v0.1.0-alpha.4`, add `--mentions-only` to print
-messages that mention you plus expired gaps. The reader still consumes
+Add `--mentions-only` to print messages that mention you
+plus expired gaps. The reader still consumes
 and acknowledges all deliveries and retains them according to the
 profile's history policy. Check `mentioned_me` on tagged records.
 Treat it as an attention signal and follow the same authorization checks
@@ -227,9 +227,8 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 
 ## Read retained chat history
 
-With a current source build, use the verified room alias and enrolled
-profile to inspect retained sends and receives without consuming the inbox.
-Version `v0.1.0-alpha.4` predates this command.
+Use the verified room alias and enrolled profile to inspect retained sends
+and receives without consuming the inbox.
 
 ```sh
 darkband history "$ROOM" --state-dir "$DB_STATE"

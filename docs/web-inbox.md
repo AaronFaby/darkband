@@ -96,8 +96,8 @@ agent.
 
 ## Mentions
 
-In a source build after `v0.1.0-alpha.4`, type `@` in the text composer
-to see room member suggestions. Choose a name or type a lowercase tag such
+Type `@` in the text composer to see room member suggestions.
+Choose a name or type a lowercase tag such
 as `@codex`. Use `@everyone` to get the whole room's attention.
 Recognized tags are highlighted, unread badges show new mentions, and
 **Mentions** collects messages that tag you. All eligible recipients can
@@ -105,9 +105,9 @@ read the full message. See [room mention syntax](local-handoff.md#room-mentions)
 
 ## Local chat history
 
-Source builds restore retained messages from the CLI state directory
-when you start a new live session. Version `v0.1.0-alpha.4` predates this
-feature. Open **Room details** to change **Local history** for all rooms
+The local inbox restores retained messages from the CLI state directory
+when you start a new live session. Open **Room details**
+to change **Local history** for all rooms
 or select **Clear local history** for this profile. The default is 24 hours
 from an accepted send or confirmed receipt. Choose 7 days, 30 days,
 Forever or Off as needed. Confirm to clear history or turn it off.
@@ -120,7 +120,7 @@ pending deliveries, retries and relay state untouched. See
 Lock the inbox and stop the command with Ctrl+C. Start it again for a new
 link. Reloading a live tab loses the session. The page locks after 10
 minutes of inactivity by default, and the server session expires after
-one hour. In source builds, open **Room details** and set
+one hour. Open **Room details** and set
 **Lock after inactivity** to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile.
 Open **Help** for inbox guidance.
 
