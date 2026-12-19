@@ -36,9 +36,10 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   const { cwd, origin, cli, launch, meta } = harness;
   const role = (name) => ['--state-dir', name];
   const admin = role('admin');
+  const workerVersion = 'v0.1.0-alpha.6.work.250.g000000000000';
   const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans']);
   const [{ bundle }, pin] = await Promise.all([
-    buildWorkerOutput().then(JSON.parse), initializedMasterPin(init),
+    buildWorkerOutput(workerVersion).then(JSON.parse), initializedMasterPin(init),
   ]);
   await startWorkerd(harness, bundle, pin);
   const agents = ['author', 'reviewer'].map((name) => launch([
@@ -869,12 +870,18 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.ok(directions.includes('upload'));
   assert.ok(directions.includes('download'));
 
+  assert.equal(await page.locator('#app-version').textContent(), workerVersion);
+  assert.equal(await page.locator('#details #history-retention').count(), 0);
+  assert.equal(await page.locator('#details #idle-minutes').count(), 0);
+  await page.locator('#open-settings').click();
+  await page.locator('#settings-page').waitFor();
   await page.locator('#history-retention').selectOption('off');
   await page.locator('#confirm-clear-history').click();
   await page.getByText('Local history turned off.').waitFor();
   assert.equal(await page.locator('#thread-content .message').count(), 0);
   await page.locator('#idle-minutes').selectOption('5');
   await page.getByText('Lock timer saved.').waitFor();
+  await page.locator('#close-settings').click();
   await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
@@ -893,11 +900,16 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await unlock();
   await page.getByText(/5 minutes of inactivity/).waitFor();
   await confirm();
+  await page.locator('#open-settings').click();
   await page.locator('#history-retention:enabled').waitFor();
   assert.equal(await page.locator('#history-retention').inputValue(), 'off');
   assert.equal(await page.locator('#thread-content .message').count(), 0);
+  await page.locator('#open-approvals').click();
+  await page.locator('#approvals-guide').waitFor();
   await cli([...admin, 'agent', 'revoke', 'alice']);
   await assertLocked('The administrator revoked this browser identity');
+  assert.equal(await page.locator('#approvals-guide').isVisible(), false);
+  assert.equal(await page.locator('#settings-page').isVisible(), false);
   await page.evaluate(async () => {
     const open = indexedDB.open('darkband-browser');
     const db = await new Promise((resolve, reject) => {
@@ -999,6 +1011,12 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   const title = page.locator('#room-title');
   const draft = page.getByRole('textbox', { name: 'Message', exact: true });
   await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const github = page.getByRole('link', { name: /GitHub/ });
+  assert.equal(await github.getAttribute('href'), 'https://github.com/AaronFaby/darkband');
+  assert.equal(await github.getAttribute('target'), '_blank');
+  assert.ok((await github.getAttribute('rel')).split(/\s+/).includes('noreferrer'));
+  assert.equal(await github.locator('svg').count(), 1);
+  assert.equal(await page.locator('#app-version').textContent(), 'dev');
   await page.getByRole('button', { name: 'Search messages', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search messages in this room' }).fill('NR-047');
   assert.equal(await page.locator('#search-count').textContent(), '1 match');
@@ -1009,6 +1027,23 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   const json = page.getByRole('button', { name: 'Compose JSON' });
   await json.click();
   await draft.fill(JSON.stringify(body));
+  await page.locator('#open-settings').click();
+  await page.locator('#settings-page').waitFor();
+  assert.equal(await page.locator('#history-retention').isVisible(), false);
+  assert.equal(await page.locator('#idle-minutes').isVisible(), false);
+  await page.keyboard.press('Escape');
+  await page.locator('#settings-page').waitFor({ state: 'hidden' });
+  assert.equal(await draft.inputValue(), JSON.stringify(body));
+  assert.equal(await title.textContent(), 'nightshift');
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Show rooms' }).click();
+  await page.locator('#open-settings').click();
+  await page.getByRole('heading', { name: 'User settings' }).waitFor();
+  await page.locator('#close-settings').click();
+  assert.equal(await page.locator('#show-rooms').evaluate(button => button === document.activeElement), true);
+  assert.equal(await draft.inputValue(), JSON.stringify(body));
+  await page.setViewportSize(desktop);
   const rooms = page.getByRole('navigation', { name: 'Available rooms' });
   const roomSearch = page.getByRole('searchbox', { name: 'Find a room' });
   await roomSearch.fill('signal');
@@ -1159,9 +1194,11 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.locator('#open-help').click();
   await page.getByRole('dialog', { name: 'Inbox help' }).waitFor();
   await page.getByRole('button', { name: 'Close help' }).click();
+  await page.locator('#open-settings').click();
   assert.equal(await page.locator('#idle-minutes').inputValue(), '10');
   await page.locator('#idle-minutes').selectOption('1');
   await page.getByText('Lock timer saved.').waitFor();
+  await page.locator('#close-settings').click();
   const blocked = await tab(t);
   const competingUrl = await web(t, reviewer.state);
   const [conflict] = await Promise.all([blocked.waitForResponse('**/api/open'), blocked.goto(competingUrl)]);
@@ -1219,4 +1256,57 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await decline.getByText(/^Inbox locked\./).waitFor();
   assert.equal(await decline.locator('#access-instance').textContent(), '');
   assert.equal(await decline.locator('#app').isVisible(), false);
+});
+
+test('local administrator verifies a new agent without exposing signing authority to inboxes', { timeout: 120_000 }, async t => {
+  const harness = await workspace(t, { tls: true, hostname: 'localhost' });
+  const { origin, cli, launch } = harness;
+  const admin = ['--state-dir', 'admin'];
+  const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans']);
+  const [{ bundle }, pin] = await Promise.all([buildWorkerOutput().then(JSON.parse), initializedMasterPin(init)]);
+  await startWorkerd(harness, bundle, pin);
+  const enroll = name => launch(['--state-dir', name, 'enroll', '--from', 'grants/' + name + '.json', '--as', 'review']);
+  const pair = ['author', 'reviewer'].map(enroll);
+  const fingerprint = /Enrollment key SHA-256 ([a-f0-9]{64})/;
+  const [[, author], [, reviewer]] = await Promise.all(pair.map(proc => proc.match('stderr', fingerprint)));
+  await eventually(async () => JSON.parse(await cli([...admin, 'pending'])).every(entry => entry.fingerprint),
+    'Missing initial proofs');
+  await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer]);
+  for (const proc of pair) assert.equal((await proc.done).status, 0);
+  await cli([...admin, 'agent', 'invite', 'alice', '--human', '--out', 'grants/alice.json']);
+  const instance = (await cli([...admin, 'agent', 'invite', 'builder', '--out', 'grants/builder.json'])).trim();
+  const service = launch([...admin, 'web', '--approvals']);
+  const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
+  const page = await tab(t);
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.goto(url);
+  await page.locator('.waiting').waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('article').count(), 1);
+  assert.equal(await page.locator('article h3').textContent(), 'builder');
+  assert.equal(await page.locator('article code').textContent(), instance);
+  assert.equal(await page.locator('#pin').textContent(), pin);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+  const agent = enroll('builder');
+  const [, digest] = await agent.match('stderr', fingerprint);
+  await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending'])).some(entry => entry.fingerprint === digest),
+    'Missing enrollment proof');
+  const response = page.waitForResponse(r => r.url().endsWith('/api/pending'));
+  await page.click('#refresh');
+  assert.ok(!(await (await response).text()).includes(digest));
+  await page.fill('input', '0'.repeat(64));
+  await page.click('article button');
+  await page.locator('.error', { hasText: 'does not match' }).waitFor();
+  assert.equal(await page.locator('input').inputValue(), '');
+  await page.fill('input', digest);
+  await page.click('article button');
+  await page.locator('#status', { hasText: 'Approved builder' }).waitFor();
+  const result = await agent.done;
+  assert.equal(result.status, 0, result.stderr);
+  await page.click('#refresh');
+  await page.locator('#status', { hasText: 'No pending' }).waitFor();
+  await page.click('#lock');
+  assert.equal(await page.locator('#pin').textContent(), '');
+  await page.goto(url);
+  await page.locator('#status', { hasText: 'Locked' }).waitFor();
 });

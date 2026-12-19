@@ -273,7 +273,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
   console.log(record.invite.grant.instanceId);
 }
 
-export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): Promise<void> {
+export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, agentsOnly = false) {
   const admin = requireAdmin(db);
   const directory = wantedDirectory(db);
   const members = directoryMembers(directory);
@@ -282,7 +282,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
   const entries = [];
   for (const { invite } of activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())) {
     const { agentId, instanceId, expiresAt, name, coHosted, kind } = invite.grant;
-    if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds()) continue;
+    if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds() || (agentsOnly && kind === 'human')) continue;
     let proof;
     try {
       [proof] = await enrollmentProofs(admin, [invite]);
@@ -297,7 +297,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean): P
       ...(proof ? { fingerprint: publicKeyFingerprint(proof.publicKey) } : { status: 'awaiting_enrollment' }),
     });
   }
-  console.log(JSON.stringify(entries));
+  return entries;
 }
 
 function requireEnrollmentInvite(db: DatabaseSync, instance: string, newAgent: boolean): Invite {
@@ -606,9 +606,16 @@ async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayR
   return rejected;
 }
 
-export async function approveEnrollment(db: DatabaseSync, instance: string, confirmed: string, newAgent: boolean): Promise<void> {
+export async function approveEnrollment(db: DatabaseSync, instance: string, confirmed: string, newAgent: boolean, active?: () => boolean): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(confirmed)) throw new Error('Expected the reported lowercase SHA-256 fingerprint');
   const invite = requireEnrollmentInvite(db, instance, newAgent);
+  function checkSession() {
+    if (!active) return;
+    const record = enrollmentInvites(db).find(({ invite }) => invite.grant.instanceId === instance);
+    if (!active() || !record || record.denied || invite.grant.expiresAt <= nowSeconds() || invite.grant.kind === 'human') {
+      throw new Error('Approval session or pending agent enrollment is no longer active');
+    }
+  }
   for (;;) {
     await publishHosted(db);
     const { admin, previous } = transaction(db, () => {
@@ -624,6 +631,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     }
     if (admin.adminCert !== directoryAdmin(previous)) throw new Error('Directory does not match the administrator certificate');
     if (invite.adminCert !== admin.adminCert) throw new Error('This enrollment invitation belongs to a retired administrator');
+    checkSession();
     const [proof] = await enrollmentProofs(admin, [invite]);
     if (!proof) throw new Error('This instance has no pending enrollment proof');
     if (publicKeyFingerprint(proof.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
@@ -633,6 +641,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
       const version = directoryVersion(previous);
       if (adminDirectoryState(db, enrollmentPublicationKey) || !sameDirectory(wantedDirectory(db), previous)
         || adminDirectoryState<number>(db, publicationKey) !== version) return false;
+      checkSession();
       setAdminDirectoryState(db, enrollmentPublicationKey, draft);
       return true;
     });

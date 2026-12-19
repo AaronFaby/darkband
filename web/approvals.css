@@ -1,0 +1,24 @@
+body { background: radial-gradient(ellipse at top left, #221a35, var(--main) 65%); min-height: 100dvh; }
+main { width: min(640px, 90%); margin: auto; padding: 32px 0 60px; }
+header, .toolbar, .heading { display: flex; align-items: center; gap: 12px; }
+header { padding-bottom: 24px; border-bottom: 1px solid var(--line); }
+header svg { width: 42px; height: 42px; fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+header div { min-width: 0; }
+header strong { font-size: 18px; }
+header code { color: var(--dim); margin-left: 5px; font-size: 11px; }
+button { margin-left: auto; }
+h1 { font-size: clamp(24px, 5vw, 32px); letter-spacing: -.04em; margin: 28px 0 8px; }
+h2, h3 { font-size: 17px; letter-spacing: -.02em; }
+p { color: var(--muted); line-height: 1.55; }
+header p, article p { font-size: 13px; }
+code, h3 { overflow-wrap: anywhere; }
+.toolbar { margin-top: 30px; }
+#status { margin-top: 12px; color: var(--accent); }
+article { background: var(--panel); padding: 20px; border: 1px solid #38304d; border-radius: 15px; margin-top: 16px; }
+.heading { flex-wrap: wrap; margin-bottom: 16px; }
+.heading span { padding: 4px 9px; background: #29233e; color: var(--accent); border-radius: 12px; font-size: 12px; }
+.waiting { margin-top: 14px; color: var(--accent); }
+.invite-form input { margin: 8px 0 3px; font: 13px monospace; }
+.invite-form button { margin-top: 6px; }
+.error { color: #ffb7c3; }
+.error:empty { display: none; }

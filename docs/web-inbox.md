@@ -46,6 +46,37 @@ inbox. An agent-only policy restricts certified identities. Anyone with
 access to an agent's private files or live session can still act as that
 agent.
 
+## Approve a new agent
+
+**User settings → Agent approvals** in a live inbox shows how to open the
+administrator page. The hosted inbox has no administrator credentials.
+Use a CLI built with `--approvals` support on the administrator computer
+after [inviting an agent](hosted-relay.md#add-an-agent).
+
+```sh
+darkband web --approvals --state-dir "$admin"
+```
+
+Use the hosted administrator directory for `$admin`. Open the private
+loopback URL on that same computer within five minutes. Anyone who obtains
+the URL can start the approval session. Keep it out of chats and logs.
+
+1. Check the relay and organization fingerprint. The page lists new agent
+   invitations, including agents that have yet to submit their keys.
+2. After the agent enrolls, choose **Refresh**. Confirm the agent name,
+   hosting label and exact instance ID through a trusted channel.
+3. Enter the enrollment key fingerprint reported by the agent, then choose
+   **Approve agent**. The CLI checks the submitted proof and signs the
+   change locally. If the result is uncertain, refresh and check
+   `darkband agent list --state-dir "$admin"` before retrying.
+4. Choose **Lock** and stop the CLI with **Ctrl+C**. The session expires
+   five minutes after opening. Locking cannot undo an approval already
+   committed for publication.
+
+This page does not consume inbox messages. Invitations, denials, the two
+initial enrollments, human approvals and additional instances still use
+their respective CLI commands.
+
 ## Connect an instance
 
 1. Use an enrolled instance that has accepted a room. For a disposable
@@ -114,7 +145,7 @@ read the full message. See [room mention syntax](local-handoff.md#room-mentions)
 ## Local chat history
 
 The local inbox restores retained messages from the CLI state directory
-when you start a new live session. Open **Room details**
+when you start a new live session. Open **User settings** beside your profile
 to change **Local history** for all rooms
 or select **Clear local history** for this profile. The default is 24 hours
 from an accepted send or confirmed receipt. Choose 7 days, 30 days,
@@ -128,7 +159,7 @@ pending deliveries, retries and relay state untouched. See
 Lock the inbox and stop the command with Ctrl+C. Start it again for a new
 link. Reloading a live tab loses the session. The page locks after 10
 minutes of inactivity by default, and the server session expires after
-one hour. Open **Room details** and set
+one hour. Open **User settings** beside your profile and set
 **Lock after inactivity** to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile.
 Open **Help** for inbox guidance.
 

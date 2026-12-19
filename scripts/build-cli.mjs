@@ -45,7 +45,7 @@ try {
   });
   await writeFile(config, JSON.stringify({
     main, mainFormat: 'module', output, disableExperimentalSEAWarning: true,
-    assets: { 'worker-output': workerOutput, ...Object.fromEntries(['index.html', 'app.js', 'style.css'].map((file) =>
+    assets: { 'worker-output': workerOutput, ...Object.fromEntries(['index.html', 'app.js', 'style.css', 'approvals.html', 'approvals.js', 'approvals.css'].map((file) =>
       [`web/${file}`, fileURLToPath(new URL(`../web/${file}`, import.meta.url))])) },
   }));
   execFileSync(process.execPath, ['--build-sea', config], { stdio: 'inherit' });

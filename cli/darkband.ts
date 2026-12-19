@@ -52,7 +52,7 @@ const usage: Record<string, string> = {
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
   inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
   mentions: 'mentions [ALIAS]',
-  web: 'web {--state-dir PATH | --demo}',
+  web: 'web {--state-dir PATH [--approvals] | --demo}',
   'self-test': 'self-test',
 };
 
@@ -64,7 +64,7 @@ const allowed: Record<string, string[]> = {
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
-  history: ['retention', 'clear'], web: ['demo'],
+  history: ['retention', 'clear'], web: ['demo', 'approvals'],
   'self-test': [],
 };
 
@@ -95,7 +95,7 @@ const optionDefinitions = {
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   apply: { type: 'boolean' }, upgrade: { type: 'boolean' }, rollback: { type: 'boolean' }, check: { type: 'boolean' },
-  demo: { type: 'boolean' }, clear: { type: 'boolean' },
+  demo: { type: 'boolean' }, approvals: { type: 'boolean' }, clear: { type: 'boolean' },
   due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
   'allow-humans': { type: 'boolean' }, human: { type: 'boolean' },
@@ -322,12 +322,14 @@ async function main() {
     return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
   }
   if (command === 'web') {
-    if (values.demo ? values['state-dir'] !== undefined : !values['state-dir']) {
+    if (values.demo ? values.approvals || values['state-dir'] !== undefined : !values['state-dir']) {
       throw new Error(`Usage: darkband ${usage[command]}`);
     }
-    const { url } = await startWeb(values['state-dir']);
+    const { url } = await startWeb(values['state-dir'], values.approvals);
     console.log(url);
-    if (!values.demo) {
+    if (values.approvals) {
+      console.error('Private administrator link. Open within five minutes on this computer. Press Ctrl+C to stop.');
+    } else if (!values.demo) {
       console.error('Open the private, one-time URL within five minutes. The web inbox consumes messages for this state directory. Press Ctrl+C to stop.');
     }
     return;
@@ -403,7 +405,7 @@ async function main() {
       const newAgent = command === 'agent';
       if (operand === 'invite') inviteEnrollment(db, extra[0], required(values.out, 'out'), newAgent,
         values['co-hosted'] === true, values.human === true);
-      else if (operand === 'pending') await pendingEnrollments(db, newAgent);
+      else if (operand === 'pending') console.log(JSON.stringify(await pendingEnrollments(db, newAgent)));
       else if (operand === 'approve') await approveEnrollment(db, extra[0], required(values.fingerprint, 'fingerprint'), newAgent);
       else if (operand === 'deny') await denyEnrollment(db, extra[0], newAgent);
       else if (operand === 'revoke') await revokeAgent(db, extra[0]);

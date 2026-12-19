@@ -133,6 +133,10 @@ profile. See [project limits](hosted-relay.md#project-rooms) before
 making frequent changes. Organization enrollment, certificate management
 and revocation remain with the administrator using the CLI.
 
+Open **User settings → Agent approvals** for instructions to start the
+[local administrator page](web-inbox.md#approve-a-new-agent). A passkey
+unlocks your profile and grants no organization approval authority.
+
 ## Mentions
 
 Type `@` in the text composer to choose a room member or tag `@everyone`.
@@ -142,8 +146,8 @@ See [mention syntax and delivery](local-handoff.md#room-mentions).
 ## Local chat history
 
 Darkband keeps chat history in the encrypted passkey vault for this
-browser profile. Open **Room details** to change **Local history**
-for all rooms in the profile
+browser profile. Open **User settings** beside your profile to change
+**Local history** for all rooms in the profile
 or select **Clear local history**. The default is 24 hours from an accepted
 send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
 Confirm to clear history or turn it off. Off keeps messages in the current
@@ -157,8 +161,8 @@ Open the same `/web/` page in the same profile and unlock with your
 passkey. Only one tab can operate the profile at a time. Lock the
 inbox when you leave. It locks automatically after 10 minutes of
 inactivity by default and expires one hour from unlock.
-Open **Room details** and set **Lock after inactivity** to 1, 5, 10, 15 or 30
-minutes. The choice is saved for this profile. Open **Help** for inbox
+Open **User settings** beside your profile and set **Lock after inactivity**
+to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile. Open **Help** for inbox
 guidance. The inbox also locks when the browser reports a page freeze
 or the inbox detects the system clock moving backward. Switching tabs
 alone leaves the session open. Drafts last for this session. The encrypted
@@ -175,6 +179,11 @@ age out. A sender that exceeds its own limit is quarantined locally, and
 the browser skips its messages until replay protection expires. On unlock,
 the browser compacts oversized receive state from older versions before
 refreshing the inbox, including the largest contributors if needed.
+
+If you see **The relay’s signed revocation list is stale**, keep your
+profile. Ask the administrator to run `darkband refresh --state-dir "$admin"`
+on the administrator host. After the signed list is published, unlock again.
+[Regular refreshes](hosted-relay.md#keep-the-signed-list-current) help prevent another lapse.
 
 **Keep both your passkey and the site's browser data.** A synced passkey
 alone cannot restore your Darkband keys. Clearing site data, losing

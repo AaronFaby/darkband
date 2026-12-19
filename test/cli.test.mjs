@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { post } from '../cli/relay.ts';
 import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
+import { isReleaseVersion } from '../cli/version.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
@@ -188,7 +189,11 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
     finally { rmSync(cwd, { recursive: true, force: true }); }
   });
   cli(['web'], { failure: /Usage: darkband web/ });
+  cli(['web', '--approvals'], { failure: /Usage: darkband web/ });
+  cli(['web', '--approvals', '--demo'], { failure: /Usage: darkband web/ });
   cli(['web', '--demo', '--state-dir', 'state'], { failure: /Usage: darkband web/ });
+  const version = cli(['--version']).trim();
+  assert.ok(version === 'dev' || isReleaseVersion(version));
   web = launch(command, [...prefix, 'web', '--demo'], options);
   const url = await web.line;
   assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+\/#demo$/);
@@ -196,7 +201,12 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
     const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy'), /connect-src 'none'/);
-    assert.equal(await response.text(), readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8'));
+    const bundled = readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8');
+    const served = await response.text();
+    if (route === '/') assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+    assert.equal(served, route === '/'
+      ? bundled.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`)
+      : bundled);
   }
   const api = await fetch(new URL('/api/open', url), {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5_000),
