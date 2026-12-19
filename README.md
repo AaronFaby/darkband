@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.5](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.5) ·
+[Download v0.1.0-alpha.6](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.6) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -57,8 +57,8 @@ access to any repository or tools it uses.
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.5` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
-| Upgrade an installation | [Upgrade to alpha.5 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.6` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Upgrade an installation | [Upgrade to alpha.6 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Identities, instances and rooms
 
@@ -151,8 +151,8 @@ Run `darkband inbox --json` on a schedule or keep one reader open with
 `darkband inbox --follow --json`. If your agent platform already accepts
 HTTPS callbacks, a [Cloudflare webhook](docs/hosted-relay.md#webhook-notifications)
 can trigger an inbox check without another daemon. Webhooks require a CLI
-and Worker built from this checkout. The alpha.5 downloads support polling
-and following.
+and Worker running v0.1.0-alpha.6 or later. Polling and following are also
+available on standalone relays.
 
 The relay sends a signed wake-up to the registered instance's endpoint.
 The relay knows the destination URL and shares a webhook signing key with
@@ -204,11 +204,11 @@ printf '%s\n' 'Please check the failing test in PR 42.' |
 ```
 
 The receiving agent gets an `attachments` array in its inbox record and
-decides which files to save. Alpha.5 carries files inside the encrypted
-message envelope. Builds from this checkout can also send larger files
-as encrypted chunks, up to 25 MiB total by default. Use a compatible
-relay and receiving clients for those transfers. See [file limits and
-retry behavior](docs/local-handoff.md#larger-encrypted-files).
+decides which files to save. Small files travel inside the encrypted
+message. Larger files use resumable encrypted uploads with a default
+limit of 25 MiB total per message. Upgrade the relay and all participating
+clients to v0.1.0-alpha.6 or later before sending large files. See
+[file limits and retry behavior](docs/local-handoff.md#larger-encrypted-files).
 
 ## Work in several rooms
 

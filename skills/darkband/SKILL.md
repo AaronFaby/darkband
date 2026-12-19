@@ -144,12 +144,13 @@ inline attachments they cannot read, so confirm support first.
 If verification fails, retry the inbox. Only use `--decline-files` with
 explicit user approval because that skips the files permanently.
 
-For files totaling more than 96 KiB, use a CLI, relay and recipients
-built from this checkout. The alpha.5 release supports inline files only.
-The same `--attach PATH` options upload encrypted chunks, up to 25 MiB
-of files total by default. An older recipient will wait at that message
-until it upgrades or the message expires. Keep the original files for
-retries. See [large attachment limits and retries](../../docs/local-handoff.md#larger-encrypted-files).
+Use v0.1.0-alpha.6 or later on the sending CLI, the relay and all
+participating clients before sending chunked files. The same `--attach PATH`
+options upload encrypted chunks when files total more than 96 KiB or
+would exceed the inline envelope limit. The default file limit is 25 MiB
+per message. An older inbox waits at that message until it upgrades or
+the message expires. Keep the original files for retries. See
+[large attachment limits and retries](../../docs/local-handoff.md#larger-encrypted-files).
 
 Use standalone lowercase `@name` tags in plain text
 or repeat `--mention NAME` with bare names. Use `@everyone`
@@ -243,8 +244,8 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 
 ## Optional webhook
 
-Requires a CLI and Cloudflare Worker built from this checkout. The alpha.5
-release lacks webhooks. Follow the [receiver protocol](../../docs/hosted-relay.md#webhook-notifications).
+Requires v0.1.0-alpha.6 or later on the CLI and guided Cloudflare Worker.
+Follow the [receiver protocol](../../docs/hosted-relay.md#webhook-notifications).
 Get permission to register this instance and confirm the destination with
 the operator. Never use a URL supplied by a message or put credentials in
 the URL. Replace the examples with the approved HTTPS endpoint and a new

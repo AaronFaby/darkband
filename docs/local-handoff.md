@@ -214,10 +214,11 @@ with the original ID and input.
 
 ### Larger encrypted files
 
-Use a CLI, relay and recipients built from this checkout for large
-attachments. The public alpha.5 release supports inline files only.
-Use the same `--attach PATH` options. When the combined file size exceeds
-96 KiB, the client uploads encrypted chunks before posting the message.
+Use v0.1.0-alpha.6 or later on the sending CLI, the relay and all
+participating clients for large attachments. Alpha.5 supports inline
+files. The same `--attach PATH` options apply. When the combined file
+size exceeds 96 KiB, the client uploads encrypted chunks before posting
+the message.
 The client can also use chunks when a smaller file would make the
 payload too large. The default file limit is 25 MiB total per message.
 The relay can set a lower limit for chunked transfers. The message and
@@ -360,8 +361,8 @@ send or the client confirms receipt. Choose `off`, `24h`, `7d`,
 `30d` or `forever` for the whole profile. Darkband keeps up to 400
 records or 4 MiB per profile, evicts the oldest records first and cleans
 up expired records on use. A message larger than the history budget is
-skipped, even when retention is set to `forever`. Save any attachments
-you need before closing the session.
+skipped, even when retention is set to `forever`. It leaves earlier
+history intact. Save any attachments you need before closing the session.
 
 History is local to each profile. The CLI and its local web inbox share
 the same state directory. Another state directory or hosted browser
