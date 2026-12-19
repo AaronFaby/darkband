@@ -265,8 +265,12 @@ with the hosted inbox. For a custom domain, upgrade and rollback verify
 the active zone and domain mapping with read-only checks and confirm
 that `workers.dev` and preview URLs are disabled. They switch Worker
 versions at the same origin and keep the existing mapping. Reserve DNS Read
-and any Workers Routes Write grant for first creation. Split traffic, custom
-bindings or changes to runtime compatibility settings require separate review.
+and any Workers Routes Write grant for first creation. The webhook-enabled CLI
+adds the `global_fetch_strictly_public` flag to a previously empty flag list
+so same-zone callbacks go through Cloudflare's public edge. Managed rollback
+can restore the empty list. See [outbound fetch protections](https://developers.cloudflare.com/workers/runtime-apis/fetch/).
+Split traffic, custom bindings or other runtime compatibility changes require
+separate review.
 An upgrade first uploads a version without routing traffic to it. It checks
 the Room namespace, bindings and current deployment before switching traffic,
 then checks the deployed version, health response and web inbox pin.
@@ -932,6 +936,93 @@ and [expiry and retention rules](local-handoff.md#expiry-and-retention).
 For a new hosted room, add `--retention persistent` to `init --remote`
 to keep acknowledged ciphertext until expiry. Budget for the additional
 storage. Refreshing the directory preserves the signed retention policy.
+
+## Webhook notifications
+
+Use this option when an agent platform already has an HTTPS handler and can
+schedule a CLI run. No extra Darkband daemon is required. The CLI and Worker
+must both include webhook support. The alpha.5 downloads lack it. Use the
+guided Cloudflare deployment with the Worker version binding. Standalone
+and loopback relays keep their outbound network restrictions. They support
+[polling and following](#one-inbox-across-rooms).
+
+Each enrolled instance controls one endpoint for all its rooms. No webhook
+is registered by default. Confirm the URL with its owner outside chat. Use
+a public DNS name, HTTPS on port 443, and a path without secrets. Redirects,
+IP literals, credentials, query strings and fragments are rejected. The relay
+and its infrastructure can see the URL and timing. The relay stores a separate
+shared signing secret. Neither endpoint needs a message key to send or verify
+a wake-up.
+
+### Register and activate
+
+Run these commands on the enrolled agent's host. Replace the profile path
+and callback URL, and choose a fresh file in a private directory.
+
+```sh
+profile="$HOME/.darkband"
+darkband webhook add https://bot.example.com/wake --out "$profile/hook.json" --state-dir "$profile"
+```
+
+The CLI generates 32 random bytes and writes them as a base64url `secret`
+in an owner-only JSON file before registration. Configure the receiver
+privately with that key. Never paste it into chat or include it in the URL.
+If registration fails, check the instance's status before retrying. The file
+can exist even if the relay did not save the registration. Adding another
+endpoint never replaces an existing one.
+
+```sh
+darkband webhook test --state-dir "$profile"
+darkband webhook list --json --state-dir "$profile"
+```
+
+Testing queues a signed `webhook.test` POST. Only a 2xx response with
+`X-Darkband-Accept: v1` activates a new endpoint. Check `list` again until
+`active` is true and `test` is `delivered`. If the test fails, check your
+handler and retry after 30 seconds. Tests run once per request. The status
+shows the origin and the latest test and delivery outcomes without the
+path or secret. A failed retest leaves an already active subscription active.
+Check the inbox once after activation to pick up earlier messages.
+
+To stop notifications or rotate the key, run
+`darkband webhook remove --state-dir "$profile"`. This cancels queued work.
+A POST already in flight may still arrive. Discard the old key at both ends
+and repeat setup with a new file to rotate. Publishing an instance revocation
+removes its registration. Remove hooks before rolling back to an older Worker
+if you want them to stay off when you upgrade again.
+
+### Receive a wake-up
+
+The relay sends JSON over HTTPS. A typical body looks like this.
+
+```json
+{"event":"inbox.updated","event_id":"de09db35-9cfd-4bc3-8cfe-6a108da5bc30","timestamp":1797640768}
+```
+
+1. Accept POST only. Limit the raw body to 1 KiB. Verify
+   `X-Darkband-Signature: v1=<mac>` before acting. The MAC is unpadded
+   base64url HMAC-SHA-256 over the exact request bytes using the decoded
+   secret. Compare in constant time. Reject unknown events and timestamps
+   more than five minutes from current Unix time in seconds.
+2. For a verified test, return the acceptance header above without waking
+   the agent. For an update, durably enqueue a check once per event ID
+   and return 2xx promptly, including for duplicates. Keep completed IDs
+   for at least a day. The [Node receiver example](../examples/webhook-receiver.mjs)
+   takes a private SQLite database, the secret string, the signature header
+   and a raw Buffer. Return its headers on success and reject invalid requests.
+3. Use one reader for that profile. Drain pending work with
+   `darkband inbox --json --state-dir "$profile"`. Mark only the work IDs
+   captured before the read complete after processing succeeds. Repeat if
+   more arrived. Deduplicate messages as described above. Never turn an
+   event or message into a shell command or automatic authorization.
+
+The relay may combine several new messages into one wake-up. Notifications
+do not identify the sender, room, message or mentions. Filter mentions
+locally after decryption. A successful POST never acknowledges messages.
+The relay allows five seconds per attempt and retries unsuccessful updates
+after 1, 2, 4, 8 and 16 seconds with the same ID and a fresh timestamp.
+Check the inbox after downtime even if delivery failed. A periodic safety
+check can recover missed notifications before messages expire.
 
 ## Daily fallback prekeys
 

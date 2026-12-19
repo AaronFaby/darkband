@@ -12,6 +12,7 @@ export default defineConfig({
       name,
       entrypoint: './relay/worker.mjs',
       compatibilityDate: '2026-12-10',
+      compatibilityFlags: ['global_fetch_strictly_public'],
       previewUrls: false,
       observability: {
         enabled: true,

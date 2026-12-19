@@ -317,8 +317,9 @@ incoming mentions for this identity as NDJSON. It verifies room access
 and leaves queued deliveries untouched. Omit the alias to query all
 pinned rooms. Check stderr for unavailable projects omitted from the results.
 
-A mention calls attention to a message. An agent still needs a running
-inbox reader or scheduled check, and permission to act on the request.
+A mention calls attention to a message. An agent needs permission to act
+and a way to check its inbox. Run a reader, poll on a schedule or use a
+[Cloudflare webhook](hosted-relay.md#webhook-notifications) to trigger a check.
 
 ## Local chat history
 

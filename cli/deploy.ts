@@ -17,6 +17,7 @@ const accountOrWorkerId = /^[0-9a-f]{32}$/;
 const domainIdPattern = /^[0-9a-f]{32}(?:[0-9a-f]{8})?$/;
 const versionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const credentialHelp = 'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access to that account';
+const publicFetch = ['global_fetch_strictly_public'];
 const versionBinding = 'DARKBAND_WORKER_VERSION';
 const monitorBinding = 'DARKBAND_MONITOR_TOKEN';
 const compatibilityMessage = `Darkband relay compatibility ${compatibility}`;
@@ -61,7 +62,7 @@ export function deploymentRequests(
     || pin?.type !== 'text' || pin.value !== masterHash || pin.value.length !== 64 || !hexSecret.test(pin.value)
     || roomExport?.type !== 'durable-object' || !('storage' in roomExport) || roomExport.storage !== 'sqlite'
     || mainModule !== 'index.js' || !bundle || !config.compatibilityDate || config.previewUrls !== false
-    || config.observability?.redactQueryString !== true) {
+    || !isDeepStrictEqual(config.compatibilityFlags, publicFetch) || config.observability?.redactQueryString !== true) {
     throw new Error('Invalid bundled deployment configuration');
   }
   const { observability } = config;
@@ -401,9 +402,13 @@ async function changeDeployment(
     return { ...version, namespace: version.namespace ?? await ownedRoomNamespace(workers, token, name) };
   }
   const current = await readVersion(active.version);
+  // Permit only the public-fetch flag migration, and its inverse on managed rollback.
+  const oldFlags = current.settings.compatibility_flags;
   function verifyRelayState(candidate: typeof current) {
+    const expected = request ? publicFetch : oldFlags;
+    const rollback = !request && isDeepStrictEqual(oldFlags, publicFetch) && !candidate.settings.compatibility_flags.length;
     if (candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
-      || !isDeepStrictEqual(candidate.settings, current.settings)) {
+      || !isDeepStrictEqual(candidate.settings, { ...current.settings, compatibility_flags: rollback ? [] : expected })) {
       throw new Error('Cloudflare version would change the Room namespace, monitor or runtime settings');
     }
   }
@@ -434,7 +439,7 @@ async function changeDeployment(
       throw new Error('Upgrade requires a release at least as recent as the deployed Darkband release');
     }
     if (request.compatibility_date !== current.settings.compatibility_date
-      || !isDeepStrictEqual([...(request.compatibility_flags ?? [])].sort(), current.settings.compatibility_flags)) {
+      || (oldFlags.length !== 0 && !isDeepStrictEqual(oldFlags, publicFetch))) {
       throw new Error('The bundled relay and deployed Worker require different Cloudflare runtime compatibility settings');
     }
     if (await checkRelay(relay, current.id, current.tag, false, pin) !== 'ready') {
@@ -456,7 +461,7 @@ async function changeDeployment(
     if (current.monitored) {
       bindings.push({ name: monitorBinding, type: 'inherit', version_id: current.id });
     }
-    const upload = await cf(`${versionsURL}?deploy=false`, 'Staged Worker version upload', { ...request, ...current.settings, bindings })
+    const upload = await cf(`${versionsURL}?deploy=false`, 'Staged Worker version upload', { ...request, ...current.settings, compatibility_flags: publicFetch, bindings })
       .catch((error: Error) => { throw new Error(`${error.message}. Inspect the Worker versions in Cloudflare before retrying.`); });
     if (!versionId(upload.id) || upload.id === current.id) throw new Error('Cloudflare did not confirm the staged version ID');
     console.log(`Uploaded Cloudflare version ${upload.id}.`);

@@ -372,6 +372,7 @@ function existingRelay(t: TestContext, origin = relay) {
     id: oldVersion,
     migration_tag: 'v1' as string | undefined,
     compatibility_date: '2026-12-10',
+    compatibility_flags: [] as string[],
     main_module: 'index.js',
     exports: {
       Room: { type: 'durable-object', storage: 'sqlite', state: 'created' },
@@ -432,9 +433,10 @@ function existingRelay(t: TestContext, origin = relay) {
           default: { type: 'worker', cache: { enabled: false } },
         });
         assert.deepEqual(body.limits, previous.limits);
+        assert.deepEqual(body.compatibility_flags, ['global_fetch_strictly_public']);
         assert.equal(body.migrations, undefined);
         staged = {
-          ...previous, id: newVersion, annotations: body.annotations, migration_tag: scenario.stagedMigration,
+          ...previous, id: newVersion, compatibility_flags: body.compatibility_flags, annotations: body.annotations, migration_tag: scenario.stagedMigration,
           bindings: [
             { ...previous.bindings[0], namespace_id: scenario.stagedNamespace },
             ...previous.bindings.slice(1),
@@ -483,6 +485,19 @@ function existingRelay(t: TestContext, origin = relay) {
   });
   return { state, previous, config, deployments, posts, scenario, fetch, versionsURL, deploymentsURL };
 }
+
+test('webhook upgrade refuses unrelated runtime flags and rollback drift', async (t) => {
+  const { state, previous, posts } = existingRelay(t);
+  t.mock.method(console, 'log', () => {});
+  previous.compatibility_flags = ['nodejs_compat'];
+  await assert.rejects(deploy(state, true, true), /runtime compatibility settings/);
+  assert.deepEqual(posts, []);
+  previous.compatibility_flags = [];
+  await deploy(state, true, true);
+  previous.compatibility_flags = ['nodejs_compat'];
+  await assert.rejects(deploy(state, true, false, true), /runtime settings/);
+  assert.equal(posts.length, 2);
+});
 
 test('custom domain upgrade and rollback preserve routing and reject exposure or reassignment', async (t) => {
   const { state, config, scenario, posts, versionsURL, deploymentsURL, fetch } = existingRelay(t, customRelay);
