@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
-import { lockInbox, openState, setMetadata, storeMetadata } from '../cli/state.ts';
+import { approveHosted, initializeHosted, inviteEnrollment } from '../cli/hosted-admin.ts';
+import { fingerprint, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
+import { lockInbox, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
-import { encode, issue, prove, verifyRoom } from '../src/local.ts';
+import type { Invite } from '../src/enrollment.ts';
+import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
 // @ts-expect-error Reuse the untyped CLI integration fixture.
 import { alias, cli, fixture } from './fixtures/send.mjs';
 
@@ -296,4 +298,55 @@ test('agent approvals isolate administrator actions and expire after five minute
   assert.equal((await post(origin, 'approve', token, input)).status, 409);
   now += 5 * 60 * 1000;
   assert.equal((await post(origin, 'pending', token)).status, 401);
+});
+
+test('approval retries keep the reviewed key and recheck the current proof', async t => {
+  const path = temporary(t);
+  const grants = join(path, 'grants');
+  const proofFor = (name: string) => prove(readDocument<Invite>(join(grants, name)).grant,
+    generateSigningKeyPair().privateSeed, nowSeconds());
+  const digest = (proof: ReturnType<typeof prove>) => fingerprint(decode(proof.publicKey));
+  using db = openState(path);
+  await initializeHosted(db, path, 'https://relay.example', grants);
+  let proofs = ['author.json', 'reviewer.json'].map(proofFor);
+  let failure: Response | undefined;
+  let version = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/publish')) return Response.json({ ok: true, version: ++version });
+    assert.equal(url, 'https://relay.example/v1/hosted/pending');
+    return failure ?? Response.json({ proofs });
+  });
+  await approveHosted(db, proofs.map(digest));
+  inviteEnrollment(db, 'builder', join(grants, 'builder.json'), true);
+  const proof = proofFor('builder.json');
+  proofs = [proof];
+  const { server, url } = await startWeb(path, true);
+  close(t, server);
+  const { origin, hash } = new URL(url);
+  const { token } = JSON.parse((await post(origin, 'open', hash.slice(1))).body);
+  const pending = await post(origin, 'pending', token);
+  assert.equal(pending.status, 200, pending.body);
+  assert.ok(!pending.body.includes(digest(proof)));
+  const approve = () => post(origin, 'approve', token,
+    JSON.stringify({ instance: proof.grant.instanceId, fingerprint: digest(proof) }));
+
+  failure = Response.json({ error: 'private_diagnostic' }, { status: 500 });
+  const unavailable = await approve();
+  assert.equal(unavailable.status, 503);
+  assert.ok(!unavailable.body.includes('private_diagnostic'));
+  failure = Response.json({ error: 'enrollment_denied' }, { status: 403 });
+  const denied = await approve();
+  assert.equal(denied.status, 403, denied.body);
+  assert.match(denied.body, /denied/);
+  failure = undefined;
+  proofs = [proofFor('builder.json')];
+  const changed = await approve();
+  assert.equal(changed.status, 409);
+  assert.match(changed.body, /fingerprint.*changed/i);
+  assert.equal(version, 1);
+  proofs = [proof];
+  const accepted = await approve();
+  assert.equal(accepted.status, 200, accepted.body);
+  assert.equal(version, 2);
+  assert.equal((await approve()).status, 409);
 });

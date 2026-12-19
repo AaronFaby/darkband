@@ -1043,6 +1043,12 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   await page.locator('#close-settings').click();
   assert.equal(await page.locator('#show-rooms').evaluate(button => button === document.activeElement), true);
   assert.equal(await draft.inputValue(), JSON.stringify(body));
+  await page.getByRole('button', { name: 'Show rooms' }).click();
+  await page.locator('#open-settings').click();
+  await page.keyboard.press('ControlOrMeta+k');
+  assert.equal(await page.locator('#settings-page').isVisible(), false);
+  assert.equal(await page.locator('#show-rooms').getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.locator('#room-query').evaluate(input => input === document.activeElement), true);
   await page.setViewportSize(desktop);
   const rooms = page.getByRole('navigation', { name: 'Available rooms' });
   const roomSearch = page.getByRole('searchbox', { name: 'Find a room' });

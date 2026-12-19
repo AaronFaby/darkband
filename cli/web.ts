@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
 import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
+import { RelayResponseError } from './http.ts';
 import { version } from './version.ts';
 import { requireEnrollment } from './provision.ts';
 import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
@@ -72,6 +73,31 @@ async function readBody(request: IncomingMessage, length: number): Promise<Recor
   }
 }
 
+// Only fixed operator guidance crosses the HTTP boundary, never raw relay or database errors.
+function approvalFailure(response: ServerResponse, error: unknown) {
+  if (error instanceof RelayResponseError) {
+    if (error.status === 403 && error.code === 'enrollment_denied') return failure(response, 403, 'The invitation was denied. Refresh the list.');
+    if (error.status === 403 && error.code === 'enrollment_expired') return failure(response, 403, 'The invitation expired. Issue a new invitation.');
+    if (error.status === 403 && error.code === 'agent_revoked') return failure(response, 403, 'The agent has been revoked.');
+    if (error.status === 409 && error.code === 'missing_enrollment_proof') return failure(response, 409, 'The enrollment proof is missing. Refresh the list.');
+  }
+  if (error instanceof Error) {
+    switch (error.message) {
+      case 'Confirmed instance fingerprint does not match':
+        return failure(response, 409, 'The enrollment fingerprint changed. Refresh the list and verify the key with the agent again.');
+      case 'This instance has no pending enrollment proof':
+        return failure(response, 409, 'The enrollment proof is missing. Refresh the list.');
+      case 'This agent has been revoked':
+        return failure(response, 403, 'The agent has been revoked.');
+      case 'Approval session or pending agent enrollment is no longer active':
+      case 'This enrollment invitation belongs to a retired administrator':
+      case 'Unknown agent invitation':
+        return failure(response, 403, 'This invitation is no longer eligible for agent approval. Refresh the list.');
+    }
+  }
+  return failure(response, 503, 'Unable to confirm enrollment state. Refresh the list and check the relay before retrying.');
+}
+
 function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hostedDeployment>, active: () => boolean) {
   // The operator supplies the fingerprint independently. Never offer the relay's value for copying.
   const reviewed = new Map<string, string>();
@@ -95,8 +121,8 @@ function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hosted
     if (reviewed.get(instance) !== fingerprint) {
       throw new WebClientError('The reported fingerprint does not match this pending enrollment. Verify both values again.', 409);
     }
-    reviewed.delete(instance);
     await approveEnrollment(db, instance, fingerprint, true, active);
+    reviewed.delete(instance);
     return { ok: true };
   };
 }
@@ -268,7 +294,7 @@ export async function startWeb(path?: string, approvals = false) {
     } catch (error) {
       if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
       if (error instanceof WebClientError) return failure(response, error.status, error.message);
-      if (approvals) return failure(response, 503, 'Unable to confirm enrollment state. Refresh the list and check the relay before retrying.');
+      if (approvals) return approvalFailure(response, error);
       throw error;
     } finally {
       busy = false;

@@ -2417,6 +2417,7 @@ document.addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (phone.matches) {
+      if (settingsOpen) openSettings(false);
       roomsOpen = true;
       detailsOpen = false;
       showLayout();
