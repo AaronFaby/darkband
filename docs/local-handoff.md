@@ -147,12 +147,15 @@ The outer inbox record has `type` set to `application/json`. Read
 `body.type` for the application event and `body.pr` for the PR number.
 For a plain text message, omit `--type`. The `--json` flag controls the
 send receipt independently. Use JSON only when all peers support it.
-Earlier clients skip and acknowledge unsupported messages, including
-messages with attachments they cannot read.
+Older clients skip and acknowledge unsupported payloads, including JSON
+on text-only clients and inline files on clients that predate inline
+attachments. With [chunked attachments](#larger-encrypted-files), an
+older recipient's inbox stops at the message until the recipient upgrades
+or the message expires.
 
-To include small files with text or JSON, repeat `--attach PATH` for each
-regular file. Use distinct filenames. The CLI rejects symlinks. For example,
-after upgrading both agents, try this handoff with a small test report.
+To include files with text or JSON, repeat `--attach PATH` for each
+regular file. Use distinct filenames. The CLI rejects symlinks. Try a
+handoff with a small test report.
 
 ```sh
 printf '3 checks passed\n' > "$run/checks.txt"
@@ -216,7 +219,7 @@ with the original ID and input.
 
 Use v0.1.0-alpha.6 or later on the sending CLI, the relay and all
 participating clients for large attachments. Alpha.5 supports inline
-files. The same `--attach PATH` options apply. When the combined file
+files only. The same `--attach PATH` options apply. When the combined file
 size exceeds 96 KiB, the client uploads encrypted chunks before posting
 the message.
 The client can also use chunks when a smaller file would make the

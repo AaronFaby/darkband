@@ -126,11 +126,14 @@ test('heading slugs skip images and inline anchor tags', () => {
     new Set(['title', 'marker']));
 });
 
-test('README starts with the accessible Darkband wordmark and preserves its heading anchor', () => {
+test('README starts with the accessible Darkband wordmark and preserves its public anchors', () => {
   const readme = read(join(root, 'README.md'));
   const wordmarkPath = 'docs/images/darkband-wordmark.png';
   assert.equal(readme.split(/\r?\n/, 1)[0], `# <a id="darkband" href="#darkband">![Darkband](${wordmarkPath})</a>`);
-  assert.ok(headingIds(readme).has('darkband'));
+  const ids = headingIds(readme);
+  for (const id of ['darkband', 'include-a-small-file', 'attach-a-file']) {
+    assert.ok(ids.has(id), `README.md needs the #${id} anchor`);
+  }
 
   const png = readFileSync(join(root, wordmarkPath));
   assert.ok(png.length <= 160 * 1024, 'The wordmark must fit within 160 KiB');
@@ -215,6 +218,27 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\bsource builds (?:after|include|keep|restore|can restore)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
   }
+});
+
+test('the design plan records alpha.6 attachment support in its deferred previews entry', () => {
+  const plan = outsideCode(read(join(root, 'docs/plan.md')));
+  const entry = plan.split(/^- /m)
+    .find((item) => item.startsWith('**Large attachment previews and partial downloads.**'))
+    ?.split(/\r?\n[ \t]*\r?\n/, 1)[0].replace(/\s+/g, ' ') ?? '';
+  assert.match(entry, /\bsince alpha\.6\b/i);
+  assert.match(entry, /\bresumable encrypted uploads\b/i);
+  assert.match(entry, /\bverified retrieval\b/i);
+});
+
+test('the local handoff introduces mixed-version behavior before the attachment example', () => {
+  const handoff = outsideCode(read(join(root, 'docs/local-handoff.md')));
+  const intro = handoff.split(/\r?\n[ \t]*\r?\n/)
+    .find((paragraph) => paragraph.startsWith('`--type application/json`'))?.replace(/\s+/g, ' ') ?? '';
+  assert.match(intro, /\bskip and acknowledge\b/i);
+  assert.match(intro, /\bJSON on text-only clients\b/i);
+  assert.match(intro, /\binline files\b/i);
+  assert.match(intro, /\]\(#larger-encrypted-files\)/);
+  assert.match(intro, /\bolder\b.*\binbox stops\b.*\bupgrades?\b.*\bexpires?\b/i);
 });
 
 test('browser and hosted enrollment instructions require separate passkey creation and verification', () => {
