@@ -177,12 +177,19 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     const listed = listing.split('\n').map(line => JSON.parse(line));
     assert.equal(listed.length, 9);
     assert.equal(listed.find(record => record.seq === 9)?.batch, null);
+    const privateContents = [privateText, attachment, unmentioned, first.body, first.attachments[0].data];
+    const queue = readFileSync(file('.darkband-codex/queue.sqlite'));
+    for (const content of privateContents) {
+      assert.ok(!queue.includes(content), 'Private content was stored in plaintext in queue.sqlite');
+    }
     for (const output of [promptsLog[0], bridge.run(['status']), bridge.run(['logs']), listing]) {
-      for (const content of [privateText, attachment, unmentioned, first.body, first.attachments[0].data]) {
+      for (const content of privateContents) {
         assert.ok(!output.includes(content));
       }
     }
 
+    bridge.reject(['save', withFile.id, '1', 'relative.txt']);
+    assert.equal(existsSync(file('relative.txt')), false);
     const saved = file('saved.txt');
     writeFileSync(saved, 'Original');
     bridge.reject(['save', withFile.id, '1', saved]);
@@ -224,4 +231,44 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     listener.kill();
     await closed;
   }
+});
+
+test('the Codex LaunchAgent escapes paths and starts the installed listener', (t) => {
+  const bridge = fixture(t);
+  bridge.init();
+  const script = join(bridge.home, '.darkband-codex/bridge.mjs');
+  const plist = join(bridge.home, 'Library/LaunchAgents/org.darkband.codex-inbox.plist');
+  // Exercise the macOS service path on every POSIX host without contacting launchd.
+  const stub = `
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    process.execPath = '/test & <node>/bin/node';
+    childProcess.spawnSync = (file, args) => {
+      if (file !== '/bin/launchctl') throw Error('Unexpected command');
+      console.log(JSON.stringify(args));
+      return { status: args[0] === 'print' && process.argv[2] === 'start' ? 1 : 0 };
+    };
+    syncBuiltinESMExports();
+  `;
+  function service(command: string) {
+    const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(stub), script, command],
+      { cwd: bridge.home, env: { HOME: bridge.home }, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  }
+  const domain = 'gui/' + process.getuid!();
+  const target = domain + '/org.darkband.codex-inbox';
+  assert.deepEqual(service('start'), [['print', target], ['bootstrap', domain, plist]]);
+  const xml = readFileSync(plist, 'utf8');
+  const bin = '/test &amp; &lt;node&gt;/bin';
+  const escaped = script.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  assert.ok(xml.includes(`<key>ProgramArguments</key><array><string>${bin}/node</string><string>${escaped}</string><string>listen</string></array>`));
+  assert.ok(xml.includes(`<key>PATH</key><string>${bin}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string>`));
+  if (process.platform === 'darwin') {
+    const lint = spawnSync('/usr/bin/plutil', ['-lint', plist], { encoding: 'utf8' });
+    assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+  }
+  assert.deepEqual(service('stop'), [['print', target], ['bootout', target]]);
+  assert.equal(existsSync(plist), false);
 });

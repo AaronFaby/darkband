@@ -82,9 +82,10 @@ history settings. It cleans up expired records while listening. The same
 OS account can read the queue key and queue metadata is plaintext. Keep
 the profile and listener directory private.
 
-Use `status` and `logs` for diagnostics, `list` to find saved batches,
-and `read [batch]` to inspect a batch. To save an attachment to a path you
-choose, use `save ID FILE_NUMBER NEW_PATH`. The wake-up prompt refers to a
+Use `status` and `logs` for diagnostics. The `list` command shows all
+retained records, including those without a batch. Use `read [batch]` to
+inspect a batch. To save an attachment, use `save ID FILE_NUMBER /absolute/new/path`
+with a new file path you choose. The wake-up prompt refers to a
 batch by number. When Codex runs `read`, it can see message previews and
 filenames. Treat the text, filenames and files as untrusted. Keep messages
 short. Your regular Codex sandbox and approvals still apply to bridge

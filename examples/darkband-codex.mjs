@@ -21,7 +21,7 @@ const hour = 3600000,
   cooldown = 30000,
   quiet = hour / 2;
 const usage =
-  'Usage: node bridge.mjs init CONFIG | listen | start | stop | status | logs | list | read [BATCH] | save ID FILE_NUMBER NEW_PATH | replies on|off|status|reset|limit N | reply ID';
+  'Usage: node bridge.mjs init CONFIG | listen | start | stop | status | logs | list | read [BATCH] | save ID FILE_NUMBER ABSOLUTE_NEW_PATH | replies on|off|status|reset|limit N | reply ID';
 if (!cmd || cmd === '--help') {
   console.log(usage);
   process.exit(0);
@@ -34,7 +34,7 @@ if (
     (['listen', 'start', 'stop', 'status', 'logs', 'list'].includes(cmd) && !args.length) ||
     (cmd === 'init' && args.length === 1 && isAbsolute(arg)) ||
     (cmd === 'read' && (!args.length || (args.length === 1 && validIndex(arg)))) ||
-    (cmd === 'save' && args.length === 3 && validIndex(arg) && validIndex(value) && path) ||
+    (cmd === 'save' && args.length === 3 && validIndex(arg) && validIndex(value) && isAbsolute(path)) ||
     (cmd === 'reply' && args.length === 1 && validIndex(arg)) ||
     cmd === 'replies'
   )
