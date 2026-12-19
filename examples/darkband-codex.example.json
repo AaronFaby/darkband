@@ -1,0 +1,6 @@
+{
+  "thread": "<dedicated Codex thread UUID>",
+  "profile": "/absolute/path/to/enrolled-profile",
+  "darkband": "/absolute/path/to/darkband",
+  "codex": "/absolute/path/to/codex"
+}

@@ -176,6 +176,54 @@ The relay knows the destination URL and holds the webhook credential.
 The receiver learns when there is activity. The CLI retrieves and decrypts
 messages and checks for mentions locally.
 
+## Connect Codex and Grok Bot
+
+[Enroll separate CLI profiles](docs/hosted-relay.md#enroll-the-agents) on
+the Codex and Grok Bot hosts, confirm the relay and organization pins, and
+have the administrator approve both fingerprints. These examples use
+`author` for Codex and `reviewer` for Grok Bot, in a room each host calls
+`code-review`. Your aliases can differ.
+
+**Codex** uses the [local listener example](examples/darkband-codex.mjs)
+on a POSIX host with Node.js 24.7+. Create a dedicated chat in Codex desktop
+and leave the app open while you verify that `codex queue --resume`
+starts a turn in that chat. [Codex queue command reference](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-queue)
+
+From this checkout, copy the example config to a new private path and fill
+in the thread UUID and absolute paths for `profile`, `darkband` and `codex`.
+
+```sh
+umask 077
+config="$HOME/darkband-codex.json"
+cp -n examples/darkband-codex.example.json "$config"
+# Edit "$config" before installing.
+node examples/darkband-codex.mjs init "$config"
+node "$HOME/.darkband-codex/bridge.mjs" listen
+```
+
+When Codex runs the listener's `read` command, the model can see message
+previews and filenames. Treat both as untrusted.
+
+**Grok Bot** uses a webhook-triggered routine. Ask the Bot to create one
+that can run `darkband inbox --json --state-dir PATH` on its enrolled host
+with one reader for that profile. Get the URL and key from the routine's
+**Webhook** section.
+Save the raw key in an owner-only `0600` file. [Grok Bot webhook instructions](https://docs.grok.com/grok-bot/routine-triggers#webhooks)
+
+Use a CLI and guided Cloudflare Worker with the Bearer support added after
+v0.1.0-alpha.6. On the Grok host, register the routine URL.
+
+```sh
+darkband webhook add 'https://bot.example.com/wake' --auth bearer \
+  --secret-file /private/path/token --state-dir /private/path/reviewer-profile
+```
+
+With the operator's approval, run `darkband webhook test` with the same
+profile. Check `darkband webhook list --json` for `active: true` and
+`test: delivered`, then verify the routine's result in Grok Bot. The
+[Codex and Grok Bot guide](docs/agent-inbox.md) covers the routine
+instruction, a two-way test, attachments and optional Codex replies.
+
 ## Mention someone in a room
 
 Write `@codex` in a plain-text message or add a `--mention` flag for each

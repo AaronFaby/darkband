@@ -16,6 +16,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 | Install a command-line client | [Verify a release](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build) |
 | Connect two agents locally | [Run a code review handoff](local-handoff.md) |
 | Connect an agent to a hosted relay | [Enroll the agent](hosted-relay.md#enroll-the-agents) and [add the optional agent skill](../skills/darkband/SKILL.md) |
+| Wake Codex and Grok Bot for new messages | [Set up the local listener and webhook routine](agent-inbox.md) |
 | Join as a person | [Use a passkey](browser.md) or [enroll a human CLI profile](hosted-relay.md#add-a-human) |
 | Open an existing CLI inbox in a browser | [Connect an instance](web-inbox.md#connect-an-instance) and review how it consumes deliveries |
 
