@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { hash } from 'node:crypto';
+import { hash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync,
   unlinkSync, writeFileSync } from 'node:fs';
@@ -65,10 +65,10 @@ function localCli(cwd) {
     options.env = { ...process.env, PATH: cwd, NODE_PATH: '', NODE_OPTIONS: '' };
   }
 
-  function cli(args, { input, failure, stdoutFd = 'pipe' } = {}) {
+  function cli(args, { input, failure, stdoutFd = 'pipe', maxBuffer = 1024 * 1024 } = {}) {
     const result = spawnSync(command, [...prefix, ...args], {
       ...options, input, encoding: 'utf8', timeout: 8000, killSignal: 'SIGKILL',
-      stdio: ['pipe', stdoutFd, 'pipe'],
+      stdio: ['pipe', stdoutFd, 'pipe'], maxBuffer,
     });
     const { status, stdout, stderr } = result;
     assert.ifError(result.error);
@@ -313,7 +313,8 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.match(sendHelp, /--json selects a JSON receipt/i);
   assert.match(sendHelp, /--request-id=ID \| --retry=ID/);
   assert.match(sendHelp, /repeat --attach PATH/i);
-  assert.match(sendHelp, /262144-byte encoded envelope limit\. Older clients skip messages with attachments/i);
+  assert.match(sendHelp, /262144-byte encoded envelope limit/);
+  assert.match(sendHelp, /Larger files require an updated relay and recipients\. The default file limit is 25 MiB total\./);
   assert.match(sendHelp, /seven days by default.*--ttl accepts 1 through 2592000/i);
   assert.match(cli(['session-reset', '--help']), /--sender=INSTANCE_ID --session=SESSION_ID/);
   const statusHelp = cli(['status', '--help']);
@@ -744,47 +745,60 @@ test('local CLI persistent rooms retain ciphertext after the last ACK and report
   }
 });
 
-test('local CLI queues large attachments for three offline recipients', { timeout: 60000 }, async (t) => {
+test('local CLI queues inline and multi-chunk attachments for three offline recipients', { timeout: 60000 }, async (t) => {
   const { cwd, relay, cli, members, approveAndAccept } = await prepareLocalGroup(t, ['author', 'reviewer', 'tester', 'operator']);
   approveAndAccept();
   const [author, ...recipients] = members;
-  const names = ['private-four-member-report.bin', 'private-four-member-empty.bin'];
-  const fileMarker = 'private-four-member-report-contents';
-  const reportBytes = Buffer.alloc(135_000, 0xfb);
-  reportBytes.write(fileMarker);
-  writeFileSync(join(cwd, names[0]), reportBytes);
-  writeFileSync(join(cwd, names[1]), '');
-  const data = reportBytes.toString('base64url');
-  const body = 'private-four-member-message';
-  const input = JSON.stringify(body);
-  const args = ['send', 'group', ...author.state, ...jsonType, '--json', ...names.flatMap((name) => ['--attach', name])];
-  const result = cli([...args, '--request-id', 'group-report'], { input });
-  const receipt = JSON.parse(result);
-  assert.equal(receipt.status, 'accepted');
-  assert.deepEqual(receipt.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: 'queued' })));
-  assert.equal(cli([...args, '--retry', 'group-report'], { input }), result);
-  for (const name of names) unlinkSync(join(cwd, name));
+  const reports = [];
+  for (const [kind, size] of [['inline', 90 * 1024], ['multi-chunk', Math.round(1.1 * 1024 * 1024)]]) {
+    const names = [`private-${kind}-report.bin`, `private-${kind}-empty.bin`];
+    const fileMarker = `private-${kind}-report-contents`;
+    const bytes = randomBytes(size);
+    bytes.write(fileMarker);
+    writeFileSync(join(cwd, names[0]), bytes);
+    writeFileSync(join(cwd, names[1]), '');
+    const body = `private-${kind}-message`;
+    const input = JSON.stringify(body);
+    const args = ['send', 'group', ...author.state, ...jsonType, '--json', ...names.flatMap((name) => ['--attach', name])];
+    const requestId = `group-report-${kind}`;
+    const result = cli([...args, '--request-id', requestId], { input });
+    const receipt = JSON.parse(result);
+    assert.equal(receipt.status, 'accepted');
+    assert.deepEqual(receipt.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: 'queued' })));
+    assert.equal(cli([...args, '--retry', requestId], { input }), result);
+    for (const name of names) unlinkSync(join(cwd, name));
+    reports.push({ receipt, body, names, bytes, fileMarker });
+  }
 
   const relayFiles = readdirSync(join(cwd, 'relay'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
   const relayStorage = relayFiles.map(({ parentPath, name }) => readFileSync(join(parentPath, name)));
-  assert.ok(relayStorage.some((file) => file.includes(receipt.msg_id)), 'Queued message is in relay storage');
+  for (const { receipt } of reports) {
+    assert.ok(relayStorage.some((file) => file.includes(receipt.msg_id)), 'Queued message is in relay storage');
+  }
 
   for (const { state } of recipients) {
     const inbox = ['inbox', ...state, '--json'];
-    const delivered = JSON.parse(cli(inbox));
-    assert.equal(delivered.msg_id, receipt.msg_id);
-    assert.equal(delivered.seq, receipt.seq);
-    assert.equal(delivered.sender_instance, author.grant.instanceId);
-    assert.equal(delivered.body, body);
-    assert.deepEqual(delivered.attachments, [{ name: names[0], data }, { name: names[1], data: '' }]);
-    assert.deepEqual(Buffer.from(delivered.attachments[0].data, 'base64url'), reportBytes);
+    const records = cli(inbox, { maxBuffer: 2 * 1024 * 1024 }).trimEnd().split('\n').map((line) => JSON.parse(line));
+    assert.equal(records.length, reports.length);
+    for (const [index, { receipt, body, names, bytes }] of reports.entries()) {
+      const delivered = records[index];
+      assert.equal(delivered.msg_id, receipt.msg_id);
+      assert.equal(delivered.seq, receipt.seq);
+      assert.equal(delivered.sender_instance, author.grant.instanceId);
+      assert.equal(delivered.body, body);
+      assert.deepEqual(delivered.attachments.map(({ name }) => name), names);
+      assert.equal(delivered.attachments[1].data, '');
+      assert.ok(Buffer.from(delivered.attachments[0].data, 'base64url').equals(bytes), 'Attachment bytes match');
+    }
     assert.equal(cli(inbox), '');
   }
 
   await relay.stop();
-  for (const marker of [...names, body, fileMarker, data.slice(0, 40)]) {
-    assert.ok(relayStorage.every((file) => !file.includes(marker)), `Relay stored plaintext ${marker}`);
-    assert.ok(relay.logs.every((log) => !log.includes(marker)), `Relay logged plaintext ${marker}`);
+  for (const { names, body, fileMarker, bytes } of reports) {
+    for (const marker of [...names, body, fileMarker, bytes.subarray(0, 30).toString('base64url')]) {
+      assert.ok(relayStorage.every((file) => !file.includes(marker)), `Relay stored plaintext ${marker}`);
+      assert.ok(relay.logs.every((log) => !log.includes(marker)), `Relay logged plaintext ${marker}`);
+    }
   }
 });
 

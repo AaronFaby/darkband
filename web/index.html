@@ -152,9 +152,21 @@
       <div id="thread" class="thread" tabindex="0" aria-label="Messages">
         <div id="thread-content" class="thread-content"></div>
       </div>
+      <div id="file-blocked" class="attachment-issues" hidden>
+        <span id="file-problem" role="alert"></span>
+        <button id="decline-files" class="subtle-button" type="button">Decline these files</button>
+      </div>
+      <div id="attachment-transfer" class="attachment-transfer" hidden>
+        <label id="attachment-progress-label" for="attachment-progress"></label>
+        <progress id="attachment-progress"></progress>
+      </div>
       <div class="composer-area" id="composer-area" hidden>
         <form id="composer" class="composer">
           <div id="chips" class="chips" hidden></div>
+          <div id="attachment-issues" class="attachment-issues" hidden>
+            <span id="attachment-error" role="alert"></span>
+            <button id="dismiss-attachment-errors" class="subtle-button" type="button">Continue without rejected files</button>
+          </div>
           <textarea id="message-input" aria-label="Message" aria-autocomplete="list" aria-controls="mention-suggestions" placeholder="Write a message…" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
           <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Room mentions" hidden></ul>
           <span id="mention-status" class="visually-hidden" role="status"></span>

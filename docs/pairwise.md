@@ -144,8 +144,33 @@ before sending files. Older clients reject the entire payload.
 The 262,144-byte limit applies to the **encoded envelope**. A room envelope
 supports one to 31 recipient instances. File encoding, the body,
 padding, recipient key wraps and the signature all consume space.
-An oversized message fails before claiming prekeys in the CLI. There is
-no automatic upload or external download.
+Python payload methods support inline files only. The CLI
+and browser also support the following extension on upgraded relays.
+
+## Chunked attachments
+
+When the combined files exceed 96 KiB or do not fit the inline message,
+the client concatenates the raw bytes in array order (25 MiB maximum).
+Each encrypted envelope entry keeps its original name and replaces
+`data` with `!1.<key>.<length>`. The key is the same fresh 32-byte
+base64url key across the entries in one message. Length is that file's
+decimal byte count. The leading `!` cannot occur in inline base64url.
+Treat these internal descriptors as secrets. Never log or export them.
+
+Each 512 KiB part (shorter for the final part) uses Web Crypto AES-256-GCM
+with a fresh random 12-byte IV and a 16-byte tag. Additional authenticated
+data is the UTF-8 encoding of compact JSON
+`["darkband/files/v1",roomId,messageId,totalBytes,zeroBasedIndex]`.
+Store the base64url encoding of IV, ciphertext and tag together.
+The relay sees total size, timing, indices and message associations.
+
+Signed `files` requests reserve space, upload immutable parts and retrieve
+parts for an addressed delivery. A retry uses the same draft, message ID
+and pending key. Acceptance binds the complete upload to the delivery
+sequence in one transaction. Older pull requests stop at a live chunked
+delivery with `attachment_upgrade_required`. Upgraded clients retry the
+signed pull with `files: true`, check lengths and authenticate every part
+before exposing bytes or advancing the receive checkpoint.
 
 ## Key exchange
 

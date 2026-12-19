@@ -158,6 +158,11 @@ mkdir "$state_dir" &&
 
 ## Operate and upgrade
 
+Builds from this checkout keep large encrypted attachments in the room's
+SQLite database. Review the [attachment limits](hosted-relay.md#large-attachment-storage)
+when budgeting disk space. To lower the 25 MiB per-message file limit, set
+`DARKBAND_ATTACHMENT_BYTES` in the service environment and restart.
+
 1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.

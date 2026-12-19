@@ -1,3 +1,5 @@
+import { downloadFiles } from './attachments.ts';
+import { wireDigest } from './room-send.ts';
 import { certificateMetadata, CertificateValidityError, CLOCK_SKEW } from './crypto/identity.ts';
 import { verify } from './crypto/mldsa.ts';
 import { envelopeSignatureInput, parseEnvelopes, type Envelope, type Payload } from './crypto/pairwise-wire.ts';
@@ -116,4 +118,30 @@ export function discardSessionAck(statement: SessionControl, { status, code }: {
   const invalidParties = status === 403 && (code === 'invalid_recipient' || code === 'invalid_session_parties');
   const expiredAtRelay = status === 400 && code === 'invalid_session_control' && statement.exp <= now + CLOCK_SKEW;
   return invalidParties || expiredAtRelay;
+}
+
+export class FileDeliveryError extends Error {
+  readonly blocked: { token: string; room: string; seq: number };
+  constructor(token: string, room: string, seq: number, cause: unknown) {
+    super('Could not retrieve or verify attachments at sequence ' + seq + ' in room ' + room +
+      '. Retry inbox or explicitly discard these files with inbox --decline-files=' + token, { cause });
+    this.blocked = { token, room, seq };
+  }
+}
+
+// Bind a refusal to the exact signed envelope, even if the inbox advances before the next poll.
+export async function receiveFiles(payload: Payload | undefined, room: string, id: string, delivery: WireDelivery,
+  post: Parameters<typeof downloadFiles>[4], progress: Parameters<typeof downloadFiles>[5], decline?: string) {
+  if (!payload?.attachments?.some(file => file.data.startsWith('!'))) return false;
+  const token = await wireDigest(delivery.wire);
+  if (decline === token) {
+    delete payload.attachments;
+    return true;
+  }
+  try {
+    await downloadFiles(payload, room, id, delivery.seq, post, progress);
+    return false;
+  } catch (error) {
+    throw new FileDeliveryError(token, room, delivery.seq, error);
+  }
 }

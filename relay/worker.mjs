@@ -1,3 +1,5 @@
+import { validFileLimit } from "../src/attachment-limits.ts";
+import { Files } from "./files.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { compatibility, version } from "../cli/version.ts";
 import { certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, RevocationListFreshnessError, Trust } from "../src/crypto/identity.ts";
@@ -34,7 +36,7 @@ const SENDER_MESSAGE_LIMIT = 1024;
 const SENDER_WIRE_BYTES = 8 * 1024 * 1024;
 const RECIPIENT_MESSAGE_LIMIT = 2048;
 const RECIPIENT_WIRE_BYTES = 16 * 1024 * 1024;
-const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook)$/;
+const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook|files)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
@@ -121,6 +123,7 @@ export class Room extends DurableObject {
   #inbox;
   #hooks;
   #prekeys;
+  #files;
   #preauthWindow;
   #projectOrder = Promise.resolve();
 
@@ -219,6 +222,7 @@ export class Room extends DurableObject {
     if (!this.sql.exec("PRAGMA table_info(messages)").toArray().some(({ name }) => name === "epoch")) {
       this.sql.exec("ALTER TABLE messages ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1");
     }
+    this.#files = new Files(this.sql, env?.DARKBAND_ATTACHMENT_BYTES);
     const deadline = this.#nextAlarm();
     if (Number.isFinite(deadline)) {
       ctx.blockConcurrencyWhile(async () => {
@@ -377,7 +381,7 @@ export class Room extends DurableObject {
   #nextAlarm() {
     const expires = first(this.sql, "SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
     const notice = first(this.sql, "SELECT MIN(due) AS due FROM project_notices").due;
-    return Math.min((expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline(), this.#hooks?.nextDeadline() ?? Infinity);
+    return Math.min(this.#files.deadline(), (expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline(), this.#hooks?.nextDeadline() ?? Infinity);
   }
 
   #scheduleAlarm() {
@@ -435,7 +439,7 @@ export class Room extends DurableObject {
   }
 
   async alarm() {
-    this.#expireWires(nowSeconds());
+    this.ctx.storage.transactionSync(() => this.#expireWires(nowSeconds()));
     const project = this.#projectState();
     if (project) {
       await this.#drainProjectNotices(project);
@@ -874,6 +878,7 @@ export class Room extends DurableObject {
   }
 
   #expireWires(now) {
+    this.#files.expire(now);
     this.sql.exec("UPDATE messages SET wire = NULL WHERE expires <= ? AND wire IS NOT NULL", now);
   }
 
@@ -885,6 +890,7 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE messages SET wire = NULL WHERE wire IS NOT NULL" + scope +
       " AND NOT EXISTS (SELECT 1 FROM deliveries WHERE seq = messages.seq AND acked = 0" + audience + ")",
     ...(seq === undefined ? [] : [seq]), ...bindings);
+    this.#files.clear();
   }
 
   #pruneExpired(now, room) {
@@ -957,6 +963,23 @@ export class Room extends DurableObject {
 
       let result;
       switch (operation) {
+        case "files": {
+          if (input?.action === "get") {
+            result = this.#files.get(room, caller, fields(input, ["action", "seq", "index"]), authenticatedAt);
+            break;
+          }
+          this.#checkSender(room, caller);
+          decodeInput(input?.id, 16);
+          if (input.action === "begin") {
+            result = this.ctx.storage.transactionSync(() =>
+              this.#files.begin(caller, fields(input, ["action", "id", "size", "expires"]), authenticatedAt));
+            await this.#scheduleAlarm();
+          } else {
+            require(input.action === "put", 400, "invalid_request");
+            result = this.#files.put(caller, fields(input, ["action", "id", "index", "data"]), authenticatedAt);
+          }
+          break;
+        }
         case "webhook": {
           require(this.#hooks, 404, "webhooks_unavailable");
           fields(input, input?.action === "add" ? ["action", "url", "secret"] : ["action"]);
@@ -999,10 +1022,12 @@ export class Room extends DurableObject {
               : this.receipt(caller, id, digest, current) ?? {};
             break;
           }
-          result = await this.send(fields(input, ["wire"]).wire, room, caller, authenticatedAt, hosted, checkAccess);
+          fields(input, Object.hasOwn(input, "size") ? ["wire", "size"] : ["wire"]);
+          result = await this.send(input.wire, room, caller, authenticatedAt, hosted, checkAccess, input.size);
           break;
         case "pull":
-          result = this.pull(fields(input, ["after"]).after, caller, checkAccess, memberSince(room, caller));
+          fields(input, input?.files === true ? ["after", "files"] : ["after"]);
+          result = this.pull(input.after, caller, checkAccess, memberSince(room, caller), input.files);
           break;
         case "ack":
           result = await this.ack(fields(input, ["seq"]).seq, caller, checkAccess, room);
@@ -1253,7 +1278,7 @@ export class Room extends DurableObject {
     }
   }
 
-  async send(wire, room, caller, now, hosted, checkAccess) {
+  async send(wire, room, caller, now, hosted, checkAccess, size) {
     require(typeof wire === "string", 400, "invalid_request");
     const wireBytes = utf8.encode(wire);
     require(wireBytes.length <= MAX_WIRE_BYTES, 413, "wire_too_large");
@@ -1355,6 +1380,7 @@ export class Room extends DurableObject {
         "INSERT INTO messages (sender,msg_id,digest,expires,wire,epoch) VALUES (?,?,?,?,?,?) RETURNING seq",
         caller, id, digest, exp, wire, epoch,
       ).one();
+      if (size !== undefined) this.#files.commit(caller, id, size, seq, exp, acceptedAt);
       for (const recipient of addressed.keys()) this.sql.exec("INSERT INTO deliveries (seq,recipient) VALUES (?,?)", seq, recipient);
       if (plan) {
         this.sql.exec("INSERT INTO send_results VALUES (?,?)", seq, JSON.stringify(results));
@@ -1395,7 +1421,7 @@ export class Room extends DurableObject {
     this.sql.exec("INSERT INTO session_indices VALUES (?,?,?)", caller, recipient, n);
   }
 
-  pull(after, caller, checkAccess, since = 1) {
+  pull(after, caller, checkAccess, since = 1, files = false) {
     require(Number.isSafeInteger(after) && after >= 0, 400, "invalid_cursor");
     return this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
@@ -1407,6 +1433,7 @@ export class Room extends DurableObject {
       );
       if (!next) return {};
       const expired = next.wire === null || next.expires <= now;
+      if (!expired && !files) require(!first(this.sql, "SELECT 1 FROM uploads WHERE seq=?", next.seq), 409, "attachment_upgrade_required");
       this.sql.exec("UPDATE deliveries SET delivered = 1 WHERE seq = ? AND recipient = ?", next.seq, caller);
       if (expired) this.sql.exec("UPDATE messages SET wire = NULL WHERE seq = ?", next.seq);
       return expired ? { seq: next.seq, expired: true } : { seq: next.seq, wire: next.wire };
@@ -1437,6 +1464,7 @@ export default {
       url.protocol === "http:" && url.hostname === "127.0.0.1";
     const headers = { "cache-control": "no-store" };
     try {
+      require(env.DARKBAND_ATTACHMENT_BYTES == null || validFileLimit(env.DARKBAND_ATTACHMENT_BYTES), 503, "invalid_attachment_limit");
       require(pin || (loopback && env.DARKBAND_MASTER_SHA256 === undefined), 503, "unconfigured_relay");
       require(loopback || url.protocol === "https:", 403, "https_required");
       if (typeof DARKBAND_STANDALONE_RELAY !== "undefined" && DARKBAND_STANDALONE_RELAY) {

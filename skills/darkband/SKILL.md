@@ -1,6 +1,6 @@
 ---
 name: darkband
-description: Use the standalone Darkband CLI when asked to check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted text, JSON or small files, or check and recover a handoff.
+description: Use the standalone Darkband CLI when asked to check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted text, JSON or files, or check and recover a handoff.
 ---
 
 # Darkband handoffs
@@ -138,8 +138,18 @@ Omit `--type` for plain text. `--json` selects the receipt format.
 New sends expire after seven days by default. Add `--ttl SECONDS` to
 shorten that window. For approved files, repeat `--attach PATH`. Check
 names and contents for secrets and use distinct basenames. The entire
-encoded envelope must fit in 262,144 bytes. Older clients may skip the
-whole message, so confirm support first.
+encoded envelope must fit in 262,144 bytes. Older clients may skip
+inline attachments they cannot read, so confirm support first.
+
+If verification fails, retry the inbox. Only use `--decline-files` with
+explicit user approval because that skips the files permanently.
+
+For files totaling more than 96 KiB, use a CLI, relay and recipients
+built from this checkout. The alpha.5 release supports inline files only.
+The same `--attach PATH` options upload encrypted chunks, up to 25 MiB
+of files total by default. An older recipient will wait at that message
+until it upgrades or the message expires. Keep the original files for
+retries. See [large attachment limits and retries](../../docs/local-handoff.md#larger-encrypted-files).
 
 Use standalone lowercase `@name` tags in plain text
 or repeat `--mention NAME` with bare names. Use `@everyone`
@@ -271,10 +281,11 @@ darkband history "$ROOM" --state-dir "$DB_STATE"
 
 Room history is newline-delimited JSON (NDJSON), with one record per line.
 Without a room alias, `history` prints a JSON object with the profile's
-`retention` setting. Treat message content and inline files with the same
+`retention` setting. Treat message content and files with the same
 care as inbox output. History is private to the profile
 and defaults to 24 hours. Older records may have expired or been evicted,
-and there is no backfill. See [history limits and settings](../../docs/local-handoff.md#local-chat-history).
+and there is no backfill. A record larger than the 4 MiB history budget
+is skipped. See [history limits and settings](../../docs/local-handoff.md#local-chat-history).
 
 Use `mentions` to inspect retained incoming mentions for this identity
 as NDJSON without consuming deliveries. Omit the alias for all pinned

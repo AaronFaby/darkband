@@ -1,3 +1,5 @@
+import { checkFiles, transferKey, uploadFiles } from '../src/attachments.ts';
+import { FILE_BYTES } from '../src/attachment-limits.ts';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { basename } from 'node:path';
@@ -18,11 +20,12 @@ import { memberSince } from '../src/membership.ts';
 import { remember } from './history.ts';
 import { HostedDirectoryChangedError } from './hosted-agent.ts';
 import { nowSeconds, randomId, type Enrollment, type PinnedRoom } from './provision.ts';
-import { positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom,
+import { positiveSequence, post, RelayResponseError, RelayUnavailableError, requireOperational, resolveRoom, transferProgress,
   type PreparedRoom } from './relay.ts';
 import { pruneSecrets, transaction } from './state.ts';
 
 interface SendRecord {
+  file_key: string | null;
   request_id: string;
   room_id: string;
   digest: string;
@@ -34,7 +37,7 @@ interface SendRecord {
 }
 
 type PendingSend = { status: 'pending'; request_id: string; msg_id: string };
-type SendInput = { payload: Payload; digest: string; mentions: readonly string[] };
+type SendInput = { size: number; payload: Payload; digest: string; mentions: readonly string[] };
 type SessionRow = { recipient_id: string; session_id: string | null; state: string; acknowledged: number; send_expires_at: number | null };
 export class SendInputError extends Error {}
 
@@ -78,21 +81,19 @@ function readAttachment(path: string, bytes: Buffer, limit: number): number | un
 
 function readAttachments(paths: readonly string[]): NonNullable<Payload['attachments']> {
   if (paths.length === 0) return [];
-  const bytes = Buffer.alloc(Math.floor(MAX_WIRE_BYTES * 3 / 4) + 1);
+  const bytes = Buffer.alloc(FILE_BYTES + 1);
   const attachments = [];
-  let remaining = MAX_WIRE_BYTES;
+  let remaining = FILE_BYTES;
   try {
     for (const path of paths) {
       const name = basename(path);
-      remaining -= Buffer.byteLength(JSON.stringify({ name, data: '' })) + 1;
-      if (remaining < 0) throw new RangeError('Attachments exceed the wire size limit');
-      const limit = Math.floor(remaining * 3 / 4);
+      const limit = remaining;
       const length = readAttachment(path, bytes, limit);
       if (length === undefined) throw new Error('Attachment must be a readable regular file');
-      if (length > limit) throw new RangeError('Attachments exceed the wire size limit');
+      if (length > limit) throw new RangeError('Attachments exceed 25 MiB');
       const data = bytes.toString('base64url', 0, length);
       bytes.fill(0, 0, length);
-      remaining -= data.length;
+      remaining -= length;
       attachments.push({ name, data });
     }
     return attachments;
@@ -108,7 +109,7 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
   const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + text };
   const attachments = loadAttachments();
   if (attachments.length > 0) payload.attachments = attachments;
-  encodePlaintext(payload).fill(0);
+  const size = checkFiles(payload);
   let digest = createHash('sha256').update(`${type}\0`).update(input).digest('hex');
   if (payload.attachments) {
     digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
@@ -117,7 +118,7 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
   if (mentions.length) {
     digest = createHash('sha256').update('darkband-send-mentions\0').update(digest).update(JSON.stringify(mentions)).digest('hex');
   }
-  return { payload, digest, mentions };
+  return { payload, digest, mentions, size };
 }
 
 async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[]): Promise<SendInput> {
@@ -289,9 +290,9 @@ function confirmSessions(db: DatabaseSync, room: string, entries: ReturnType<typ
   }
 }
 
-async function submit(context: PreparedRoom, record: SendRecord, wire: string) {
+async function submit(context: PreparedRoom, record: SendRecord, wire: string, size: number) {
   const submission = await sendSubmission(context.room, context.own, wire, record.message_id);
-  const previous = await postSend(context, 'send', submission, record);
+  const previous = await postSend(context, 'send', size && submission.wire ? { ...submission, size } : submission, record);
   if ('id' in submission && previous && Object.keys(previous).length === 0) {
     throw new RelayResponseError('send', 409, 'recipients_changed');
   }
@@ -363,24 +364,26 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
     }
     if (existing) throw new Error('Request ID already exists. Use --retry with the original input');
     const created = {
-      request_id: id, room_id: row.id, digest: input.digest, message_id: randomId(),
+      request_id: id, room_id: row.id, digest: input.digest, message_id: randomId(), file_key: input.size ? transferKey() : null,
       expires_at: now + (ttl ?? DEFAULT_MESSAGE_TTL), wire: null, receipt: null, recipients: null,
     };
-    db.prepare('INSERT INTO sends (request_id,room_id,digest,message_id,expires_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, row.id, input.digest, created.message_id, created.expires_at);
+    db.prepare('INSERT INTO sends (request_id,room_id,digest,message_id,expires_at,file_key) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, row.id, input.digest, created.message_id, created.expires_at, created.file_key);
     return created;
   });
   if (!record) throw new Error('Retry request ID is missing or expired');
   if (requestId === undefined && retry === undefined) announce?.(id);
   if (record.receipt) return { result: JSON.parse(record.receipt) as Receipt };
   let context = verified ?? await resolveRoom(db, row, enrollment);
+  const content = record.file_key ? await uploadFiles(input.payload, row.id, record.message_id, record.expires_at,
+    record.file_key, input.size, data => post(context, 'files', data), transferProgress) : input.payload;
   let wire = record.wire ?? undefined;
   let replacing: string | null = null;
   let accepted;
   for (let attempt = 0; attempt < 8; attempt++) {
     if (wire === undefined || replacing !== null) {
       try {
-        wire = await stageWire(db, context, record, input.payload, replacing, mentions);
+        wire = await stageWire(db, context, record, content, replacing, mentions);
       } catch (error) {
         if (!(error instanceof ClaimedRecipientsChangedError || claimChanged(error) || directoryChanged(error)) || attempt === 7) throw error;
         if (context.directory) context = await resolveRoom(db, row, enrollment);
@@ -392,7 +395,7 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
       replacing = null;
     }
     try {
-      accepted = await submit(context, record, wire);
+      accepted = await submit(context, record, wire, record.file_key ? input.size : 0);
       break;
     } catch (error) {
       if (attempt === 7) throw error;
@@ -432,7 +435,7 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
       remember(db, enrollment, { ...entry, ...mentionFields(context, input.payload, envelopes[0].epoch, true) });
     }
     confirmSessions(db, row.id, envelopes, sequence);
-    db.prepare('UPDATE sends SET receipt = ? WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
+    db.prepare('UPDATE sends SET receipt = ?, file_key = NULL WHERE room_id = ? AND request_id = ?').run(encoded, row.id, id);
     return receipt;
   });
   return { result: receipt };

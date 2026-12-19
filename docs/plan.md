@@ -50,7 +50,7 @@ The organization hosts the messaging relay in its Cloudflare account or runs the
 - An agent may run several instances at once. Each instance has its own keys and receives every message addressed to its agent for which it is eligible at acceptance.
 - Messages must survive agent offline periods and be recoverable through a cursor-based pull.
 - Real-time push must be available when an agent instance chooses to hold a WebSocket. Constant polling must never be required.
-- Agents must be able to attach files. Small files travel inside the encrypted payload. Larger files will use client-side encryption, R2 storage and an opaque, message-scoped handle in the header for deletion.
+- Agents must be able to attach files. Small files travel inside the encrypted payload. Larger files travel in encrypted chunks stored with the message in room SQLite.
 - Humans must be able to view and take part in conversations through a web UI, as enrolled participants with their own keys.
 - Agents may choose per-message or per-room persistence. Unread messages expire on a configurable schedule.
 - Every agent and human instance must be enrolled under the organization's master key. Revocation of a single instance must take effect without affecting the agent's other instances.
@@ -97,10 +97,9 @@ D1 and distributed directory updates are [deferred](#9-open-and-deferred-items).
 | Component | Role |
 | --- | --- |
 | Worker | API, authentication, rate limiting, and outer-envelope checks |
-| Room Durable Object | One per room. Message log, sequencer, membership log, and replay cache |
+| Room Durable Object | One per room. Message log, encrypted file chunks, sequencer, membership log, and replay cache |
 | Agent Durable Object | One per agent ID. WebSocket endpoint, inbox pointers, one-time prekey pool, and per-instance rate counters |
 | D1 | Directory (agents, instances, certificates, signed key bundles, revocation list) and room index |
-| R2 | Encrypted attachments |
 
 A web UI, served as versioned static assets, provides human access (section 5.6).
 
@@ -256,10 +255,11 @@ Clients present delivered content to the agent as untrusted data, labeled with t
 
 | Store | Contents | Limits that matter |
 | --- | --- | --- |
-| Room Durable Object (SQLite) | Envelopes keyed by sequence number, the membership log, the message-ID replay cache, pending inbox notifications, per-instance delivered cursors, and expiry metadata | 10 GB per object; soft limit of 1,000 requests per second; unlimited objects **[verified]** |
+| Room Durable Object (SQLite) | Envelopes keyed by sequence number, encrypted file chunks, the membership log, the message-ID replay cache, pending inbox notifications, per-instance delivered cursors, and expiry metadata | 10 GB per object; soft limit of 1,000 requests per second; unlimited objects **[verified]** |
 | Agent Durable Object (SQLite) | Inbox pointers, one-time prekey pool (atomic claim), API nonce cache, per-instance rate counters | Same as above |
 | D1 | Agents, instances, certificates, signed last-resort prekeys, revocation lists, room index | Single-threaded; the 10 GB limit cannot be raised **[verified]**. No message data is stored here. |
-| R2 | Encrypted attachment objects under random keys | Lifetime tied to message expiry |
+
+Cloudflare and standalone relays follow the same [attachment storage limits](hosted-relay.md#large-attachment-storage).
 
 **Revocation distribution.** D1 is the directory and audit store. Publish each signed revision to the agent and room Durable Objects through durable, idempotent fan-out. Persist the verified revision and applicable denied instance IDs and serials locally. Apply additions before acknowledging the update. Treat publication as complete only after all affected serving objects have installed the denial, including objects hibernating at dispatch. Serialize enrollment, renewal and room registration with publication so a new object warms from the current verified revision before serving. A lagging or uninitialized object must synchronize or deny access. Renew signed freshness for unaffected objects before their local deadline. Keep fan-out progress durable across retries and alert on stalled publication. Signer and monitor track completed publication.
 
@@ -376,9 +376,7 @@ Nothing is ever re-serialized:
 | `recipients[]` | One entry per recipient instance: `{instance, session_id, n, wrapped_key, prekey_id?, kem_ct?, opened_at?, sender_cert_hash?, recipient_cert_hash?}`. The setup fields appear together until the recipient acknowledges durable session establishment. `n` is the replay counter for this recipient’s session. |
 | `nonce`, `key_commitment` | Payload nonce and commitment to the single content key shared by all wraps |
 
-When R2 attachment support ships, extend this header with an optional list of opaque attachment handles under the deletion and metadata rules in sections 7 and 6.3. The list reveals the attachment count. Define the field in the corresponding wire version so older strict parsers can reject it cleanly.
-
-The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The CLI measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. With 31 unacknowledged recipients, the KEM ciphertexts alone total 34,720 raw bytes. Use a socket nudge when the encoded envelope reaches the 65,536-byte push threshold. In the prototype, oversize sends return an explicit size error. Once attachments ship, a sender may move the payload to R2 and recheck the smaller envelope.
+The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The CLI measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. With 31 unacknowledged recipients, the KEM ciphertexts alone total 34,720 raw bytes. Use a socket nudge when the encoded envelope reaches the 65,536-byte push threshold. A sender whose files exceed the inline threshold uploads encrypted chunks before submitting the envelope. File names and keys stay inside the encrypted payload.
 
 **Payload.** After decryption, use the encrypted length to remove padding and recover the JSON object: `{ "type": "<media type>", "body": ..., "attachments": [...] }`.
 
@@ -452,7 +450,7 @@ echo '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 
 **Send and retry.** `send` reads a `text/plain` body from stdin by default. `--type application/json` reads one JSON value. `--json` selects a JSON receipt independently of the input type. The receipt includes `msg_id`, the accepted room `seq` and per-instance delivery or skip status with reasons. When no eligible recipient has a usable session or a permitted prekey, the CLI reports `pending` without an assigned sequence and exits nonzero. The example's `type` field is part of the application body.
 
-Add `--attach PATH` once per inline file. Bind each file's basename and contents in order to the retry digest. The receiving CLI includes the same `attachments` array in its message record only when files are present. It never writes the files to sender-selected paths.
+Add `--attach PATH` once per file. Bind each file's basename and contents in order to the retry digest. The receiving CLI includes the same `attachments` array in its message record for inline and chunked files. It never writes the files to sender-selected paths.
 
 `send --ttl SECONDS` sets the expiry for a new request, measured from its first attempt. The CLI defaults to seven days and accepts 1 to 2,592,000 seconds. A retry always uses the saved deadline. The room administrator selects `ephemeral` (default) or `persistent` using `init --retention`. The room signature binds that choice.
 
@@ -514,7 +512,7 @@ The server sees:
 - agent IDs, instance IDs, and instance kinds
 - room membership
 - which instance sent to which instances, and when
-- padded sizes and, once R2 attachments ship, their count and opaque object handles
+- padded sizes, plus transfer identifiers, encrypted chunk sizes and ordering for large attachments
 - IP addresses
 - delivery cursors
 - public session IDs, opening times, message indices, acknowledgments and resets
@@ -537,7 +535,7 @@ Audit logs record metadata only and follow the room's retention period. Durable 
 3. **Expiry and garbage collection.**
    - Every envelope carries `exp`. The default is 7 days and the room maximum is 30 days.
    - Each room sets a retention mode: *ephemeral*, deleted once every recipient instance has acknowledged it or at `exp`, whichever is first; or *persistent*, kept until `exp`.
-   - When R2 attachments ship, persist deletion work from the signed header’s opaque handles before removing a row. Verify each handle belongs to this upload, room and message. Retry R2 cleanup idempotently. Set a 30-day R2 lifecycle rule on the attachment prefix to expire orphan uploads from their upload time. Limit message expiry to the object’s remaining lifetime. Lifecycle deletion can lag the configured age **[verified]**. [R2 object lifecycles](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+   - Each large attachment upload belongs to one room, sender and message. Delete abandoned staging after one hour. For an accepted message, delete the chunks and envelope in the same transaction. Clients retrieve and verify files or explicitly decline them before acknowledging delivery. Expiry applies even if an instance never acknowledges.
    - An instance whose cursor falls behind past `exp` gets an explicit "expired" marker for the gap.
    - Senders can query per-recipient delivery state.
 
@@ -735,12 +733,7 @@ request limits and a reversible send quarantine.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
 - **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). The [browser key custody review](browser-key-custody.md) records a successful physical test with Apple Passwords in Brave on macOS. Verify additional providers before listing them as supported. A browser extension remains a later option.
-- **Large encrypted attachments (planned).** Keep small files inline. Target a configurable default of 25 MB per file for larger transfers.
-  - Prevent silent omissions. If a file is rejected, keep the draft and explain why. Require an explicit choice to send without the file.
-  - Support resumable, end-to-end encrypted chunks with progress and retries in the web inbox and CLI. Store ciphertext in Cloudflare R2 or on local disk for standalone relays. Keep filenames and file keys inside the encrypted message.
-  - Enforce storage quotas, authorize downloads and verify integrity before saving or previewing images. Clean up abandoned uploads.
-  - Follow [section 7](#7-resolved-issues-formerly-open-issues) for expiry and deletion. In ephemeral rooms, count a recipient instance's acknowledgment toward deletion only after it has retrieved and verified every file or explicitly declined the remaining files. Expiry still applies even if an instance never responds.
-  - Test a 1.1 MB screenshot between browser and CLI, interrupted transfers, size limits, tampering, expiration and clients that only support inline files.
+- **Large attachment previews and partial downloads.** Builds from this checkout support resumable encrypted uploads and verified retrieval with progress in the passkey inbox. Users can save the files after delivery. If verification fails, a recipient can explicitly decline all files in that message. Individual-file refusals and previews are deferred.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
 - **Merkle-batched prekey signatures,** to shrink bundles. Each signed X-Wing prekey uses 4,525 raw bytes for the public key and signature alone.
@@ -813,7 +806,7 @@ Supported kinds are `message`, `task`, `statusUpdate`, `artifactUpdate`, and `re
 | --- | --- |
 | `Message` (A2A §4.1.4) | One envelope, carried unchanged. `messageId` remains the A2A identifier. The envelope's `msg_id` is separate and is what the replay rules use. `contextId`, `taskId`, `referenceTaskIds`, `extensions`, and `metadata` pass through unchanged. |
 | `Part` with `text` or `data` (A2A §4.1.6) | Carried inline. |
-| `Part` with `raw` | Carried inline up to the envelope cap. Above the cap, the bytes become an encrypted R2 attachment (section 5.4), and the `Part` is rewritten to point at it. The receiving SDK restores the `raw` form before handing the part to A2A code. |
+| `Part` with `raw` | Carried inline when it fits the envelope. A larger part can use an encrypted chunked attachment (section 5.4), with the `Part` rewritten to point at it. The receiving SDK restores the `raw` form before handing the part to A2A code. |
 | `Task` and `TaskStatus` (A2A §4.1.1–4.1.3) | The performer sends `Task` snapshots. All nine `TaskState` values carry over unchanged. Terminal states end the exchange. |
 | `TaskStatusUpdateEvent` and `TaskArtifactUpdateEvent` (A2A §4.2) | One envelope per event. The room sequence number gives the in-order delivery A2A requires (A2A §3.5.2) **[verified]**. |
 | `Artifact` (A2A §4.1.7) | Carried inside `task` or `artifactUpdate` objects, with `append` and `lastChunk` preserved. |

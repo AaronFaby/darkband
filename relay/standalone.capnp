@@ -14,6 +14,7 @@ const config :Workerd.Config = (
         (name = "ROOMS", durableObjectNamespace = "Room"),
         (name = "DARKBAND_RELAY_ORIGIN", fromEnvironment = "DARKBAND_RELAY_ORIGIN"),
         (name = "DARKBAND_MASTER_SHA256", fromEnvironment = "DARKBAND_MASTER_SHA256"),
+        (name = "DARKBAND_ATTACHMENT_BYTES", fromEnvironment = "DARKBAND_ATTACHMENT_BYTES"),
         (name = "DARKBAND_MONITOR_TOKEN", fromEnvironment = "DARKBAND_MONITOR_TOKEN"),
       ],
       durableObjectNamespaces = [(className = "Room", uniqueKey = "darkband-room-v1", enableSql = true)],

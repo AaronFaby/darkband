@@ -25,8 +25,9 @@ export function remember(state: State, entry: HistoryEntry) {
   if (saved.retention === 'off') return;
   pruneHistory(state, entry.at);
   const entries = saved.entries;
-  entries.push(entry);
   const encoder = new TextEncoder();
+  if (encoder.encode(JSON.stringify(entry)).length > historyBytes) return;
+  entries.push(entry);
   let bytes = 0;
   for (let i = entries.length - 1; i >= 0; --i) {
     bytes += encoder.encode(JSON.stringify(entries[i])).length;

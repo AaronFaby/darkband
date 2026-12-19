@@ -9,6 +9,12 @@ test('guided deployment prepares the bundled relay and binds it to the supplied 
   const pin = '7a'.repeat(32);
   const { config, bundle } = await workerOutput(workerName, pin);
 
+  const limited = deploymentRequests({ config, bundle }, workerName, pin, undefined, true, '2097152');
+  assert.deepEqual(limited.version.bindings.find(b => b.name === 'DARKBAND_ATTACHMENT_BYTES'),
+    { name: 'DARKBAND_ATTACHMENT_BYTES', type: 'plain_text', text: '2097152' });
+  for (const limit of ['-1', '0', '26214401', '25M']) {
+    assert.throws(() => deploymentRequests({ config, bundle }, workerName, pin, undefined, true, limit), /DARKBAND_ATTACHMENT_BYTES/);
+  }
   assert.equal(config.name, workerName);
   assert.deepEqual(config.env, {
     ROOMS: { type: 'durable-object', worker: workerName, exportName: 'Room' },

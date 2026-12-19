@@ -831,6 +831,44 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await confirm();
   await page.locator('#thread-content').getByText(attachmentText, { exact: true }).waitFor();
   await page.locator('#thread-content').getByRole('button', { name: 'Download draft.bin' }).waitFor();
+
+  const transfer = page.locator('#attachment-transfer');
+  await page.evaluate(() => {
+    window.attachmentTransfers = [];
+    window.addEventListener('darkband-transfer', ({ detail }) => {
+      if (!document.getElementById('attachment-transfer').hidden) window.attachmentTransfers.push(detail.direction);
+    });
+  });
+  const largeFile = Buffer.alloc(Math.round(1.1 * 1024 * 1024), 'darkband attachment fixture');
+  const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const outgoing = 'A large file from the browser';
+  await page.locator('#message-input').fill(outgoing);
+  await page.locator('#file-input').setInputFiles({
+    name: 'browser-large.bin', mimeType: 'application/octet-stream', buffer: largeFile,
+  });
+  await page.locator('#send').click();
+  await page.locator('#thread-content .message').filter({ hasText: outgoing })
+    .getByText('Accepted by relay', { exact: true }).waitFor();
+  const opened = JSON.parse(await inbox());
+  assert.equal(opened.body, outgoing);
+  assert.equal(opened.attachments.length, 1);
+  assert.equal(opened.attachments[0].name, 'browser-large.bin');
+  assert.equal(hash(Buffer.from(opened.attachments[0].data, 'base64url')), hash(largeFile));
+  assert.equal(await transfer.isVisible(), false);
+
+  await writeFile(join(cwd, 'cli-large.bin'), largeFile, { mode: 0o600 });
+  await cli([...role('author'), 'send', 'review', '--request-id', 'large-from-cli', '--attach', 'cli-large.bin'], {
+    input: 'A large file from the CLI',
+  });
+  const downloadLarge = page.locator('#thread-content').getByRole('button', { name: 'Download cli-large.bin' });
+  const [largeDownload] = await Promise.all([page.waitForEvent('download'), downloadLarge.click()]);
+  assert.equal(largeDownload.suggestedFilename(), 'cli-large.bin');
+  assert.equal(hash(await readFile(await largeDownload.path())), hash(largeFile));
+  assert.equal(await transfer.isVisible(), false);
+  const directions = await page.evaluate(() => window.attachmentTransfers);
+  assert.ok(directions.includes('upload'));
+  assert.ok(directions.includes('download'));
+
   await page.locator('#history-retention').selectOption('off');
   await page.locator('#confirm-clear-history').click();
   await page.getByText('Local history turned off.').waitFor();
@@ -998,6 +1036,45 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
     assert.equal(await dialog.getByText(recipient, { exact: true }).count(), 1);
   }
   assert.deepEqual(apiRequests, []);
+});
+
+test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const draft = page.locator('#message-input');
+  const send = page.getByRole('button', { name: 'Send message' });
+  const picker = page.locator('#file-input');
+  const warning = page.locator('#attachment-error');
+  const file = (name, contents) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(contents) });
+  await picker.setInputFiles([
+    file('draft.txt', 'Original file'), file('draft.txt', 'Rejected duplicate'),
+    file('too-large.txt', Buffer.alloc(96 * 1024 + 1)),
+  ]);
+  await warning.getByText('Attachment names must be unique.', { exact: false }).waitFor();
+  assert.match(await warning.textContent(), /totaling no more than 96 KB/);
+  await draft.fill('Review my draft');
+  await picker.setInputFiles(file('notes.txt', 'Accepted after the rejection'));
+  assert.equal(await send.isDisabled(), true);
+  await draft.press('Enter');
+  await page.locator('#composer').evaluate((form) => form.requestSubmit());
+
+  const rooms = page.getByRole('navigation', { name: 'Available rooms' });
+  await rooms.getByRole('button', { name: /^signal-lab/ }).click();
+  assert.equal(await warning.isVisible(), false);
+  await rooms.getByRole('button', { name: 'nightshift' }).click();
+  assert.equal(await draft.inputValue(), 'Review my draft');
+  assert.equal(await warning.isVisible(), true);
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await page.locator('#thread-content').getByText('Review my draft', { exact: true }).count(), 0);
+
+  await page.getByRole('button', { name: 'Continue without rejected files' }).click();
+  assert.equal(await warning.isVisible(), false);
+  await send.click();
+  const sent = page.locator('#thread-content .message').filter({ hasText: 'Review my draft' });
+  await sent.getByText('draft.txt', { exact: true }).waitFor();
+  await sent.getByText('notes.txt', { exact: true }).waitFor();
+  assert.equal(await sent.locator('.attachment-list .file-card').count(), 2);
 });
 
 test('live inbox renders literal messages, downloads exact bytes, and revokes its bearer on idle lock', { timeout: 90_000 }, async (t) => {

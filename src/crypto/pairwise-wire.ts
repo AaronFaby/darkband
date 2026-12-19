@@ -293,7 +293,10 @@ function readAttachments(value: unknown, maxLength = Infinity): Attachment[] {
       if (remaining < 0) throw oversized;
       if (!name || name === '.' || name === '..' || !name.isWellFormed()
         || /[/\\\u0000-\u001f\u007f]/.test(name) || names.has(name)) throw invalid;
-      if (data !== '') decodeField(data).fill(0);
+      if (data.startsWith('!1.')) {
+        if (!/^!1\.[A-Za-z0-9_-]{43}\.(0|[1-9]\d{0,7})$/.test(data)) throw invalid;
+        decodeField(data.split('.')[1], 32).fill(0);
+      } else if (data !== '') decodeField(data).fill(0);
       names.add(name);
       attachments.push({ name, data });
     }

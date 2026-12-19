@@ -15,7 +15,7 @@ const assets = new Map([
 const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status', 'history', 'idle']);
 const launchLifetime = 5 * 60 * 1000;
 const sessionLifetime = 60 * 60 * 1000;
-const bodyLimit = 512 * 1024;
+const bodyLimit = 34 * 1024 * 1024;
 
 function webEnrollment(db: DatabaseSync) {
   const role = metadata<string>(db, 'state:role');

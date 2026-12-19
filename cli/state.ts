@@ -221,6 +221,7 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
           INSERT INTO sends SELECT request_id, room_id, digest, message_id, expires_at, wire, receipt, recipients FROM sends_old;
           DROP TABLE sends_old;`);
       }
+      if (!has('sends', 'file_key')) db.exec('ALTER TABLE sends ADD COLUMN file_key TEXT');
       if (!has('prekeys', 'fallback_from')) db.exec('ALTER TABLE prekeys ADD COLUMN fallback_from INTEGER');
       if (!has('prekeys', 'retired')) {
         db.exec('ALTER TABLE prekeys ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1))');
