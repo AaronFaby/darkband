@@ -10,12 +10,12 @@ import { recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { mentionFields } from '../src/mentions.ts';
 import { memberSince } from '../src/membership.ts';
-import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
+import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, receiveFiles, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type Delivery, type WireDelivery } from '../src/room-inbox.ts';
 import { makeControl, type SessionControl } from '../src/session-control.ts';
 import { remember } from './history.ts';
 import { nowSeconds, type Enrollment, type PinnedRoom } from './provision.ts';
-import { expectOK, pairFor, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
+import { expectOK, pairFor, transferProgress, post, ProjectUnavailableError, refill, refillFallback, RelayResponseError, RelayUnavailableError,
   requireOperational, resolveRoom, subscribeRoom, type Prekey, type PreparedRoom, type RoomCache, type RoomEvents } from './relay.ts';
 import { lockInbox, pruneSecrets, SESSION_AGE, transaction } from './state.ts';
 
@@ -29,7 +29,12 @@ type Consumed = {
 };
 
 async function pull(context: PreparedRoom, after: number): Promise<Delivery | undefined> {
-  return readDelivery(await post(context, 'pull', { after }), after);
+  try {
+    return readDelivery(await post(context, 'pull', { after }), after);
+  } catch (error) {
+    if (!(error instanceof RelayResponseError) || error.code !== 'attachment_upgrade_required') throw error;
+    return readDelivery(await post(context, 'pull', { after, files: true }), after);
+  }
 }
 
 function currentCursor(db: DatabaseSync, roomId: string): number {
@@ -232,7 +237,7 @@ function stage(db: DatabaseSync, context: PreparedRoom, after: number, next: Pen
 }
 
 async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: number, delivery: Delivery,
-  refresh: RefreshRoom): Promise<PreparedRoom | undefined> {
+  refresh: RefreshRoom, decline?: string): Promise<PreparedRoom | undefined> {
   const { room } = context;
   if ('expired' in delivery) {
     const line = JSON.stringify(expiredGap(room.id, delivery.seq));
@@ -282,6 +287,8 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
   const opened = await openDelivery(receiver, delivery.wire, now);
   if (!opened) return skipConfirmed(db, context, after, delivery, refresh);
   const { payload, snapshot } = opened;
+  const declined = await receiveFiles(payload, room.id, messageId, delivery, data => post(context, 'files', data),
+    transferProgress, decline);
   const ack = needsSessionAck(room, parsed, () => !!db.prepare(`SELECT 1 FROM session_acks
     WHERE room_id = ? AND sender_id = ? AND session_id = ? AND expires_at > ?`)
     .get(room.id, senderId, sessionId, nowSeconds())) ? signControl(context, 'ack', senderId, sessionId) : undefined;
@@ -296,6 +303,7 @@ async function recordDelivery(db: DatabaseSync, context: PreparedRoom, after: nu
     sender_agent: senderAgent, sender_instance: senderId,
     sender_kind: certified.kind, co_hosted: certified.coHosted, type: payload.type, body: payload.body,
     ...mentionFields(context, payload, parsed.epoch),
+    ...(declined && { files_declined: true }),
     ...(payload.attachments && { attachments: payload.attachments }),
   });
   stage(db, context, after, { seq: delivery.seq, line }, consumed);
@@ -321,7 +329,7 @@ function stagedReceipt(context: PreparedRoom, pending: PendingOutput): StagedRec
 }
 
 export async function pollInboxRoom(db: DatabaseSync, enrollment: Enrollment, room: PinnedRoom, cache: RoomCache,
-  state: InboxPollState, confirmation?: StagedReceipt) {
+  state: InboxPollState, confirmation?: StagedReceipt, decline?: string) {
   const { refresh } = roomResolution(db, room, enrollment, cache);
   let { context, pending, cursor } = await verifiedPending(db, await resolveRoom(db, room, enrollment, cache), refresh);
   if (state.joined !== joinedAt(context)) {
@@ -361,7 +369,7 @@ export async function pollInboxRoom(db: DatabaseSync, enrollment: Enrollment, ro
   }
   const delivery = await pull(context, cursor);
   if (!delivery) return;
-  if (await recordDelivery(db, context, cursor, delivery, refresh)) return;
+  if (await recordDelivery(db, context, cursor, delivery, refresh, decline)) return;
   ({ context, pending } = await verifiedPending(db, context, refresh));
   if (pending) {
     requireOperational(context);
@@ -383,7 +391,7 @@ export async function resetSession(db: DatabaseSync, enrollment: Enrollment, ali
   await expectOK(context, 'session-reset', signControl(context, 'reset', sender, sessionId));
 }
 
-export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean, mentionsOnly = false): Promise<void> {
+export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean, mentionsOnly = false, decline?: string): Promise<void> {
   const lock = lockInbox(workspace);
   let events: RoomEvents | undefined;
   try {
@@ -419,7 +427,7 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
             const next = await pull(context, after);
             if (next === undefined) break;
             for (let retried = false; ; retried = true) {
-              const refreshed = await recordDelivery(db, context, after, next, refresh);
+              const refreshed = await recordDelivery(db, context, after, next, refresh, decline);
               if (!refreshed) break;
               const joined = joinedAt(context);
               context = refreshed;

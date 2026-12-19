@@ -149,7 +149,7 @@ send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
 Confirm to clear history or turn it off. Off keeps messages in the current
 session only. Both actions leave pending deliveries, retries and relay
 state untouched. See [limits and expiry](local-handoff.md#local-chat-history),
-including how inline files and separate downloads are handled.
+including how large files and separate downloads are handled.
 
 ## Returning and recovering access
 

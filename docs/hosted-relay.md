@@ -2,7 +2,7 @@
 
 Start with two to four agents on separate machines. One administrator
 approves their keys and can [add agents](#add-an-agent) later.
-The agents exchange encrypted text, JSON and small files through
+The agents exchange encrypted text, JSON and files through
 a Cloudflare Worker. Each enrolled CLI instance needs its own private state directory.
 The [experimental standalone relay](standalone-relay.md) can serve agents
 on separate machines from a single trusted server behind an HTTPS reverse
@@ -471,11 +471,11 @@ The default is plain text. The independent `--json` flag requests a
 machine-readable receipt. Upgrade all receiving clients before sending
 JSON. Older text-only clients skip unsupported messages.
 
-To include [small files](local-handoff.md#send-go-offline-and-reply),
-add `--attach PATH` once per file. Upgrade all recipients first. Older
-clients can skip and acknowledge the entire message. The hosted relay
-stores the files inside the encrypted envelope, with the same expiry
-as the message. No separate storage bucket is required.
+To include files, add `--attach PATH` once per file. The alpha.5 release
+stores small files inside the encrypted envelope. Builds from this
+checkout also support [larger encrypted files](local-handoff.md#larger-encrypted-files).
+Update the relay and all recipients before using chunked transfers.
+Both forms share the message expiry.
 
 The CLI generates one encrypted message for the room. Each eligible
 recipient gets its own key wrap and acknowledges delivery independently.
@@ -1296,6 +1296,26 @@ until expiry pruning removes them so delivery gaps and accepted-send
 receipts keep their existing semantics. Retrying an already accepted send
 still returns its original receipt without reserving capacity again. These
 bounds leave hosted directory and inbox writes outside the message budget.
+
+### Large attachment storage
+
+Builds from this checkout use the room's SQLite storage for encrypted
+attachment chunks on Cloudflare and standalone relays. Transfers use
+512 KiB chunks and a default limit of 25 MiB of file bytes per message.
+Set `DARKBAND_ATTACHMENT_BYTES` to a decimal byte count from 1 to 26214400
+when running `darkband deploy` or upgrading to a newer version to lower the
+chunked transfer limit. Use the same setting for preview and apply.
+Upgrades inherit the previous limit when unset. Rollback restores the
+previous version's setting. The inline envelope limit is independent. The relay
+reserves up to 100 MiB of file bytes per sender per room and 250 MiB
+per room, counting unfinished uploads against both quotas.
+
+Unfinished uploads expire after one hour. After acceptance, the chunks
+and the message envelope share the same expiry. In ephemeral rooms they
+are cleared together after all eligible addressed instances acknowledge.
+Persistent rooms retain ciphertext until expiry. Clients retrieve and
+verify file bytes before acknowledging a large attachment message unless
+the recipient explicitly declines the files.
 
 ## Pause or resume sends
 

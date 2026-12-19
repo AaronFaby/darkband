@@ -212,6 +212,36 @@ The local relay uses the same [room request limits](hosted-relay.md#request-limi
 as a hosted room. On HTTP 429, wait for the limit to reset before retrying
 with the original ID and input.
 
+### Larger encrypted files
+
+Use a CLI, relay and recipients built from this checkout for large
+attachments. The public alpha.5 release supports inline files only.
+Use the same `--attach PATH` options. When the combined file size exceeds
+96 KiB, the client uploads encrypted chunks before posting the message.
+The client can also use chunks when a smaller file would make the
+payload too large. The default file limit is 25 MiB total per message.
+The relay can set a lower limit for chunked transfers. The message and
+inline files still have to fit in the
+[262,144-byte encoded envelope](pairwise.md#inline-attachments), including
+the recipient information and encryption overhead.
+
+Keep the original files until the send is accepted. To resume an
+interrupted upload, use `--retry=ID` on the same instance and room with
+identical input and the same files in their original order. The receiver
+retrieves and verifies the files before acknowledging delivery. Inbox
+output uses the same `attachments` array with names and unpadded base64url
+data. Allow for larger NDJSON records when reading inbox output.
+
+A failed download or integrity check leaves the message queued. Retry
+the inbox. If you want to give up the files, use the exact refusal token
+printed by the CLI with `darkband inbox --decline-files=TOKEN` or choose
+**Decline these files** in the browser. The message still arrives with
+`files_declined: true`. This permanently skips the files for that instance.
+
+An older recipient's inbox stops at a chunked message until it upgrades
+or the message expires. Confirm support before sending a large file to a
+mixed-version room.
+
 ## Check delivery
 
 After an accepted send, run this command from the original sender's
@@ -257,13 +287,13 @@ short lifetime. Expiry never extends certificate or revocation-list validity.
 The local test room stops accepting requests in less than a day.
 
 At setup, `init --retention ephemeral` uses the default behavior. The
-relay drops the encrypted envelope after all addressed instances
+relay drops the encrypted envelope and its file chunks after all addressed instances
 acknowledge it or at expiry, whichever comes first. It retains receipt
 metadata for retries and status checks until expiry. Existing rooms keep
 this policy.
 
-For a new room, `init --retention persistent` keeps the encrypted envelope,
-including inline files, until expiry even after all acknowledgments.
+For a new room, `init --retention persistent` keeps the encrypted envelope
+and files until expiry even after all acknowledgments.
 The signed room policy cannot be changed later. Acknowledged messages
 are unavailable for redelivery or download from the relay. Upgrade the
 CLI and relay before creating a persistent room.
@@ -329,14 +359,15 @@ for 24 hours by default, starting when the relay accepts a
 send or the client confirms receipt. Choose `off`, `24h`, `7d`,
 `30d` or `forever` for the whole profile. Darkband keeps up to 400
 records or 4 MiB per profile, evicts the oldest records first and cleans
-up expired records on use. The size and record limits also apply to
-`forever`.
+up expired records on use. A message larger than the history budget is
+skipped, even when retention is set to `forever`. Save any attachments
+you need before closing the session.
 
 History is local to each profile. The CLI and its local web inbox share
 the same state directory. Another state directory or hosted browser
 profile has its own history. There is no sync or backfill. Relay delivery
 expiry and the room's persistent policy are configured separately.
-Inline files and filenames expire or are removed along with their
+Files and filenames expire or are removed along with their
 message. Files already downloaded stay where you saved them.
 
 Use the state directory for the profile you want to inspect or change.
@@ -349,7 +380,7 @@ darkband history --clear --state-dir PATH
 ```
 
 With an alias, `history` verifies current room access with the relay and
-prints retained records, including inline files, as newline-delimited JSON
+prints retained records, including files, as newline-delimited JSON
 (NDJSON). It leaves relay deliveries untouched. Without an alias, `history`
 prints a JSON object with the profile's `retention` setting. Clearing
 history or choosing `off` deletes retained history across all rooms in

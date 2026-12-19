@@ -4,19 +4,24 @@ import { remember } from './history.ts';
 import { CertificateValidityError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { Receiver } from '../../src/crypto/pairwise.ts';
 import { decode, encode } from '../../src/local.ts';
-import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, prepareDelivery, readDelivery, sameDelivery,
+import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, receiveFiles, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type WireDelivery } from '../../src/room-inbox.ts';
 import { makeControl } from '../../src/session-control.ts';
 import { BrowserResponseError } from './access.ts';
 import { type Context, DAY, expectOK, MessageError, nowSeconds, pairFor,
-  post, quarantineReceiveSender, randomId, receiveLimit, refill, requireCurrent } from './room-state.ts';
+  post, transferProgress, quarantineReceiveSender, randomId, receiveLimit, refill, requireCurrent } from './room-state.ts';
 
 export type PollState = { acked?: number; refilledAt?: number };
 export class ReceiveCapacityError extends MessageError {}
 
 async function pull(context: Context) {
   const after = context.state.cursor;
-  return readDelivery(await post(context, 'pull', { after }), after);
+  try {
+    return readDelivery(await post(context, 'pull', { after }), after);
+  } catch (error) {
+    if (!(error instanceof BrowserResponseError) || error.code !== 'attachment_upgrade_required') throw error;
+    return readDelivery(await post(context, 'pull', { after, files: true }), after);
+  }
 }
 
 async function postSessionAcks(context: Context) {
@@ -68,7 +73,7 @@ async function confirmRejected(context: Context, delivery: WireDelivery) {
   }
 }
 
-async function receive(context: Context, delivery: WireDelivery, poll: PollState, retry = true): Promise<void> {
+async function receive(context: Context, delivery: WireDelivery, poll: PollState, decline?: string, retry = true): Promise<void> {
   const { room, state, own, access } = context;
   const reject = async (beforeSave?: () => void) => {
     await confirmRejected(context, delivery);
@@ -80,7 +85,7 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   const prepared = await prepareDelivery(context, delivery.wire, nowSeconds,
     (senderId, messageId) => Object.hasOwn(state.seen, senderId + ':' + messageId), !room.membership);
   if (prepared.status === 'refresh') {
-    if (retry && await context.refresh()) return receive(context, delivery, poll, false);
+    if (retry && await context.refresh()) return receive(context, delivery, poll, decline, false);
     if (prepared.error instanceof CertificateValidityError) throw prepared.error;
     if (prepared.epoch !== undefined) throw new MessageError('Unable to verify the message’s project membership epoch.', 503);
     return reject();
@@ -123,6 +128,8 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   if (limit === 'sender') {
     return reject(() => quarantineReceiveSender(state, senderId, parsed.exp));
   }
+  const declined = await receiveFiles(payload, room.id, messageId, delivery, data => post(context, 'files', data),
+    transferProgress, decline);
   if (!payload) await confirmRejected(context, delivery);
   requireCurrent(context);
   if (key?.fallback) {
@@ -138,7 +145,7 @@ async function receive(context: Context, delivery: WireDelivery, poll: PollState
   if (payload) {
     state.pending = {
       seq: delivery.seq, ack: randomId(), record: {
-        ...payload, ...mentionFields(context, payload, parsed.epoch), record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
+        ...payload, ...(declined && { files_declined: true }), ...mentionFields(context, payload, parsed.epoch), record_type: 'message', room_id: room.id, seq: delivery.seq, msg_id: messageId,
         sender_instance: senderId, sender_agent: senderAgent, sender_kind: certificate.kind, co_hosted: certificate.coHosted,
       },
     };
@@ -169,7 +176,7 @@ export async function confirmDelivery(context: Context, poll: PollState, ack: st
   await acknowledge(context, poll);
 }
 
-export async function inbox(context: Context, poll: PollState) {
+export async function inbox(context: Context, poll: PollState, decline?: string) {
   const { state } = context;
   await verifyPending(context);
   await acknowledge(context, poll);
@@ -180,7 +187,7 @@ export async function inbox(context: Context, poll: PollState) {
     if (delivery && 'expired' in delivery) {
       state.pending = { seq: delivery.seq, ack: randomId(), record: expiredGap(context.room.id, delivery.seq) };
       await context.save();
-    } else if (delivery) await receive(context, delivery, poll);
+    } else if (delivery) await receive(context, delivery, poll, decline);
   }
   requireCurrent(context);
   return state.pending ? { record: state.pending.record, ack: state.pending.ack } : { record: null };

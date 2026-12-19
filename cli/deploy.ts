@@ -1,3 +1,4 @@
+import { validFileLimit } from '../src/attachment-limits.ts';
 import { hash } from 'node:crypto';
 import timers from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -19,6 +20,7 @@ const versionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const credentialHelp = 'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN with Workers Scripts Write access to that account';
 const publicFetch = ['global_fetch_strictly_public'];
 const versionBinding = 'DARKBAND_WORKER_VERSION';
+const fileBinding = 'DARKBAND_ATTACHMENT_BYTES';
 const monitorBinding = 'DARKBAND_MONITOR_TOKEN';
 const compatibilityMessage = `Darkband relay compatibility ${compatibility}`;
 
@@ -51,7 +53,7 @@ function deploymentTarget(relay: string) {
 }
 
 export function deploymentRequests(
-  output: Awaited<ReturnType<typeof workerOutput>>, name: string, masterHash: string, monitorToken?: string, workersDev = true,
+  output: Awaited<ReturnType<typeof workerOutput>>, name: string, masterHash: string, monitorToken?: string, workersDev = true, fileLimit?: string,
 ) {
   const { config, bundle } = output;
   const room = config.env?.ROOMS;
@@ -81,6 +83,10 @@ export function deploymentRequests(
     { name: 'DARKBAND_MASTER_SHA256', type: 'plain_text', text: pin.value },
     { name: versionBinding, type: 'version_metadata' },
   ];
+  if (fileLimit !== undefined) {
+    if (!validFileLimit(fileLimit)) throw new Error('DARKBAND_ATTACHMENT_BYTES must be between 1 and 26214400 bytes');
+    bindings.push({ name: fileBinding, type: 'plain_text', text: fileLimit });
+  }
   if (monitorToken !== undefined) {
     if (monitorToken.length !== 64 || !hexSecret.test(monitorToken)) {
       throw new Error('Set DARKBAND_MONITOR_TOKEN to a 32-byte lowercase hex secret or unset it');
@@ -310,13 +316,15 @@ function relayVersion(result: Fields, id: string, name: string, pin: string) {
     const binding = fields(value);
     const name = binding?.name;
     if (!binding || typeof name !== 'string' || bindings.has(name)
-      || !['ROOMS', 'DARKBAND_MASTER_SHA256', monitorBinding, versionBinding].includes(name)) {
+      || !['ROOMS', 'DARKBAND_MASTER_SHA256', monitorBinding, versionBinding, fileBinding].includes(name)) {
       throw new Error('Cloudflare version has unexpected Worker bindings');
     }
     bindings.set(name, binding);
   }
   const room = bindings.get('ROOMS');
   const master = bindings.get('DARKBAND_MASTER_SHA256');
+  const file = bindings.get(fileBinding);
+  if (file && (file.type !== 'plain_text' || !validFileLimit(file.text))) throw new Error('Invalid attachment limit binding');
   const monitor = bindings.get(monitorBinding);
   const metadata = bindings.get(versionBinding);
   if (room?.type !== 'durable_object_namespace' || room.class_name !== 'Room'
@@ -352,7 +360,7 @@ function relayVersion(result: Fields, id: string, name: string, pin: string) {
     },
   };
   return { id, tag: legacy ? undefined : tag as string, namespace: room.namespace_id as string | undefined | null,
-    monitored: !!monitor, migration: result.migration_tag ?? undefined, settings };
+    monitored: !!monitor, fileLimit: file?.text, migration: result.migration_tag ?? undefined, settings };
 }
 
 async function ownedRoomNamespace(workers: string, token: string, name: string): Promise<string> {
@@ -407,7 +415,9 @@ async function changeDeployment(
   function verifyRelayState(candidate: typeof current) {
     const expected = request ? publicFetch : oldFlags;
     const rollback = !request && isDeepStrictEqual(oldFlags, publicFetch) && !candidate.settings.compatibility_flags.length;
-    if (candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
+    const expectedLimit = request?.bindings.find(b => b.name === fileBinding)?.text ?? current.fileLimit;
+    if ((request && candidate.fileLimit !== expectedLimit)
+      || candidate.namespace !== current.namespace || candidate.monitored !== current.monitored
       || !isDeepStrictEqual(candidate.settings, { ...current.settings, compatibility_flags: rollback ? [] : expected })) {
       throw new Error('Cloudflare version would change the Room namespace, monitor or runtime settings');
     }
@@ -445,6 +455,8 @@ async function changeDeployment(
     if (await checkRelay(relay, current.id, current.tag, false, pin) !== 'ready') {
       throw new Error('The live origin does not match the deployed Darkband relay and web inbox');
     }
+    const limit = request.bindings.find(b => b.name === fileBinding)?.text ?? current.fileLimit;
+    if (limit) console.log('Chunked attachment limit: ' + limit + ' bytes per message.');
     if (current.tag === releaseVersion && releaseVersion !== 'dev') {
       console.log(`Relay at ${relay} already serves ${releaseVersion} (${current.id}).`);
       return;
@@ -458,6 +470,9 @@ async function changeDeployment(
     const beforeUpload = await verifyActive();
     const bindings = request.bindings.map((binding) => binding.name === 'ROOMS'
       ? { ...binding, namespace_id: current.namespace } : binding);
+    if (current.fileLimit && !bindings.some(b => b.name === fileBinding)) {
+      bindings.push({ name: fileBinding, type: 'plain_text', text: current.fileLimit });
+    }
     if (current.monitored) {
       bindings.push({ name: monitorBinding, type: 'inherit', version_id: current.id });
     }
@@ -541,7 +556,7 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
     throw new Error('Unset DARKBAND_MONITOR_TOKEN. Upgrade and rollback preserve the existing monitor configuration.');
   }
   const output = rollback ? undefined : await workerOutput(name, masterHash);
-  const requests = output && deploymentRequests(output, name, masterHash, monitorToken, subdomain !== undefined);
+  const requests = output && deploymentRequests(output, name, masterHash, monitorToken, subdomain !== undefined, process.env.DARKBAND_ATTACHMENT_BYTES);
   if (!apply && !upgrade && requests && output) {
     console.log(`Preview for ${relay}`);
     if (hostname) console.log(`Custom domain ${hostname} (workers.dev and preview URLs disabled).`);

@@ -1,3 +1,4 @@
+import { checkFiles, transferKey, uploadFiles } from '../../src/attachments.ts';
 import { mentionFields } from '../../src/mentions.ts';
 import { memberSince } from '../../src/membership.ts';
 import { sentEntry } from '../../src/history.ts';
@@ -11,7 +12,7 @@ import { ClaimedRecipientsChangedError, ClaimedSessionChangedError, claimSend, c
   InvalidActiveClaimsError, type Receipt, sealClaimedSend, sendSubmission, wireDigest } from '../../src/room-send.ts';
 import { BrowserResponseError } from './access.ts';
 import { type Context, DAY, digest, MessageError, nowSeconds, positiveSequence,
-  post, randomId, type SendRecord, SESSION_AGE } from './room-state.ts';
+  post, randomId, transferProgress, type SendRecord, SESSION_AGE } from './room-state.ts';
 
 type SendInput = { requestId: string; type: unknown; text: unknown; attachments?: unknown; ttl?: unknown; retry?: unknown };
 const expired = () => new MessageError('Send expired');
@@ -71,13 +72,15 @@ function saveAcceptance(context: Context, record: SendRecord, id: string, sequen
     }
   }
   const receipt: Receipt = { request_id: id, msg_id: record.id, seq: sequence, status: 'accepted', recipients: record.recipients! };
+  delete record.fileKey;
   record.receipt = receipt;
   return receipt;
 }
 
-async function submit(context: Context, record: SendRecord) {
+async function submit(context: Context, record: SendRecord, size: number) {
   if (record.expires <= nowSeconds()) throw expired();
-  return post(context, 'send', await sendSubmission(context.room, context.own, record.wire!, record.id));
+  const input = await sendSubmission(context.room, context.own, record.wire!, record.id);
+  return post(context, 'send', size && input.wire ? { ...input, size } : input);
 }
 
 export async function send(context: Context, { requestId, type, text, attachments, ttl, retry }: SendInput) {
@@ -87,6 +90,7 @@ export async function send(context: Context, { requestId, type, text, attachment
     throw new MessageError('Invalid request');
   }
   if (!text.isWellFormed() || new TextEncoder().encode(text).length > MAX_WIRE_BYTES) throw new MessageError('Invalid or oversized input');
+  let size: number;
   let payload: Payload;
   try {
     payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: text };
@@ -99,7 +103,7 @@ export async function send(context: Context, { requestId, type, text, attachment
       });
       if (parsed.length) payload.attachments = parsed;
     }
-    encodePlaintext(payload).fill(0);
+    size = checkFiles(payload);
   } catch (error) {
     throw new MessageError('Check the message format and attachment names, encoding, and total size');
   }
@@ -112,15 +116,18 @@ export async function send(context: Context, { requestId, type, text, attachment
   } else {
     if (record) throw new MessageError('Request ID already exists. Retry with the original draft');
     record = { digest: fingerprint, id: randomId(), expires: nowSeconds() + (typeof ttl === 'number' ? ttl : 7 * DAY) };
+    if (size) record.fileKey = transferKey();
     context.state.sends[key] = record;
     await context.save();
   }
   if (record.receipt) return record.receipt;
+  const content = record.fileKey ? await uploadFiles(payload, context.room.id, record.id, record.expires,
+    record.fileKey, size, data => post(context, 'files', data), transferProgress) : payload;
   let replace = false;
   for (let attempt = 0; attempt < 4; attempt++) {
     if (!record.wire || replace) {
       try {
-        await stageWire(context, record, payload);
+        await stageWire(context, record, content);
       } catch (error) {
         if (error instanceof BrowserResponseError && error.status === 409 && error.code === 'pending') {
           return { status: 'pending', request_id: requestId, msg_id: record.id };
@@ -142,7 +149,7 @@ export async function send(context: Context, { requestId, type, text, attachment
     }
     let accepted;
     try {
-      accepted = await submit(context, record);
+      accepted = await submit(context, record, record.fileKey ? size : 0);
     } catch (error) {
       const rejected = error instanceof BrowserResponseError &&
         (error.code === 'recipients_changed' || error.code === 'session_changed' ||

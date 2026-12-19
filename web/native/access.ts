@@ -1,3 +1,4 @@
+import { relayRequestTimeout } from '../../src/attachment-limits.ts';
 import { CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../../src/crypto/mldsa.ts';
 import { sameDirectory, verifyDirectory, type Directory } from '../../src/directory.ts';
@@ -77,7 +78,7 @@ export async function browserPost(path: string, input: object, signal: AbortSign
   const response = await fetch(endpoint, {
     method: 'POST', redirect: 'error', mode: 'same-origin', credentials: 'omit', cache: 'no-store',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(relayRequestTimeout(endpoint.pathname))]),
   }).catch(() => {
     signal.throwIfAborted();
     throw new Error('The relay could not be reached. Try again');

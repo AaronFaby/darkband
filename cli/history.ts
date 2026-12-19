@@ -34,8 +34,9 @@ function aad(enrollment: Enrollment, { room_id, joined, at }: Header) {
 // The caller commits history with the receipt or receive checkpoint.
 export function remember(db: DatabaseSync, enrollment: Enrollment, entry: HistoryEntry) {
   if (pruneHistory(db, entry.at) === 'off') return;
-  const key = keyFor(db, true);
   const plaintext = Buffer.from(JSON.stringify(entry));
+  if (plaintext.length + 28 > historyBytes) { plaintext.fill(0); return; }
+  const key = keyFor(db, true);
   try {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, iv);

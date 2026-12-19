@@ -191,6 +191,8 @@ test("relay authenticates and preserves claims, queues and receipts across resta
         );
         INSERT INTO messages_v1 SELECT seq,sender,recipient,msg_id,digest,expires,wire,delivered,acked
           FROM messages JOIN deliveries USING (seq);
+        DROP TABLE file_chunks;
+        DROP TABLE uploads;
         DROP TABLE deliveries;
         DROP TABLE messages;
         ALTER TABLE messages_v1 RENAME TO messages;

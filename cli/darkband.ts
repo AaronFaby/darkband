@@ -50,7 +50,7 @@ const usage: Record<string, string> = {
   status: 'status ALIAS --request-id=ID [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
-  inbox: 'inbox [--json] [--follow] [--mentions-only]',
+  inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
   mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH | --demo}',
   'self-test': 'self-test',
@@ -63,7 +63,7 @@ const allowed: Record<string, string[]> = {
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
-  'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only'], mentions: [],
+  'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
   history: ['retention', 'clear'], web: ['demo'],
   'self-test': [],
 };
@@ -89,7 +89,7 @@ const optionDefinitions = {
   as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
   retention: { type: 'string' }, ttl: { type: 'string' },
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
-  mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' },
+  mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' }, 'decline-files': { type: 'string' },
   sender: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
@@ -208,7 +208,8 @@ function help(command?: string) {
     console.log('\nSend reads text/plain from stdin by default. --type application/json reads one JSON value.');
     console.log('Repeat --mention NAME to prefix text with @name or @everyone. All eligible room members receive it. Repeat the flags on retry.');
     console.log('Repeat --attach PATH to encrypt regular files in order with the message. Only basenames and file bytes are included.');
-    console.log(`Attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit. Older clients skip messages with attachments.`);
+    console.log(`Inline attachments share the ${MAX_WIRE_BYTES}-byte encoded envelope limit.`);
+    console.log('Larger files require an updated relay and recipients. The default file limit is 25 MiB total.');
     console.log(`New messages expire after seven days by default. --ttl accepts 1 through ${MAX_MESSAGE_TTL} seconds. Retries keep the original expiry.`);
     console.log('--json selects a JSON receipt. Retrying requires the same room, input type, stdin bytes and ordered attachment names and bytes.');
   }
@@ -237,6 +238,7 @@ function help(command?: string) {
     console.log('\nMentions prints retained incoming mentions for this identity as NDJSON across verified pinned rooms or one alias. It does not consume the inbox.');
   }
   if (command === 'inbox' || !command) {
+    console.log('Use --decline-files TOKEN only to discard files from the exact failed delivery named by inbox.');
     console.log('\n--mentions-only prints mentions of this identity, @everyone and expiry gaps. It still acknowledges all messages, including when history is off.');
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
@@ -455,7 +457,9 @@ async function main() {
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
       } else {
-        await inbox(db, workspace, enrollment, values.follow === true, values['mentions-only']);
+        const decline = values['decline-files'];
+        if (decline !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(decline)) throw new Error('Invalid file refusal token');
+        await inbox(db, workspace, enrollment, values.follow === true, values['mentions-only'], decline);
       }
     }
   } finally {

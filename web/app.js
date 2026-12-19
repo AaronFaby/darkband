@@ -3,11 +3,12 @@ const namespace = 'http://www.w3.org/2000/svg';
 const phone = matchMedia('(max-width: 600px)');
 const compact = matchMedia('(max-width: 860px)');
 const maxBytes = 96 * 1024;
+const maxAttachmentBytes = 25 * 1024 * 1024; // Match FILE_BYTES in src/attachment-limits.ts when serving this script directly.
 const maxInviteBytes = 64 * 1024;
 const maxSessionMessages = 400;
 const pageSize = 60;
 const filesPerPage = 8;
-const maxSessionBytes = 16 * 1024 * 1024;
+const maxSessionBytes = 72 * 1024 * 1024; // Leave room for two maximum-size base64url file payloads and their message fields.
 let idleMinutes = 10;
 const idleLabel = () => idleMinutes === 1 ? '1 minute' : idleMinutes + ' minutes';
 const sessionMs = 60 * 60 * 1000;
@@ -29,6 +30,7 @@ let searchOpen = false;
 let busy = false;
 let ack;
 let pendingReceived;
+let declinedFile;
 let pollTimer;
 let idleTimer;
 let toastTimer;
@@ -163,6 +165,10 @@ function lock(message, revoke = true) {
   nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
+  declinedFile = undefined;
+  $('file-blocked').hidden = true;
+  $('file-problem').textContent = '';
+  $('decline-files').onclick = null;
   pendingReceived = undefined;
   entries = [];
   messagesSeen.clear();
@@ -197,6 +203,8 @@ function lock(message, revoke = true) {
   $('project-manage-dialog').close();
   $('delivery-dialog').close();
   $('composer-area').hidden = $('chips').hidden = true;
+  renderAttachmentErrors();
+  renderTransfer();
   $('send').disabled = true;
   $('message-input').placeholder = 'Write a message…';
   $('message-input').classList.remove('json-input');
@@ -253,6 +261,7 @@ function api(action, input = {}) {
     try {
       return await (nativeRequest ? nativeRequest(action, input) : request(action, input, token));
     } finally {
+      if (!signal.aborted) renderTransfer();
       checkSession(signal);
     }
   });
@@ -550,9 +559,30 @@ function copy(value, message = 'Copied') {
   );
 }
 
+function renderTransfer({ direction, completed, total } = {}) {
+  const row = $('attachment-transfer');
+  const label = $('attachment-progress-label');
+  const progress = $('attachment-progress');
+  row.hidden = !active() || !(Number.isFinite(total) && total > 0 && Number.isFinite(completed)
+    && completed >= 0 && completed <= total && (direction === 'upload' || direction === 'download'));
+  if (row.hidden) {
+    label.textContent = '';
+    progress.removeAttribute('max');
+    progress.removeAttribute('value');
+    return;
+  }
+  label.textContent = direction === 'upload' ? 'Uploading attachments' : 'Downloading attachments';
+  progress.max = total;
+  progress.value = completed;
+}
+
 function binaryData(data) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(data, { alphabet: 'base64url' });
   const padded = data.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - data.length % 4) % 4);
-  return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
+  const decoded = atob(padded);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < bytes.length; index++) bytes[index] = decoded.charCodeAt(index);
+  return bytes;
 }
 
 function validFilename(name) {
@@ -562,8 +592,8 @@ function validFilename(name) {
 
 function validAttachment(attachment) {
   return validFilename(attachment?.name) && typeof attachment.data === 'string'
-    && /^[A-Za-z0-9_-]*$/.test(attachment.data) && attachment.data.length % 4 !== 1
-    && attachment.data.length <= 262144;
+    && attachment.data.length <= Math.ceil(maxAttachmentBytes * 4 / 3)
+    && attachment.data.length % 4 !== 1 && /^[A-Za-z0-9_-]*$/.test(attachment.data);
 }
 
 function download(file) {
@@ -596,6 +626,7 @@ function downloadBlob(blob, name) {
 }
 
 function bytesLabel(size) {
+  if (size >= 1024 * 1024) return (size / (1024 * 1024)).toFixed(1) + ' MiB';
   return size < 1024 ? size + ' B' : (size / 1024).toFixed(1) + ' KB';
 }
 
@@ -664,6 +695,7 @@ function renderMessage(record, room) {
     message.append(body);
     message.append(button('Copy message', 'copy', () => copy(text), 'icon-button message-copy'));
   }
+  if (record.files_declined) message.append(element('p', 'details-empty', 'Attachments declined on this device.'));
   const attachments = record.attachments || [];
   if (attachments.length) {
     const files = attachments.filter(validAttachment);
@@ -870,7 +902,7 @@ function renderDetails() {
 }
 
 function localDraft() {
-  if (!drafts.has(selected)) drafts.set(selected, { text: '', type: 'text/plain', files: [], ttl: 604800 });
+  if (!drafts.has(selected)) drafts.set(selected, { text: '', type: 'text/plain', files: [], attachmentErrors: new Set(), ttl: 604800 });
   return drafts.get(selected);
 }
 
@@ -880,7 +912,7 @@ function updateSendButton() {
     return;
   }
   const draft = localDraft();
-  $('send').disabled = busy || (!draft.text.trim() && !draft.files.length);
+  $('send').disabled = busy || draft.attachmentErrors.size > 0 || (!draft.text.trim() && !draft.files.length);
 }
 
 function closeMentionSuggestions(dismiss = false) {
@@ -967,6 +999,11 @@ function renderChips() {
   }
 }
 
+function renderAttachmentErrors(errors) {
+  $('attachment-issues').hidden = !errors?.size;
+  $('attachment-error').textContent = errors?.size ? ['Some files could not be attached.', ...errors].join(' ') : '';
+}
+
 function loadDraft() {
   closeMentionSuggestions();
   $('composer-error').textContent = '';
@@ -978,6 +1015,7 @@ function loadDraft() {
     $('format').setAttribute('aria-pressed', 'false');
     $('chips').replaceChildren();
     $('chips').hidden = true;
+    renderAttachmentErrors();
     updateSendButton();
     return;
   }
@@ -988,6 +1026,7 @@ function loadDraft() {
   $('message-input').classList.toggle('json-input', draft.type === 'application/json');
   $('format').setAttribute('aria-pressed', String(draft.type === 'application/json'));
   renderChips();
+  renderAttachmentErrors(draft.attachmentErrors);
   updateSendButton();
 }
 
@@ -999,28 +1038,45 @@ function addFiles(event) {
   const draft = localDraft();
   const files = [...event.target.files];
   const names = new Set(draft.files.map(({ name }) => name));
+  const limit = mode === 'demo' ? maxBytes : maxAttachmentBytes;
   let size = draft.files.reduce((total, file) => total + file.size, 0);
-  let error = '';
   for (const file of files) {
-    if (!validFilename(file.name)) { error = 'An attachment has an unsupported file name.'; continue; }
-    if (names.has(file.name)) { error = 'Attachment names must be unique.'; continue; }
-    if (size + file.size > maxBytes || draft.files.length >= 12) { error = 'Attach up to 12 files totaling no more than 96 KB.'; continue; }
+    let error;
+    if (!validFilename(file.name)) error = 'An attachment has an unsupported file name.';
+    else if (names.has(file.name)) error = 'Attachment names must be unique.';
+    else if (size + file.size > limit || draft.files.length >= 12) {
+      error = mode === 'demo' ? 'Attach up to 12 files totaling no more than 96 KB in the demo.'
+        : 'Attach up to 12 files totaling no more than 25 MiB.';
+    }
+    if (error) {
+      draft.attachmentErrors.add(error);
+      continue;
+    }
     draft.files.push(file);
     size += file.size;
     names.add(file.name);
   }
   event.target.value = '';
-  $('composer-error').textContent = error;
+  $('composer-error').textContent = '';
   renderChips();
+  renderAttachmentErrors(draft.attachmentErrors);
   updateSendButton();
 }
 
 async function encodeFile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  bytes.fill(0);
-  return { name: file.name, data: btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') };
+  try {
+    if (bytes.toBase64) return { name: file.name, data: bytes.toBase64({ alphabet: 'base64url', omitPadding: true }) };
+    // A multiple of three keeps padding confined to the last piece.
+    const chunkSize = 24 * 1024;
+    let data = '';
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      data += btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkSize)));
+    }
+    return { name: file.name, data: data.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') };
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 function entrySize(record) {
@@ -1170,12 +1226,15 @@ async function submitMessage(event) {
   const signal = apiAbort.signal;
   const revision = lostRoomRevision;
   const draft = localDraft();
+  if (draft.attachmentErrors.size) return;
   const { text, type, ttl } = draft;
   const files = draft.files.slice();
   if (!text.trim() && !files.length) return;
   const error = $('composer-error');
-  if (!text.isWellFormed() || textEncoder.encode(text).length + files.reduce((total, file) => total + file.size, 0) > maxBytes) {
-    error.textContent = 'Keep the combined message and attachments below 96 KB.';
+  const inlineFileBytes = mode === 'demo' ? files.reduce((total, file) => total + file.size, 0) : 0;
+  if (!text.isWellFormed() || textEncoder.encode(text).length + inlineFileBytes > maxBytes) {
+    error.textContent = mode === 'demo' ? 'Keep the combined message and attachments below 96 KB.'
+      : 'Keep the message text below 96 KB.';
     return;
   }
   let body = text;
@@ -1208,7 +1267,7 @@ async function submitMessage(event) {
     if (native && room.alias !== 'main') record.input.joined = room.joined;
     remember(record);
     renderRooms();
-    if (drafts.get(room.id) === draft && draft.text === text && draft.type === type
+    if (drafts.get(room.id) === draft && !draft.attachmentErrors.size && draft.text === text && draft.type === type
       && draft.ttl === ttl && draft.files.length === files.length && files.every((file, index) => draft.files[index] === file)) {
       drafts.delete(room.id);
       if (selected === room.id) loadDraft();
@@ -1283,7 +1342,7 @@ function retrySend(record) {
 
 function restoreDraft(record) {
   const draft = localDraft();
-  if (draft.text || draft.files.length) {
+  if (draft.text || draft.files.length || draft.attachmentErrors.size) {
     toast('Clear the current draft before restoring this message.');
     return;
   }
@@ -1880,7 +1939,8 @@ async function poll() {
   polling = true;
   let delay = 10000;
   try {
-    const { record, ack: next, joined, unavailableProjects = [] } = await api('inbox', ack ? { ack } : {});
+    const { record, ack: next, joined, blockedFile, unavailableProjects = [] } =
+      await api('inbox', { ...(ack && { ack }), ...(declinedFile && { decline: declinedFile }) });
     if (signal.aborted || mode !== 'live') return;
     if (ack && ack !== next && pendingReceived) {
       if (retainingHistory()) {
@@ -1889,6 +1949,19 @@ async function poll() {
         scheduleHistoryExpiry();
       }
       pendingReceived = undefined;
+    }
+    if (record?.files_declined) declinedFile = undefined;
+    $('file-blocked').hidden = !blockedFile;
+    if (blockedFile) {
+      const room = workspace.rooms.find(room => room.id === blockedFile.room);
+      $('file-problem').textContent = 'Could not verify files in ' + (room?.alias || 'a room') + ' at sequence ' +
+        blockedFile.seq + '. Retrying automatically. Declining permanently skips these files on this device.';
+      $('decline-files').onclick = () => {
+        declinedFile = blockedFile.token;
+        $('file-blocked').hidden = true;
+        schedulePoll(0);
+      };
+      return;
     }
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
     const partial = unavailableProjects.length > 0;
@@ -2245,6 +2318,14 @@ $('delivery-dialog').addEventListener('close', () => {
 $('refresh-delivery').addEventListener('click', refreshDelivery);
 $('attach').addEventListener('click', () => { if (currentRoom()) $('file-input').click(); });
 $('file-input').addEventListener('change', addFiles);
+$('dismiss-attachment-errors').addEventListener('click', () => {
+  if (!currentRoom()) return;
+  const draft = localDraft();
+  draft.attachmentErrors.clear();
+  renderAttachmentErrors();
+  updateSendButton();
+  $('message-input').focus();
+});
 $('ttl').addEventListener('change', () => { if (currentRoom()) localDraft().ttl = Number($('ttl').value); });
 $('format').addEventListener('click', () => {
   if (!currentRoom()) return;
@@ -2350,6 +2431,7 @@ document.addEventListener('visibilitychange', () => {
 document.addEventListener('freeze', () => { if (native) suspend(); });
 document.addEventListener('resume', resume);
 window.addEventListener('pagehide', suspend);
+window.addEventListener('darkband-transfer', ({ detail }) => renderTransfer(detail ?? {}));
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) resume();
 });

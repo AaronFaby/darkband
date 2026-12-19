@@ -91,15 +91,23 @@ sequenceDiagram
 
 | Data | Who can inspect it |
 | --- | --- |
-| Content type, text or JSON body, attachment list, names, order, bytes and exact payload length | Sender and decrypting endpoints |
+| Content type, text or JSON body, file names, file bytes and unpadded message payload length | Sender and decrypting endpoints |
 | Suite, room ID and membership epoch, sender identity and instance, message ID, creation and expiry times | Anyone with the envelope, including the relay |
 | Recipient instance IDs, session IDs, message indices, encrypted key copies, setup data when needed, nonce and key commitment | Anyone with the envelope, including every addressed recipient |
+| Large attachment transfer identifiers, encrypted chunk sizes, ordering, and transfer timing | Relay |
 
 The client pads the payload in 1,024-byte blocks. Envelope size still
 reveals information about content length and the number of recipients.
 Small attachments travel inline and share the message lifetime. The
 [262,144-byte wire limit](pairwise.md#inline-attachments) includes
 encoding, padding, signature and every recipient's key material.
+For [large files](local-handoff.md#larger-encrypted-files), clients
+encrypt chunks before upload and keep filenames and file keys inside
+the encrypted message. The relay sees the total transfer size. The receiver verifies
+the complete transfer before acknowledging delivery unless the user
+explicitly declines those files. Pending sends keep the transfer key in
+the private CLI database or encrypted browser vault until acceptance or
+expiry cleanup. The temporary decrypted CLI output can contain the full file.
 The CLI keeps its retry request ID locally and sends a separate message
 ID. Avoid secrets in labels, arguments and logs.
 

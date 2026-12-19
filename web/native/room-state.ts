@@ -28,6 +28,7 @@ export class MessageError extends Error {
 
 export type { Receipt, Recipient };
 export type SendRecord = {
+  fileKey?: string;
   digest: string; id: string; expires: number; wire?: string; recipients?: Recipient[]; receipt?: Receipt;
 };
 type Prekey = { record: string; seed: string; validFrom: number; expires: number; fallback: boolean;
@@ -59,7 +60,7 @@ export function requireCurrent({ access, room, own }: Context) {
   if (now >= room.cutoff) throw new MessageError('The signed revocation list has expired. Try again shortly.', 503);
 }
 
-type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'rooms' | 'membership';
+type Operation = 'files' | 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'rooms' | 'membership';
 export async function post(context: Context, operation: Operation, input: object, at = nowSeconds()) {
   requireCurrent(context);
   const { access, room } = context;
@@ -323,4 +324,8 @@ export async function refill(context: Context) {
   const keys = [...active.filter(([, key]) => !key.published).map(([, key]) => key), ...await stageKeys(context, missing, true)];
   const retired = fallback.flatMap(([id, key]) => key.retired && !key.published && key.expires > now ? [id] : []);
   if (keys.length || retired.length) await publishKeys(context, keys, retired);
+}
+
+export function transferProgress(direction: string, completed: number, total: number) {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('darkband-transfer', { detail: { direction, completed, total } }));
 }

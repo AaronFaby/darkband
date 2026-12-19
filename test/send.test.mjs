@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,9 +8,11 @@ import { stdin } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { localHistory } from '../cli/history.ts';
+import { pollInboxRoom } from '../cli/inbox.ts';
 import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
-import { sendMessage, sendStatus } from '../cli/send.ts';
+import { sendMessage, sendPayload, sendStatus } from '../cli/send.ts';
 import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW, Trust } from '../src/crypto/identity.ts';
@@ -243,7 +245,7 @@ test('send rejects unsafe or oversized attachments before staging a send', { tim
   await symlink(file, link);
   for (const path of [large, other]) {
     await writeFile(path, marker);
-    await truncate(path, 100 * 1024);
+    await truncate(path, 13 * 1024 * 1024);
   }
   execFileSync('mkfifo', [fifo]);
   const attach = (paths) => paths.flatMap((path) => ['--attach', path]);
@@ -253,8 +255,8 @@ test('send rejects unsafe or oversized attachments before staging a send', { tim
     [[fifo], marker, /readable regular file/],
     [[link], marker, /readable regular file/],
     [[file, file], marker, /attachment/i],
-    [[large, other], marker, /wire size limit/],
-    [[large], marker.repeat(3000), /wire size limit/],
+    [[large, other], marker, /25 MiB/],
+    [[file], marker.repeat(9000), /wire size limit/],
   ]) {
     const refused = await cli(author.state, ['send', alias, '--request-id', 'invalid-attachment', '--json', ...attach(paths)], body);
     assert.equal(refused.code, 1);
@@ -272,6 +274,82 @@ test('send rejects unsafe or oversized attachments before staging a send', { tim
   assert.equal(message.type, 'text/plain');
   assert.equal(message.body, marker);
   assert.deepEqual(message.attachments, [{ name: `${marker}.bin`, data: Buffer.from(marker).toString('base64url') }]);
+});
+
+test('exact 25 MiB two-file round trip preserves earlier history', { timeout: 90000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const room = reviewer.db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias);
+  assert.ok(room);
+  const cache = {};
+  const pollState = {};
+  const poll = (confirmation) =>
+    pollInboxRoom(reviewer.db, reviewer.context.enrollment, room, cache, pollState, confirmation);
+  const send = (id, text, files) =>
+    sendPayload(author.db, author.context.enrollment, alias, id, false, 'text/plain', text, files);
+  const earlier = await send('before-large', 'Keep this message', []);
+  const first = await poll();
+  assert.equal(first?.record.msg_id, earlier.msg_id);
+  assert.equal(await poll(first.receipt), undefined);
+
+  const limit = 25 * 1024 * 1024;
+  const split = 12 * 1024 * 1024 + 1;
+  const originals = [randomBytes(split), randomBytes(limit - split)];
+  const files = originals.map((bytes, index) => ({ name: `part-${index}.bin`, data: bytes.toString('base64url') }));
+  const sent = await send('at-attachment-limit', 'Two attachment files', files);
+  assert.equal(sent.status, 'accepted');
+  const received = await poll();
+  assert.equal(received?.record.msg_id, sent.msg_id);
+  assert.equal(received.record.body, 'Two attachment files');
+  assert.deepEqual(received.record.attachments.map(({ name }) => name), files.map(({ name }) => name));
+  for (const [index, { data }] of received.record.attachments.entries()) {
+    assert.ok(Buffer.from(data, 'base64url').equals(originals[index]), `Attachment ${index + 1} bytes match`);
+  }
+  assert.equal(await poll(received.receipt), undefined);
+  assert.deepEqual(await post(reviewer.context, 'pull', { after: earlier.seq }), {});
+  for (const { db, context } of [author, reviewer]) {
+    const { entries } = localHistory(db, context.enrollment, [{ id: room.id, joined: 1 }], {});
+    assert.deepEqual(entries.map(({ msg_id }) => msg_id), [earlier.msg_id]);
+  }
+});
+
+test('retry resumes a partial attachment upload without resending committed chunks', { timeout: 30000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const bytes = randomBytes(600 * 1024);
+  const files = [{ name: 'report.bin', data: bytes.toString('base64url') }];
+  const send = (retry) => sendPayload(author.db, author.context.enrollment, alias, 'resume-report', retry,
+    'text/plain', 'Offline attachment', files);
+  const originalFetch = globalThis.fetch;
+  const starts = [];
+  const uploaded = [];
+  let interrupted = true;
+  const outage = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!url.endsWith('/files')) return originalFetch(url, init);
+    const { action, id, index } = JSON.parse(JSON.parse(init.body).body);
+    if (action === 'begin') starts.push(id);
+    if (action !== 'put') return originalFetch(url, init);
+    if (interrupted && index === 1) return Response.json({}, { status: 503 });
+    const response = await originalFetch(url, init);
+    if (response.ok) uploaded.push(index);
+    return response;
+  });
+  let receipt;
+  try {
+    await assert.rejects(send(false), /files.*503/);
+    assert.equal(starts.length, 1);
+    assert.deepEqual(uploaded, [0]);
+    assert.equal(successful(await cli(reviewer.state, ['inbox'])), '');
+    interrupted = false;
+    receipt = await send(true);
+    assert.equal(receipt.status, 'accepted');
+    assert.deepEqual(starts, [receipt.msg_id, receipt.msg_id]);
+    assert.deepEqual(uploaded, [0, 1]);
+  } finally {
+    outage.mock.restore();
+  }
+  const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
+  assert.equal(delivered.msg_id, receipt.msg_id);
+  assert.equal(delivered.attachments[0].name, files[0].name);
+  assert.ok(Buffer.from(delivered.attachments[0].data, 'base64url').equals(bytes), 'Attachment bytes match after retry');
 });
 
 test('retries replace a stale wire once, recover a receipt, and stop on an expired claim', { timeout: 30000 }, async (t) => {
@@ -1001,3 +1079,88 @@ for (const [operation, status, code, diagnostic] of [
     assert.equal(output.mock.callCount(), 0);
   });
 }
+
+test('chunk retrieval requires a capable addressed pull, corruption blocks ACK until explicit refusal', async t => {
+  const [author, reviewer] = await fixture(t);
+  const bytes = randomBytes(110 * 1024);
+  const receipt = await sendPayload(author.db, author.context.enrollment, alias, 'check-files', false,
+    'text/plain', 'See attached', [{ name: 'sample.bin', data: bytes.toString('base64url') }]);
+  const { seq } = receipt;
+  assert.equal(author.db.prepare('SELECT file_key FROM sends').get().file_key, null);
+  const get = (agent) => post(agent.context, 'files', { action: 'get', seq, index: 0 });
+  await assert.rejects(get(reviewer), /file_unavailable/);
+  await assert.rejects(post(reviewer.context, 'pull', { after: 0 }), /attachment_upgrade_required/);
+  await assert.rejects(get(reviewer), /file_unavailable/);
+  await post(reviewer.context, 'pull', { after: 0, files: true });
+  await assert.rejects(get(author), /file_unavailable/);
+  const { data } = await get(reviewer);
+  assert.ok(!data.includes(bytes.subarray(0, 96).toString('base64url')));
+  const storage = join(dirname(author.state), 'relay', 'darkband-room-v1');
+  const shard = (await readdir(storage)).find(file => /^[0-9a-f]{64}\.sqlite$/.test(file));
+  const db = new DatabaseSync(join(storage, shard));
+  t.after(() => db.close());
+  db.exec('PRAGMA busy_timeout=5000');
+  db.prepare('UPDATE file_chunks SET data=?').run((data[0] === 'A' ? 'B' : 'A') + data.slice(1));
+  const failed = await cli(reviewer.state, ['inbox']);
+  assert.notEqual(failed.code, 0);
+  assert.equal(failed.stdout, '');
+  const token = failed.stderr.match(/--decline-files=([A-Za-z0-9_-]{43})/)?.[1];
+  assert.ok(token, failed.stderr);
+  assert.notEqual((await cli(reviewer.state, ['inbox', '--decline-files=' + 'A'.repeat(43)])).code, 0);
+  assert.equal(db.prepare('SELECT acked FROM deliveries').get().acked, 0);
+  const result = JSON.parse(successful(await cli(reviewer.state, ['inbox', '--decline-files=' + token])));
+  assert.equal(result.files_declined, true);
+  assert.equal(result.body, 'See attached');
+  assert.equal(result.attachments, undefined);
+  assert.equal(db.prepare('SELECT acked FROM deliveries').get().acked, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM file_chunks').get().n, 0);
+  await assert.rejects(get(reviewer), /file_unavailable/);
+});
+
+test('unfinished files reserve both quotas, expire, and cannot be committed with missing chunks', async t => {
+  const { Files } = await import('../relay/files.mjs');
+  const { sqliteRoomContext } = await import('./fixtures/sqlite-room.mjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE messages(seq INTEGER PRIMARY KEY,sender INTEGER,msg_id TEXT,wire TEXT)');
+  const { sql } = sqliteRoomContext(db).storage;
+  const files = new Files(sql);
+  const size = 25 * 1024 * 1024;
+  const begin = (sender, id) => files.begin(sender, { id, size, expires: 9000 }, 100);
+  assert.throws(() => new Files(sql, '100').begin(0, { id: 'small', size: 101, expires: 9000 }, 100), /attachment_size_limit/);
+  for (let i = 0; i < 4; i++) begin(0, String(i));
+  assert.throws(() => begin(0, 'over'), /attachment_quota/);
+  for (let i = 1; i <= 6; i++) begin(i, '0');
+  assert.throws(() => begin(7, '0'), /attachment_quota/);
+  assert.throws(() => files.commit(0, '0', size, 1, 8000, 101), /incomplete_upload/);
+  assert.equal(files.deadline(), 3700000);
+  files.expire(3700);
+  assert.equal(files.deadline(), Infinity);
+  assert.deepEqual(begin(7, '0'), { present: [] });
+});
+
+test('resuming expired staging replaces old parts even before the alarm runs', async t => {
+  const { Files } = await import('../relay/files.mjs');
+  const { sqliteRoomContext } = await import('./fixtures/sqlite-room.mjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE messages(seq INTEGER PRIMARY KEY,sender INTEGER,msg_id TEXT,wire TEXT)');
+  const files = new Files(sqliteRoomContext(db).storage.sql);
+  const upload = { id: 'resume', size: 1, expires: 9000 };
+  const part = { id: upload.id, index: 0, data: Buffer.alloc(29).toString('base64url') };
+  files.begin(0, upload, 100);
+  files.put(0, part, 100);
+  assert.deepEqual(files.begin(0, upload, 3699), { present: [0] });
+  assert.deepEqual(files.begin(0, upload, 3700), { present: [] });
+  assert.equal(files.deadline(), 7300000);
+  assert.deepEqual(files.put(0, part, 3701), { ok: true });
+});
+
+test('resume rejects malformed, duplicated and out-of-range chunk indices before uploading', async () => {
+  const { uploadFiles, transferKey } = await import('../src/attachments.ts');
+  const payload = { type: 'text/plain', body: '', attachments: [{ name: 'report', data: '' }] };
+  for (const present of [[-1], [2], [0.5], ['0'], [null], [0, 0]]) {
+    await assert.rejects(uploadFiles(payload, 'room', 'msg', 100, transferKey(), 600 * 1024,
+      async () => ({ present })), /Invalid upload response/);
+  }
+});

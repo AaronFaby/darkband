@@ -15,7 +15,7 @@ import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
 
 export { RelayResponseError, RelayUnavailableError } from './http.ts';
 
-type Operation = 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'session-reset' | 'rooms' | 'membership' | 'webhook';
+type Operation = 'files' | 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'session-reset' | 'rooms' | 'membership' | 'webhook';
 type RecordFields = Record<string, unknown>;
 export type PreparedRoom = {
   room: Room; manifest: Manifest; enrollment: Enrollment; own: number;
@@ -452,4 +452,8 @@ export async function publishRoom(db: DatabaseSync, room: Room, manifest: Manife
 
 export function positiveSequence(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+export function transferProgress(direction: string, completed: number, total: number) {
+  if (process.stderr.isTTY) process.stderr.write(direction + ' ' + Math.floor(100 * completed / total) + '%' + (completed === total ? '\n' : '\r'));
 }

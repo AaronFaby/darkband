@@ -1,3 +1,4 @@
+import { FileDeliveryError } from '../../src/room-inbox.ts';
 import { historyView, validChange, validIdleMinutes } from '../../src/history.ts';
 import { changeHistory, pruneHistory } from './history.ts';
 import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
@@ -417,7 +418,8 @@ export function createClient(access: Access) {
         return await readyProject({ room, log }, pins[id].alias);
       }
       if (action === 'inbox') {
-        const { ack } = request(input, [], ['ack']);
+        const { ack, decline } = request(input, [], ['ack', 'decline']);
+        if (decline !== undefined && (typeof decline !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(decline))) throw new MessageError('Invalid request');
         if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) throw new MessageError('Invalid request');
         const failed = new Set<string>();
         let failure: unknown;
@@ -430,7 +432,7 @@ export function createClient(access: Access) {
                 await confirmDelivery(context, poll, confirmation);
                 return;
               }
-              const result = await inbox(context, poll);
+              const result = await inbox(context, poll, decline);
               return result.record && context.room.membership
                 ? { ...result, joined: memberSince(context.room, context.own)! } : result;
             };
@@ -500,6 +502,7 @@ export function createClient(access: Access) {
       throw new MessageError('Invalid request');
     } catch (error) {
       access.signal.throwIfAborted();
+      if (error instanceof FileDeliveryError) return { blockedFile: error.blocked, record: null };
       if (error instanceof AccessDenied || error instanceof MessageError) throw error;
       if (error instanceof BrowserResponseError) {
         if (error.status === 401 && error.code === 'invalid_auth') await access.refresh();

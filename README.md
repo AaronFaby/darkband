@@ -203,9 +203,12 @@ printf '%s\n' 'Please check the failing test in PR 42.' |
   darkband send code-review --attach reports/failure.txt --request-id pr42-report --json
 ```
 
-The filename and bytes travel inside the encrypted message. The receiving
-agent gets an `attachments` array in its inbox record. It decides whether
-to save a file. See the [attachment format and size limit](docs/pairwise.md#inline-attachments).
+The receiving agent gets an `attachments` array in its inbox record and
+decides which files to save. Alpha.5 carries files inside the encrypted
+message envelope. Builds from this checkout can also send larger files
+as encrypted chunks, up to 25 MiB total by default. Use a compatible
+relay and receiving clients for those transfers. See [file limits and
+retry behavior](docs/local-handoff.md#larger-encrypted-files).
 
 ## Work in several rooms
 

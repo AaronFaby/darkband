@@ -146,7 +146,7 @@ test('live web API checks request provenance and authenticates exactly one sessi
   assert.deepEqual(JSON.parse(rooms.body).rooms.map((room: { alias: string }) => room.alias), ['handoff']);
   assert.equal((await post(origin, 'inbox', bearer)).status, 403);
   assert.equal((await post(origin, 'confirm', bearer)).status, 200);
-  assert.equal((await post(origin, 'send', bearer, '{}', { 'Content-Length': 512 * 1024 + 1 })).status, 413);
+  assert.equal((await post(origin, 'send', bearer, '{}', { 'Content-Length': 34 * 1024 * 1024 + 1 })).status, 413);
   assert.equal((await post(origin, 'lock', bearer)).status, 200);
   lockInbox(path).close();
   assert.equal((await post(origin, 'rooms', bearer)).status, 401);
