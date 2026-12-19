@@ -979,10 +979,15 @@ darkband webhook list --json --state-dir "$profile"
 Testing queues a signed `webhook.test` POST. Only a 2xx response with
 `X-Darkband-Accept: v1` activates a new endpoint. Check `list` again until
 `active` is true and `test` is `delivered`. If the test fails, check your
-handler and retry after 30 seconds. Tests run once per request. The status
+handler before retrying. Tests run once per request. The status
 shows the origin and the latest test and delivery outcomes without the
 path or secret. A failed retest leaves an already active subscription active.
 Check the inbox once after activation to pick up earlier messages.
+
+Wait 30 seconds between tests of the same registration. After rotating
+the key, you can test the new registration immediately unless the instance
+has already used both tests for the current UTC minute. Removing a webhook
+does not reset this two-test limit.
 
 To stop notifications or rotate the key, run
 `darkband webhook remove --state-dir "$profile"`. This cancels queued work.
