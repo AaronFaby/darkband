@@ -132,7 +132,9 @@ export class Room extends DurableObject {
     this.#directory = new DirectoryStore(this.sql, this.pin);
     this.#inbox = new Inbox(ctx, Boolean(this.pin));
     // Only the guided Cloudflare deployment has edge-protected outbound fetch.
-    if (this.pin && env.DARKBAND_WORKER_VERSION?.id) this.#hooks = new Webhooks(this.sql);
+    if (this.pin && env.DARKBAND_WORKER_VERSION?.id && ctx.id.equals(this.rooms.idFromName(`hosted:${this.pin}`))) {
+      this.#hooks = new Webhooks(this.sql);
+    }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS nonces (
@@ -958,7 +960,11 @@ export class Room extends DurableObject {
         case "webhook": {
           require(this.#hooks, 404, "webhooks_unavailable");
           fields(input, input?.action === "add" ? ["action", "url", "secret"] : ["action"]);
-          result = this.ctx.storage.transactionSync(() => this.#hooks.manage(caller, input, room.relay));
+          result = this.ctx.storage.transactionSync(() => {
+            // Allow an immediate key rotation without making re-registration a throttle bypass.
+            if (input.action === "test") this.#limitRequest(`webhook-test:${caller}`, authenticatedAt, 2, "webhook_test_limited");
+            return this.#hooks.manage(caller, input, room.relay);
+          });
           if (input.action === "test" || input.action === "remove") await this.#scheduleAlarm();
           break;
         }

@@ -31,7 +31,7 @@ test('signed per-instance webhook activation, delivery and removal leave the inb
     };` },
   });
   const start = () => startWorkerd(harness, text, pin, { versionMetadata: true });
-  const relay = await start();
+  const restricted = await startWorkerd(harness, text, pin);
   const agents = ['author', 'reviewer'].map(name =>
     launch(['--state-dir', name, 'enroll', '--from', 'grants/' + name + '.json', '--as', 'main']));
   const [[, author], [, reviewer]] = await Promise.all(agents.map(agent =>
@@ -44,6 +44,9 @@ test('signed per-instance webhook activation, delivery and removal leave the inb
   }
   const hook = ['--state-dir', 'reviewer', 'webhook'];
   const list = async () => JSON.parse(await cli([...hook, 'list', '--json']));
+  await cli([...hook, 'list'], { failure: /HTTP 404, webhooks_unavailable/ });
+  await restricted.stop();
+  const relay = await start();
   const add = [...hook, 'add', 'https://bot.example.com/wake'];
   await cli(add, { failure: /--out/ });
   await cli([...hook, 'test', 'extra'], { failure: /Usage/ });
@@ -193,4 +196,25 @@ test('new arrivals and removal during webhook delivery survive late responses', 
   assert.equal(manage('list').delivery, 'none');
   assert.equal(manage('list').active, false);
   assert.equal(hooks.nextDeadline(), Infinity);
+});
+
+test('rotation can test the new key immediately without accepting a late test response', async t => {
+  const { hooks, manage, dispatch, db } = fixture(t);
+  const secret = randomBytes(32).toString('base64url');
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(null, { headers: { 'X-Darkband-Accept': 'v1' } }));
+  fetch.mock.mockImplementationOnce(async () => {
+    manage('remove');
+    hooks.manage(0, { action: 'add', url: endpoint, secret }, relayURL);
+    return new Response(null, { headers: { 'X-Darkband-Accept': 'v1' } });
+  });
+  await dispatch();
+  assert.equal(manage('list').active, false);
+  assert.equal(manage('test').test, 'queued');
+  await dispatch();
+  const [, request] = fetch.mock.calls[1].arguments;
+  assert.deepEqual(acceptWebhook(db, secret, request.headers['X-Darkband-Signature'], Buffer.from(request.body)),
+    { 'X-Darkband-Accept': 'v1' });
+  assert.equal(manage('list').active, true);
+  assert.throws(() => manage('test'), /webhook_test_limited/);
 });

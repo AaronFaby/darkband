@@ -28,6 +28,7 @@ export class Webhooks {
 
   remove(recipient) {
     this.#sql.exec("DELETE FROM webhook_jobs WHERE recipient = ?", recipient);
+    this.#sql.exec("DELETE FROM webhook_tests WHERE recipient = ?", recipient);
     this.#sql.exec("DELETE FROM webhooks WHERE recipient = ?", recipient);
   }
 

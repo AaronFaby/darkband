@@ -37,6 +37,22 @@ async function loadWorker(t) {
   return import("../relay/worker.mjs");
 }
 
+test("only the hosted root creates webhook tables with Worker version metadata", async (t) => {
+  const { Room } = await loadWorker(t);
+  const pin = "ab".repeat(32);
+  const env = { DARKBAND_MASTER_SHA256: pin, DARKBAND_WORKER_VERSION: { id: "version" },
+    ROOMS: { idFromName: name => name } };
+  for (const name of [`hosted:${pin}`, `project:${pin}:example`]) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const context = sqliteRoomContext(db);
+    context.id = { equals: other => other === name };
+    new Room(context, env);
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'webhook%'").all();
+    assert.equal(tables.length, name.startsWith("hosted:") ? 3 : 0);
+  }
+});
+
 test("pre-auth budgets ignore untrusted proxy headers and unknown room IDs across HTTP and events", async (t) => {
   const { Room, default: worker } = await loadWorker(t);
   const origin = "https://relay.example";
@@ -402,12 +418,26 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   db.prepare("INSERT INTO directory VALUES (1, 7, ?, ?)").run(origin, JSON.stringify(latest));
   db.prepare("INSERT INTO enrollments (nonce,instance,grant_json,proof,approved) VALUES (?,?,?,?,1)")
     .run(author.grant.nonce, author.grant.instanceId, JSON.stringify(author.grant), JSON.stringify(author.proof));
-  async function authenticatedRequest(action, input) {
+  async function authenticatedRequest(action, input, target = room) {
     const path = `/v1/${initial.id}/${action}`;
     const body = JSON.stringify(input);
     const auth = await authenticate(path, body, author.grant.instanceId, author.key.privateSeed, now());
-    return room.request(path, origin, { auth, body });
+    return target.request(path, origin, { auth, body });
   }
+  await t.test("rotating webhooks cannot bypass the instance test budget", async () => {
+    const context = roomContext(db);
+    context.id = { equals: name => name === `hosted:${pin}` };
+    const root = new Room(context, { ...roomEnv, DARKBAND_WORKER_VERSION: { id: "version" }, ROOMS: { idFromName: name => name } });
+    const hook = action => authenticatedRequest("webhook", action === "add"
+      ? { action, url: "https://bot.example.com/wake", secret: encode(crypto.getRandomValues(new Uint8Array(32))) } : { action }, root);
+    for (const status of [200, 200, 429]) {
+      assert.equal((await hook("add")).status, 200);
+      const result = await hook("test");
+      assert.equal(result.status, status);
+      if (status === 429) assert.equal(result.result.error, "webhook_test_limited");
+      assert.equal((await hook("remove")).status, 200);
+    }
+  });
   const initialDirectoryScope = `directory:${author.grant.instanceId}`;
   rate.run(initialDirectoryScope, window, 239);
   const enrollAgain = await signed("enroll", { invite: author.invite, proof: author.proof }, author.key);
