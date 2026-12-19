@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Agent approvals · Darkband</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/approvals.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6Z"/><path d="m8 12 3 3 5-6"/></svg>
+      <div><strong>Darkband</strong> <code id="app-version">dev</code><p>Local administrator</p></div>
+      <button id="lock" class="subtle-button" hidden>Lock</button>
+    </header>
+    <h1>Agent approvals</h1>
+    <div id="session" hidden>
+      <p>Verify the organization and contact each agent through a trusted channel. This session locks after five minutes.</p>
+      <dl class="access-fields">
+        <div><dt>Relay</dt><dd id="relay"></dd></div>
+        <div><dt>Organization</dt><dd><code id="pin"></code></dd></div>
+      </dl>
+      <div class="toolbar"><h2>Pending invitations</h2><button id="refresh" class="subtle-button">Refresh</button></div>
+    </div>
+    <p id="status" role="status">Opening private session…</p>
+    <div id="requests"></div>
+    <template id="entry">
+      <article>
+        <div class="heading"><h3></h3><span></span></div>
+        <p>Instance ID</p><code></code>
+        <p class="waiting">Waiting for this agent to enroll. Refresh after it submits its key.</p>
+        <div class="invite-form" hidden>
+          <label>Enrollment key fingerprint
+            <input autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="64 lowercase hexadecimal characters">
+          </label>
+          <p>Compare the instance ID above with the agent’s report. Enter its SHA-256 fingerprint to authorize this agent to join the organization.</p>
+          <button type="button" class="primary" disabled>Approve agent</button>
+          <p class="error" role="alert"></p>
+        </div>
+      </article>
+    </template>
+  </main>
+</body>
+</html>

@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { post } from '../cli/relay.ts';
 import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
+import { isReleaseVersion } from '../cli/version.ts';
 import { CLOCK_SKEW } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { Sender } from '../src/crypto/pairwise.ts';
@@ -188,7 +189,11 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
     finally { rmSync(cwd, { recursive: true, force: true }); }
   });
   cli(['web'], { failure: /Usage: darkband web/ });
+  cli(['web', '--approvals'], { failure: /Usage: darkband web/ });
+  cli(['web', '--approvals', '--demo'], { failure: /Usage: darkband web/ });
   cli(['web', '--demo', '--state-dir', 'state'], { failure: /Usage: darkband web/ });
+  const version = cli(['--version']).trim();
+  assert.ok(version === 'dev' || isReleaseVersion(version));
   web = launch(command, [...prefix, 'web', '--demo'], options);
   const url = await web.line;
   assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+\/#demo$/);
@@ -196,7 +201,12 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
     const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy'), /connect-src 'none'/);
-    assert.equal(await response.text(), readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8'));
+    const bundled = readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8');
+    const served = await response.text();
+    if (route === '/') assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+    assert.equal(served, route === '/'
+      ? bundled.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`)
+      : bundled);
   }
   const api = await fetch(new URL('/api/open', url), {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5_000),
@@ -204,6 +214,33 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
   assert.equal(api.status, 404);
   await api.body.cancel();
   assert.deepEqual(readdirSync(cwd), ['darkband']);
+});
+
+test('packaged web approvals serve all bundled administrator assets', { skip: !process.env.DARKBAND_BIN }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-web-approvals-'));
+  let web;
+  t.after(async () => {
+    try { await web?.stop(); }
+    finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+  const workspace = join(cwd, 'admin');
+  mkdirSync(workspace, { mode: 0o700 });
+  {
+    using db = openState(workspace);
+    storeMetadata(db, 'hosted:admin', { relay: 'https://relay.example', masterHash: 'ab'.repeat(32) });
+  }
+  const { cli, command, prefix, options } = localCli(cwd);
+  const version = cli(['--version']).trim();
+  web = launch(command, [...prefix, 'web', '--approvals', '--state-dir', workspace], options);
+  const url = await web.line;
+  for (const [route, asset] of [['/', 'approvals.html'], ['/app.js', 'approvals.js'], ['/approvals.css', 'approvals.css']]) {
+    const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 200, route);
+    const bundled = readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8');
+    assert.equal(await response.text(), route === '/'
+      ? bundled.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`)
+      : bundled, route);
+  }
 });
 
 test('opt-in CLI rotates a fallback and opens other queued sessions across restart', { timeout: 60000 }, async (t) => {

@@ -40,8 +40,8 @@ hoc signature and has no Apple notarization.
   for 24 hours by default. Inline files follow their messages. Downloads
   stay on disk. History belongs to each profile and has no backfill.
   To disable it, run `darkband history --retention off --state-dir PATH`
-  with the upgraded CLI or choose **Room details → Local history → Off**
-  in the upgraded inbox. This clears retained history across that profile's
+  with the upgraded CLI or choose **Local history → Off** under **Room details**
+  in the alpha.5 inbox. This clears retained history across that profile's
   rooms and leaves relay delivery unchanged.
 - **Upgrade clients that need [mentions](local-handoff.md#room-mentions).**
   Older clients show `@name` and `@everyone` as plain text. All eligible room
@@ -49,8 +49,8 @@ hoc signature and has no Apple notarization.
   read retained mentions. With `inbox --mentions-only`, the CLI acknowledges
   even the deliveries it filters out.
 - **Reload the web inbox** after upgrading the Worker or restarting the local
-  inbox. Open **Help** for guidance or **Room details** to change the
-  10-minute idle lock. The one-hour session limit still applies.
+  inbox. Open **Help** for guidance. In alpha.5, **Room details** contains
+  the 10-minute idle lock setting. The one-hour session limit still applies.
 
 ## Changes in alpha.4
 

@@ -1477,7 +1477,7 @@ export default {
       }
       if (pin && request.method === "GET" && Object.hasOwn(webAssets, path)) {
         const { body, type, digest } = webAssets[path];
-        return new Response(path === "/web/" ? body.replace("DARKBAND_PUBLIC_MASTER_PIN", pin) : body, {
+        return new Response(path === "/web/" ? body.replace("DARKBAND_PUBLIC_MASTER_PIN", pin).replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`) : body, {
           headers: {
             ...headers,
             "content-type": `${type}; charset=utf-8`,

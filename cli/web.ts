@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
+import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
+import { RelayResponseError } from './http.ts';
+import { version } from './version.ts';
 import { requireEnrollment } from './provision.ts';
 import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
 import { createWebClient, WebClientError } from './web-client.ts';
@@ -12,6 +15,13 @@ const assets = new Map([
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
 ]);
+const approvalAssets = new Map([
+  ['/', { file: 'approvals.html', type: 'text/html; charset=utf-8' }],
+  ['/app.js', { file: 'approvals.js', type: 'text/javascript; charset=utf-8' }],
+  ['/style.css', assets.get('/style.css')!],
+  ['/approvals.css', { file: 'approvals.css', type: 'text/css; charset=utf-8' }],
+]);
+const approvalActions = new Set(['open', 'lock', 'pending', 'approve']);
 const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status', 'history', 'idle']);
 const launchLifetime = 5 * 60 * 1000;
 const sessionLifetime = 60 * 60 * 1000;
@@ -63,13 +73,71 @@ async function readBody(request: IncomingMessage, length: number): Promise<Recor
   }
 }
 
-export async function startWeb(path?: string) {
-  if (path !== undefined) checkState(path);
+// Only fixed operator guidance crosses the HTTP boundary, never raw relay or database errors.
+function approvalFailure(response: ServerResponse, error: unknown) {
+  if (error instanceof RelayResponseError) {
+    if (error.status === 403 && error.code === 'enrollment_denied') return failure(response, 403, 'The invitation was denied. Refresh the list.');
+    if (error.status === 403 && error.code === 'enrollment_expired') return failure(response, 403, 'The invitation expired. Issue a new invitation.');
+    if (error.status === 403 && error.code === 'agent_revoked') return failure(response, 403, 'The agent has been revoked.');
+    if (error.status === 409 && error.code === 'missing_enrollment_proof') return failure(response, 409, 'The enrollment proof is missing. Refresh the list.');
+  }
+  if (error instanceof Error) {
+    switch (error.message) {
+      case 'Confirmed instance fingerprint does not match':
+        return failure(response, 409, 'The enrollment fingerprint changed. Refresh the list and verify the key with the agent again.');
+      case 'This instance has no pending enrollment proof':
+        return failure(response, 409, 'The enrollment proof is missing. Refresh the list.');
+      case 'This agent has been revoked':
+        return failure(response, 403, 'The agent has been revoked.');
+      case 'Approval session or pending agent enrollment is no longer active':
+      case 'This enrollment invitation belongs to a retired administrator':
+      case 'Unknown agent invitation':
+        return failure(response, 403, 'This invitation is no longer eligible for agent approval. Refresh the list.');
+    }
+  }
+  return failure(response, 503, 'Unable to confirm enrollment state. Refresh the list and check the relay before retrying.');
+}
+
+function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hostedDeployment>, active: () => boolean) {
+  // The operator supplies the fingerprint independently. Never offer the relay's value for copying.
+  const reviewed = new Map<string, string>();
+  return async (action: string, input: unknown) => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new WebClientError('Expected an object.');
+    const fields = input as Record<string, unknown>;
+    if (action === 'pending' && Object.keys(fields).length === 0) {
+      reviewed.clear();
+      const entries = await pendingEnrollments(db, true, true);
+      return { ...organization, entries: entries.map(entry => {
+        if (!('name' in entry)) throw new Error('Expected a new agent');
+        if ('fingerprint' in entry) reviewed.set(entry.instance_id, entry.fingerprint);
+        return { name: entry.name, instance: entry.instance_id, coHosted: entry.co_hosted, ready: 'fingerprint' in entry };
+      }) };
+    }
+    const { instance, fingerprint } = fields;
+    if (action !== 'approve' || Object.keys(fields).length !== 2 || typeof instance !== 'string'
+      || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)) {
+      throw new WebClientError('Expected an instance ID and a lowercase SHA-256 fingerprint.');
+    }
+    if (reviewed.get(instance) !== fingerprint) {
+      throw new WebClientError('The reported fingerprint does not match this pending enrollment. Verify both values again.', 409);
+    }
+    await approveEnrollment(db, instance, fingerprint, true, active);
+    reviewed.delete(instance);
+    return { ok: true };
+  };
+}
+
+export async function startWeb(path?: string, approvals = false) {
+  if (approvals) {
+    if (!path) throw new Error('Approvals require a hosted administrator directory');
+    hostedDeployment(path);
+  } else if (path !== undefined) checkState(path);
   const workspace = path === undefined ? undefined : directory(path, false, true);
-  const files = new Map([...assets].map(([route, { file, type }]) => [route, {
-    type,
-    body: isSea() ? getAsset(`web/${file}`, 'utf8') : readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8'),
-  }]));
+  const routes = approvals ? approvalActions : actions;
+  const files = new Map([...(approvals ? approvalAssets : assets)].map(([route, { file, type }]) => {
+    const body = isSea() ? getAsset(`web/${file}`, 'utf8') : readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8');
+    return [route, { type, body: route === '/' ? body.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`) : body }];
+  }));
   let launchToken = workspace === undefined ? undefined : randomBytes(32).toString('base64url');
   let sessionToken: string | undefined;
   let expiresAt = 0;
@@ -142,7 +210,7 @@ export async function startWeb(path?: string) {
     }
 
     const action = request.url?.startsWith('/api/') ? request.url.slice(5) : '';
-    if (workspace === undefined || !actions.has(action)) return failure(response, 404, 'Not found.');
+    if (workspace === undefined || !routes.has(action)) return failure(response, 404, 'Not found.');
     if (request.method !== 'POST') return failure(response, 405, 'Method not allowed.');
     if (headers.origin !== origin || site !== 'same-origin' || headers['sec-fetch-mode'] !== 'same-origin'
       || headers['sec-fetch-dest'] !== 'empty' || headers.cookie !== undefined) {
@@ -176,31 +244,43 @@ export async function startWeb(path?: string) {
         confirmed = true;
         return reply(response, 200, { ok: true });
       }
-      checkState(workspace);
-      try {
-        inboxLock = lockInbox(workspace);
-      } catch (error) {
-        if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
-          return failure(response, 409, 'Another inbox is running for this state directory.');
+      if (approvals) {
+        const organization = hostedDeployment(workspace);
+        try {
+          db = openState(workspace);
+          client = approvalClient(db, organization, () => !!sessionToken && performance.now() < expiresAt);
+        } catch (error) {
+          closeState();
+          throw error;
         }
-        throw error;
-      }
-      try {
-        db = openState(workspace);
-        client = createWebClient(db, webEnrollment(db));
-      } catch (error) {
-        closeState();
-        throw error;
+      } else {
+        checkState(workspace);
+        try {
+          inboxLock = lockInbox(workspace);
+        } catch (error) {
+          if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
+            return failure(response, 409, 'Another inbox is running for this state directory.');
+          }
+          throw error;
+        }
+        try {
+          db = openState(workspace);
+          client = createWebClient(db, webEnrollment(db));
+        } catch (error) {
+          closeState();
+          throw error;
+        }
       }
       launchToken = undefined;
       sessionToken = randomBytes(32).toString('base64url');
       previewed = false;
       confirmed = false;
-      startExpiry(sessionLifetime);
-      return reply(response, 200, { token: sessionToken, expiresAt: Date.now() + sessionLifetime });
+      const lifetime = approvals ? launchLifetime : sessionLifetime;
+      startExpiry(lifetime);
+      return reply(response, 200, { token: sessionToken, expiresAt: Date.now() + lifetime });
     }
 
-    if (action !== 'rooms' && !confirmed) return failure(response, 403, 'Confirm access before opening the inbox.');
+    if (!approvals && action !== 'rooms' && !confirmed) return failure(response, 403, 'Confirm access before opening the inbox.');
     if (busy) return failure(response, 409, 'The web inbox is busy. Try again.');
     busy = true;
     try {
@@ -214,6 +294,7 @@ export async function startWeb(path?: string) {
     } catch (error) {
       if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
       if (error instanceof WebClientError) return failure(response, error.status, error.message);
+      if (approvals) return approvalFailure(response, error);
       throw error;
     } finally {
       busy = false;

@@ -669,6 +669,10 @@ darkband agent approve --state-dir "$admin" --fingerprint "$FINGERPRINT" -- "$ba
 darkband agent list --state-dir "$admin" --json
 ```
 
+You can also [approve a new agent in the local administrator page](web-inbox.md#approve-a-new-agent)
+with `darkband web --approvals --state-dir "$admin"`. Use the same trusted
+channel to confirm the instance ID and fingerprint.
+
 To reject a request, use `darkband agent deny --state-dir "$admin" -- "$backend_id"`.
 Retry an interrupted approval with the same ID and fingerprint. For a denied
 or expired request, issue a fresh invitation at a new path. After enrollment,

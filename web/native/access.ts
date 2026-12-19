@@ -189,7 +189,7 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
     try {
       room = await verifyDirectory(directory, pin, now(), profile.directory, proof);
     } catch (error) {
-      if (error instanceof RevocationListFreshnessError) throw new AccessDenied('The relay’s signed revocation list is stale');
+      if (error instanceof RevocationListFreshnessError) throw new AccessDenied('The relay’s signed revocation list is stale. Ask your administrator to run darkband refresh on the admin host, then unlock again. Keep this browser profile.');
       throw new AccessDenied('The relay directory failed verification or rolled back');
     }
     const own = room.peers.findIndex((member) => encode(member.instanceId) === instance);

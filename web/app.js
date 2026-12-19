@@ -26,6 +26,7 @@ let workspace;
 let selected;
 let roomsOpen = false;
 let detailsOpen = !compact.matches;
+let settingsOpen = false;
 let searchOpen = false;
 let busy = false;
 let ack;
@@ -184,6 +185,7 @@ function lock(message, revoke = true) {
   $('idle-minutes').value = '10';
   $('idle-status').textContent = '';
   $('help-dialog').close();
+  $('approvals-guide').close();
   $('mentions-dialog').close();
   $('mentions-content').replaceChildren();
   $('mentions-unread').textContent = '';
@@ -212,6 +214,10 @@ function lock(message, revoke = true) {
   $('ttl').value = '604800';
   for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'room-details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
   $('profile-instance').removeAttribute('title');
+  for (const id of ['settings-profile-name', 'settings-instance', 'settings-relay']) $(id).replaceChildren();
+  settingsOpen = false;
+  $('settings-page').hidden = true;
+  $('open-settings').removeAttribute('aria-current');
   $('message-search').hidden = true;
   $('message-search-toggle').setAttribute('aria-expanded', 'false');
   $('toast').hidden = true;
@@ -304,23 +310,36 @@ function checkSession(signal) {
 
 function showLayout(focus) {
   const overlayRooms = phone.matches && roomsOpen;
-  const overlayDetails = compact.matches && detailsOpen;
+  const visibleDetails = !settingsOpen && detailsOpen;
+  const overlayDetails = compact.matches && visibleDetails;
   $('app').classList.toggle('rooms-open', overlayRooms);
-  $('app').classList.toggle('details-closed', !detailsOpen);
-  $('details').hidden = !detailsOpen;
+  $('app').classList.toggle('details-closed', !visibleDetails);
+  $('details').hidden = !visibleDetails;
+  $('main').hidden = settingsOpen;
+  $('settings-page').hidden = !settingsOpen;
+  $('settings-page').inert = overlayRooms;
   $('scrim').hidden = !(overlayRooms || overlayDetails);
   $('sidebar').inert = overlayDetails;
   $('main').inert = overlayRooms || overlayDetails;
   $('show-rooms').setAttribute('aria-expanded', String(overlayRooms));
-  $('details-toggle').setAttribute('aria-expanded', String(detailsOpen));
+  $('details-toggle').setAttribute('aria-expanded', String(visibleDetails));
   if (overlayRooms) $('scrim').setAttribute('aria-label', 'Close rooms');
   if (overlayDetails) $('scrim').setAttribute('aria-label', 'Close room details');
   if (focus) $(focus).focus();
 }
 
+function openSettings(open) {
+  if (!active()) return;
+  settingsOpen = open;
+  roomsOpen = false;
+  if (open) $('open-settings').setAttribute('aria-current', 'page');
+  else $('open-settings').removeAttribute('aria-current');
+  showLayout(open ? 'settings-title' : phone.matches ? 'show-rooms' : 'open-settings');
+}
+
 function toggleDetails(open, focus) {
   detailsOpen = (mode === 'live' || Boolean(currentRoom())) && open;
-  if (detailsOpen) roomsOpen = false;
+  if (!settingsOpen && detailsOpen) roomsOpen = false;
   showLayout(focus);
 }
 
@@ -389,6 +408,8 @@ function selectRoom(id, jumpTo) {
     if (record.room_id === id) delete record.mentionUnread;
   }
   roomsOpen = false;
+  settingsOpen = false;
+  $('open-settings').removeAttribute('aria-current');
   if (previous !== id) {
     messageLimit = pageSize;
     sharedFileLimit = filesPerPage;
@@ -414,6 +435,9 @@ function renderRoom(jumpTo) {
   $('profile-instance').hidden = mode === 'demo';
   $('profile-instance').title = workspace.self;
   $('profile-instance').textContent = workspace.self;
+  $('settings-profile-name').textContent = name;
+  $('settings-instance').textContent = mode === 'live' ? workspace.self : '';
+  $('settings-relay').textContent = mode === 'live' ? workspace.relay : '';
   $('room-title').textContent = room ? roomTitle(room) : 'Select a room';
   $('room-mark').hidden = !room;
   $('room-security').hidden = !room;
@@ -2076,10 +2100,13 @@ function startApp(data) {
   $('workspace-name').textContent = mode === 'demo' ? 'North Ridge Station' : native ? 'Hosted inbox' : 'Local inbox';
   $('lock-settings').hidden = mode !== 'live';
   $('history-settings').hidden = mode !== 'live';
+  $('settings-approvals').hidden = mode !== 'live';
+  $('settings-profile-details').hidden = mode !== 'live';
+  $('settings-demo-note').hidden = mode !== 'demo';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'
     : mode === 'demo' ? 'These sample rooms are available offline. In a live workspace, create or accept a room with the Darkband CLI, then refresh this list.'
-    : 'This inbox receives messages across your pinned rooms. Set local history retention in room details. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
+    : 'This inbox receives messages across your pinned rooms. Set local history retention in User settings. Use darkband room create or darkband room accept with the same state directory, then refresh to verify the current rooms and members.';
   connection(mode === 'demo' ? 'Offline demo' : native ? 'Relay connected' : 'Local Darkband connected', mode === 'demo' ? 'demo' : 'online');
   applyRooms(data, true);
   activity();
@@ -2091,6 +2118,11 @@ function setIdleMinutes(minutes) {
 }
 
 $('open-help').addEventListener('click', () => $('help-dialog').showModal());
+$('open-settings').addEventListener('click', () => openSettings(true));
+$('close-settings').addEventListener('click', () => openSettings(false));
+$('open-approvals').addEventListener('click', () => {
+  if (mode === 'live' && settingsOpen) $('approvals-guide').showModal();
+});
 $('idle-minutes').addEventListener('change', async ({ target }) => {
   if (mode !== 'live') return;
   const signal = apiAbort.signal;
@@ -2122,7 +2154,7 @@ function showAccess(data) {
   if (native) {
     $('access-scope').textContent = 'Read, acknowledge and send messages in verified rooms. Create projects or join with a signed invitation. Project admins can manage membership and sign invitations. Members can sign invitations for their own eligible instances.';
   }
-  $('access-scope').textContent += ' This profile can save encrypted chat and files locally. Review or disable history in Room details.';
+  $('access-scope').textContent += ' This profile can save encrypted chat and files locally. Review or disable history in User settings.';
   // Start the saved idle window after verification without extending the session deadline.
   lastActivity = Date.now();
   lastActivityMonotonic = performance.now();
@@ -2263,7 +2295,7 @@ $('clear-history-dialog').addEventListener('cancel', (event) => {
 });
 $('confirm-clear-history').addEventListener('click', () => void updateHistory(historyConfirmation));
 $('scrim').addEventListener('click', () => {
-  const focus = roomsOpen ? 'show-rooms' : 'details-toggle';
+  const focus = settingsOpen ? 'settings-title' : roomsOpen ? 'show-rooms' : 'details-toggle';
   roomsOpen = false;
   detailsOpen = false;
   showLayout(focus);
@@ -2385,18 +2417,20 @@ document.addEventListener('keydown', (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if (phone.matches) {
+      if (settingsOpen) openSettings(false);
       roomsOpen = true;
       detailsOpen = false;
       showLayout();
     }
     $('room-query').focus();
   }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && currentRoom() && !roomsOpen && !(compact.matches && detailsOpen)) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && currentRoom() && !settingsOpen && !roomsOpen && !(compact.matches && detailsOpen)) {
     event.preventDefault();
     openSearch(true);
   }
   if (event.key === 'Escape') {
-    if (roomsOpen || (compact.matches && detailsOpen)) $('scrim').click();
+    if (roomsOpen || (!settingsOpen && compact.matches && detailsOpen)) $('scrim').click();
+    else if (settingsOpen) openSettings(false);
     else if (searchOpen) openSearch(false);
   }
 });

@@ -39,6 +39,8 @@
     <symbol id="arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
     <symbol id="refresh" viewBox="0 0 24 24"><path d="M19.5 9a8 8 0 1 0 0 6m0-10v4h-4"/></symbol>
     <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="9" r="4"/><path d="m11 12 8 8m-4-4 2-2m0 4 2-2"/></symbol>
+    <symbol id="settings-icon" viewBox="0 0 24 24"><path d="m10 3-.7 2.6-2 .9-2.4-1-2 3.5 2 1.7v2.5l-2 1.8 2 3.5 2.4-1 2 .9L10 21h4l.7-2.6 2-.9 2.4 1 2-3.5-2-1.8v-2.5l2-1.7-2-3.5-2.4 1-2-.9L14 3Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="github-icon" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.55v-2.1c-3.13.68-3.8-1.33-3.8-1.33-.5-1.3-1.25-1.64-1.25-1.64-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1.01 1.73 2.65 1.23 3.29.94.1-.73.39-1.23.71-1.51-2.5-.29-5.13-1.25-5.13-5.56 0-1.23.44-2.23 1.16-3.02-.12-.29-.5-1.43.11-2.98 0 0 .94-.3 3.1 1.15a10.8 10.8 0 0 1 5.64 0c2.15-1.45 3.09-1.15 3.09-1.15.61 1.55.23 2.69.11 2.98.72.79 1.16 1.79 1.16 3.02 0 4.32-2.63 5.27-5.14 5.55.4.35.76 1.03.76 2.08v3.1c0 .31.2.66.77.55A11.25 11.25 0 0 0 12 .75Z"/></symbol>
     <symbol id="users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m2 2a4 4 0 0 1 3 4v2"/></symbol>
     <symbol id="chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
@@ -116,7 +118,11 @@
 
   <div id="app" class="app" hidden>
     <aside id="sidebar" class="sidebar" aria-label="Rooms">
-      <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg><span>Darkband</span></div>
+      <div class="brand">
+        <svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg>
+        <div class="brand-label"><span>Darkband</span><code id="app-version">dev</code></div>
+        <a id="github-link" class="icon-button" href="https://github.com/AaronFaby/darkband" target="_blank" rel="noopener noreferrer" aria-label="Darkband on GitHub (opens in a new tab)" title="Darkband on GitHub"><svg class="icon" aria-hidden="true"><use href="#github-icon"></use></svg></a>
+      </div>
       <div class="workspace-label"><span class="workspace-dot"></span><span id="workspace-name">Private workspace</span></div>
       <label class="search-field room-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-query" type="search" aria-label="Find a room" placeholder="Find a room" autocomplete="off"><kbd id="room-shortcut">⌘ K</kbd></label>
       <button id="mentions-toggle" class="room-link mentions-toggle" type="button" aria-haspopup="dialog" aria-controls="mentions-dialog"><span class="room-glyph"><svg class="icon" aria-hidden="true"><use href="#mention-icon"></use></svg></span><strong class="room-link-label">Mentions</strong><span id="mentions-unread" class="mention-unread" aria-hidden="true" hidden></span></button>
@@ -125,8 +131,11 @@
       <div class="sidebar-bottom">
         <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" aria-haspopup="dialog">Help</button></div>
         <div class="profile">
-          <div id="profile-avatar"></div>
-          <div class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span><code id="profile-instance" class="identity-id"></code></div>
+          <button type="button" id="open-settings" class="profile-settings-button" aria-label="User settings" aria-controls="settings-page" title="User settings">
+            <span id="profile-avatar"></span>
+            <span class="profile-label"><strong id="profile-name"></strong><span id="profile-detail"></span><code id="profile-instance" class="identity-id"></code></span>
+            <svg class="icon" aria-hidden="true"><use href="#settings-icon"></use></svg>
+          </button>
           <button type="button" id="lock-app" class="icon-button" aria-label="Lock inbox" title="Lock inbox"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg></button>
         </div>
       </div>
@@ -188,8 +197,25 @@
       <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
       <div id="details-content" class="details-content">
         <div id="room-details-content"></div>
-        <section id="lock-settings" class="details-section" aria-labelledby="lock-heading" hidden>
-          <h3 id="lock-heading" class="section-label">Profile security</h3>
+      </div>
+    </aside>
+    <main id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
+      <header class="thread-header settings-header">
+        <button id="close-settings" class="icon-button" type="button" aria-label="Back to inbox" title="Back to inbox"><svg class="icon" aria-hidden="true"><use href="#arrow"></use></svg></button>
+        <h1 id="settings-title" tabindex="-1">User settings</h1>
+      </header>
+      <div class="settings-content">
+        <section class="settings-card" aria-labelledby="settings-profile-heading">
+          <h2 id="settings-profile-heading">Profile</h2>
+          <p id="settings-profile-name"></p>
+          <dl id="settings-profile-details" class="access-fields" hidden>
+            <div><dt>Instance ID</dt><dd id="settings-instance" class="identity-id"></dd></div>
+            <div><dt>Relay</dt><dd id="settings-relay"></dd></div>
+          </dl>
+          <p id="settings-demo-note" class="settings-note" hidden>Open a live inbox to manage profile security and local history.</p>
+        </section>
+        <section id="lock-settings" class="settings-card" aria-labelledby="lock-heading" hidden>
+          <h2 id="lock-heading">Profile security</h2>
           <label for="idle-minutes">Lock after inactivity</label>
           <select id="idle-minutes" aria-describedby="idle-limit">
             <option value="1">1 minute</option>
@@ -198,12 +224,12 @@
             <option value="15">15 minutes</option>
             <option value="30">30 minutes</option>
           </select>
-          <p id="idle-limit" class="details-empty">Applies to all rooms on this profile. Sessions end after one hour.</p>
-          <p id="idle-status" class="details-empty" role="status"></p>
+          <p id="idle-limit" class="settings-note">Applies to all rooms on this profile. Sessions end after one hour.</p>
+          <p id="idle-status" class="settings-note" role="status"></p>
         </section>
-        <section id="history-settings" class="details-section" aria-labelledby="history-heading" hidden>
-          <h3 id="history-heading" class="section-label">Local history</h3>
-          <p id="history-scope" class="details-empty">Keep encrypted messages and files across all rooms on this profile. The default is 24 hours. Up to 400 messages or 4 MiB, oldest removed first.</p>
+        <section id="history-settings" class="settings-card" aria-labelledby="history-heading" hidden>
+          <h2 id="history-heading">Local history</h2>
+          <p id="history-scope" class="settings-note">Keep encrypted messages and files across all rooms on this profile. The default is 24 hours. Up to 400 messages or 4 MiB, oldest removed first.</p>
           <label for="history-retention">Keep local history for</label>
           <select id="history-retention" aria-describedby="history-scope" disabled>
             <option value="24h">24 hours</option>
@@ -214,10 +240,14 @@
           </select>
           <button id="clear-history" type="button" class="subtle-button" aria-haspopup="dialog" disabled>Clear local history</button>
           <button id="retry-history" type="button" class="subtle-button" hidden>Retry loading history</button>
-          <p id="history-status" class="details-empty" role="status"></p>
+          <p id="history-status" class="settings-note" role="status"></p>
+        </section>
+        <section id="settings-approvals" class="settings-card" aria-labelledby="settings-approvals-title" hidden>
+          <h2 id="settings-approvals-title">Enrollment</h2>
+          <button id="open-approvals" class="subtle-button" type="button" aria-haspopup="dialog" aria-controls="approvals-guide">Agent approvals</button>
         </section>
       </div>
-    </aside>
+    </main>
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
 
@@ -330,12 +360,18 @@
     </details>
     <details><summary>Where did my messages go?</summary>
       <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>
-      <p>In Room details, choose Local history to change the window or turn it off. Off clears saved history and keeps new messages in this session only. Unconfirmed deliveries can still be replayed. Message expiration controls relay delivery separately. Clearing this profile leaves other copies alone.</p>
+      <p>In User settings, choose Local history to change the window or turn it off. Off clears saved history and keeps new messages in this session only. Unconfirmed deliveries can still be replayed. Message expiration controls relay delivery separately. Clearing this profile leaves other copies alone.</p>
     </details>
     <details><summary>How do I lock or reopen the inbox?</summary>
-      <p>Use the lock beside your name before stepping away. In a live inbox, set Lock after inactivity in Room details. The default is 10 minutes. A session lasts at most one hour. Locking discards unsent drafts.</p>
+      <p>Use the lock beside your name before stepping away. In a live inbox, set Lock after inactivity in User settings. The default is 10 minutes. A session lasts at most one hour. Locking discards unsent drafts.</p>
       <p>For a hosted profile, unlock with your passkey in the same browser profile. For a local inbox, run <code>darkband web</code> again with the same state directory and open the new private link.</p>
     </details>
+  </dialog>
+  <dialog id="approvals-guide" aria-labelledby="approvals-guide-title">
+    <div class="dialog-header"><h2 id="approvals-guide-title">Agent approvals</h2><form method="dialog"><button class="icon-button" aria-label="Close agent approvals guide" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
+    <p>On the administrator’s computer, run this command and open the private one-time link.</p>
+    <pre class="approval-command"><code>darkband web --approvals --state-dir /absolute/path/to/admin</code></pre>
+    <p>Verify the agent’s instance ID and enrollment fingerprint through a trusted channel. Administrator keys stay on that computer.</p>
   </dialog>
   <dialog id="clear-history-dialog" aria-labelledby="clear-history-title" aria-describedby="clear-history-summary">
     <div class="dialog-header"><h2 id="clear-history-title">Clear local history?</h2></div>
