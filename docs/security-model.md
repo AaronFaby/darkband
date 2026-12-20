@@ -183,15 +183,28 @@ Revocation requires successful publication. Clients reject rollback from
 a revision they have verified. A dishonest relay can hide a newer revision
 from clients that have yet to see it. In that case a sender can still
 encrypt **new messages and attachments to a revoked instance** while its
-certificate and the older list remain valid. The relay gets no decryption
-key from withholding a revision.
+certificate and the older list remain valid. With persistent identities, a
+relay can withhold that revocation indefinitely. The relay gains no
+decryption key from withholding a revision alone. Whoever controls an
+addressed instance or its relevant decryption keys may read messages
+sealed to it. The hosted browser still trusts the code served by its
+web origin.
 
-New hosted organizations use event-driven lists that expire with the
-signer (up to 90 days). Instance certificates still last at most 30 days.
-Choose `init --remote --daily-refresh` to limit list validity to 24 hours
-and run the [refresh job](hosted-relay.md#run-daily-refresh).
-Both modes stop protected operations five minutes before list expiry. Keep clocks synchronized and
+The default strict policy gives instance, signer and administrator
+certificates maximum lifetimes of 30, 90 and 365 days respectively.
+Event-driven lists expire with the signer. Choose `init --remote --daily-refresh`
+for a list validity of at most 24 hours. Both strict modes stop protected
+operations five minutes before list expiry. Keep clocks synchronized and
 [monitor expiry independently](hosted-relay.md#monitor-expiry-independently).
+
+With `init --remote --identity-policy persistent`, certificates and signed
+lists do not expire. Revocation and key rotation require deliberate action
+and successful publication. A stolen instance or administrator credential
+has no built-in expiration deadline. Preserve clients' verified directory
+state so they can reject revisions they have superseded. An older relay or
+administrator backup can omit revocations. Preserve the latest verified
+state and reconcile recovered backups before resuming service.
+Session and prekey deadlines and message retention are set separately.
 
 ## Operating checklist
 

@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, revocationInterval, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
+import { CERTIFICATE_BYTES, CLOCK_SKEW, NO_EXPIRY, certificateMetadata, readCertificatePublicKey, revocationInterval, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Pair, Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
@@ -248,8 +248,8 @@ async function issueRoom(
     const serials = Array.from({ length: approved.length + 1 }, randomId);
     if (new Set([issuer.serial, ...serials].map(encode)).size !== serials.length + 1) throw new Error('Repeated certificate serial');
     const validFrom = Math.max(0, now - CLOCK_SKEW, issuer.validFrom);
-    const expiresAt = Math.min(validFrom + 30 * DAY, issuer.expiresAt);
-    const signerExpiry = Math.min(validFrom + 90 * DAY, issuer.expiresAt);
+    const expiresAt = issuer.expiresAt === NO_EXPIRY ? NO_EXPIRY : Math.min(validFrom + 30 * DAY, issuer.expiresAt);
+    const signerExpiry = issuer.expiresAt === NO_EXPIRY ? NO_EXPIRY : Math.min(validFrom + 90 * DAY, issuer.expiresAt);
     const signer = await signRevocationSigner(adminCert, admin, {
       publicKey: revokerKey, serial: serials[0], validFrom, expiresAt: signerExpiry,
     });
@@ -329,9 +329,9 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   if (!verify(ROOM_CONTEXT, body, signature, adminKey)) throw new Error('Invalid room manifest signature');
   // The administrator-signed genesis pins the revocation policy for all later revisions.
   const list = decode(data.list);
-  const { eventDriven } = revocationInterval(list);
+  const { eventDriven, persistent } = revocationInterval(list);
   if (eventDriven && !allowEventDriven) throw new Error('Event-driven revocation requires a hosted directory');
-  const trust = new Trust(decode(master), eventDriven);
+  const trust = new Trust(decode(master), persistent ? 'persistent' : eventDriven);
   await trust.update(admin, signer, list, now);
   const cutoff = trust.cutoff!;
   requireDistinctKeys([master, encode(adminKey), encode(readCertificatePublicKey(signer)), ...data.members.map(({ publicKey }) => publicKey)]);

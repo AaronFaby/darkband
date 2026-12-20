@@ -1,7 +1,7 @@
 from secrets import token_bytes
 
 from darkband.identity import (
-    Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
+    NO_EXPIRY, Chain, Trust, sign_admin, sign_instance, sign_revocation_signer, sign_revocations,
 )
 from darkband.mldsa import generate_signing_keypair
 from darkband.pairwise import Pair, Payload, Peer, Receiver, Sender, SessionTarget, seal_room, seal_sessions
@@ -16,7 +16,7 @@ def _payload(message):
 def _restore(context, now=NOW):
     raw = bytes.fromhex
     admin = raw(context["admin"])
-    trust = Trust(raw(context["masterPublicKey"]))
+    trust = Trust(raw(context["masterPublicKey"]), persistent=context.get("persistent", False))
     trust.update(admin, raw(context["listSigner"]), raw(context["list"]), now)
 
     def peer(fields):
@@ -33,19 +33,20 @@ def _restore(context, now=NOW):
 
 
 def seal_pairwise(recipient, messages):
+    persistent = recipient.get("persistent", False)
     master = generate_signing_keypair()
     admin = generate_signing_keypair()
     revoker = generate_signing_keypair()
     sender = generate_signing_keypair()
 
     def fields(public_key):
-        return dict(public_key=public_key, serial=token_bytes(16), valid_from=0, expires_at=10000)
+        return dict(public_key=public_key, serial=token_bytes(16), valid_from=0, expires_at=NO_EXPIRY if persistent else 10000)
 
     admin_cert = sign_admin(master.private_seed, **fields(admin.public_key))
     list_signer = sign_revocation_signer(admin_cert, admin.private_seed, **fields(revoker.public_key))
     revocations = sign_revocations(
-        list_signer, revoker.private_seed, sequence=1, issued_at=0, next_update=5000,
-        denied_instance_ids=[], revoked_serials=[],
+        list_signer, revoker.private_seed, sequence=1, issued_at=0, next_update=NO_EXPIRY if persistent else 5000,
+        denied_instance_ids=[], revoked_serials=[], event_driven=persistent,
     )
 
     def enroll(public_key):
@@ -66,7 +67,7 @@ def seal_pairwise(recipient, messages):
         "recipient": enroll(bytes.fromhex(recipient["signerPublicKey"])),
         "prekey": recipient["record"],
     }
-    trust, pair = _restore(context)
+    trust, pair = _restore({**context, "persistent": persistent})
     endpoint = Sender(trust, pair, sender.private_seed)
     return {"context": context, "wires": [endpoint.seal(_payload(message), NOW, 901) for message in messages]}
 

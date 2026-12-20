@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { CertificateValidityError, RevokedCertificateError, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from '../src/crypto/identity.ts';
+import { CertificateValidityError, NO_EXPIRY, RevokedCertificateError, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SIGNATURE_BYTES, sign } from '../src/crypto/mldsa.ts';
 
 const start = 1_700_000_000;
@@ -236,4 +236,33 @@ test('event-driven lists require a pinned policy and expire with the signer', as
   await assert.rejects(trust.update(chain.admin, signerCert, list, now), /policy/);
   await assert.rejects(signRevocations(signerCert, signer.privateSeed, snapshotFields, true), /signer expiry/);
   await assert.rejects(trust.update(chain.admin, signerCert, record, nextUpdate - 300), /not current/);
+});
+
+test('persistent chains require an explicit trust policy and cannot mix timed certificates', async () => {
+  const { chain, signerCert, list } = await fixture;
+  const issuer = await signAdmin(master.privateSeed, { ...adminFields, expiresAt: NO_EXPIRY });
+  const child = await signInstance(issuer, admin.privateSeed, { ...instanceFields, expiresAt: NO_EXPIRY });
+  const revoker = await signRevocationSigner(issuer, admin.privateSeed, { ...signerFields, expiresAt: NO_EXPIRY });
+  const fields = { ...snapshotFields, nextUpdate: NO_EXPIRY };
+  const snapshot = await signRevocations(revoker, signer.privateSeed, fields, true);
+  assert.deepEqual([issuer[0], child[0], revoker[0], snapshot[0]], [2, 2, 2, 3]);
+  await assert.rejects(signInstance(issuer, admin.privateSeed, instanceFields), /policy/);
+  await assert.rejects(signInstance(chain.admin, admin.privateSeed, { ...instanceFields, expiresAt: NO_EXPIRY }), /policy/);
+  await assert.rejects(signRevocations(revoker, signer.privateSeed, fields), /event-driven/);
+  await assert.rejects(new Trust(master.publicKey, true).update(issuer, revoker, snapshot, now), /policy/);
+  const trust = new Trust(master.publicKey, 'persistent');
+  await assert.rejects(trust.update(chain.admin, signerCert, list, now), /policy/);
+  const malformed = child.slice();
+  malformed[0] = 1;
+  await assert.rejects(trust.verifyInstanceCertificate({ admin: issuer, instance: malformed }, agentId, instanceId, now), /version/);
+  const later = now + 10 * 365 * day;
+  await trust.update(issuer, revoker, snapshot, later);
+  const identity = { admin: issuer, instance: child };
+  await trust.verify(identity, agentId, instanceId, later);
+  const revoked = await signRevocations(revoker, signer.privateSeed, {
+    ...fields, issuedAt: later, sequence: 43, deniedInstanceIds: [...fields.deniedInstanceIds, instanceId],
+  }, true);
+  await trust.update(issuer, revoker, revoked, later);
+  await assert.rejects(trust.verify(identity, agentId, instanceId, later), RevokedCertificateError);
+  await assert.rejects(trust.update(issuer, revoker, snapshot, later), /rollback/);
 });

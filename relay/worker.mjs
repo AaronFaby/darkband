@@ -1474,7 +1474,7 @@ export default {
       }
       if (request.method === "GET" && path === "/health") {
         return Response.json({ ok: true, version, compatibility, workerVersionId: env.DARKBAND_WORKER_VERSION?.id },
-          { headers: { ...headers, "X-Darkband-Event-Revocation": "1" } });
+          { headers: { ...headers, "X-Darkband-Event-Revocation": "1", "X-Darkband-Persistent-Identities": "1" } });
       }
       if (pin && request.method === "GET" && Object.hasOwn(webAssets, path)) {
         const { body, type, digest } = webAssets[path];

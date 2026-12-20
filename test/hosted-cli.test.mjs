@@ -50,7 +50,7 @@ async function buildLoopbackWorker() {
   return text;
 }
 
-async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans, dailyRefresh = true } = {}) {
+async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans, identityPolicy, dailyRefresh = true } = {}) {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli } = harness;
   const clock = join(cwd, 'clock');
@@ -66,7 +66,7 @@ async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans, dai
   const start = (args, env) => launch(args, { env, clock });
   const pin = await initializedMasterPin(start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
     ...(dailyRefresh ? ['--daily-refresh'] : []), ...(allowCoHosted ? ['--allow-co-hosted'] : []),
-    ...(allowHumans ? ['--allow-humans'] : [])]));
+    ...(allowHumans ? ['--allow-humans'] : []), ...(identityPolicy ? ['--identity-policy', identityPolicy] : [])]));
   const master = join(cwd, 'admin/master.json');
   if (offlineMaster) renameSync(master, join(cwd, offlineMaster));
   else unlinkSync(master);
@@ -160,6 +160,53 @@ test('hosted CLI handles denial of scheduled refresh and recovers event lists at
     await run(send(author, `recovered-${list}`), { input: body });
     assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
   }
+});
+
+test('hosted CLI handles denial and keeps persistent identities usable after two years', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const offlineMaster = 'offline-master.json';
+  const { origin, meta, run, start, setTime, startRelay, relay } = await clockedHosted(t, {
+    offlineMaster, identityPolicy: 'persistent', dailyRefresh: false,
+  });
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  const initial = directory();
+  const { persistent, issuedAt } = directoryDeadlines(initial);
+  assert.equal(persistent, true);
+  const init = ['init', '--remote', '--relay', origin, '--out', 'grants', '--identity-policy'];
+  await run([...admin, ...init, 'strict'], { failure: /different identity policy/i });
+  await run(['--state-dir', 'invalid', ...init, 'invalid'], { failure: /identity-policy/i });
+  await run(['--state-dir', 'invalid', ...init, 'persistent', '--daily-refresh'], { failure: /daily-refresh/i });
+  await run([...admin, 'signer', 'init', '--out', 'signer'], { failure: /refresh signer/i });
+
+  await relay.stop();
+  setTime(issuedAt + 2 * 365 * 86400);
+  await startRelay();
+  await run([...admin, 'refresh'], { failure: /persistent/i });
+  await run([...admin, 'renew', 'reviewer', '--out', 'renewal.json'], { failure: /persistent/i });
+  await run([...admin, 'renew', '--due']);
+  await run(inbox(reviewer)); // Replenish expired one-time prekeys before sending.
+  const body = 'Delivered two years after initial approval';
+  await run(send(author, 'after-two-years'), { input: body });
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
+  assert.ok(sameDirectory(directory(), initial));
+  assert.ok(sameDirectory(meta('reviewer', 'hosted:accepted-directory'), initial));
+
+  await run([...admin, 'revoke', 'reviewer']);
+  const revoked = directory();
+  assert.equal(directoryVersion(revoked), directoryVersion(initial) + 1);
+  await run(inbox(reviewer), { failure: /revoked/i });
+  const preparation = start([...admin, 'admin', 'prepare', '--out', 'request.json']);
+  const [, digest] = await preparation.match('stderr', /Administrator rotation request SHA-256 ([a-f0-9]{64})/i);
+  assert.equal((await preparation.done).status, 0);
+  await run(['admin', 'sign', '--from', 'request.json', '--master', offlineMaster, '--fingerprint', digest, '--out', 'cert.json']);
+  await run([...admin, 'admin', 'install', '--from', 'cert.json']);
+  const rotated = directory();
+  assert.notEqual(directoryAdmin(rotated), directoryAdmin(revoked));
+  assert.equal(directoryDeadlines(rotated).persistent, true);
+  assert.equal(await run(inbox(author)), '');
+  assert.ok(sameDirectory(meta('author', 'hosted:accepted-directory'), rotated));
+  await run(inbox(reviewer), { failure: /revoked/i });
 });
 
 test('an unpublished renewal blocks administrator rotation preparation and installation', {

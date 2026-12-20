@@ -184,16 +184,19 @@ If you see **The relay’s signed revocation list is stale**, keep your
 profile. The browser retries while waiting to finish unlocking, subject
 to the profile's lock timer. It also retries briefly if the list goes
 stale during use. Check your system clock and ask the administrator to check
-certificate deadlines and signed directory publication. Daily mode uses
-the refresh command. Event-driven mode may need a current signer or
-administrator certificate. See
-[revocation modes and recovery](hosted-relay.md#keep-the-signed-list-current).
+signed directory publication and, for strict identities, certificate
+deadlines. Daily mode uses the refresh command. Strict event-driven mode
+may need a current signer or administrator certificate. For persistent
+identities, check that the browser and relay support the policy. See the
+[identity policies and recovery steps](hosted-relay.md#keep-the-signed-list-current).
 If the browser has locked, unlock again after publication.
 
-The browser installs verified certificate renewals during normal use.
-If your certificate expires, keep the profile and ask your administrator
-to [renew the instance individually](hosted-relay.md#renew-or-revoke).
-After the renewal is published, unlock again.
+The browser installs verified certificate renewals for strict identities
+during normal use. If your certificate expires, keep the profile and ask
+your administrator to [renew the instance individually](hosted-relay.md#renew-or-revoke).
+After the renewal is published, unlock again. Persistent certificates have
+no expiry. If you lose access to a persistent identity, keep the profile
+and ask the administrator to check its enrollment and revocation status.
 
 **Keep both your passkey and the site's browser data.** A synced passkey
 alone cannot restore your Darkband keys. Clearing site data, losing

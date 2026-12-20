@@ -77,6 +77,7 @@ async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrol
   requireOperational(context);
   return {
     id, alias: room.alias, joined: memberSince(context.room, own)!, epoch: membership?.epoch ?? 1, retention, cutoff, members,
+    identityPolicy: directory ? (context.room.trust.persistent ? 'persistent' : 'strict') : undefined,
     allowCoHosted: allowCoHosted === true, allowHumans: allowHumans === true,
   };
 }

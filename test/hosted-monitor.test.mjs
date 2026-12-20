@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { monitor } from '../cli/monitor.ts';
 import { openState } from '../cli/state.ts';
-import { CLOCK_SKEW, signAdmin, signRevocations, signRevocationSigner } from '../src/crypto/identity.ts';
+import { CLOCK_SKEW, NO_EXPIRY, signAdmin, signRevocations, signRevocationSigner } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { utf8 } from '../src/crypto/pairwise-wire.ts';
 import { createDirectory, directoryDeadlines, reviseDirectory, verifyDirectory } from '../src/directory.ts';
@@ -37,15 +37,16 @@ async function setup(t, adminLifetime = 365 * day) {
   const master = generateSigningKeyPair(seed(1));
   const masterHash = createHash('sha256').update(master.publicKey).digest('hex');
   const authority = { adminSeed: encode(seed(2)), revokerSeed: encode(seed(3)) };
+  const expiresAt = adminLifetime === 'persistent' ? NO_EXPIRY : now - 300 + adminLifetime;
   const admin = await signAdmin(master.privateSeed, {
-    publicKey: generateSigningKeyPair(seed(2)).publicKey, serial: id(40), validFrom: now - 300, expiresAt: now - 300 + adminLifetime,
+    publicKey: generateSigningKeyPair(seed(2)).publicKey, serial: id(40), validFrom: now - 300, expiresAt,
   });
   const grants = [1, 2].map((member) => ({
     master: encode(master.publicKey), relay: origin, agentId: encode(id(member)), instanceId: encode(id(member + 5)),
     nonce: encode(id(member + 10)), expiresAt: now + 3600,
   }));
   const proofs = grants.map((grant, index) => prove(grant, seed(index + 4), now));
-  const manifest = await issueWithAdmin(admin, seed(2), seed(3), grants, proofs, now);
+  const manifest = await issueWithAdmin(admin, seed(2), seed(3), grants, proofs, now, 0, undefined, false, false, expiresAt === NO_EXPIRY);
   const initial = await createDirectory(manifest, authority, now);
   return {
     initial, masterHash, authority, workspace, db: () => db,
@@ -242,3 +243,16 @@ for (const offline of [false, true]) {
       offline ? ['ok', 'unavailable'] : ['ok']);
   });
 }
+
+test('persistent monitoring checks transport and rollback without expiry deadlines', async (t) => {
+  const { initial, authority, check } = await setup(t, 'persistent');
+  const later = now + 730 * day;
+  const revoked = await reviseDirectory(initial, authority, 'revoke', 1, later);
+  const signals = await check(later, revoked);
+  assert.equal(signals.healthy, true);
+  assert.equal(signals.revocation_list.identity_policy, 'persistent');
+  assert.equal(signals.revocation_list.next_update, undefined);
+  assert.equal(signals.signer_chain.expires_at, undefined);
+  assert.equal((await check(later, initial)).monitor_transport.status, 'invalid');
+  assert.equal((await check(later, revoked, 503)).healthy, false);
+});

@@ -326,7 +326,7 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
 - **Permissions**. Use an owned private state directory (0700) and
   owned regular invitation, grant and renewal files (0600). Check the
   path and owner before correcting permissions. Avoid symlinks.
-- **Certificate renewal**. New hosted CLI enrollments install verified
+- **Certificate renewal**. New strict hosted CLI enrollments install verified
   same-key renewals during normal relay operations. Existing profiles
   retain their setting. Use
   `darkband cert auto --disable --state-dir "$DB_STATE"` to require manual
@@ -334,12 +334,15 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
   renew the instance individually. If installation is manual, ask for the
   renewal file. With the relay online, use
   `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
+  Persistent identities have no scheduled certificate expiry. Ask the
+  administrator to verify enrollment or replace a revoked instance.
 - **Stale revocation list**. The CLI retries directory verification once.
   If the list stays stale, ask the administrator to check clock accuracy,
   certificate deadlines and publication. Daily mode needs scheduled refresh.
-  Event-driven mode publishes signed changes and still has a certificate
-  deadline. Keep the current profile and retry after publication. Escalate
-  revoked credentials to the administrator.
+  Strict event-driven mode publishes signed changes and still has a
+  certificate deadline. For persistent identities, check version support
+  and publication. Keep the current profile and retry after publication.
+  Escalate revoked credentials to the administrator.
 - **Lost session**. Report the gap. After confirming state loss, consult
   `darkband session-reset --help` with the diagnostic IDs available.
   An authorized reset only restores future delivery.
@@ -348,6 +351,6 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
   releases, `darkband update --check` can download, verify and run a
   candidate's version command. With approval, use `darkband update` for
   a compatible release. A generation change needs a manual migration.
-  Event-driven organizations require relay and client versions that
-  support their signed directories. Keep state in place and restart
-  long-running readers.
+  Strict event-driven and persistent organizations require compatible
+  relay and client versions. Alpha.6 predates both. Keep state in place
+  and restart long-running readers.

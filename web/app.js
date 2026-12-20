@@ -887,14 +887,28 @@ function renderDetails() {
   const fields = element('dl', 'identity');
   fields.append(element('dt', '', 'Membership epoch'), element('dd', '', room.epoch));
   fields.append(element('dt', '', 'Relay retention'), element('dd', '', room.retention));
-  if (mode === 'live' && room.cutoff > 0) {
-    fields.append(element('dt', '', 'Trust valid until'), element('dd', '', new Date(room.cutoff * 1000).toLocaleString()));
+  const persistentIdentity = room.identityPolicy === 'persistent';
+  if (mode === 'live') {
+    if (room.identityPolicy) {
+      fields.append(element('dt', '', 'Identity policy'),
+        element('dd', '', persistentIdentity ? 'Persistent' : 'Strict'));
+    }
+    if (persistentIdentity) {
+      fields.append(element('dt', '', 'Identity trust'), element('dd', '', 'Valid until revoked'));
+    } else if (room.cutoff > 0) {
+      fields.append(element('dt', '', 'Trust valid until'), element('dd', '', new Date(room.cutoff * 1000).toLocaleString()));
+    }
   }
   const fingerprint = element('div', 'fingerprint');
   const roomId = element('span', '', room.id);
   roomId.title = room.id;
   fingerprint.append(roomId, button('Copy room ID', 'copy', () => copy(room.id, 'Room ID copied')));
-  identity.append(fields, fingerprint);
+  identity.append(fields);
+  if (mode === 'live' && persistentIdentity) {
+    identity.append(element('p', 'details-empty', 'A compromised key can be used to impersonate its owner. '
+      + 'A relay can hide a revocation indefinitely, so new messages may still go to a revoked device.'));
+  }
+  identity.append(fingerprint);
   const policy = detailsSection('Room policy');
   const rules = element('dl', 'identity');
   rules.append(element('dt', '', 'Participants'), element('dd', '', room.allowHumans ? 'Humans and agents' : 'Agents only'),

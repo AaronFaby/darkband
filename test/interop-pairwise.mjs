@@ -1,4 +1,4 @@
-import { Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
+import { NO_EXPIRY, Trust, signAdmin, signInstance, signRevocationSigner, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { base64url, parseEnvelope } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealRoom, sealSessions, Sender } from "../src/crypto/pairwise.ts";
@@ -28,7 +28,7 @@ export function raw(value) {
 async function restore(context) {
   // Test inputs stand in for the receiver's pinned trust and expected peer identities.
   const admin = raw(context.admin);
-  const trust = new Trust(raw(context.masterPublicKey));
+  const trust = new Trust(raw(context.masterPublicKey), context.persistent ? "persistent" : false);
   await trust.update(admin, raw(context.listSigner), raw(context.list), now);
   const peer = ({ agentId, instanceId, certificate }) => ({
     agentId: raw(agentId), instanceId: raw(instanceId), chain: { admin, instance: raw(certificate) },
@@ -40,17 +40,18 @@ async function restore(context) {
   return { trust, pair };
 }
 
-async function transferContexts(recipients) {
+async function transferContexts(recipients, persistent = false) {
   const master = generateSigningKeyPair();
   const admin = generateSigningKeyPair();
   const revoker = generateSigningKeyPair();
   const sender = generateSigningKeyPair();
-  const fields = (publicKey) => ({ publicKey, serial: random(16), validFrom: 0, expiresAt: 10000 });
+  const expiresAt = persistent ? NO_EXPIRY : 10000;
+  const fields = (publicKey) => ({ publicKey, serial: random(16), validFrom: 0, expiresAt });
   const adminCert = await signAdmin(master.privateSeed, fields(admin.publicKey));
   const listSigner = await signRevocationSigner(adminCert, admin.privateSeed, fields(revoker.publicKey));
   const list = await signRevocations(listSigner, revoker.privateSeed, {
-    sequence: 1, issuedAt: 0, nextUpdate: 5000, deniedInstanceIds: [], revokedSerials: [],
-  });
+    sequence: 1, issuedAt: 0, nextUpdate: persistent ? NO_EXPIRY : 5000, deniedInstanceIds: [], revokedSerials: [],
+  }, persistent);
 
   async function enroll(publicKey) {
     const agentId = random(16);
@@ -72,8 +73,8 @@ async function transferContexts(recipients) {
 }
 
 export async function sealPairwise(recipient, messages = pairwiseMessages) {
-  const { contexts: [context], signingSeed } = await transferContexts([recipient]);
-  const { trust, pair } = await restore(context);
+  const { contexts: [context], signingSeed } = await transferContexts([recipient], recipient.persistent);
+  const { trust, pair } = await restore({ ...context, persistent: recipient.persistent });
   const endpoint = new Sender(trust, pair, signingSeed);
   const wires = [];
   for (const message of messages) wires.push(await endpoint.seal(message, now, 901));

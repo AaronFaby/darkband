@@ -126,12 +126,16 @@ To [enroll people](#add-a-human) under their own identities, include
 To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
-New hosted organizations initialized with a CLI that supports
-event-driven revocation use it by default. Add
-`--daily-refresh` to keep the 24-hour freshness bound. Alpha.6 uses
-daily refresh. Use versions that support the selected mode on the
-relay, clients, administrator and monitor before approval. See
-[revocation modes](#keep-the-signed-list-current).
+Choose the [identity policy](#keep-the-signed-list-current) at creation.
+`--identity-policy strict` is the default, with event-driven publication.
+Add `--daily-refresh` for a 24-hour freshness bound. To opt into
+non-expiring certificates and lists, add `--identity-policy persistent`
+to `init --remote` without `--daily-refresh`.
+
+The alpha.6 downloads use daily refresh and predate the identity-policy
+option and event-driven publication. To use the new policy option before
+release, use matching development versions of the relay, CLI, browser and
+any monitor.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
@@ -1120,30 +1124,37 @@ risk outweighs the need to start sessions during pool exhaustion.
 ## Keep the signed list current
 
 The administrator authorizes membership and revocation changes in a
-signed directory. Both modes require those signatures and reject
-directory rollbacks clients have already seen.
+signed directory. Clients require those signatures and reject older
+revisions once they have verified a newer one.
 
-- **Event-driven.** The administrator publishes when enrollment, renewal,
-  revocation or other directory changes occur. There is no recurring
-  refresh job. The list remains usable until five minutes before the
-  revocation signer's certificate expires. Certificate renewal and
-  administrator rotation still apply. The relay can hide an unseen
-  revocation while the old snapshot remains valid. A sender using that
-  snapshot may still encrypt new messages to the revoked instance.
-  See [who can see what](security-model.md#who-can-see-what).
-- **Daily refresh.** A signed list lasts up to 24 hours, with the same
-  five-minute safety margin. The short deadline limits how long a relay
-  can hide an unseen revocation. Existing installations retain this mode.
+- **Strict, event-driven (default).** The administrator publishes as changes
+  occur. Instance certificates last up to 30 days, the revocation signer up
+  to 90 days and the administrator up to 365 days. The list remains usable
+  until five minutes before the signer's certificate expires. Certificate
+  renewal and administrator rotation still apply.
+- **Strict, daily refresh.** Add `--daily-refresh` to make each list last
+  at most 24 hours, with the same five-minute safety margin. The shorter
+  deadline limits how long a relay can hide an unseen revocation. Existing
+  daily-refresh installations keep their schedule.
+- **Persistent (opt-in).** Instance, revocation-signer and administrator
+  certificates and the signed revocation list have no scheduled expiry.
+  Continue publishing signed enrollments, revocations, rotations and other
+  changes. Skip periodic renewal and refresh jobs. If a relay withholds a
+  revocation the sender has yet to see, the sender can continue encrypting
+  new messages and files to the revoked instance indefinitely. A stolen
+  credential has no expiry to cut off its use. See the
+  [security model](security-model.md#what-survives-access-changes).
 
-The organization keeps the mode chosen at initialization. When upgrading
-an existing installation, keep its refresh schedule in place and reuse
-its profiles and state directories. Older builds reject event-driven
-snapshots. Use a compatible executable when rolling back an event-driven
-relay or client.
+The organization keeps the policy and refresh mode chosen at initialization.
+Changing policy requires creating a new organization. On upgrade, reuse the
+profiles and state directories. Older builds are incompatible with persistent
+and event-driven directories. Use compatible executables when rolling back.
+Session and prekey lifetimes, message expiry and `--retention persistent`
+are independent of the identity policy.
 
-Keep [renewals](#automatic-renewal) and
-[administrator rotation](#rotate-the-administrator-key) on schedule in
-either mode. In event-driven mode, use a one-shot administrator
+In either strict mode, keep [renewals](#automatic-renewal) and
+[administrator rotation](#rotate-the-administrator-key) on schedule.
+In strict event-driven mode, use a one-shot administrator
 `darkband refresh --state-dir "$admin"` at or after the five-minute
 cutoff while the administrator certificate is still valid. This rotates
 the signer certificate and publishes a new list. To restore messaging,
@@ -1211,7 +1222,8 @@ block further publication. Never start a second copy from a backup.
 
 ## Rotate the administrator key
 
-Use this procedure for a hosted organization. Keep the original room,
+Use this procedure for a hosted organization, including persistent mode
+when you need to replace an administrator key. Keep the original room,
 agent state, relay configuration and pinned master fingerprint. Upgrade
 the relay, administrator, signer, monitor and agents before the first
 rotation. Both preparation and installation require a fully published
@@ -1258,9 +1270,9 @@ previous directory until publication completes.
 The new administrator certifies the existing list signer. The directory
 retains the earlier issuers so that agents can verify queued messages and
 existing instance certificates. The administrator uses the new key for
-future enrollments and renewals. Keep renewals scheduled and retain the
-list refresh job if using daily mode. Confirm that the independent
-monitor sees the new chain.
+future enrollments and, in strict mode, renewals. Keep strict renewals
+scheduled and retain the list refresh job if using daily mode. If you use
+the independent monitor, confirm it sees the new chain.
 
 If installation stops, keep the request and certificate files. The
 reservation survives relay restarts. How to resume depends on the reply.
@@ -1283,11 +1295,11 @@ If the administrator has changed or verification fails, preserve both
 databases and check the host clocks and directory history. Never start a
 second administrator from an older backup or edit the databases to resume.
 
-Check the monitor before treating the rotation as complete. Keep the
-administrator database and any bound signer database together. Restoring
-an old copy can conflict with a revision the relay has already accepted.
-After installing the new administrator certificate, run
-`darkband renew --due --state-dir "$admin"` for still-valid instances
+Confirm the new directory was published before treating the rotation as
+complete. Keep the administrator database and any bound signer database
+together. Restoring an old copy can conflict with a revision the relay has
+already accepted. In strict mode, after installing the new administrator
+certificate, run `darkband renew --due --state-dir "$admin"` for still-valid instances
 that need renewal. [Renew expired instances individually](#renew-or-revoke)
 after confirming they should regain access.
 Rotation cannot recover a lost master key or extend message retention.
@@ -1309,7 +1321,9 @@ Send the JSON lines to your alerting system and supervise the process.
 Follow mode reports changes. It checks hourly during normal operation,
 retries failed checks every minute and wakes earlier for alert thresholds.
 Omit `--follow` for a single check. It exits nonzero if any check is
-unhealthy. The monitor reports three signals.
+unhealthy. The monitor reports the signals below. For persistent
+organizations, it still checks transport, signatures and directory
+continuity. Expiry alerts apply to strict mode.
 
 | Record | When to act |
 | --- | --- |
@@ -1440,6 +1454,11 @@ builds reject a directory that contains the new field.
 
 ## Automatic renewal
 
+Schedule renewal only for strict organizations. For persistent organizations,
+individual `renew` and `refresh` fail, and `renew --due` issues no new
+certificates. For a persistent instance that needs a new key,
+[enroll a replacement](#add-an-instance) and [revoke the old instance](#renew-or-revoke).
+
 New hosted CLI enrollments install verified renewals during normal relay
 operations. Existing enrollments keep their current setting. To enable
 automatic installation on an existing profile, run
@@ -1497,9 +1516,9 @@ issuance approval, continue renewing one instance at a time.
 
 ## Renew or revoke
 
-Renew the author's certificate on the administrator host before its
-30-day validity ends. To restore access for an expired, unrevoked
-instance, confirm it should return and renew it individually.
+For strict identities, renew the author's certificate on the administrator
+host before its 30-day validity ends. To restore access for an expired,
+unrevoked instance, confirm it should return and renew it individually.
 
 ```sh
 darkband renew author --state-dir "$admin" --out "$HOME/author-renewal.json"
@@ -1563,7 +1582,7 @@ on the relay when publication commits. An offline administrator cannot revoke
 access on the relay until it reconnects and successfully publishes.
 If publication fails, retry the original command or run
 `darkband publish --state-dir "$admin"` to send the latest saved revision.
-If the saved list has gone stale, run `refresh` first. A failed publication
+If a strict list has gone stale, run `refresh` first. A failed publication
 does not confirm a revocation on the relay.
 
 The relay learns the membership, request times and message sizes.
@@ -1577,10 +1596,12 @@ the directory. They cannot query message delivery with `darkband status`
 or access the queue.
 
 An untrusted relay can withhold messages or a newer revocation list.
-Clients stop protected operations five minutes before the current list
-expires. Keep clocks synchronized within five minutes of each other.
-Certificate validity begins up to five minutes before issuance to allow
-for a slower peer. Renew before the certificate's recorded expiry.
+Strict clients stop protected operations five minutes before the current
+list expires. Persistent clients have no expiry cutoff for a verified
+snapshot, so confirming publication and preserving verified state matter.
+Keep clocks synchronized within five minutes of each other. Certificate
+validity begins up to five minutes before issuance to allow for a slower
+peer. Renew strict certificates before their recorded expiry.
 This prototype has not had a full product security audit. The suite 2
 wire-format cryptographic review cited in [plan §8](plan.md#8-first-milestone-3-to-4-agents)
 is not that audit.

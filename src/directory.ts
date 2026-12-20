@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import {
-  CERTIFICATE_BYTES, CLOCK_SKEW, COMPACT_INSTANCE_CERTIFICATE_BYTES, MAX_HISTORICAL_AGE, certificateMetadata, CertificateValidityError,
+  CERTIFICATE_BYTES, CLOCK_SKEW, COMPACT_INSTANCE_CERTIFICATE_BYTES, MAX_HISTORICAL_AGE, NO_EXPIRY, certificateMetadata, CertificateValidityError,
   compactInstanceCertificate, expandInstanceCertificate, readCertificatePublicKey, readInstanceCoHosted, readInstanceKind,
   RevokedCertificateError, revocationInterval,
   signInstance, signRevocations, signRevocationSigner, Trust, type RevocationFields,
@@ -268,9 +268,9 @@ export function directoryDeadlines(directory: Directory) {
   const data = directoryBody(directory);
   const { signer, list } = data;
   const { data: genesis } = readRoomManifest(directory.manifest);
-  const { issuedAt, nextUpdate, eventDriven } = revocationInterval(decode(list));
+  const { issuedAt, nextUpdate, eventDriven, persistent } = revocationInterval(decode(list));
   const signerMeta = certificateMetadata(decode(signer));
-  return { issuedAt, eventDriven, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
+  return { issuedAt, eventDriven, persistent, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
     admin: certificateMetadata(decode(activeAdmin(data, genesis))).expiresAt };
 }
 
@@ -375,7 +375,11 @@ async function directoryIssuers(data: Body, initial: Body, genesisAdmin: string,
       throw new Error('Directory admin rotation is out of revision, time or issuance order');
     }
     issuers.push({ admin, activatedAt: version === 1 ? undefined : activatedAt, rotation });
+    const priorPersistent = certificateMetadata(admin).expiresAt === NO_EXPIRY;
     admin = decode(rotation.certificate);
+    if (priorPersistent !== (certificateMetadata(admin).expiresAt === NO_EXPIRY)) {
+      throw new Error('Administrator rotation cannot change identity policy');
+    }
     const { serial, publicKey } = await trust.verifyAdminCertificate(admin, rotation.activatedAt);
     if (!equalBytes(serial, await adminRotationSerial(data.room, certificate, encode(publicKey)))) {
       throw new Error('Directory admin rotation certificate does not match the room or previous admin');
@@ -778,7 +782,10 @@ export async function reviseDirectory(
   const { data: genesis } = readRoomManifest(previous.manifest);
   if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
   if (proof?.grant.kind === 'human' && !genesis.allowHumans) throw new Error('Directory does not permit human enrollment');
-  const { issuedAt: priorTime, eventDriven } = revocationInterval(decode(body.list));
+  const { issuedAt: priorTime, eventDriven, persistent } = revocationInterval(decode(body.list));
+  if (persistent && (action === 'renew' || action === 'refresh')) {
+    throw new Error('Persistent identities do not require renewal or refresh');
+  }
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
   const room = await verifyDirectory(previous, masterHash, priorTime);
@@ -808,7 +815,7 @@ export async function reviseDirectory(
   }
   const renewals = new Set<number>();
   if (action === 'renew') renewals.add(target!);
-  if (action === 'renew-due') {
+  if (action === 'renew-due' && !persistent) {
     for (const [index, { instanceId, chain }] of room.peers.entries()) {
       const { validFrom, expiresAt } = certificateMetadata(chain.instance);
       const nextExpiry = Math.min(Math.max(earliest, validFrom) + 30 * DAY, adminMeta.expiresAt);
@@ -816,7 +823,7 @@ export async function reviseDirectory(
     }
   }
   const signerValidFrom = Math.max(earliest, signerMeta.validFrom);
-  const signerExpiry = Math.min(signerValidFrom + 90 * DAY, adminMeta.expiresAt);
+  const signerExpiry = persistent ? NO_EXPIRY : Math.min(signerValidFrom + 90 * DAY, adminMeta.expiresAt);
   // An event list must cover the full lifetime of any newly issued instance.
   const rotateSigner = rotateAdmin || signerMeta.expiresAt < signerExpiry && (eventDriven
     ? signerMeta.expiresAt <= now + 30 * DAY + CLOCK_SKEW
@@ -875,7 +882,7 @@ export async function reviseDirectory(
       const serial = crypto.getRandomValues(new Uint8Array(16));
       if (used.has(encode(serial))) throw new Error('Repeated certificate serial');
       const instance = await signInstance(admin, adminSeed, {
-        publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
+        publicKey: decode(proof.publicKey), serial, validFrom: earliest, expiresAt: persistent ? NO_EXPIRY : Math.min(earliest + 30 * DAY, adminMeta.expiresAt),
         agentId: decode(agentId), instanceId: decode(instanceId), kind, coHosted: coHosted === true,
       });
       (body.enrollments ??= []).push({ proof, enrolledAt: now });

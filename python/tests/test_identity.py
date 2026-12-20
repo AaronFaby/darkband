@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from unittest import TestCase
 
-from darkband.identity import Chain, Trust, VerifiedInstance, sign_admin, sign_instance, sign_revocations, sign_revocation_signer
+from darkband.identity import Chain, NO_EXPIRY, Trust, VerifiedInstance, sign_admin, sign_instance, sign_revocations, sign_revocation_signer
 from darkband.mldsa import MLDSA_SIGNATURE_SIZE, generate_signing_keypair, sign
 
 START = 1_700_000_000
@@ -44,6 +44,24 @@ class IdentityTest(TestCase):
 
     def make_list(self, **overrides):
         return sign_revocations(self.signer_cert, self.signer.private_seed, **(self.snapshot_fields | overrides))
+
+    def test_persistent_chain_requires_explicit_policy(self):
+        admin = sign_admin(self.master.private_seed, **(self.admin_fields | dict(expires_at=NO_EXPIRY)))
+        signer = sign_revocation_signer(admin, self.admin.private_seed, **(self.signer_fields | dict(expires_at=NO_EXPIRY)))
+        instance = sign_instance(admin, self.admin.private_seed, **(self.instance_fields | dict(expires_at=NO_EXPIRY)))
+        fields = self.snapshot_fields | dict(next_update=NO_EXPIRY, event_driven=True)
+        record = sign_revocations(signer, self.signer.private_seed, **fields)
+        self.assertEqual([admin[0], signer[0], instance[0], record[0]], [2, 2, 2, 3])
+        with self.assertRaises(ValueError):
+            sign_instance(admin, self.admin.private_seed, **self.instance_fields)
+        with self.assertRaises(ValueError):
+            Trust(self.master.public_key, event_driven=True).update(admin, signer, record, NOW)
+        trust = Trust(self.master.public_key, persistent=True)
+        later = NOW + 3650 * DAY
+        trust.update(admin, signer, record, later)
+        trust.verify(Chain(admin, instance), self.agent_id, self.instance_id, later)
+        with self.assertRaises(ValueError):
+            trust.update(self.chain.admin, self.signer_cert, self.list, NOW)
 
     def test_event_policy_is_pinned(self):
         expiry = self.signer_fields["expires_at"]

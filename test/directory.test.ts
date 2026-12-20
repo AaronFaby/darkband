@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { certificateMetadata, CLOCK_SKEW, compactInstanceCertificate, MAX_HISTORICAL_AGE, readInstanceKind, RevokedCertificateError,
+import { certificateMetadata, CLOCK_SKEW, compactInstanceCertificate, MAX_HISTORICAL_AGE, NO_EXPIRY, readInstanceKind, RevokedCertificateError,
   signAdmin, signInstance, signRevocations } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, sign } from '../src/crypto/mldsa.ts';
 import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
@@ -835,4 +835,29 @@ test('event-driven directories require hosted verification and retain denials ac
   const room = await verifyDirectory(renewed, masterHash, now + 66 * day, revoked);
   assert.deepEqual(room.trust.revocations!.deniedInstanceIds.map(encode), [grants[1].instanceId]);
   await assert.rejects(verifyDirectory(initial, masterHash, now + day, revoked));
+});
+
+test('persistent policy covers new instances, preserves denials and forbids policy changes', async () => {
+  const admin = await signAdmin(master.privateSeed, {
+    publicKey: generateSigningKeyPair(seed(2)).publicKey, serial: id(76), validFrom: now - CLOCK_SKEW, expiresAt: NO_EXPIRY,
+  });
+  const manifest = await issueWithAdmin(admin, seed(2), seed(3), grants, proofs, now, 0, undefined, false, false, true);
+  const initial = await createDirectory(manifest, authority, now);
+  await assert.rejects(verifyRoom(manifest, now), /hosted directory/);
+  const extra = await reviseDirectory(initial, authority, 'enroll', undefined, now + 1, sibling(72));
+  assert.equal(certificateMetadata(decode(directoryCertificate(extra, 2))).expiresAt, NO_EXPIRY);
+  const revoked = await reviseDirectory(extra, authority, 'revoke', 2, now + 2);
+  const later = now + 3650 * day;
+  const next = await reviseDirectory(revoked, authority, 'quarantine', 1, later);
+  const room = await verifyDirectory(next, masterHash, later, revoked);
+  assert.deepEqual(await eligibleRecipients(room, 0, later), [1]);
+  assert.equal(room.trust.revocations!.revokedSerials[0].expiresAt, NO_EXPIRY);
+  await assert.rejects(verifyDirectory(extra, masterHash, later, next), /rollback/);
+  await assert.rejects(reviseDirectory(next, await replacement(next, later), 'rotate-admin', undefined, later), /policy|lifetime/);
+  const strict = await fixture;
+  const key = generateSigningKeyPair(seed(73)).publicKey;
+  const serial = await adminRotationSerial(directoryRoom(strict), directoryAdmin(strict), encode(key));
+  const badRotation = { ...authority, adminSeed: encode(seed(73)), adminCert: encode(await signAdmin(master.privateSeed,
+    { publicKey: key, serial, validFrom: now, expiresAt: NO_EXPIRY })) };
+  await assert.rejects(reviseDirectory(strict, badRotation, 'rotate-admin', undefined, now), /policy/);
 });
