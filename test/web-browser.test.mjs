@@ -879,6 +879,29 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.ok(directions.includes('upload'));
   assert.ok(directions.includes('download'));
 
+  const siblingInvite = 'grants/reviewer-sibling.json';
+  const siblingId = (await cli([...admin, 'instance', 'invite', 'reviewer', '--out', siblingInvite])).trim();
+  const sibling = role('reviewer-sibling');
+  const enrollment = launch([...sibling, 'enroll', '--from', siblingInvite, '--as', 'review']);
+  const [, siblingFingerprint] = await enrollment.match('stderr', /Enrollment key SHA-256 ([a-f0-9]{64})/);
+  await eventually(async () => JSON.parse(await cli([...admin, 'instance', 'pending'])).some((entry) =>
+    entry.instance_id === siblingId && entry.fingerprint === siblingFingerprint), 'The sibling did not submit its enrollment proof');
+  await cli([...admin, 'instance', 'approve', '--fingerprint', siblingFingerprint, '--', siblingId]);
+  const enrolled = await enrollment.done;
+  assert.equal(enrolled.status, 0, enrolled.stderr);
+  const siblingMessage = 'First message from the newly enrolled reviewer instance';
+  const siblingDelivery = JSON.parse(await cli([...sibling, 'send', 'review', '--request-id', 'from-sibling', '--json'], {
+    input: siblingMessage,
+  }));
+  const siblingEntry = page.locator('#thread-content .entry').filter({ has: page.getByText(siblingMessage, { exact: true }) });
+  await siblingEntry.waitFor();
+  assert.equal(await siblingEntry.locator('.entry-heading strong').textContent(), `reviewer · ${siblingId.slice(-8)}`);
+  const siblingCopy = JSON.parse(await inbox());
+  assert.equal(siblingCopy.body, siblingMessage);
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${siblingCopy.room_id}/ack`
+    && seq === siblingDelivery.seq), 'The browser did not acknowledge the sibling delivery');
+  await cli([...admin, 'revoke', '--', siblingId]);
+
   assert.equal(await page.locator('#app-version').textContent(), workerVersion);
   assert.equal(await page.locator('#details #history-retention').count(), 0);
   assert.equal(await page.locator('#details #idle-minutes').count(), 0);

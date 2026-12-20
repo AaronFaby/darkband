@@ -1988,8 +1988,12 @@ async function poll() {
       return;
     }
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
+    const knownRoom = record && workspace.rooms.find(matches);
     const partial = unavailableProjects.length > 0;
-    if (unavailableKey(workspace.unavailableProjects) !== unavailableKey(unavailableProjects) || (record && !workspace.rooms.some(matches))) {
+    const missingSender = knownRoom && record.record_type === 'message'
+      && !knownRoom.members.some(({ id }) => id === record.sender_instance);
+    if (unavailableKey(workspace.unavailableProjects) !== unavailableKey(unavailableProjects)
+      || (record && !knownRoom) || missingSender) {
       const data = await api('rooms');
       signal.throwIfAborted();
       applyRooms(data);
