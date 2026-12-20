@@ -141,11 +141,24 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
       assert.ok(received.sharedSecret === sharedSecret, "Shared secret mismatch");
     });
   }
-  test(`${sender.name} → ${recipient.name} encrypted text, JSON and inline attachment interoperability`, async () => {
-    const { secretKey, ...prekey } = await run(recipient, "generateSigned");
-    const transfer = await run(sender, "pairwiseSeal", { ...prekey, messages: pairwiseMessages });
-    expectPairwiseMessages(await run(recipient, "pairwiseOpen", { ...transfer, secretKey, typed: true }));
-  });
+  for (const persistent of [false, true]) {
+    const policy = persistent ? "Persistent" : "Strict";
+    test(`${sender.name} → ${recipient.name} ${policy} identities with encrypted text, JSON and inline attachments`, async () => {
+      const { secretKey, ...prekey } = await run(recipient, "generateSigned");
+      const { context, wires } = await run(sender, "pairwiseSeal", { ...prekey, persistent, messages: pairwiseMessages });
+      // Check the wire versions and reserved expiry independently of both implementations.
+      for (const cert of [context.admin, context.listSigner, context.sender.certificate, context.recipient.certificate]) {
+        assert.equal(cert.slice(0, 2), persistent ? "02" : "01");
+        if (persistent) assert.equal(Buffer.from(cert, "hex").readBigUInt64BE(74), 253402300799n);
+      }
+      assert.equal(context.list.slice(0, 2), persistent ? "03" : "01");
+      if (persistent) assert.equal(Buffer.from(context.list, "hex").readBigUInt64BE(65), 253402300799n);
+      // Pin the receiver's policy independently of the sender's records.
+      expectPairwiseMessages(await run(recipient, "pairwiseOpen", {
+        context: { ...context, persistent }, wires, secretKey, typed: true,
+      }));
+    });
+  }
   for (const strict of [true, false]) {
     const kinds = strict ? Array(31).fill("one-time") : ["one-time", "one-time", "fallback"];
     test(`${sender.name} → ${recipient.name} one JSON ciphertext with attachments for ${kinds.length} ${strict ? "strict" : "fallback"} room recipients`, async () => {

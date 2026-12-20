@@ -342,6 +342,7 @@ export class Trust {
 
   readonly #policy: boolean | 'persistent';
 
+  /** @param policy Pin `false` for Strict daily, `true` for Strict event-driven, or `'persistent'` for no scheduled expiry. */
   constructor(masterPublicKey: Uint8Array, policy: boolean | 'persistent' = false) {
     this.#policy = policy;
     this.#master = copy(masterPublicKey, 'Pinned master public key', KEY_BYTES);

@@ -33,13 +33,19 @@ async function tab(t) {
   return page;
 }
 
-test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI', { timeout: 180_000 }, async (t) => {
+test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI',
+  { timeout: 180_000 }, (t) => hostedBrowser(t, 'strict'));
+test('Persistent hosted browser enrolls with a passkey and exchanges encrypted messages with the CLI after reload and unlock',
+  { timeout: 120_000 }, (t) => hostedBrowser(t, 'persistent'));
+
+async function hostedBrowser(t, policy) {
   const harness = await workspace(t, { tls: true, hostname: 'localhost' });
   const { cwd, origin, cli, launch, meta } = harness;
   const role = (name) => ['--state-dir', name];
   const admin = role('admin');
   const workerVersion = 'v0.1.0-alpha.6.work.250.g000000000000';
-  const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans']);
+  const init = launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-humans',
+    ...(policy === 'persistent' ? ['--identity-policy', 'persistent'] : [])]);
   const [{ bundle }, pin] = await Promise.all([
     buildWorkerOutput(workerVersion).then(JSON.parse), initializedMasterPin(init),
   ]);
@@ -275,8 +281,17 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
   await page.locator('#details-content').getByText('reviewer', { exact: true }).waitFor();
   const details = page.locator('#room-details-content');
-  await details.getByText('Strict', { exact: true }).waitFor();
-  await details.getByText('Trust valid until', { exact: true }).waitFor();
+  await details.getByText('Identity policy', { exact: true }).waitFor();
+  if (policy === 'persistent') {
+    await details.getByText('Persistent', { exact: true }).waitFor();
+    await details.getByText('Valid until revoked', { exact: true }).waitFor();
+    await details.getByText('A relay can hide a revocation indefinitely').waitFor();
+    assert.equal(await details.getByText('Relay retention', { exact: true }).count(), 1);
+    assert.equal(await details.getByText('Trust valid until', { exact: true }).count(), 0);
+  } else {
+    await details.getByText('Strict', { exact: true }).waitFor();
+    await details.getByText('Trust valid until', { exact: true }).waitFor();
+  }
   await page.locator('#close-details').click();
 
   const competing = await context.newPage();
@@ -320,6 +335,14 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.reload();
   posts.length = 0;
   await page.locator('#unlock-passkey').waitFor();
+  if (policy === 'persistent') {
+    await unlock();
+    await confirm();
+    await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
+    await toCLI(secondReply);
+    assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
+    return;
+  }
   await page.evaluate(() => {
     window.accessTitles = [];
     new MutationObserver((records) => {
@@ -1048,7 +1071,7 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
     await page.locator('#member-stack').click();
     await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
   });
-});
+}
 
 test('demo navigates rooms, searches messages, restores drafts, and shows JSON delivery', { timeout: 90_000 }, async (t) => {
   const page = await tab(t);
@@ -1368,16 +1391,6 @@ test('live inbox refreshes the room list once for a newly seen sender', { timeou
   const details = page.locator('#room-details-content');
   await page.locator('#member-stack').click();
   await details.getByText('Trust valid until', { exact: true }).waitFor();
-  await page.route('**/api/rooms', (route) => route.fulfill({ json: { ...listing, hosted: true,
-    rooms: listing.rooms.map((room) => ({ ...room, identityPolicy: 'persistent' })),
-  } }), { times: 1 });
-  await details.getByRole('button', { name: 'Refresh verified rooms and members' }).click();
-  await details.getByText('Identity policy', { exact: true }).waitFor();
-  await details.getByText('Persistent', { exact: true }).waitFor();
-  await details.getByText('Valid until revoked', { exact: true }).waitFor();
-  await details.getByText('A relay can hide a revocation indefinitely').waitFor();
-  assert.equal(await details.getByText('Relay retention', { exact: true }).count(), 1);
-  assert.equal(await details.getByText('Trust valid until', { exact: true }).count(), 0);
 });
 
 test('local administrator verifies a new agent without exposing signing authority to inboxes', { timeout: 120_000 }, async t => {
