@@ -14,7 +14,7 @@ All integers are unsigned big-endian. Times are Unix seconds, and times and sequ
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
-| 0 | 1 | Version `1` |
+| 0 | 1 | Version `1` (Strict) or `2` (Persistent) |
 | 1 | 1 | Role `1` admin, `2` instance, `3` revocation signer |
 | 2 | 32 | Organization identifier |
 | 34 | 16 | Issuing admin serial, or zeros for an admin certificate |
@@ -28,13 +28,15 @@ All integers are unsigned big-endian. Times are Unix seconds, and times and sequ
 | 116 | 1952 | Subject's raw ML-DSA-65 public key |
 | 2068 | 3309 | ML-DSA-65 signature of bytes `0..2067` under `asm/v1/cert` |
 
-The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and revocation-signer certificates. The master signs admin certificates. An admin signs instance and revocation-signer certificates. Each child has an interval contained in its admin's interval and a different serial. Instance certificates last at most 30 days and revocation-signer certificates at most 90 days. The certificate hash returned by verification is SHA-256 of all 5,377 instance certificate bytes, including the signature.
+The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and revocation-signer certificates. The master signs admin certificates. An admin signs instance and revocation-signer certificates. Each child has an interval contained in its admin's interval and a different serial. Strict instance certificates last at most 30 days and revocation-signer certificates at most 90 days. The certificate hash returned by verification is SHA-256 of all 5,377 instance certificate bytes, including the signature.
+
+Persistent certificates carry the reserved expiry value `253402300799` (the end of year 9999 UTC). Only version 2 accepts this value. Every chain must use the same identity policy, including after administrator rotation. The master signs the policy in the administrator certificate. Neither the relay nor a Strict administrator can turn a timed chain into a Persistent one.
 
 ## Revocation snapshots
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
-| 0 | 1 | Version `1` (daily) or `2` (event-driven) |
+| 0 | 1 | Version `1` (Strict daily), `2` (Strict event-driven) or `3` (Persistent) |
 | 1 | 32 | Organization identifier |
 | 33 | 16 | Signing certificate serial |
 | 49 | 8 | Sequence |
@@ -46,7 +48,7 @@ The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and r
 | After IDs | Variable | Revoked serial entries, 16 bytes for serial and 8 for its certificate expiry |
 | After entries | 3309 | ML-DSA-65 signature of all preceding bytes under `asm/v1/revocation` |
 
-Both lists use ascending byte order of the identifier or serial and contain each value at most once. The signed interval must be positive and contained in the revocation signer's certificate interval. Version 1 permits up to 24 hours. Version 2 ends exactly at signer expiry (at most 90 days). At the caller's trusted local time, installation rejects issuance more than 300 seconds in the future. Verification requires a current snapshot and stops at `next_update − 300`. The signing chain must be valid and unrevoked when installed.
+Both lists use ascending byte order of the identifier or serial and contain each value at most once. The signed interval must be positive and contained in the revocation signer's certificate interval. Version 1 permits up to 24 hours. Version 2 ends exactly at signer expiry (at most 90 days). Version 3 requires a Persistent signer and the reserved no-expiry value. Its denials remain cumulative, including revoked serials with that value. At the caller's trusted local time, installation rejects issuance more than 300 seconds in the future. Verification requires a current snapshot and stops at `next_update − 300`. The signing chain must be valid and unrevoked when installed.
 
 `Trust.update` accepts an exact replay of the current signed snapshot while it is fresh. It rejects older sequences, conflicting records at the same sequence, omitted previously denied instance IDs, and changes to known serial expiries. A later snapshot may omit a revoked serial once local time reaches the original certificate expiry plus 60 days and 300 seconds. `Trust.verify` checks the expected agent and instance IDs, certificate validity and both serials against the installed snapshot. `Trust.verifyHistorical` checks certificate validity at the signed time and applies the currently installed revocations. It rejects signed times more than 60 days before the verifier's local time, covering up to 30 days of message lifetime and up to 30 days of session age before sending. `Trust.sequence` exposes the accepted sequence to callers coordinating verification with other local state.
 
@@ -120,9 +122,9 @@ The hosted issuer retains revoked serials for 60 days and ten minutes after cert
 
 ### Revocation policy
 
-The administrator-signed genesis manifest pins the list version. New hosted organizations use version 2 by default. Local rooms and existing daily installations use version 1. Only the hosted directory verifier accepts event-driven manifests. The low-level TypeScript and Python `Trust` APIs default to daily checks. Select event-driven verification only from trusted policy (`new Trust(master, true)` or `Trust(master, event_driven=True)`). Never select it from a replacement list.
+The administrator-signed genesis manifest pins the list version. New hosted organizations use version 2 by default. Local rooms and existing daily installations use version 1. Only the hosted directory verifier accepts event-driven manifests. The low-level TypeScript and Python `Trust` APIs default to daily checks. Select event-driven verification only from trusted policy (`new Trust(master, true)` or `Trust(master, event_driven=True)`). Persistent organizations use version 3. Pin this policy with `new Trust(master, 'persistent')` or `Trust(master, persistent=True)`. Sign the list with the event-driven option and the Persistent signer. Never select a policy from a replacement list.
 
-Each event-driven update needs an administrator signature over the directory and a signer signature over the list. A directory change can extend the signer's certificate to cover new instance terms. Clients reject a change of policy, a delegated refresh in event mode or a rollback from a pinned revision. See [the withholding risk](security-model.md#who-can-see-what).
+Each event-driven update needs an administrator signature over the directory and a signer signature over the list. In Strict mode a directory change can extend the signer's certificate to cover new instance terms. Clients reject a change of policy, a delegated refresh in event mode or a rollback from a pinned revision. See [the withholding risk](security-model.md#who-can-see-what).
 
 ### Delegated refresh
 

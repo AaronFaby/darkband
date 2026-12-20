@@ -307,13 +307,17 @@ test('approval retries keep the reviewed key and recheck the current proof', asy
     generateSigningKeyPair().privateSeed, nowSeconds());
   const digest = (proof: ReturnType<typeof prove>) => fingerprint(decode(proof.publicKey));
   using db = openState(path);
-  await initializeHosted(db, path, 'https://relay.example', grants);
+  await initializeHosted(db, path, 'https://relay.example', grants, undefined, undefined, undefined, false, false, false, 'persistent');
   let eventSupport = false;
+  let persistentSupport = false;
   let proofs = ['author.json', 'reviewer.json'].map(proofFor);
   let failure: Response | undefined;
   let version = 0;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
-    if (url.endsWith('/health')) return new Response(null, { headers: { 'X-Darkband-Event-Revocation': eventSupport ? '1' : '0' } });
+    if (url.endsWith('/health')) return new Response(null, { headers: {
+      'X-Darkband-Event-Revocation': eventSupport ? '1' : '0',
+      'X-Darkband-Persistent-Identities': persistentSupport ? '1' : '0',
+    } });
     if (url.endsWith('/publish')) return Response.json({ ok: true, version: ++version });
     assert.equal(url, 'https://relay.example/v1/hosted/pending');
     return failure ?? Response.json({ proofs });
@@ -321,6 +325,9 @@ test('approval retries keep the reviewed key and recheck the current proof', asy
   await assert.rejects(approveHosted(db, proofs.map(digest)), /Upgrade the relay/);
   assert.equal(version, 0);
   eventSupport = true;
+  await assert.rejects(approveHosted(db, proofs.map(digest)), /Upgrade the relay for persistent/);
+  assert.equal(version, 0);
+  persistentSupport = true;
   await approveHosted(db, proofs.map(digest));
   inviteEnrollment(db, 'builder', join(grants, 'builder.json'), true);
   const proof = proofFor('builder.json');

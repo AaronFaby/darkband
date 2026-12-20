@@ -81,6 +81,13 @@ function expirySignals(snapshot: Snapshot | undefined, now: number): { list: Sig
     };
   }
   const deadlines = directoryDeadlines(snapshot.directory);
+  if (deadlines.persistent) {
+    return {
+      list: { record_type: 'revocation_list', status: 'ok', identity_policy: 'persistent', issued_at: deadlines.issuedAt },
+      chain: { record_type: 'signer_chain', status: 'ok', identity_policy: 'persistent' },
+      boundaries: [],
+    };
+  }
   const chain = chainDeadline(snapshot.earlierChain ? directoryDeadlines(snapshot.earlierChain) : deadlines);
   const cutoff = deadlines.list - CLOCK_SKEW;
   const listWarnAt = deadlines.list - listWarning;

@@ -274,6 +274,9 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await page.locator('#member-stack').click();
   await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
   await page.locator('#details-content').getByText('reviewer', { exact: true }).waitFor();
+  const details = page.locator('#room-details-content');
+  await details.getByText('Strict', { exact: true }).waitFor();
+  await details.getByText('Trust valid until', { exact: true }).waitFor();
   await page.locator('#close-details').click();
 
   const competing = await context.newPage();
@@ -1362,6 +1365,19 @@ test('live inbox refreshes the room list once for a newly seen sender', { timeou
       assert.equal(await entry.locator('.entry-heading strong').textContent(), `reviewer · ${siblingId.slice(-8)}`);
     }
   }
+  const details = page.locator('#room-details-content');
+  await page.locator('#member-stack').click();
+  await details.getByText('Trust valid until', { exact: true }).waitFor();
+  await page.route('**/api/rooms', (route) => route.fulfill({ json: { ...listing, hosted: true,
+    rooms: listing.rooms.map((room) => ({ ...room, identityPolicy: 'persistent' })),
+  } }), { times: 1 });
+  await details.getByRole('button', { name: 'Refresh verified rooms and members' }).click();
+  await details.getByText('Identity policy', { exact: true }).waitFor();
+  await details.getByText('Persistent', { exact: true }).waitFor();
+  await details.getByText('Valid until revoked', { exact: true }).waitFor();
+  await details.getByText('A relay can hide a revocation indefinitely').waitFor();
+  assert.equal(await details.getByText('Relay retention', { exact: true }).count(), 1);
+  assert.equal(await details.getByText('Trust valid until', { exact: true }).count(), 0);
 });
 
 test('local administrator verifies a new agent without exposing signing authority to inboxes', { timeout: 120_000 }, async t => {

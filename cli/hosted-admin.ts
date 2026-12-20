@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, readCertificatePublicKey, RevocationListFreshnessError,
+import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, NO_EXPIRY, readCertificatePublicKey, RevocationListFreshnessError,
   signAdmin, Trust } from '../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { decodeField } from '../src/crypto/pairwise-wire.ts';
@@ -76,9 +76,10 @@ function requireUnused(db: DatabaseSync): void {
 
 export async function initializeHosted(
   db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
-  allowCoHosted = false, allowHumans = false, dailyRefresh = false,
+  allowCoHosted = false, allowHumans = false, dailyRefresh = false, identityPolicy?: 'strict' | 'persistent',
 ): Promise<void> {
   const relay = relayOrigin(origin);
+  if (identityPolicy === 'persistent' && dailyRefresh) throw new Error('--daily-refresh requires strict identities');
   const policy = requireRetention(retention);
   const destination = directory(output, true, true);
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
@@ -108,7 +109,8 @@ export async function initializeHosted(
       const masterHash = fingerprint(master.publicKey);
       const validFrom = Math.max(0, now - CLOCK_SKEW);
       const adminCert = await signAdmin(seed, {
-        publicKey: administrator.publicKey, serial: decode(randomId()), validFrom, expiresAt: validFrom + 365 * day,
+        publicKey: administrator.publicKey, serial: decode(randomId()), validFrom,
+        expiresAt: identityPolicy === 'persistent' ? NO_EXPIRY : validFrom + 365 * day,
       });
       const makeInvite = () => invite({
         master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now + 3600,
@@ -133,6 +135,10 @@ export async function initializeHosted(
       for (const privateSeed of [seed, master.privateSeed, administrator.privateSeed, revoker.privateSeed]) privateSeed.fill(0);
     }
   }
+  const persistent = certificateMetadata(decode(admin.adminCert)).expiresAt === NO_EXPIRY;
+  if (identityPolicy !== undefined && persistent !== (identityPolicy === 'persistent')) {
+    throw new Error('This organization already has a different identity policy');
+  }
   if (dailyRefresh && admin.eventDriven) throw new Error('This organization already uses event-driven revocation');
   if (admin.relay !== relay) throw new Error('This state directory already has a different relay');
   if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
@@ -142,7 +148,9 @@ export async function initializeHosted(
   if ((admin.allowHumans === true) !== allowHumans) throw new Error('This room already has a different human membership policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
-  console.error(admin.eventDriven
+  console.error(persistent
+    ? 'Persistent identities. Stolen keys and concealed revocations can expose new messages indefinitely.'
+    : admin.eventDriven
     ? 'Event-driven revocation. Upgrade all participants before enrollment. A relay can hide a revocation until credentials expire.'
     : 'Daily revocation lists. Keep the refresh schedule running.');
   console.error(`Keep ${masterPath} offline after initialization`);
@@ -392,8 +400,9 @@ async function verifyRotationCertificate(request: RotationRequest, certificate: 
   const trust = new Trust(decode(request.master, ML_DSA_PUBLIC_KEY_BYTES));
   const { serial, publicKey, validFrom, expiresAt } = await trust.verifyAdminCertificate(decode(certificate.adminCert), now);
   const expectedSerial = await adminRotationSerial(request.room, request.previousAdmin, request.publicKey);
+  const persistent = certificateMetadata(decode(request.previousAdmin)).expiresAt === NO_EXPIRY;
   if (certificate.previousAdmin !== request.previousAdmin || encode(publicKey) !== request.publicKey
-    || encode(serial) !== encode(expectedSerial) || expiresAt - validFrom !== 365 * day) {
+    || encode(serial) !== encode(expectedSerial) || expiresAt !== (persistent ? NO_EXPIRY : validFrom + 365 * day)) {
     throw new Error('Certificate does not match the administrator rotation request');
   }
 }
@@ -423,7 +432,8 @@ export async function signAdminRotation(source: string, masterPath: string, conf
     }
     const validFrom = Math.max(0, now - CLOCK_SKEW);
     const serial = await adminRotationSerial(request.room, request.previousAdmin, request.publicKey);
-    const adminCert = encode(await signAdmin(seed, { publicKey: nextKey, serial, validFrom, expiresAt: validFrom + 365 * day }));
+    const expiresAt = prior.expiresAt === NO_EXPIRY ? NO_EXPIRY : validFrom + 365 * day;
+    const adminCert = encode(await signAdmin(seed, { publicKey: nextKey, serial, validFrom, expiresAt }));
     try {
       writeDocument(output, { previousAdmin: request.previousAdmin, adminCert });
     } catch (error) {
@@ -720,6 +730,10 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     if (admin.eventDriven) {
       const health = await fetch(admin.relay + '/health', { redirect: 'error', signal: AbortSignal.timeout(10000) });
       await health.body?.cancel();
+      if (certificateMetadata(decode(admin.adminCert)).expiresAt === NO_EXPIRY
+        && (!health.ok || health.headers.get('X-Darkband-Persistent-Identities') !== '1')) {
+        throw new Error('Upgrade the relay for persistent identities before approving enrollment');
+      }
       if (!health.ok || health.headers.get('X-Darkband-Event-Revocation') !== '1') {
         throw new Error('Upgrade the relay for event-driven revocation before approving enrollment');
       }
@@ -861,7 +875,7 @@ export async function renewDueHosted(db: DatabaseSync, follow: boolean): Promise
       continue;
     }
     await warnMaintenance(db);
-    if (!follow) return;
+    if (!follow || directoryDeadlines(wantedDirectory(db)).persistent) return;
     await sleep(12 * 3600 * 1000);
   }
 }
@@ -890,7 +904,8 @@ export async function setSenderQuarantine(db: DatabaseSync, instance: string, ac
 }
 
 export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<void> {
-  const { eventDriven, list } = directoryDeadlines(wantedDirectory(db));
+  const { eventDriven, list, persistent } = directoryDeadlines(wantedDirectory(db));
+  if (persistent) throw new Error('Persistent identities do not require list refresh');
   if (eventDriven && (follow || nowSeconds() < list - CLOCK_SKEW)) {
     throw new Error('No scheduled refresh is needed for event-driven revocation. Use publish to retry a pending change.');
   }

@@ -228,7 +228,8 @@ export function createClient(access: Access) {
           const { room, own } = context;
           const details = await roomDetails(context);
           requireCurrent(context);
-          return { ...details, alias, retention: room.retention, cutoff: room.cutoff, joined: memberSince(room, own)! };
+          return { ...details, alias, retention: room.retention, cutoff: room.cutoff, joined: memberSince(room, own)!,
+            identityPolicy: room.trust.persistent ? 'persistent' : 'strict' };
         };
         await prune(main);
         const rooms = [await describe(main, mainAlias)];

@@ -21,6 +21,10 @@ export type RevocationFields = {
 
 const VERSION = 1;
 const EVENT_LIST = 2;
+const PERSISTENT_CERT = 2;
+const PERSISTENT_LIST = 3;
+// Reserved wire value for no scheduled expiry (9999-12-31T23:59:59Z).
+export const NO_EXPIRY = 253402300799;
 const ADMIN = 1;
 const INSTANCE = 2;
 const REVOCATION_SIGNER = 3;
@@ -96,7 +100,7 @@ function writeCertificate(role: number, issuer: Uint8Array, fields: CertificateF
   requireBytes(fields.publicKey, KEY_BYTES, 'Certificate public key');
   const record = new Uint8Array(CERTIFICATE_BYTES);
   const view = new DataView(record.buffer);
-  record[0] = VERSION;
+  record[0] = fields.expiresAt === NO_EXPIRY ? PERSISTENT_CERT : VERSION;
   record[1] = role;
   record.set(issuer, 34);
   record.set(fields.serial, 50);
@@ -108,7 +112,7 @@ function writeCertificate(role: number, issuer: Uint8Array, fields: CertificateF
 }
 
 function readCertificate(record: Uint8Array<ArrayBuffer>, role: number) {
-  if (record[0] !== VERSION || record[1] !== role) throw new Error('Invalid certificate version or role');
+  if (record[1] !== role) throw new Error('Invalid certificate version or role');
   const view = new DataView(record.buffer);
   const org = record.subarray(2, 34);
   const issuer = record.subarray(34, 50);
@@ -125,7 +129,9 @@ function readCertificate(record: Uint8Array<ArrayBuffer>, role: number) {
     throw new Error('Unexpected identity fields on a non-instance certificate');
   }
   if (role === ADMIN && !equalBytes(issuer, ZERO_ID)) throw new Error('Invalid admin issuer');
-  const maximum = role === INSTANCE ? 30 * DAY : role === REVOCATION_SIGNER ? 90 * DAY : Number.MAX_SAFE_INTEGER;
+  const persistent = expiresAt === NO_EXPIRY;
+  if (record[0] !== (persistent ? PERSISTENT_CERT : VERSION)) throw new Error('Invalid certificate version or lifetime');
+  const maximum = persistent ? NO_EXPIRY : role === INSTANCE ? 30 * DAY : role === REVOCATION_SIGNER ? 90 * DAY : Number.MAX_SAFE_INTEGER;
   requireInterval(validFrom, expiresAt, maximum);
   const kind = kindCode === 1 ? 'agent' : 'human';
   const publicKey = record.subarray(CERT_FIELDS_END, CERT_BODY_BYTES);
@@ -152,6 +158,7 @@ export function readInstanceKind(record: Uint8Array): InstanceFields['kind'] {
 }
 
 function requireChild(child: CertificateFields, admin: CertificateFields) {
+  if ((child.expiresAt === NO_EXPIRY) !== (admin.expiresAt === NO_EXPIRY)) throw new Error('Certificate identity policy mismatch');
   if (equalBytes(child.serial, admin.serial) || child.validFrom < admin.validFrom || child.expiresAt > admin.expiresAt) {
     throw new Error('Invalid child certificate serial or lifetime');
   }
@@ -206,7 +213,9 @@ export async function signRevocationSigner(admin: Uint8Array, adminSeed: Uint8Ar
 }
 
 function requireListInterval(issuedAt: number, nextUpdate: number, signer: CertificateFields, eventDriven: boolean) {
-  requireInterval(issuedAt, nextUpdate, eventDriven ? 90 * DAY : DAY);
+  const persistent = signer.expiresAt === NO_EXPIRY;
+  if (persistent && !eventDriven) throw new Error('Persistent identities require event-driven revocation');
+  requireInterval(issuedAt, nextUpdate, persistent ? NO_EXPIRY : eventDriven ? 90 * DAY : DAY);
   if (eventDriven && nextUpdate !== signer.expiresAt) throw new Error('Event-driven list must end at signer expiry');
   if (issuedAt < signer.validFrom || nextUpdate > signer.expiresAt) {
     throw new Error('Revocation list outlives signer interval');
@@ -234,7 +243,7 @@ export async function signRevocations(signerRecord: Uint8Array, signerSeed: Uint
   }
   const record = new Uint8Array(listLength(instances.size, serials.size));
   const view = new DataView(record.buffer);
-  record[0] = eventDriven ? EVENT_LIST : VERSION;
+  record[0] = signer.expiresAt === NO_EXPIRY ? PERSISTENT_LIST : eventDriven ? EVENT_LIST : VERSION;
   record.set(signer.org, 1);
   record.set(signer.serial, 33);
   view.setBigUint64(49, BigInt(sequence));
@@ -272,9 +281,9 @@ function requireFreshList(issuedAt: number, nextUpdate: number, now: number) {
 type Certificate = ReturnType<typeof readCertificate>;
 
 export function revocationInterval(record: Uint8Array) {
-  if (record.length < listLength(0, 0) || (record[0] !== VERSION && record[0] !== EVENT_LIST)) throw new Error('Invalid revocation list version or length');
+  if (record.length < listLength(0, 0) || ![VERSION, EVENT_LIST, PERSISTENT_LIST].includes(record[0])) throw new Error('Invalid revocation list version or length');
   const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
-  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65), eventDriven: record[0] === EVENT_LIST };
+  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65), eventDriven: record[0] !== VERSION, persistent: record[0] === PERSISTENT_LIST };
 }
 
 function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate) {
@@ -331,12 +340,16 @@ export class Trust {
   // shortcut: revision history lives in memory until the client has durable local trust storage.
   #current?: ReturnType<typeof readRevocations> & { digest: Uint8Array };
 
-  readonly #eventDriven: boolean;
+  readonly #policy: boolean | 'persistent';
 
-  constructor(masterPublicKey: Uint8Array, eventDriven = false) {
-    this.#eventDriven = eventDriven;
+  constructor(masterPublicKey: Uint8Array, policy: boolean | 'persistent' = false) {
+    this.#policy = policy;
     this.#master = copy(masterPublicKey, 'Pinned master public key', KEY_BYTES);
     this.#org = digest(this.#master);
+  }
+
+  get persistent(): boolean {
+    return this.#policy === 'persistent';
   }
 
   get sequence(): number | undefined {
@@ -374,6 +387,7 @@ export class Trust {
 
   async #verifyChain(adminRecord: Uint8Array<ArrayBuffer>, childRecord: Uint8Array<ArrayBuffer>, role: number, now: number) {
     const admin = await this.#verifyAdmin(adminRecord, now);
+    if ((admin.expiresAt === NO_EXPIRY) !== this.persistent) throw new Error('Administrator identity policy mismatch');
     const child = readCertificate(childRecord, role);
     requireChild(child, admin);
     requireCurrentCertificate(child, now);
@@ -386,8 +400,8 @@ export class Trust {
 
   async update(adminCert: Uint8Array, signerCert: Uint8Array, list: Uint8Array, now: number) {
     const listRecord = copy(list, 'Revocation list');
-    const { issuedAt, nextUpdate, eventDriven } = revocationInterval(listRecord);
-    if (eventDriven !== this.#eventDriven) throw new Error('Revocation policy does not match the pinned mode');
+    const { issuedAt, nextUpdate, eventDriven, persistent } = revocationInterval(listRecord);
+    if ((persistent ? 'persistent' : eventDriven) !== this.#policy) throw new Error('Revocation policy does not match the pinned mode');
     requireFreshList(issuedAt, nextUpdate, now);
     const { admin, child } = await this.#verifyChain(
       copy(adminCert, 'Admin certificate', CERTIFICATE_BYTES),

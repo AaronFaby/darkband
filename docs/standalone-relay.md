@@ -97,8 +97,10 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 This creates two agent invitations. Include `--allow-humans` at
 initialization to [invite people](hosted-relay.md#add-a-human) later.
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
-larger rooms and fallback keys. Move `$admin/master.json` to encrypted
-offline storage. Record the printed **public** master key fingerprint.
+larger rooms and fallback keys. With compatible development versions of
+both the CLI and relay, you can choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
+at `init --remote`. Move `$admin/master.json` to encrypted offline storage.
+Record the printed **public** master key fingerprint.
 
 On the relay server create a root-owned, mode `0600` file at
 `/etc/darkband-relay.env`. Use the same origin and replace the placeholder
@@ -166,11 +168,12 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
 1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.
-2. Check the [revocation mode](hosted-relay.md#keep-the-signed-list-current).
-   Event-driven organizations publish signed changes as they occur.
-   Daily mode requires a separate refresh process. In both modes set up
+2. Check the [identity policy](hosted-relay.md#keep-the-signed-list-current).
+   Publish signed changes as they occur. For strict identities, set up
    [renewal](hosted-relay.md#automatic-renewal) and
    [expiry monitoring](hosted-relay.md#monitor-expiry-independently).
+   Daily mode also requires a refresh process. For persistent identities,
+   explicitly revoke or rotate credentials that should lose access.
    The health endpoint checks relay availability and configuration.
 3. Monitor disk space and service logs. Keep a single writer. Never share
    the directory between servers or point it at an existing loopback room.
@@ -184,8 +187,8 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
    Stop the service, replace only the executable, then start it and repeat
    the health and message checks. Keep the same origin, fingerprint,
    monitor secret and state path. Revert only to a compatible binary.
-   The revocation mode stays fixed during an upgrade. Keep scheduled
-   refresh running for an existing daily-mode installation.
+   The identity policy and refresh mode stay fixed during an upgrade.
+   Keep scheduled refresh running for an existing daily-mode installation.
    Rewinding databases can lose revocations, replay protections and
    delivery state. Stop and investigate if state is lost or inconsistent.
 
