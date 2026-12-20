@@ -19,7 +19,11 @@ export interface Access {
 }
 
 export class AccessDenied extends Error {}
-export class StaleDirectory extends AccessDenied {}
+export class StaleDirectory extends AccessDenied {
+  constructor() {
+    super('The relay’s signed revocation list is stale. Keep this profile. Check the clock and ask your administrator to run darkband refresh.');
+  }
+}
 
 export class BrowserResponseError extends Error {
   readonly status: number;
@@ -191,8 +195,7 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
     try {
       room = await verifyDirectory(directory, pin, now(), profile.directory, proof);
     } catch (error) {
-      if (error instanceof RevocationListFreshnessError) throw new StaleDirectory(
-        'The relay’s signed revocation list is stale. Keep this profile. Check the clock and ask your administrator to run darkband refresh.');
+      if (error instanceof RevocationListFreshnessError) throw new StaleDirectory();
       throw new AccessDenied('The relay directory failed verification or rolled back');
     }
     const own = room.peers.findIndex((member) => encode(member.instanceId) === instance);
@@ -206,16 +209,20 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
       delete profile.invite;
       await persist();
     }
+    if (room.trust.revocations?.deniedInstanceIds.some((id) => encode(id) === instance)) {
+      throw new AccessDenied('The administrator revoked this browser identity');
+    }
     const member = room.peers[own];
     try {
       const certificate = await room.trust.verify(member.chain, member.agentId, member.instanceId, now());
-      if (certificate.kind !== 'human' || now() >= Math.min(room.cutoff, certificate.expiresAt)) {
+      const checkedAt = now();
+      if (checkedAt >= room.cutoff) throw new RevocationListFreshnessError();
+      if (certificate.kind !== 'human' || checkedAt >= certificate.expiresAt) {
         throw new CertificateValidityError();
       }
     } catch (error) {
-      if (error instanceof RevokedCertificateError || room.trust.revocations?.deniedInstanceIds.some((id) => encode(id) === instance)) {
-        throw new AccessDenied('The administrator revoked this browser identity');
-      }
+      if (error instanceof RevocationListFreshnessError) throw new StaleDirectory();
+      if (error instanceof RevokedCertificateError) throw new AccessDenied('The administrator revoked this browser identity');
       if (error instanceof CertificateValidityError) throw new AccessDenied('This browser’s membership certificate is no longer current. Keep this profile and ask the administrator to review this instance for renewal.');
       throw new AccessDenied('This browser’s membership could not be verified');
     }

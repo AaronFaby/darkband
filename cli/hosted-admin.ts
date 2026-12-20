@@ -536,29 +536,28 @@ async function organizationRoster(db: DatabaseSync, directory = publishableDirec
   const denied = new Set(room.trust.revocations?.deniedInstanceIds.map(encode));
   const members = directoryMembers(directory);
   const agents = directoryAgents(members);
+  let due = 0;
   const instances = members.map(({ grant, publicKey }, index) => {
     const { expiresAt } = certificateMetadata(room.peers[index].chain.instance);
+    const status = denied.has(grant.instanceId) ? 'revoked' : expiresAt <= now ? 'expired' : 'active';
+    if (status === 'active' && expiresAt <= now + 4 * 86400) due++;
     return {
       role: agents.get(grant.agentId)!.name, co_hosted: grant.coHosted === true,
       agent_id: grant.agentId, instance_id: grant.instanceId, fingerprint: publicKeyFingerprint(publicKey),
       ...(grant.kind ? { kind: grant.kind } : {}),
-      status: denied.has(grant.instanceId) ? 'revoked' : expiresAt <= now ? 'expired' : 'active',
+      status,
       quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
     };
   });
-  return { directory, agents, instances, room };
+  return { directory, agents, instances, due, now };
 }
 
 async function warnMaintenance(db: DatabaseSync) {
-  const { directory, instances, room } = await organizationRoster(db, wantedDirectory(db));
-  const now = nowSeconds();
-  const day = 86400;
-  if (directoryDeadlines(directory).admin <= now + 30 * day) {
+  const { directory, instances, due, now } = await organizationRoster(db, wantedDirectory(db));
+  if (directoryDeadlines(directory).admin <= now + 30 * 86400) {
     console.error('Administrator certificate expires within 30 days. Rotate the administrator key.');
   }
   const expired = instances.filter(({ status }) => status === 'expired').length;
-  const due = instances.filter(({ status }, i) => status === 'active'
-    && certificateMetadata(room.peers[i].chain.instance).expiresAt <= now + 4 * day).length;
   if (due) console.error(`${due} instance(s) expire within four days. Review darkband instance list before renewing.`);
   if (expired) console.error(`${expired} expired instance(s) skipped by renew --due. Review darkband instance list and renew individually if authorized.`);
 }

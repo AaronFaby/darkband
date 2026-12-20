@@ -745,7 +745,10 @@ test('hosted CLI renews due certificates after a staged enrollment is denied', {
   await relay.stop();
   setTime(expires(directory(), 0) - 4 * 86400);
   await startRelay();
-  await run([...admin, 'refresh']);
+  const { status, stderr } = await start([...admin, 'refresh']).done;
+  assert.equal(status, 0, stderr);
+  assert.match(stderr, /2 instance\(s\) expire within four days/);
+  assert.doesNotMatch(stderr, /Administrator certificate expires/);
   const before = directory();
 
   const invite = 'grants/denied.json';
@@ -1623,9 +1626,12 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
 
   await relay.stop();
   const signerExpiry = directoryDeadlines(genesis).signer;
-  setTime(signerExpiry + 1);
+  setTime(directoryDeadlines(genesis).admin - 30 * 86400);
   relay = await restart();
-  await run(refresh);
+  const nearAdminExpiry = await start(refresh).done;
+  assert.equal(nearAdminExpiry.status, 0, nearAdminExpiry.stderr);
+  assert.match(nearAdminExpiry.stderr, /Administrator certificate expires within 30 days/);
+  assert.doesNotMatch(nearAdminExpiry.stderr, /expire within four days/);
   assert.ok(directoryDeadlines(directory()).signer > signerExpiry);
   await run(renew('author', 'rotated-author.json'));
   await run(renew('reviewer', 'rotated-reviewer.json'));

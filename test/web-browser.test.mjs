@@ -9,7 +9,8 @@ import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
 import { buildWorkerOutput } from '../scripts/worker-output.ts';
 import { base64url, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
-import { reviseDirectory } from '../src/directory.ts';
+import { certificateMetadata } from '../src/crypto/identity.ts';
+import { directoryCertificate, directoryMembers, reviseDirectory } from '../src/directory.ts';
 import { prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
@@ -918,6 +919,20 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   await assertLocked('The administrator revoked this browser identity');
   assert.equal(await page.locator('#approvals-guide').isVisible(), false);
   assert.equal(await page.locator('#settings-page').isVisible(), false);
+  await t.test('a fresh denial still blocks browser access after certificate expiry', async () => {
+    const revoked = meta('admin', 'hosted:admin-directory');
+    const own = directoryMembers(revoked).findIndex(({ grant }) => grant.instanceId === instance);
+    const { expiresAt } = certificateMetadata(Buffer.from(directoryCertificate(revoked, own), 'base64url'));
+    const directory = await reviseDirectory(revoked, meta('admin', 'hosted:admin'), 'refresh', undefined, expiresAt + 1);
+    await page.clock.setSystemTime(new Date((expiresAt + 1) * 1000));
+    await page.reload();
+    posts.length = 0;
+    await page.route('**/v1/hosted/directory', (route) => route.fulfill({ json: { directory } }), { times: 1 });
+    await unlock();
+    await assertLocked('The administrator revoked this browser identity');
+    assert.deepEqual(posts.map((request) => new URL(request.url()).pathname), ['/v1/hosted/directory']);
+    await page.clock.setSystemTime(new Date());
+  });
   await page.evaluate(async () => {
     const open = indexedDB.open('darkband-browser');
     const db = await new Promise((resolve, reject) => {
