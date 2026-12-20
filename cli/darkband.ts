@@ -25,7 +25,7 @@ import { startWeb } from './web.ts';
 import { webhookCommand } from './webhook.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote [--daily-refresh] [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   deploy: 'deploy [--upgrade|--rollback] [--apply]',
   update: 'update [--check|--rollback]',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
@@ -57,7 +57,7 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
+  init: ['remote', 'daily-refresh', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
   deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
@@ -82,7 +82,7 @@ const webhookOptions: Record<string, string[]> = { add: ['out', 'auth', 'secret-
 
 const optionDefinitions = {
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
-  version: { type: 'boolean' },
+  version: { type: 'boolean' }, 'daily-refresh': { type: 'boolean' },
   auth: { type: 'string' }, 'secret-file': { type: 'string' },
   relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
   'master-sha256': { type: 'string' }, master: { type: 'string' },
@@ -137,6 +137,8 @@ function help(command?: string) {
     console.log('Local fallback coverage ends at the revocation-list cutoff, less than 24 hours after approval.');
     console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
     console.log('Ephemeral rooms delete relay ciphertext after all recipients acknowledge it or it expires. Persistent rooms keep it until expiry.');
+    console.log('New hosted organizations use event-driven revocation. The relay can withhold changes until credentials expire.');
+    console.log('Choose --remote --daily-refresh for the 24-hour policy and older clients.');
     console.log('Use --remote --allow-co-hosted to permit relay-operator-hosted agents in the default room and in projects that opt in.');
     console.log('Use --remote --allow-humans to permit human identities in the default room and in projects that opt in.');
   }
@@ -162,7 +164,7 @@ function help(command?: string) {
     console.log('\nPublish a renewal with renew. Manual profiles install it with cert install.');
     console.log('cert install verifies the renewal against the current signed directory from the relay.');
     console.log('Use renew --due to renew eligible certificates within four days before expiry. Renew expired instances individually.');
-    console.log('renew --due --follow checks immediately and every 12 hours. Use refresh --follow separately to keep the revocation list current.');
+    console.log('renew --due --follow checks immediately and every 12 hours. Only daily organizations need refresh --follow.');
     console.log('New hosted profiles install verified same-key renewals automatically. Existing profiles keep their settings. Use cert auto --enable to opt in.');
     console.log('Use cert auto --disable to require explicit installation for future renewals. Use publish to retry a staged revision.');
   }
@@ -338,6 +340,7 @@ async function main() {
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
+  if (command === 'init' && values['daily-refresh'] && !values.remote) throw new Error('--daily-refresh requires init --remote');
   if (command === 'init' && values['allow-co-hosted'] && !values.remote) throw new Error('--allow-co-hosted requires init --remote');
   if (command === 'init' && values['allow-humans'] && !values.remote) throw new Error('--allow-humans requires init --remote');
   const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];
@@ -381,7 +384,7 @@ async function main() {
         throw new Error('--retention requires ephemeral or persistent');
       }
       if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays, retention,
-        values['allow-co-hosted'] === true, values['allow-humans'] === true);
+        values['allow-co-hosted'] === true, values['allow-humans'] === true, values['daily-refresh'] === true);
       else initialize(db, origin, output, members, fallbackDays, retention);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');

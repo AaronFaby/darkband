@@ -50,7 +50,7 @@ async function buildLoopbackWorker() {
   return text;
 }
 
-async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans } = {}) {
+async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans, dailyRefresh = true } = {}) {
   const harness = await workspace(t);
   const { cwd, origin, launch, cli } = harness;
   const clock = join(cwd, 'clock');
@@ -65,7 +65,8 @@ async function clockedHosted(t, { offlineMaster, allowCoHosted, allowHumans } = 
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
   const pin = await initializedMasterPin(start([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants',
-    ...(allowCoHosted ? ['--allow-co-hosted'] : []), ...(allowHumans ? ['--allow-humans'] : [])]));
+    ...(dailyRefresh ? ['--daily-refresh'] : []), ...(allowCoHosted ? ['--allow-co-hosted'] : []),
+    ...(allowHumans ? ['--allow-humans'] : [])]));
   const master = join(cwd, 'admin/master.json');
   if (offlineMaster) renameSync(master, join(cwd, offlineMaster));
   else unlinkSync(master);
@@ -94,6 +95,72 @@ async function inviteAndApprove({ cwd, meta, run, start }, state, file, { name =
   const invitation = JSON.parse(readFileSync(join(cwd, file)));
   return { id, proof, seed, invitation };
 }
+
+test('hosted CLI handles denial after a day without refreshing a new organization', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { origin, meta, run, setTime, startRelay, relay } = await clockedHosted(t, { dailyRefresh: false });
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  const initial = directory();
+  assert.equal(directoryVersion(initial), 1);
+  assert.equal(directoryDeadlines(initial).eventDriven, true);
+  await run([...admin, 'signer', 'init', '--out', 'signer'],
+    { failure: /does not use a refresh signer workspace/i });
+  await run([...admin, 'init', '--remote', '--daily-refresh', '--relay', origin, '--out', 'grants'],
+    { failure: /event-driven/i });
+
+  await relay.stop();
+  setTime(directoryDeadlines(initial).issuedAt + 86401);
+  await startRelay();
+  const body = 'Delivered more than a day after initial approval';
+  await run([...admin, 'refresh'], { failure: /event-driven/i });
+  await run(send(author, 'after-day'), { input: body });
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
+  assert.ok(sameDirectory(directory(), initial));
+  await run([...admin, 'revoke', 'reviewer']);
+  const revoked = directory();
+  assert.equal(directoryVersion(revoked), directoryVersion(initial) + 1);
+  assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(revoked));
+  const { list, signer, eventDriven } = directoryDeadlines(revoked);
+  assert.equal(eventDriven, true);
+  assert.equal(list, signer);
+  await run(inbox(reviewer), { failure: /revoked/i });
+});
+
+test('hosted CLI handles denial of scheduled refresh and recovers event lists at cutoff and after expiry', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { meta, run, setTime, startRelay, relay } = await clockedHosted(t, { dailyRefresh: false });
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  let current = relay;
+  for (const offset of [-CLOCK_SKEW, 1]) {
+    const before = directory();
+    const { list } = directoryDeadlines(before);
+    await current.stop();
+    setTime(list + offset);
+    current = await startRelay();
+    await run([...admin, 'refresh', '--follow'], { failure: /event-driven/i });
+    await run([...admin, 'refresh']);
+    const recovered = directory();
+    const deadlines = directoryDeadlines(recovered);
+    assert.equal(directoryVersion(recovered), directoryVersion(before) + 1);
+    assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(recovered));
+    assert.equal(deadlines.eventDriven, true);
+    assert.equal(deadlines.list, deadlines.signer);
+    assert.ok(deadlines.list > list);
+
+    // Refresh restores the directory only. Both 30-day instance certificates have expired.
+    for (const state of [author, reviewer]) {
+      const file = `${state[1]}-${list}.json`;
+      await run([...admin, 'renew', state[1], '--out', file]);
+      await run(install(state, file));
+    }
+    await run(inbox(reviewer)); // Replenish expired one-time prekeys before sending.
+    const body = `Recovered after list ${list}`;
+    await run(send(author, `recovered-${list}`), { input: body });
+    assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
+  }
+});
 
 test('an unpublished renewal blocks administrator rotation preparation and installation', {
   skip: Boolean(binary), timeout: 90000,
@@ -784,7 +851,7 @@ test('hosted CLI enrolls sibling instances and refreshes stale sends and inbox d
     const enroll = (state, file) => launch([...state, 'enroll', '--from', file, '--as', 'review'], { clock });
     const fp = async (child) => (await child.match('stderr', fingerprint))[1];
     const pin = await initializedMasterPin(launch([
-      ...admin, 'init', '--remote', '--relay', origin, '--out', 'grants', '--allow-co-hosted',
+      ...admin, 'init', '--remote', '--daily-refresh', '--relay', origin, '--out', 'grants', '--allow-co-hosted',
     ], { clock }));
     const bundle = workerBundle ? readFileSync(workerBundle, 'utf8') : await buildLoopbackWorker();
     await startWorkerd(harness, bundle, pin);
@@ -1135,13 +1202,14 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
   writeFileSync(clock, String(now));
   const run = (args, options) => cli([...admin, ...args], { ...options, clock });
   const invite = async (kind, name, file, failure) => (await run([kind, 'invite', name, '--out', file], { failure })).trim();
-  await run(['init', '--remote', '--relay', origin, '--out', 'grants']);
+  await run(['init', '--remote', '--daily-refresh', '--relay', origin, '--out', 'grants']);
   const authority = meta('admin', 'hosted:admin');
   const grants = authority.invites.map(({ grant }) => grant);
   const proof = (grant) => prove(grant, crypto.getRandomValues(new Uint8Array(32)), now);
   const manifest = await issueWithAdmin(decode(authority.adminCert), decode(authority.adminSeed), decode(authority.revokerSeed),
     grants, grants.map(proof), now);
   let directory = await createDirectory(manifest, authority, now);
+  assert.equal(Boolean(authority.eventDriven), directoryDeadlines(directory).eventDriven);
   const saveDirectory = () => {
     using db = openState(join(cwd, 'admin'));
     setMetadata(db, 'hosted:admin-directory', directory);
@@ -1211,7 +1279,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   const { cwd, port, origin, tlsOptions, track, launch, cli, query, meta } = harness;
   const bundle = workerBundle && readFileSync(workerBundle, 'utf8');
   const initArgs = [...admin, 'init', '--remote', '--relay', origin, '--out', 'grants'];
-  const pin = await initializedMasterPin(launch([...initArgs, '--retention', 'persistent']));
+  const pin = await initializedMasterPin(launch([...initArgs, '--retention', 'persistent', '--daily-refresh']));
   assert.equal(query('admin', 'PRAGMA busy_timeout').timeout, 5000);
   const authorInviteFile = join(cwd, 'grants/author.json');
   const reviewerInviteFile = join(cwd, 'grants/reviewer.json');
@@ -1269,6 +1337,9 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   unlinkSync(reviewerInviteFile);
   const initial = meta('admin', 'hosted:admin-directory');
   assert.equal(directoryVersion(initial), 1);
+  const { list, issuedAt, eventDriven } = directoryDeadlines(initial);
+  assert.equal(eventDriven, false);
+  assert.equal(list - issuedAt, 86400);
   assert.equal((await verifyDirectory(initial, pin, seconds())).retention, 'persistent');
   const authorState = meta('author', 'hosted:enrollment');
   const reviewerState = meta('reviewer', 'hosted:enrollment');
@@ -1481,7 +1552,7 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   const run = (args, options) => cli(args, { ...options, clock });
   const start = (args, env) => launch(args, { env, clock });
   function init(state, grants) {
-    return initializedMasterPin(start([...state, 'init', '--remote', '--relay', origin, '--out', grants]));
+    return initializedMasterPin(start([...state, 'init', '--remote', '--daily-refresh', '--relay', origin, '--out', grants]));
   }
   const enrollment = (state, grant) => [...state, 'enroll', '--from', grant, '--as', 'review'];
   const deniedAdmin = ['--state-dir', 'denied-admin'];
@@ -1648,7 +1719,7 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   const roles = ['author', 'reviewer', 'tester'];
   const states = roles.map((role) => ['--state-dir', role]);
   const pin = await initializedMasterPin(launch([
-    ...admin, 'init', '--remote', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants',
+    ...admin, 'init', '--remote', '--daily-refresh', '--members', '3', '--fallback-days', '3', '--relay', origin, '--out', 'grants',
   ]));
   const instances = roles.map((role) => JSON.parse(readFileSync(join(cwd, `grants/${role}.json`))).grant.instanceId);
   assert.deepEqual(readdirSync(join(cwd, 'grants')).sort(), roles.map((role) => `${role}.json`));

@@ -1,6 +1,6 @@
 import { equalBytes } from '@noble/post-quantum/utils.js';
 import { requireBytes } from './crypto/bytes.ts';
-import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
+import { CERTIFICATE_BYTES, CLOCK_SKEW, certificateMetadata, readCertificatePublicKey, revocationInterval, signAdmin, signInstance, signRevocations, signRevocationSigner, Trust } from './crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES as KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
 import type { Pair, Peer } from './crypto/pairwise.ts';
 import { base64url, decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
@@ -210,17 +210,17 @@ export async function issue(
 
 export async function issueWithAdmin(
   adminRecord: Uint8Array, adminSeed: Uint8Array, revokerSeed: Uint8Array,
-  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention, allowCoHosted = false, allowHumans = false,
+  grants: Grant[], proofs: Proof[], now: number, fallbackDays = 0, retention?: Retention, allowCoHosted = false, allowHumans = false, eventDriven = false,
 ): Promise<Manifest> {
   requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
   const adminCert = new Uint8Array(adminRecord);
-  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, allowCoHosted, allowHumans, () => adminCert);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, allowCoHosted, allowHumans, () => adminCert, eventDriven);
 }
 
 async function issueRoom(
   adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number, fallbackDays: number,
   retention: Retention | undefined, allowCoHosted: boolean, allowHumans: boolean,
-  issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>,
+  issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>, eventDriven = false,
 ): Promise<Manifest> {
   requireInteger(now);
   const policy = roomPolicy(fallbackDays, requireRetention(retention), allowCoHosted, allowHumans);
@@ -254,8 +254,9 @@ async function issueRoom(
       publicKey: revokerKey, serial: serials[0], validFrom, expiresAt: signerExpiry,
     });
     const list = await signRevocations(signer, revoker, {
-      sequence: 1, issuedAt: now, nextUpdate: Math.min(now + DAY, signerExpiry), deniedInstanceIds: [], revokedSerials: [],
-    });
+      sequence: 1, issuedAt: now, nextUpdate: eventDriven ? signerExpiry : Math.min(now + DAY, signerExpiry),
+      deniedInstanceIds: [], revokedSerials: [],
+    }, eventDriven);
     const members = [];
     for (const [index, grant] of approved.entries()) {
       const { publicKey } = enrolled[index];
@@ -269,7 +270,7 @@ async function issueRoom(
       epoch: 1, ...policy, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
     }));
     const manifest = { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
-    await verifyRoom(manifest, now, enrolled[0]);
+    await verifyRoom(manifest, now, enrolled[0], eventDriven);
     return manifest;
   } finally {
     for (const seed of [admin, revoker]) seed.fill(0);
@@ -314,7 +315,7 @@ export function readRoomManifest(manifest: Manifest) {
 }
 
 // shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
-export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof): Promise<Room> {
+export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof, allowEventDriven = false): Promise<Room> {
   requireInteger(now);
   const { body, signature, data } = readRoomManifest(manifest);
   const own = ownProof === undefined ? undefined : requireProof(ownProof);
@@ -324,11 +325,15 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   const { master, relay } = own?.grant ?? data.members[0].grant;
   const admin = decode(data.admin);
   const signer = decode(data.signer);
-  const trust = new Trust(decode(master));
-  await trust.update(admin, signer, decode(data.list), now);
-  const cutoff = trust.cutoff!;
   const adminKey = readCertificatePublicKey(admin);
   if (!verify(ROOM_CONTEXT, body, signature, adminKey)) throw new Error('Invalid room manifest signature');
+  // The administrator-signed genesis pins the revocation policy for all later revisions.
+  const list = decode(data.list);
+  const { eventDriven } = revocationInterval(list);
+  if (eventDriven && !allowEventDriven) throw new Error('Event-driven revocation requires a hosted directory');
+  const trust = new Trust(decode(master), eventDriven);
+  await trust.update(admin, signer, list, now);
+  const cutoff = trust.cutoff!;
   requireDistinctKeys([master, encode(adminKey), encode(readCertificatePublicKey(signer)), ...data.members.map(({ publicKey }) => publicKey)]);
   const peers = data.members.map(({ grant, instance }) => ({
     agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), chain: { admin: admin.slice(), instance: decode(instance) },

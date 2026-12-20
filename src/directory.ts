@@ -268,9 +268,9 @@ export function directoryDeadlines(directory: Directory) {
   const data = directoryBody(directory);
   const { signer, list } = data;
   const { data: genesis } = readRoomManifest(directory.manifest);
-  const { issuedAt, nextUpdate } = revocationInterval(decode(list));
+  const { issuedAt, nextUpdate, eventDriven } = revocationInterval(decode(list));
   const signerMeta = certificateMetadata(decode(signer));
-  return { issuedAt, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
+  return { issuedAt, eventDriven, list: nextUpdate, signer: signerMeta.expiresAt, signerValidFrom: signerMeta.validFrom,
     admin: certificateMetadata(decode(activeAdmin(data, genesis))).expiresAt };
 }
 
@@ -464,7 +464,7 @@ export async function verifyDirectory(
   const { master, relay } = genesis.members[0].grant;
   if (await fingerprint(master) !== masterHash) throw new Error('Directory organization does not match the pinned master');
   const genesisTime = revocationInterval(decode(genesis.list)).issuedAt;
-  const room = await verifyRoom(directory.manifest, genesisTime);
+  const room = await verifyRoom(directory.manifest, genesisTime, undefined, true);
   if (data.room !== room.id) throw new Error('Directory does not match its room');
   const admin = decode(activeAdmin(data, genesis));
   requireSignature(directory, admin, data);
@@ -479,7 +479,8 @@ export async function verifyDirectory(
   const signer = decode(data.signer);
   if (!equalBytes(originalSignerKey, readCertificatePublicKey(signer))) throw new Error('Directory changed the revocation signing key');
   const list = decode(data.list);
-  const { issuedAt } = revocationInterval(list);
+  const { issuedAt, eventDriven } = revocationInterval(list);
+  if (eventDriven && data.refresh) throw new Error('Event-driven lists require an administrator signature');
   const baseIssuedAt = revocationInterval(decode(base.list)).issuedAt;
   const issuers = await directoryIssuers(base, initial, genesis.admin, room.trust, genesisTime, baseIssuedAt);
   const members = roster(data, genesis);
@@ -703,7 +704,7 @@ export async function createDirectory(manifest: Manifest, authority: Authority, 
   const revokerSeed = decode(authority.revokerSeed, ML_DSA_SEED_BYTES);
   try {
     requireSignerSeed(revokerSeed, decode(data.signer));
-    const room = await verifyRoom(manifest, now);
+    const room = await verifyRoom(manifest, now, undefined, true);
     const initial = snapshotGenesis(room, data);
     const directory = signedDirectory(manifest, initial, adminSeed);
     requireSignature(directory, decode(data.admin), initial);
@@ -718,7 +719,8 @@ export async function refreshDirectory(previous: Directory, revokerSeed: string,
   requireInteger(now);
   previous = copyDirectory(previous);
   const data = directoryBody(previous);
-  const priorTime = revocationInterval(decode(data.list)).issuedAt;
+  const { issuedAt: priorTime, eventDriven } = revocationInterval(decode(data.list));
+  if (eventDriven) throw new Error('Delegated refresh is disabled for event-driven revocation');
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const room = await verifyDirectory(previous, masterHash, priorTime);
   const signer = decode(data.signer);
@@ -776,7 +778,7 @@ export async function reviseDirectory(
   const { data: genesis } = readRoomManifest(previous.manifest);
   if (proof?.grant.coHosted && !genesis.allowCoHosted) throw new Error('Directory does not permit co-hosted enrollment');
   if (proof?.grant.kind === 'human' && !genesis.allowHumans) throw new Error('Directory does not permit human enrollment');
-  const priorTime = revocationInterval(decode(body.list)).issuedAt;
+  const { issuedAt: priorTime, eventDriven } = revocationInterval(decode(body.list));
   if (now < priorTime) throw new Error('Directory issuance time rollback');
   const masterHash = await fingerprint(genesis.members[0].grant.master);
   const room = await verifyDirectory(previous, masterHash, priorTime);
@@ -815,8 +817,10 @@ export async function reviseDirectory(
   }
   const signerValidFrom = Math.max(earliest, signerMeta.validFrom);
   const signerExpiry = Math.min(signerValidFrom + 90 * DAY, adminMeta.expiresAt);
-  const rotateSigner = rotateAdmin || signerMeta.expiresAt < signerExpiry
-    && (action === 'renew-due' ? signerMeta.expiresAt <= now + 4 * DAY : signerMeta.expiresAt < now + DAY);
+  // An event list must cover the full lifetime of any newly issued instance.
+  const rotateSigner = rotateAdmin || signerMeta.expiresAt < signerExpiry && (eventDriven
+    ? signerMeta.expiresAt <= now + 30 * DAY + CLOCK_SKEW
+    : action === 'renew-due' ? signerMeta.expiresAt <= now + 4 * DAY : signerMeta.expiresAt < now + DAY);
   const adminSeed = decode(authority.adminSeed, ML_DSA_SEED_BYTES);
   const revokerSeed = decode(authority.revokerSeed, ML_DSA_SEED_BYTES);
   try {
@@ -925,13 +929,13 @@ export async function reviseDirectory(
       signerMeta = certificateMetadata(signer);
       body.signer = encode(signer);
     }
-    const nextUpdate = Math.min(now + DAY, signerMeta.expiresAt);
+    const nextUpdate = eventDriven ? signerMeta.expiresAt : Math.min(now + DAY, signerMeta.expiresAt);
     if (nextUpdate <= now + CLOCK_SKEW) throw new Error('A current revocation list requires a fresh admin and signer chain');
     body.version += Math.max(1, renewals.size);
     body.list = encode(await signRevocations(signer, revokerSeed, {
       sequence: body.version, issuedAt: now, nextUpdate, deniedInstanceIds: [...denied].map((id) => decode(id)),
       revokedSerials: [...revoked.values()],
-    }));
+    }, eventDriven));
     delete body.refresh;
     const next = signedDirectory(previous.manifest, body, adminSeed);
     await verifyDirectory(next, masterHash, now, previous);

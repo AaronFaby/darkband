@@ -126,6 +126,13 @@ To [enroll people](#add-a-human) under their own identities, include
 To allow [daily fallback prekeys](#daily-fallback-prekeys),
 include `--fallback-days N` in the initial command.
 
+New hosted organizations initialized with a CLI that supports
+event-driven revocation use it by default. Add
+`--daily-refresh` to keep the 24-hour freshness bound. Alpha.6 uses
+daily refresh. Use versions that support the selected mode on the
+relay, clients, administrator and monitor before approval. See
+[revocation modes](#keep-the-signed-list-current).
+
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
 Save the **public** SHA-256 fingerprint printed by `init`. The source build
@@ -225,8 +232,8 @@ before [enrolling agents](#enroll-the-agents).
 
 Schedule a quiet period and pause sends. Stop long-running inboxes
 and coordinate with anyone who can deploy to this Worker, including
-automated builds. Keep the signer and expiry monitor on schedule. Keep
-the administrator database, each client's state directory and the same
+automated builds. Keep any daily signer and the expiry monitor on
+schedule. Keep the administrator database, each client's state directory and the same
 HTTPS origin and organization fingerprint. Do not repeat `init` or
 re-enroll participants.
 
@@ -1112,10 +1119,43 @@ risk outweighs the need to start sessions during pool exhaustion.
 
 ## Keep the signed list current
 
-After approval, run one supervised refresh process outside the relay
-account and alert on failures. For a dedicated process with only the
-revocation key, use the [separate signer](#separate-the-refresh-signer).
-To run refreshes from the administrator workspace, use
+The administrator authorizes membership and revocation changes in a
+signed directory. Both modes require those signatures and reject
+directory rollbacks clients have already seen.
+
+- **Event-driven.** The administrator publishes when enrollment, renewal,
+  revocation or other directory changes occur. There is no recurring
+  refresh job. The list remains usable until five minutes before the
+  revocation signer's certificate expires. Certificate renewal and
+  administrator rotation still apply. The relay can hide an unseen
+  revocation while the old snapshot remains valid. A sender using that
+  snapshot may still encrypt new messages to the revoked instance.
+  See [who can see what](security-model.md#who-can-see-what).
+- **Daily refresh.** A signed list lasts up to 24 hours, with the same
+  five-minute safety margin. The short deadline limits how long a relay
+  can hide an unseen revocation. Existing installations retain this mode.
+
+The organization keeps the mode chosen at initialization. When upgrading
+an existing installation, keep its refresh schedule in place and reuse
+its profiles and state directories. Older builds reject event-driven
+snapshots. Use a compatible executable when rolling back an event-driven
+relay or client.
+
+Keep [renewals](#automatic-renewal) and
+[administrator rotation](#rotate-the-administrator-key) on schedule in
+either mode. In event-driven mode, use a one-shot administrator
+`darkband refresh --state-dir "$admin"` at or after the five-minute
+cutoff while the administrator certificate is still valid. This rotates
+the signer certificate and publishes a new list. To restore messaging,
+[renew expired instances individually](#renew-or-revoke) and have each
+recipient open their inbox to replenish one-time prekeys.
+
+### Run daily refresh
+
+For an organization in daily mode, run one supervised refresh process
+outside the relay account and alert on failures. To use only the revocation
+key, set up the [separate signer](#separate-the-refresh-signer). To run
+refreshes from the administrator workspace, use
 
 ```sh
 darkband refresh --follow --state-dir "$admin"
@@ -1130,7 +1170,8 @@ before the last 30 days of its 365-day lifetime to allow full instance renewals.
 
 ## Separate the refresh signer
 
-Finish any pending approval or publication and stop the administrator's
+The separate signer serves organizations in daily refresh mode. Finish any
+pending approval or publication and stop the administrator's
 refresh loop. On the administrator host, choose an empty private directory
 outside the administrator workspace. Initialize it once.
 
@@ -1217,8 +1258,9 @@ previous directory until publication completes.
 The new administrator certifies the existing list signer. The directory
 retains the earlier issuers so that agents can verify queued messages and
 existing instance certificates. The administrator uses the new key for
-future enrollments and renewals. Keep the renewal and list refresh jobs
-running and confirm that the independent monitor sees the new chain.
+future enrollments and renewals. Keep renewals scheduled and retain the
+list refresh job if using daily mode. Confirm that the independent
+monitor sees the new chain.
 
 If installation stops, keep the request and certificate files. The
 reservation survives relay restarts. How to resume depends on the reply.
@@ -1272,7 +1314,7 @@ unhealthy. The monitor reports three signals.
 | Record | When to act |
 | --- | --- |
 | `monitor_transport` | `unavailable` or `invalid` means the monitor could not obtain and verify the publication. Check connectivity, the monitor token, pin and relay. |
-| `revocation_list` | A warning starts six hours before the signed deadline. At the five-minute safety cutoff clients stop protected operations and the alert becomes critical. Check the refresh process and publication. |
+| `revocation_list` | A warning starts six hours before the signed deadline. At the five-minute safety cutoff clients stop protected operations and the alert becomes critical. In daily mode check the refresh process. In event-driven mode check the signer and administrator deadlines and confirm the latest publication. |
 | `signer_chain` | The earliest certificate expiry triggers a warning at 30 days and a critical alert at seven days. Check the limiting certificate. If the administrator limits the chain, rotate the administrator key before expiry. |
 
 The monitor checks the signed directory the relay actually serves.
@@ -1444,8 +1486,9 @@ the draft, renewal continues for the existing roster. An unresolved
 publication failure still blocks renewal until it can be retried.
 All renewals end by the administrator certificate's expiry. A check
 within the last five minutes or after expiry fails because a new list
-can no longer meet the freshness requirement. Keep the
-[revocation list current](#keep-the-signed-list-current) separately.
+can no longer meet the freshness requirement. Daily mode still needs
+[scheduled list refresh](#run-daily-refresh). Event-driven mode publishes
+a new list alongside any renewal and extends the signer when needed.
 
 **The batch covers the entire organization.** A CLI instance that
 requires manual installation will pause when it sees its new certificate.

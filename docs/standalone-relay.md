@@ -166,10 +166,12 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
 1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.
-2. [Keep the revocation list current](hosted-relay.md#keep-the-signed-list-current)
-   on a separate host. Set up [renewal](hosted-relay.md#automatic-renewal)
-   and [expiry monitoring](hosted-relay.md#monitor-expiry-independently).
-   The health endpoint only tests availability and configuration.
+2. Check the [revocation mode](hosted-relay.md#keep-the-signed-list-current).
+   Event-driven organizations publish signed changes as they occur.
+   Daily mode requires a separate refresh process. In both modes set up
+   [renewal](hosted-relay.md#automatic-renewal) and
+   [expiry monitoring](hosted-relay.md#monitor-expiry-independently).
+   The health endpoint checks relay availability and configuration.
 3. Monitor disk space and service logs. Keep a single writer. Never share
    the directory between servers or point it at an existing loopback room.
    To take a consistent backup, stop the service and protect the entire
@@ -182,6 +184,8 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
    Stop the service, replace only the executable, then start it and repeat
    the health and message checks. Keep the same origin, fingerprint,
    monitor secret and state path. Revert only to a compatible binary.
+   The revocation mode stays fixed during an upgrade. Keep scheduled
+   refresh running for an existing daily-mode installation.
    Rewinding databases can lose revocations, replay protections and
    delivery state. Stop and investigate if state is lost or inconsistent.
 

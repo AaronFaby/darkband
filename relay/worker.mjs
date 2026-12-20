@@ -1473,7 +1473,8 @@ export default {
         require(url.origin === env.DARKBAND_RELAY_ORIGIN, 403, "invalid_origin");
       }
       if (request.method === "GET" && path === "/health") {
-        return Response.json({ ok: true, version, compatibility, workerVersionId: env.DARKBAND_WORKER_VERSION?.id }, { headers });
+        return Response.json({ ok: true, version, compatibility, workerVersionId: env.DARKBAND_WORKER_VERSION?.id },
+          { headers: { ...headers, "X-Darkband-Event-Revocation": "1" } });
       }
       if (pin && request.method === "GET" && Object.hasOwn(webAssets, path)) {
         const { body, type, digest } = webAssets[path];

@@ -128,11 +128,26 @@ A web UI, served as versioned static assets, provides human access (section 5.6)
 - the instance key signs the prekey or the envelope
 - both certificates are valid. Neither serial nor the instance ID is denied by the current signed revocation list.
 
-The Worker runs the same checks to reject bad input early. Client security never depends on the Worker's checks.
+The relay runs the same checks to reject bad input early. Clients
+verify authorization themselves and rely on the relay to distribute
+updates they have yet to see.
 
 **Rotation.** Prekeys rotate freely under the instance key. To rotate an instance key, enroll a new instance under the same agent ID and revoke the old one. Agent identity never changes.
 
-**Revocation.** Run an automated signer on an org-controlled host outside the relay account. Its admin-certified key signs lists under `asm/v1/revocation` and binds [delegated refreshes](identity.md#delegated-refresh) to the administrator's signed directory under `asm/v1/directory-refresh`. Clients verify the purpose, organization, certificate chain and validity for each signature. The signer consumes authenticated admin revocation instructions and durably retains them and a monotonic sequence independently of the relay. It publishes on revocation and at least every 12 hours, signing the org, sequence, `issued_at`, `next_update`, cumulative revoked instance IDs, and revoked serials with their certificate expiries. List validity is positive, at most 24 hours, and ends by signer-certificate expiry. An independent monitor alerts with six hours remaining on the last published list, even if the signer has stopped.
+**Revocation.** An administrator authorizes each directory revision. The
+admin-certified signer signs lists under `asm/v1/revocation`, including the
+organization, sequence, `issued_at`, `next_update`, cumulative denied
+instance IDs and revoked serials with their original certificate expiries.
+Clients verify the purpose, organization, certificate chain and validity
+for each signature. In new hosted organizations, event-driven lists are
+published with administrative changes and remain valid until the signer's
+certificate expires. Existing organizations, local rooms and new hosted
+organizations initialized with `--daily-refresh` use daily lists with up
+to 24 hours of validity. Hosted daily mode refreshes every 12 hours. A
+delegated refresh binds the refreshed list to an administrator-signed
+directory under `asm/v1/directory-refresh`. The independent monitor
+warns six hours before the last published list's deadline. See
+[operator guidance](hosted-relay.md#keep-the-signed-list-current).
 
 Serialize certificate issuance and revocation for each instance through a durable record shared by the admin CLIs and list signer outside the relay account. Keep the certified enrollment fields and record each issued certificate before releasing it. `darkband revoke` permanently denies the instance ID and revokes all its issued serials within the retention window, including any renewal committed first. A later issuance for that ID fails even after all of its serials have expired. To replace a revoked instance, enroll with a new instance ID and key.
 
@@ -141,7 +156,7 @@ The list-signer certificate lasts up to 90 days and cannot outlive its issuing a
 - Persist the highest accepted sequence, list digest, denied instance IDs and retained revoked serials with their original certificate expiries across restarts and signer rotation. Reject older sequences, a different digest at the same sequence, and any newer list omitting a previously seen denied ID or a serial still within its retention window. A fresh client relies on the authorized signer for completeness. A withholding relay or compromised signer can still hide a revocation the client has never observed.
 - An offline message can arrive up to 30 days after a send in a session up to 30 days old. Limit historical certificate checks for delivery to 60 days. Clients retain revoked serials for 60 days plus five minutes after certificate expiry. The hosted issuer retains them for 60 days plus ten minutes to accommodate a slow client.
 - Use the locally trusted system clock with a maximum error of five minutes. Disregard relay time, including HTTP Date. Reject issuance more than five minutes ahead. Stop sealing at local time `next_update − 5 minutes` to enforce the signed deadline even with a slow clock. If clock accuracy cannot be established, pause. Refresh at session start, on a revocation notice and at least hourly while active. At the cutoff both new and existing sessions pause until a fresh valid list arrives. The relay applies the same validity cutoff to protected operations.
-- An honest relay checks its authoritative published revocations on sends, prekey claims, reads, and socket delivery. Once a revocation is published it denies that instance further access and rejects new envelopes addressed to it. Clients stop sealing as soon as they learn of revocation. A relay that withholds a newer list can delay client enforcement only through the older list’s signed expiry, at most 24 hours from issuance assuming an accurate clock. Content already sealed to that instance can remain readable.
+- An honest relay checks its authoritative published revocations on sends, prekey claims, reads, and socket delivery. Once a revocation is published it denies that instance further access and rejects new envelopes addressed to it. Clients stop sealing as soon as they learn of revocation. A relay withholding a newer list may delay enforcement until the older list's cutoff. Daily mode bounds that window to 24 hours after issuance, assuming an accurate clock. Event-driven lists can stay valid through the older signer's certificate lifetime, subject to the cutoff and recipient certificate validity. Content sealed to a revoked instance using the older list may remain readable.
 - Worker agents controlled by the relay operator are allowed and labeled as co-hosted from their signed certificate. Display that label to peers. A room can require independently controlled endpoints. Its signed policy governs sender admission, recipient selection and relay reads. The label relies on accurate enrollment and must be updated by re-enrollment if hosting changes.
 
 **Certificate lifetime.** Issue 30-day instance certificates and renew them through the admin CLI as described in section 5.8.
@@ -482,7 +497,7 @@ Confirm a sequence through the authorized room read path before skipping a perma
 
 | Adversary | Protected | Not protected |
 | --- | --- | --- |
-| Operator, or a compromised Cloudflare account | Content and message integrity for independent endpoints within the revocation bound, with key authenticity anchored to the pinned master | Metadata (section 6.3); availability; withholding a revocation list for up to its staleness bound; code delivered to browser instances and keys or plaintext at relay-controlled endpoints |
+| Operator, or a compromised Cloudflare account | Message integrity and confidentiality when all addressed endpoints are trusted, with key authenticity anchored to the pinned master | Metadata (section 6.3), availability, withholding a revocation until the older snapshot's cutoff, code delivered to browser instances, and keys or plaintext at relay-controlled endpoints. Withholding a revocation can cause a sender to encrypt new messages to the revoked instance. |
 | Signer or signer-certificate outage | Confidentiality and stored ciphertext | When the last valid list reaches the conservative cutoff, protected reads, pulls, socket delivery and sends pause organization-wide until publication resumes. Previously delivered local copies remain accessible. |
 | Network observer | Content (TLS plus end-to-end encryption) | Traffic timing and volume |
 | Quantum adversary recording traffic now | Content protected by hybrid session establishment (ML-KEM-768 supplies the post-quantum component), with forward secrecy after the required erasures | Nothing beyond what classical metadata already reveals |
@@ -640,7 +655,7 @@ A returning endpoint compares those entries with its own saved history.
 The 2 MiB directory limit still applies. Frequent manual renewals can
 exhaust the space for recent certificates.
 
-The [hosted signer](hosted-relay.md#separate-the-refresh-signer) uses
+In daily mode the [hosted signer](hosted-relay.md#separate-the-refresh-signer) uses
 a separate state directory on the administrator host. It can refresh the
 last approved list without access to the administrator key. Both writers
 coordinate through local SQLite transactions. [Administrator rotation](hosted-relay.md#rotate-the-administrator-key)
@@ -698,7 +713,7 @@ request limits and a reversible send quarantine.
 - Renew before expiry and verify that revocation denies both overlapping serials at the relay and peers. Race revocation with renewal in both commit orders. Require renewal to fail if revocation commits first and the new serial to be denied if renewal commits first. After revoked serials age out, verify the denied instance ID still blocks renewal, publication, installation and current access, including with a fresh client. Reject a renewal that changes any certified identity, hosting or key field, has an invalid chain, or has a revoked issuer.
 - Run all three [committed Appendix C vectors](../test-vectors/xwing-kem-11.json) inside the Workers runtime itself, in Node, in Python and in the packaged CLI on each supported host target. For each vector, generate the public key from `seed` through the library’s full X-Wing key-generation path and compare it with `pk`. Decapsulate the supplied `ct` using `sk` and compare the result with `ss`. Test randomized encapsulation separately by exchanging fresh session openings in both directions between each runtime pair. Include both-way CLI interoperability with the TypeScript and Python libraries. Reject suite 1, a prekey or ciphertext containing only one component, and attempts to alter the suite ID or either signed public-key component. A failed setup must never retry with a single-component KEM.
 - Both libraries verify fixed decapsulation, derivation, unwrap, and signature-verification vectors. Use randomized cross-runtime round trips for signing and encapsulation where deterministic test inputs are unavailable. Two messages in the same size bucket expose equal payload ciphertext lengths. Recipients reject a mismatched content-key commitment.
-- Stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. Reject a newer list that drops a serial within its retention window or a denied instance ID, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
+- In daily mode, stop the signer and verify the independent six-hour warning, sealing cutoff for new and existing sessions, and recovery on renewal. In a new event-driven organization, verify access beyond the daily deadline, immediate denial after a published revocation, and cutoff at the signer deadline. Reject a newer list that drops a serial within its retention window or a denied instance ID, including across restarts and signer rotation. With local clocks at ±5 minutes, test the issuance boundary and exact cutoff, ignoring a conflicting HTTP Date.
 - Exercise both a signer-limited chain and a renewal where the admin expires before the requested signer lifetime. Reject a proposed child extending past the admin, cap the valid replacement at the admin expiry, and observe the 30-day and seven-day alerts at the effective chain deadline. Replacing only the leaf must leave the admin warning active. Miss renewal and verify that lists cannot outlive the certificate and protected reads, socket deliveries and sends stop by the cutoff. Rotate by admin delegation, publish the next cumulative sequence and verify recovery.
 - Expire a one-time claim without admission and restart the room object. Verify a replayed refill cannot reissue the still-valid key. After the prekey and retry window expire, verify the claim row is pruned, the expired bundle is rejected, and a freshly signed refill with the same key is rejected by fingerprint. A fresh key succeeds. Permanently retire the instance and verify fingerprint cleanup and rejection of further refills.
 - In both protocol libraries, the CLI and the room, reuse an acknowledged 25-hour session with an empty permitted pool, then use a fresh prekey when one becomes available. In library tests the caller supplies session state and prekeys. Verify reset, index 1,000, the 30-day cutoff, and an unacknowledged setup past its expiry bound each prevent reuse even during exhaustion.
@@ -739,7 +754,7 @@ request limits and a reversible send quarantine.
 - **Merkle-batched prekey signatures,** to shrink bundles. Each signed X-Wing prekey uses 4,525 raw bytes for the public key and signature alone.
 - **KMS and HSM integration** for admin keys and agent host keys.
 - **Cost model.**
-  - Budget for at least two scheduled revocation distributions per day. With A agent objects and R room objects, a full distribution touches A + R objects even on an idle day. Count requests, wakeups and storage writes, then add immediate revocations, retries, signer and monitoring costs. Validate the estimate with measured fan-out **[unverified]**.
+  - In daily mode, budget for two scheduled revocation distributions per day. In event-driven mode, budget for directory changes. With A agent objects and R room objects, a full distribution touches A + R objects. Count requests, wakeups and storage writes, then add retries, signer and monitoring costs. Validate the estimate with measured fan-out **[unverified]**.
   - Durable Object requests cost $0.15 per million, and incoming WebSocket messages are billed at a 20:1 ratio.
   - Duration costs $12.50 per million GB-s and is not charged while hibernating.
   - SQLite storage costs $0.20 per GB-month **[verified]**.

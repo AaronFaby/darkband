@@ -34,7 +34,7 @@ The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and r
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
-| 0 | 1 | Version `1` |
+| 0 | 1 | Version `1` (daily) or `2` (event-driven) |
 | 1 | 32 | Organization identifier |
 | 33 | 16 | Signing certificate serial |
 | 49 | 8 | Sequence |
@@ -46,7 +46,7 @@ The agent ID, instance ID, kind and co-hosted bytes are all zero for admin and r
 | After IDs | Variable | Revoked serial entries, 16 bytes for serial and 8 for its certificate expiry |
 | After entries | 3309 | ML-DSA-65 signature of all preceding bytes under `asm/v1/revocation` |
 
-Both lists use ascending byte order of the identifier or serial and contain each value at most once. The signed interval must be positive, no longer than 24 hours, and contained in the revocation-signer certificate's interval. At the caller's trusted local time, installation rejects issuance more than 300 seconds in the future. Verification requires a current snapshot and stops at `next_update − 300`. The signing chain must be valid and unrevoked when installed.
+Both lists use ascending byte order of the identifier or serial and contain each value at most once. The signed interval must be positive and contained in the revocation signer's certificate interval. Version 1 permits up to 24 hours. Version 2 ends exactly at signer expiry (at most 90 days). At the caller's trusted local time, installation rejects issuance more than 300 seconds in the future. Verification requires a current snapshot and stops at `next_update − 300`. The signing chain must be valid and unrevoked when installed.
 
 `Trust.update` accepts an exact replay of the current signed snapshot while it is fresh. It rejects older sequences, conflicting records at the same sequence, omitted previously denied instance IDs, and changes to known serial expiries. A later snapshot may omit a revoked serial once local time reaches the original certificate expiry plus 60 days and 300 seconds. `Trust.verify` checks the expected agent and instance IDs, certificate validity and both serials against the installed snapshot. `Trust.verifyHistorical` checks certificate validity at the signed time and applies the currently installed revocations. It rejects signed times more than 60 days before the verifier's local time, covering up to 30 days of message lifetime and up to 30 days of session age before sending. `Trust.sequence` exposes the accepted sequence to callers coordinating verification with other local state.
 
@@ -118,7 +118,15 @@ The directory holds up to 80 full certificates in its original format and 160 wi
 
 The hosted issuer retains revoked serials for 60 days and ten minutes after certificate expiry. The extra five minutes let a verifier running five minutes behind apply its own retention rule when it receives the next list. Instance ID denials never expire. An administrator refresh restores any serials for denied instances that older issuers pruned and that still fall within the retention window.
 
+### Revocation policy
+
+The administrator-signed genesis manifest pins the list version. New hosted organizations use version 2 by default. Local rooms and existing daily installations use version 1. Only the hosted directory verifier accepts event-driven manifests. The low-level TypeScript and Python `Trust` APIs default to daily checks. Select event-driven verification only from trusted policy (`new Trust(master, true)` or `Trust(master, event_driven=True)`). Never select it from a replacement list.
+
+Each event-driven update needs an administrator signature over the directory and a signer signature over the list. A directory change can extend the signer's certificate to cover new instance terms. Clients reject a change of policy, a delegated refresh in event mode or a rollback from a pinned revision. See [the withholding risk](security-model.md#who-can-see-what).
+
 ### Delegated refresh
+
+This mechanism applies only to daily lists.
 
 The [separate signer](hosted-relay.md#separate-the-refresh-signer) can extend list freshness within the signer's certified lifetime. The directory's outer signature still authenticates the last administrator revision. To reconstruct that revision, replace the current `version` and `list` with the values from `refresh` and omit `refresh`. Verify the administrator signature over the reconstructed body.
 

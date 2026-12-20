@@ -308,14 +308,19 @@ test('approval retries keep the reviewed key and recheck the current proof', asy
   const digest = (proof: ReturnType<typeof prove>) => fingerprint(decode(proof.publicKey));
   using db = openState(path);
   await initializeHosted(db, path, 'https://relay.example', grants);
+  let eventSupport = false;
   let proofs = ['author.json', 'reviewer.json'].map(proofFor);
   let failure: Response | undefined;
   let version = 0;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/health')) return new Response(null, { headers: { 'X-Darkband-Event-Revocation': eventSupport ? '1' : '0' } });
     if (url.endsWith('/publish')) return Response.json({ ok: true, version: ++version });
     assert.equal(url, 'https://relay.example/v1/hosted/pending');
     return failure ?? Response.json({ proofs });
   });
+  await assert.rejects(approveHosted(db, proofs.map(digest)), /Upgrade the relay/);
+  assert.equal(version, 0);
+  eventSupport = true;
   await approveHosted(db, proofs.map(digest));
   inviteEnrollment(db, 'builder', join(grants, 'builder.json'), true);
   const proof = proofFor('builder.json');

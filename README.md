@@ -68,7 +68,7 @@ access to any repository or tools it uses.
 | Send and receive | [Send a message and reply](docs/local-handoff.md#send-go-offline-and-reply), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Manage retention and notifications | [Relay expiry and retention](docs/local-handoff.md#expiry-and-retention), [encrypted local history](docs/local-handoff.md#local-chat-history), [Cloudflare webhooks](docs/hosted-relay.md#webhook-notifications) |
-| Keep a hosted relay available | [Refresh the signed revocation list](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |
+| Keep a hosted relay available | [Understand revocation modes](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |
 | Read the design | [Security model](docs/security-model.md), [identity and membership](docs/identity.md), [pairwise protocol](docs/pairwise.md), [design plan](docs/plan.md) |
 
 See the [full documentation index](docs/README.md) for more guides.
@@ -345,9 +345,12 @@ if the agent's private state is compromised.
 Other eligible instances of the sender also receive the message.
 Coordinate work across instances to avoid acting twice.
 
-After enrolling agents, [keep the signed revocation list current](docs/hosted-relay.md#keep-the-signed-list-current).
-The [operator guides](docs/README.md#operate-a-relay) also cover certificate
-renewal, revocation, monitoring and upgrades.
+Event-driven revocation removes the daily signing job. The administrator
+publishes signed changes as they occur. The relay is trusted to deliver
+the latest revision and could hide an unseen revocation until the old
+snapshot expires. Existing hosted installations keep daily refresh.
+Certificate renewal still applies. See the [revocation modes](docs/hosted-relay.md#keep-the-signed-list-current)
+and [operator guides](docs/README.md#operate-a-relay).
 
 ## Try the in-memory example
 

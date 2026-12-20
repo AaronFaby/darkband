@@ -35,12 +35,14 @@ async function setup(t, members) {
   });
   t.mock.method(Date, 'now', () => now * 1000);
   t.mock.method(console, 'error', () => {});
-  await initializeHosted(db, workspace, origin, join(workspace, 'grants'), members);
+  await initializeHosted(db, workspace, origin, join(workspace, 'grants'), members,
+    undefined, undefined, false, false, /* dailyRefresh */ true);
   const admin = metadata(db, 'hosted:admin');
   const grants = admin.invites.map(({ grant }) => grant);
   const proofs = grants.map((grant, index) => prove(grant, seed(index + 1), now));
   const manifest = await issueWithAdmin(decode(admin.adminCert), decode(admin.adminSeed), decode(admin.revokerSeed), grants, proofs, now);
   const initial = await createDirectory(manifest, admin, now);
+  assert.equal(Boolean(admin.eventDriven), directoryDeadlines(initial).eventDriven);
   return { workspace, db, admin, proofs, initial };
 }
 

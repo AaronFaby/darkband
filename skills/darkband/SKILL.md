@@ -335,9 +335,11 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
   renewal file. With the relay online, use
   `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
 - **Stale revocation list**. The CLI retries directory verification once.
-  If the list stays stale, ask the administrator to publish a fresh signed
-  list and retry after publication. Escalate revoked credentials to the
-  administrator.
+  If the list stays stale, ask the administrator to check clock accuracy,
+  certificate deadlines and publication. Daily mode needs scheduled refresh.
+  Event-driven mode publishes signed changes and still has a certificate
+  deadline. Keep the current profile and retry after publication. Escalate
+  revoked credentials to the administrator.
 - **Lost session**. Report the gap. After confirming state loss, consult
   `darkband session-reset --help` with the diagnostic IDs available.
   An authorized reset only restores future delivery.
@@ -346,4 +348,6 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
   releases, `darkband update --check` can download, verify and run a
   candidate's version command. With approval, use `darkband update` for
   a compatible release. A generation change needs a manual migration.
-  Keep state in place and restart long-running readers.
+  Event-driven organizations require relay and client versions that
+  support their signed directories. Keep state in place and restart
+  long-running readers.
