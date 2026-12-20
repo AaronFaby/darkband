@@ -529,9 +529,8 @@ export async function installAdminRotation(db: DatabaseSync, source: string): Pr
   }
 }
 
-async function organizationRoster(db: DatabaseSync) {
+async function organizationRoster(db: DatabaseSync, directory = publishableDirectory(db)) {
   const admin = requireAdmin(db);
-  const directory = publishableDirectory(db);
   const now = nowSeconds();
   const room = await verifyDirectory(directory, admin.masterHash, directoryDeadlines(directory).issuedAt);
   const denied = new Set(room.trust.revocations?.deniedInstanceIds.map(encode));
@@ -547,7 +546,21 @@ async function organizationRoster(db: DatabaseSync) {
       quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
     };
   });
-  return { directory, agents, instances };
+  return { directory, agents, instances, room };
+}
+
+async function warnMaintenance(db: DatabaseSync) {
+  const { directory, instances, room } = await organizationRoster(db, wantedDirectory(db));
+  const now = nowSeconds();
+  const day = 86400;
+  if (directoryDeadlines(directory).admin <= now + 30 * day) {
+    console.error('Administrator certificate expires within 30 days. Rotate the administrator key.');
+  }
+  const expired = instances.filter(({ status }) => status === 'expired').length;
+  const due = instances.filter(({ status }, i) => status === 'active'
+    && certificateMetadata(room.peers[i].chain.instance).expiresAt <= now + 4 * day).length;
+  if (due) console.error(`${due} instance(s) expire within four days. Review darkband instance list before renewing.`);
+  if (expired) console.error(`${expired} expired instance(s) skipped by renew --due. Review darkband instance list and renew individually if authorized.`);
 }
 
 export async function listInstances(db: DatabaseSync, json: boolean): Promise<void> {
@@ -835,6 +848,7 @@ export async function renewDueHosted(db: DatabaseSync, follow: boolean): Promise
       await sleep(5000);
       continue;
     }
+    await warnMaintenance(db);
     if (!follow) return;
     await sleep(12 * 3600 * 1000);
   }
@@ -885,6 +899,7 @@ export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<
       await sleep(5000);
       continue;
     }
+    await warnMaintenance(db);
     if (!follow) return;
     await sleep(12 * 3600 * 1000);
   }

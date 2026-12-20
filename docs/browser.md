@@ -181,9 +181,17 @@ the browser compacts oversized receive state from older versions before
 refreshing the inbox, including the largest contributors if needed.
 
 If you see **The relay’s signed revocation list is stale**, keep your
-profile. Ask the administrator to run `darkband refresh --state-dir "$admin"`
-on the administrator host. After the signed list is published, unlock again.
+profile. The browser retries while waiting to finish unlocking, subject
+to the profile's lock timer. It also retries briefly if the list goes
+stale during use. Ask the administrator to run
+`darkband refresh --state-dir "$admin"` on the administrator host. If
+the browser has locked, unlock again after the signed list is published.
 [Regular refreshes](hosted-relay.md#keep-the-signed-list-current) help prevent another lapse.
+
+The browser installs verified certificate renewals during normal use.
+If your certificate expires, keep the profile and ask your administrator
+to [renew the instance individually](hosted-relay.md#renew-or-revoke).
+After the renewal is published, unlock again.
 
 **Keep both your passkey and the site's browser data.** A synced passkey
 alone cannot restore your Darkband keys. Clearing site data, losing

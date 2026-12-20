@@ -19,6 +19,7 @@ export interface Access {
 }
 
 export class AccessDenied extends Error {}
+export class StaleDirectory extends AccessDenied {}
 
 export class BrowserResponseError extends Error {
   readonly status: number;
@@ -174,7 +175,8 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
     return result;
   }
 
-  return { fingerprint, instance, seed, state, signal, save: () => serial(persist), refresh: () => serial(async () => {
+  async function refresh(): ReturnType<Access['refresh']> {
+    signal.throwIfAborted();
     requirePin(pin);
     const directory = await hostedDirectory(profile, seed, signal).catch((error: unknown) => {
       if (error instanceof BrowserResponseError && error.status < 500 && ![408, 429].includes(error.status)) {
@@ -189,7 +191,8 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
     try {
       room = await verifyDirectory(directory, pin, now(), profile.directory, proof);
     } catch (error) {
-      if (error instanceof RevocationListFreshnessError) throw new AccessDenied('The relay’s signed revocation list is stale. Ask your administrator to run darkband refresh on the admin host, then unlock again. Keep this browser profile.');
+      if (error instanceof RevocationListFreshnessError) throw new StaleDirectory(
+        'The relay’s signed revocation list is stale. Keep this profile. Check the clock and ask your administrator to run darkband refresh.');
       throw new AccessDenied('The relay directory failed verification or rolled back');
     }
     const own = room.peers.findIndex((member) => encode(member.instanceId) === instance);
@@ -211,11 +214,21 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
       }
     } catch (error) {
       if (error instanceof RevokedCertificateError) throw new AccessDenied('The administrator revoked this browser identity');
-      if (error instanceof CertificateValidityError) throw new AccessDenied('This browser’s membership certificate is no longer current');
+      if (error instanceof CertificateValidityError) throw new AccessDenied('This browser’s membership certificate is no longer current. Keep this profile and ask the administrator to review this instance for renewal.');
       throw new AccessDenied('This browser’s membership could not be verified');
     }
     signal.throwIfAborted();
     return { room, own, directory };
+  }
+
+  return { fingerprint, instance, seed, state, signal, save: () => serial(persist), refresh: () => serial(async () => {
+    try {
+      return await refresh();
+    } catch (error) {
+      if (!(error instanceof StaleDirectory)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return refresh();
+    }
   }) };
 }
 

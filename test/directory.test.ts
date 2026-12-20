@@ -713,6 +713,15 @@ test('checkpoint compaction retains the verification window and catches up acros
   await assert.rejects(verifyDirectory(duplicate, masterHash, now + 156 * day), /serial/);
 });
 
+test('automatic renewal stops at expiry while individual administrator recovery remains available', async () => {
+  const initial = await fixture;
+  const at = certificateMetadata(decode(directoryCertificate(initial, 0))).expiresAt;
+  const due = (time: number) => reviseDirectory(initial, authority, 'renew-due', undefined, time);
+  assert.notEqual(directoryCertificate(await due(at - 1), 0), directoryCertificate(initial, 0));
+  assert.equal(directoryCertificate(await due(at), 0), directoryCertificate(initial, 0));
+  assert.notEqual(directoryCertificate(await reviseDirectory(initial, authority, 'renew', 0, at), 0), directoryCertificate(initial, 0));
+});
+
 test('automatic renewal reports exhausted admin credentials at the final usable list cutoff', async () => {
   const due = (directory: Directory, at: number) => reviseDirectory(directory, authority, 'renew-due', undefined, at);
   const capped = await due(await fixture, now + 340 * day);
@@ -773,7 +782,9 @@ test('expired admin recovery preserves enrollment, quarantine, and every revoked
   assert.deepEqual(current.quarantined, [joined.grant.instanceId]);
   assert.deepEqual(directoryMembers(rotated), directoryMembers(before));
   assert.ok(directoryDeadlines(rotated).admin > at);
-  const renewed = await reviseDirectory(rotated, nextAuthority, 'renew-due', undefined, at + 1);
+  assert.deepEqual(await reviseDirectory(rotated, nextAuthority, 'renew-due', undefined, at + 1), rotated);
+  const original = await reviseDirectory(rotated, nextAuthority, 'renew', 0, at + 1);
+  const renewed = await reviseDirectory(original, nextAuthority, 'renew', 2, at + 1);
   const refreshed = await refreshDirectory(renewed, authority.revokerSeed, masterHash, at + 2);
   assert.deepEqual(directoryBaseline(refreshed), renewed);
   assert.ok(directoryDeadlines(refreshed).signer > at);

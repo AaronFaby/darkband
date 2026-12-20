@@ -340,7 +340,7 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   assert.deepEqual(room.trust.revocations.deniedInstanceIds.map(encode), [existing.id]);
   await run([...admin, 'renew', '--due']);
   for (const state of [author, reviewer]) {
-    await run([...state, 'cert', 'auto', '--enable']);
+    await run([...admin, 'renew', state[1], '--out', state[1] + '-recovery.json']);
     await run(inbox(state));
   }
   const nextState = ['--state-dir', 'next'];
@@ -487,7 +487,7 @@ test('hosted CLI preserves human enrollment and room policy on retries', {
   await run(create, { failure: /different human membership policy/ });
 });
 
-test('hosted CLI renews due certificates and installs them only on opted-in agents', {
+test('hosted CLI renews due certificates and installs them only on opted-in or new default profiles', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const { cwd, meta, origin, pin, run, start, setTime, startRelay, relay: originalRelay } = await clockedHosted(t);
@@ -509,7 +509,9 @@ test('hosted CLI renews due certificates and installs them only on opted-in agen
   assert.deepEqual(directory(), genesis);
 
   await relay.stop();
-  await run(auto('--enable'));
+  assert.equal(meta('author', 'hosted:enrollment').autoRenew, true);
+  await run([...reviewer, 'cert', 'auto', '--disable']);
+  assert.equal(meta('reviewer', 'hosted:enrollment').autoRenew, undefined);
   setTime(expires(genesis) - 4 * 86400);
   await run(renew, { failure: /fetch failed/ });
   const staged = directory();
@@ -535,7 +537,7 @@ test('hosted CLI renews due certificates and installs them only on opted-in agen
   const following = start([...inbox(author), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
   await following.match('stderr', /\/pull HTTP 200/);
   await relay.stop();
-  setTime(expires(first) + 1);
+  setTime(expires(first) - 1);
   relay = await startRelay();
   const supervisor = start([...renew, '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
   await supervisor.match('stderr', /\/v1\/hosted\/publish HTTP 200/);
@@ -1335,6 +1337,7 @@ test('hosted CLI resumes enrollment, delivers across renewal, and denies seriali
   await cli(renewAuthor);
   assert.deepEqual(readFileSync(firstPackagePath), firstPackage);
   await cli(install(reviewer, firstPackagePath), { failure: /another instance/ });
+  await cli([...author, 'cert', 'auto', '--disable']);
   await cli(inbox(author), { failure: /cert install/ });
   await cli(install(author, firstPackagePath));
   await cli([...admin, 'renew', 'reviewer', '--out', 'reviewer-renewal.json']);
@@ -1551,7 +1554,11 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
     assert.equal(query(state[1], 'SELECT wire FROM sends WHERE request_id = ?', 'at-cutoff')?.wire ?? null, null);
   }
   assert.deepEqual(query('author', 'SELECT state, acknowledged FROM outgoing_sessions'), session);
-  await run(inbox(reviewer), { failure: /Revocation list is not current/i });
+  const staleRead = await start(inbox(reviewer), { DARKBAND_TEST_WATCH_RELAY: '1' }).done;
+  assert.notEqual(staleRead.status, 0);
+  assert.match(staleRead.stderr, /Revocation list is not current.*darkband refresh/);
+  assert.equal(staleRead.stderr.match(/hosted\/directory HTTP 200/g)?.length, 2);
+  assert.doesNotMatch(staleRead.stderr, /\/pull HTTP/);
   await run([...admin, 'publish'], { failure: /reached its cutoff/ });
   const followingInbox = start([...inbox(reviewer), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
   await followingInbox.match('stderr', /\/v1\/hosted\/directory HTTP 200[\s\S]*\/v1\/hosted\/directory HTTP 200/);
@@ -1585,6 +1592,12 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   relay = await restart();
   await run(inbox(author), { failure: /Revocation list is not current/ });
   await run(refresh);
+  const beforeDue = directory();
+  const check = start([...admin, 'renew', '--due']);
+  const skipped = await check.done;
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(skipped.stderr, /2 expired instance.*renew individually/);
+  assert.deepEqual(directory(), beforeDue);
   for (const state of [author, reviewer]) {
     const expired = /Certificate is outside its validity interval|certificate expired/i;
     await run(inbox(state), { failure: expired });

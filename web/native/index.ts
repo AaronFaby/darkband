@@ -1,4 +1,4 @@
-import { AccessDenied, forget, hasProfile, inspectInvite, prepareRegistration, unlock, type Access } from './access.ts';
+import { AccessDenied, StaleDirectory, forget, hasProfile, inspectInvite, prepareRegistration, unlock, type Access } from './access.ts';
 import { createClient, refreshProfile } from './messages.ts';
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -119,13 +119,17 @@ export function setupNativeGate({ begin, check, review, lock }: {
             throw error;
           }
         };
-        const data = await request('rooms', {}).finally(() => check(signal));
+        const data = await client('rooms', {}).finally(() => check(signal));
         if (!data || !('self' in data) || data.self !== activeAccess.instance || !data.rooms[0]?.members.some(({ id }) => id === data.self)) {
           throw new AccessDenied('Darkband could not verify this browser’s room access.');
         }
         $('native-gate').hidden = true;
         clearEnrollment();
         review(data, request);
+      } catch (error) {
+        // Only the closed gate can wait for freshness with the vault open.
+        if (!(error instanceof StaleDirectory) || $('native-gate').hidden) throw error;
+        if (!signal.aborted) report(error.message + ' Checking again automatically.');
       } finally {
         if (!signal.aborted && !$('native-gate').hidden) {
           approvalTimer = setTimeout(approve, delay);

@@ -810,7 +810,7 @@ export async function reviseDirectory(
     for (const [index, { instanceId, chain }] of room.peers.entries()) {
       const { validFrom, expiresAt } = certificateMetadata(chain.instance);
       const nextExpiry = Math.min(Math.max(earliest, validFrom) + 30 * DAY, adminMeta.expiresAt);
-      if (!denied.has(encode(instanceId)) && expiresAt <= now + 4 * DAY && expiresAt < nextExpiry) renewals.add(index);
+      if (!denied.has(encode(instanceId)) && now < expiresAt && expiresAt <= now + 4 * DAY && expiresAt < nextExpiry) renewals.add(index);
     }
   }
   const signerValidFrom = Math.max(earliest, signerMeta.validFrom);
