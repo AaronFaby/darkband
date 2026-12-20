@@ -1144,8 +1144,11 @@ relay or client.
 Keep [renewals](#automatic-renewal) and
 [administrator rotation](#rotate-the-administrator-key) on schedule in
 either mode. In event-driven mode, use a one-shot administrator
-`darkband refresh --state-dir "$admin"` to recover an expired signer
-while the administrator certificate is still valid.
+`darkband refresh --state-dir "$admin"` at or after the five-minute
+cutoff while the administrator certificate is still valid. This rotates
+the signer certificate and publishes a new list. To restore messaging,
+[renew expired instances individually](#renew-or-revoke) and have each
+recipient open their inbox to replenish one-time prekeys.
 
 ### Run daily refresh
 

@@ -104,6 +104,8 @@ test('hosted CLI handles denial after a day without refreshing a new organizatio
   const initial = directory();
   assert.equal(directoryVersion(initial), 1);
   assert.equal(directoryDeadlines(initial).eventDriven, true);
+  await run([...admin, 'signer', 'init', '--out', 'signer'],
+    { failure: /does not use a refresh signer workspace/i });
   await run([...admin, 'init', '--remote', '--daily-refresh', '--relay', origin, '--out', 'grants'],
     { failure: /event-driven/i });
 
@@ -119,10 +121,45 @@ test('hosted CLI handles denial after a day without refreshing a new organizatio
   const revoked = directory();
   assert.equal(directoryVersion(revoked), directoryVersion(initial) + 1);
   assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(revoked));
-  const { list, issuedAt, eventDriven } = directoryDeadlines(revoked);
+  const { list, signer, eventDriven } = directoryDeadlines(revoked);
   assert.equal(eventDriven, true);
-  assert.ok(list - issuedAt > 86400);
+  assert.equal(list, signer);
   await run(inbox(reviewer), { failure: /revoked/i });
+});
+
+test('hosted CLI handles denial of scheduled refresh and recovers event lists at cutoff and after expiry', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { meta, run, setTime, startRelay, relay } = await clockedHosted(t, { dailyRefresh: false });
+  const directory = () => meta('admin', 'hosted:admin-directory');
+  let current = relay;
+  for (const offset of [-CLOCK_SKEW, 1]) {
+    const before = directory();
+    const { list } = directoryDeadlines(before);
+    await current.stop();
+    setTime(list + offset);
+    current = await startRelay();
+    await run([...admin, 'refresh', '--follow'], { failure: /event-driven/i });
+    await run([...admin, 'refresh']);
+    const recovered = directory();
+    const deadlines = directoryDeadlines(recovered);
+    assert.equal(directoryVersion(recovered), directoryVersion(before) + 1);
+    assert.equal(meta('admin', 'hosted:published-version'), directoryVersion(recovered));
+    assert.equal(deadlines.eventDriven, true);
+    assert.equal(deadlines.list, deadlines.signer);
+    assert.ok(deadlines.list > list);
+
+    // Refresh restores the directory only. Both 30-day instance certificates have expired.
+    for (const state of [author, reviewer]) {
+      const file = `${state[1]}-${list}.json`;
+      await run([...admin, 'renew', state[1], '--out', file]);
+      await run(install(state, file));
+    }
+    await run(inbox(reviewer)); // Replenish expired one-time prekeys before sending.
+    const body = `Recovered after list ${list}`;
+    await run(send(author, `recovered-${list}`), { input: body });
+    assert.equal(JSON.parse(await run(inbox(reviewer))).body, body);
+  }
 });
 
 test('an unpublished renewal blocks administrator rotation preparation and installation', {
@@ -1165,13 +1202,14 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
   writeFileSync(clock, String(now));
   const run = (args, options) => cli([...admin, ...args], { ...options, clock });
   const invite = async (kind, name, file, failure) => (await run([kind, 'invite', name, '--out', file], { failure })).trim();
-  await run(['init', '--remote', '--relay', origin, '--out', 'grants']);
+  await run(['init', '--remote', '--daily-refresh', '--relay', origin, '--out', 'grants']);
   const authority = meta('admin', 'hosted:admin');
   const grants = authority.invites.map(({ grant }) => grant);
   const proof = (grant) => prove(grant, crypto.getRandomValues(new Uint8Array(32)), now);
   const manifest = await issueWithAdmin(decode(authority.adminCert), decode(authority.adminSeed), decode(authority.revokerSeed),
     grants, grants.map(proof), now);
   let directory = await createDirectory(manifest, authority, now);
+  assert.equal(Boolean(authority.eventDriven), directoryDeadlines(directory).eventDriven);
   const saveDirectory = () => {
     using db = openState(join(cwd, 'admin'));
     setMetadata(db, 'hosted:admin-directory', directory);

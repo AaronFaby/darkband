@@ -315,7 +315,7 @@ export function readRoomManifest(manifest: Manifest) {
 }
 
 // shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
-export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof, hosted = false): Promise<Room> {
+export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof, allowEventDriven = false): Promise<Room> {
   requireInteger(now);
   const { body, signature, data } = readRoomManifest(manifest);
   const own = ownProof === undefined ? undefined : requireProof(ownProof);
@@ -330,7 +330,7 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   // The administrator-signed genesis pins the revocation policy for all later revisions.
   const list = decode(data.list);
   const { eventDriven } = revocationInterval(list);
-  if (eventDriven && !hosted) throw new Error('Event-driven revocation requires a hosted directory');
+  if (eventDriven && !allowEventDriven) throw new Error('Event-driven revocation requires a hosted directory');
   const trust = new Trust(decode(master), eventDriven);
   await trust.update(admin, signer, list, now);
   const cutoff = trust.cutoff!;
