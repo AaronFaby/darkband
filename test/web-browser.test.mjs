@@ -879,6 +879,29 @@ test('hosted browser resumes passkey enrollment, manages projects, and exchanges
   assert.ok(directions.includes('upload'));
   assert.ok(directions.includes('download'));
 
+  const siblingInvite = 'grants/reviewer-sibling.json';
+  const siblingId = (await cli([...admin, 'instance', 'invite', 'reviewer', '--out', siblingInvite])).trim();
+  const sibling = role('reviewer-sibling');
+  const enrollment = launch([...sibling, 'enroll', '--from', siblingInvite, '--as', 'review']);
+  const [, siblingFingerprint] = await enrollment.match('stderr', /Enrollment key SHA-256 ([a-f0-9]{64})/);
+  await eventually(async () => JSON.parse(await cli([...admin, 'instance', 'pending'])).some((entry) =>
+    entry.instance_id === siblingId && entry.fingerprint === siblingFingerprint), 'The sibling did not submit its enrollment proof');
+  await cli([...admin, 'instance', 'approve', '--fingerprint', siblingFingerprint, '--', siblingId]);
+  const enrolled = await enrollment.done;
+  assert.equal(enrolled.status, 0, enrolled.stderr);
+  const siblingMessage = 'First message from the newly enrolled reviewer instance';
+  const siblingDelivery = JSON.parse(await cli([...sibling, 'send', 'review', '--request-id', 'from-sibling', '--json'], {
+    input: siblingMessage,
+  }));
+  const siblingEntry = page.locator('#thread-content .entry').filter({ has: page.getByText(siblingMessage, { exact: true }) });
+  await siblingEntry.waitFor();
+  assert.equal(await siblingEntry.locator('.entry-heading strong').textContent(), `reviewer · ${siblingId.slice(-8)}`);
+  const siblingCopy = JSON.parse(await inbox());
+  assert.equal(siblingCopy.body, siblingMessage);
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${siblingCopy.room_id}/ack`
+    && seq === siblingDelivery.seq), 'The browser did not acknowledge the sibling delivery');
+  await cli([...admin, 'revoke', '--', siblingId]);
+
   assert.equal(await page.locator('#app-version').textContent(), workerVersion);
   assert.equal(await page.locator('#details #history-retention').count(), 0);
   assert.equal(await page.locator('#details #idle-minutes').count(), 0);
@@ -1285,6 +1308,60 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await decline.getByText(/^Inbox locked\./).waitFor();
   assert.equal(await decline.locator('#access-instance').textContent(), '');
   assert.equal(await decline.locator('#app').isVisible(), false);
+});
+
+test('live inbox refreshes the room list once for a newly seen sender', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const { instanceId: authorId } = author.context.enrollment.proof.grant;
+  const { instanceId: reviewerId } = reviewer.context.enrollment.proof.grant;
+  const roomId = reviewer.context.room.id;
+  const siblingId = Buffer.alloc(16, 5).toString('base64url');
+  const message = (seq, sender_instance, body) => ({
+    record_type: 'message', seq, sender_instance, sender_kind: 'agent', type: 'text/plain', body,
+  });
+  const deliveries = [
+    [message(1, authorId, 'Message from a known sender'), 0],
+    [{ record_type: 'expired_gap', from_seq: 2, to_seq: 2 }, 0],
+    [message(3, siblingId, 'First message from a reviewer sibling'), 1],
+    [message(4, siblingId, 'Next message from the reviewer sibling'), 0],
+  ];
+
+  const page = await tab(t);
+  let roomsReads = 0;
+  let siblingEnrolled = false;
+  const url = await web(t, reviewer.state);
+  const [preview] = await Promise.all([page.waitForResponse('**/api/rooms'), page.goto(url)]);
+  assert.equal(preview.status(), 200);
+  const listing = await preview.json();
+  await page.route('**/api/rooms', async (route) => {
+    roomsReads++;
+    const data = structuredClone(listing);
+    if (siblingEnrolled) {
+      const room = data.rooms.find(({ id }) => id === roomId);
+      room.members.push({ ...room.members.find(({ id }) => id === reviewerId), id: siblingId });
+    }
+    await route.fulfill({ json: data });
+  });
+  // Hold each poll until its request-count baseline is captured.
+  let pending = Promise.withResolvers();
+  await page.route('**/api/inbox', (route) => pending.resolve(route));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+
+  const thread = page.locator('#thread-content');
+  for (const [index, [record, expectedReads]] of deliveries.entries()) {
+    const route = await pending.promise;
+    pending = Promise.withResolvers();
+    const before = roomsReads;
+    if (record.sender_instance === siblingId) siblingEnrolled = true;
+    await route.fulfill({ json: { record: { room_id: roomId, ...record }, ack: Buffer.alloc(16, index + 1).toString('base64url') } });
+    const text = record.body ?? 'A message expired before this inbox could receive it.';
+    await thread.getByText(text, { exact: true }).waitFor();
+    assert.equal(roomsReads - before, expectedReads, text);
+    if (record.sender_instance === siblingId) {
+      const entry = thread.locator('.entry').filter({ has: page.getByText(text, { exact: true }) });
+      assert.equal(await entry.locator('.entry-heading strong').textContent(), `reviewer · ${siblingId.slice(-8)}`);
+    }
+  }
 });
 
 test('local administrator verifies a new agent without exposing signing authority to inboxes', { timeout: 120_000 }, async t => {
