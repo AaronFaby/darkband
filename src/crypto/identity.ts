@@ -20,6 +20,7 @@ export type RevocationFields = {
 };
 
 const VERSION = 1;
+const EVENT_LIST = 2;
 const ADMIN = 1;
 const INSTANCE = 2;
 const REVOCATION_SIGNER = 3;
@@ -204,8 +205,9 @@ export async function signRevocationSigner(admin: Uint8Array, adminSeed: Uint8Ar
   return signChild(admin, adminSeed, REVOCATION_SIGNER, fields);
 }
 
-function requireListInterval(issuedAt: number, nextUpdate: number, signer: CertificateFields) {
-  requireInterval(issuedAt, nextUpdate, DAY);
+function requireListInterval(issuedAt: number, nextUpdate: number, signer: CertificateFields, eventDriven: boolean) {
+  requireInterval(issuedAt, nextUpdate, eventDriven ? 90 * DAY : DAY);
+  if (eventDriven && nextUpdate !== signer.expiresAt) throw new Error('Event-driven list must end at signer expiry');
   if (issuedAt < signer.validFrom || nextUpdate > signer.expiresAt) {
     throw new Error('Revocation list outlives signer interval');
   }
@@ -215,11 +217,11 @@ function listLength(instanceCount: number, serialCount: number) {
   return LIST_HEADER_BYTES + instanceCount * ID_BYTES + serialCount * SERIAL_ENTRY_BYTES + ML_DSA_SIGNATURE_BYTES;
 }
 
-export async function signRevocations(signerRecord: Uint8Array, signerSeed: Uint8Array, fields: RevocationFields) {
+export async function signRevocations(signerRecord: Uint8Array, signerSeed: Uint8Array, fields: RevocationFields, eventDriven = false) {
   const signer = readCertificate(copy(signerRecord, 'Revocation signer certificate', CERTIFICATE_BYTES), REVOCATION_SIGNER);
   const { sequence, issuedAt, nextUpdate } = fields;
   requireU53(sequence);
-  requireListInterval(issuedAt, nextUpdate, signer);
+  requireListInterval(issuedAt, nextUpdate, signer, eventDriven);
   const instances = new Map<string, Uint8Array>();
   const serials = new Map<string, { serial: Uint8Array; expiresAt: number }>();
   for (const id of fields.deniedInstanceIds) instances.set(idKey(id), id);
@@ -232,7 +234,7 @@ export async function signRevocations(signerRecord: Uint8Array, signerSeed: Uint
   }
   const record = new Uint8Array(listLength(instances.size, serials.size));
   const view = new DataView(record.buffer);
-  record[0] = VERSION;
+  record[0] = eventDriven ? EVENT_LIST : VERSION;
   record.set(signer.org, 1);
   record.set(signer.serial, 33);
   view.setBigUint64(49, BigInt(sequence));
@@ -270,13 +272,13 @@ function requireFreshList(issuedAt: number, nextUpdate: number, now: number) {
 type Certificate = ReturnType<typeof readCertificate>;
 
 export function revocationInterval(record: Uint8Array) {
-  if (record.length < listLength(0, 0) || record[0] !== VERSION) throw new Error('Invalid revocation list version or length');
+  if (record.length < listLength(0, 0) || (record[0] !== VERSION && record[0] !== EVENT_LIST)) throw new Error('Invalid revocation list version or length');
   const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
-  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65) };
+  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65), eventDriven: record[0] === EVENT_LIST };
 }
 
 function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate) {
-  const { issuedAt, nextUpdate } = revocationInterval(record);
+  const { issuedAt, nextUpdate, eventDriven } = revocationInterval(record);
   if (!equalBytes(record.subarray(1, 33), signer.org) || !equalBytes(record.subarray(33, 49), signer.serial)) {
     throw new Error('Revocation list does not match its signer');
   }
@@ -285,7 +287,7 @@ function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, si
   const instanceCount = view.getUint32(73);
   const serialCount = view.getUint32(77);
   if (record.length !== listLength(instanceCount, serialCount)) throw new Error('Invalid revocation list length');
-  requireListInterval(issuedAt, nextUpdate, signer);
+  requireListInterval(issuedAt, nextUpdate, signer, eventDriven);
   requireSignature(record, record.length - ML_DSA_SIGNATURE_BYTES, LIST_CONTEXT, signer.publicKey);
 
   const instances = new Set<string>();
@@ -329,7 +331,10 @@ export class Trust {
   // shortcut: revision history lives in memory until the client has durable local trust storage.
   #current?: ReturnType<typeof readRevocations> & { digest: Uint8Array };
 
-  constructor(masterPublicKey: Uint8Array) {
+  readonly #eventDriven: boolean;
+
+  constructor(masterPublicKey: Uint8Array, eventDriven = false) {
+    this.#eventDriven = eventDriven;
     this.#master = copy(masterPublicKey, 'Pinned master public key', KEY_BYTES);
     this.#org = digest(this.#master);
   }
@@ -381,7 +386,8 @@ export class Trust {
 
   async update(adminCert: Uint8Array, signerCert: Uint8Array, list: Uint8Array, now: number) {
     const listRecord = copy(list, 'Revocation list');
-    const { issuedAt, nextUpdate } = revocationInterval(listRecord);
+    const { issuedAt, nextUpdate, eventDriven } = revocationInterval(listRecord);
+    if (eventDriven !== this.#eventDriven) throw new Error('Revocation policy does not match the pinned mode');
     requireFreshList(issuedAt, nextUpdate, now);
     const { admin, child } = await this.#verifyChain(
       copy(adminCert, 'Admin certificate', CERTIFICATE_BYTES),

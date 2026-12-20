@@ -224,3 +224,16 @@ test('concurrent work uses detached bytes and cannot roll back committed revocat
   assert.equal(latest.status, 'fulfilled');
   await assert.rejects(trust.update(chain.admin, signerCert, earlier, now), /rollback/);
 });
+
+test('event-driven lists require a pinned policy and expire with the signer', async () => {
+  const { chain, signerCert, list } = await fixture;
+  const nextUpdate = signerFields.expiresAt;
+  const record = await signRevocations(signerCert, signer.privateSeed, { ...snapshotFields, nextUpdate }, true);
+  const trust = new Trust(master.publicKey, true);
+  await trust.update(chain.admin, signerCert, record, now + day);
+  await trust.verify(chain, agentId, instanceId, now + day);
+  await assert.rejects(new Trust(master.publicKey).update(chain.admin, signerCert, record, now), /policy/);
+  await assert.rejects(trust.update(chain.admin, signerCert, list, now), /policy/);
+  await assert.rejects(signRevocations(signerCert, signer.privateSeed, snapshotFields, true), /signer expiry/);
+  await assert.rejects(trust.update(chain.admin, signerCert, record, nextUpdate - 300), /not current/);
+});

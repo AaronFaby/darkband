@@ -45,6 +45,20 @@ class IdentityTest(TestCase):
     def make_list(self, **overrides):
         return sign_revocations(self.signer_cert, self.signer.private_seed, **(self.snapshot_fields | overrides))
 
+    def test_event_policy_is_pinned(self):
+        expiry = self.signer_fields["expires_at"]
+        record = self.make_list(event_driven=True, next_update=expiry)
+        trust = Trust(self.master.public_key, event_driven=True)
+        trust.update(self.chain.admin, self.signer_cert, record, NOW + DAY)
+        with self.assertRaises(ValueError):
+            self.trust.update(self.chain.admin, self.signer_cert, record, NOW)
+        with self.assertRaises(ValueError):
+            trust.update(self.chain.admin, self.signer_cert, self.list, NOW)
+        with self.assertRaises(ValueError):
+            self.make_list(event_driven=True, next_update=expiry - 1)
+        with self.assertRaises(ValueError):
+            trust.update(self.chain.admin, self.signer_cert, record, expiry - 300)
+
     def test_canonical_signing_bytes_and_pinned_principal(self):
         records = (
             (self.chain.admin, 2068, "c2e5f7bd0abc979f727818fe3c0d0e3ccc1d090b576b60412c555e0e9c9855d9"),

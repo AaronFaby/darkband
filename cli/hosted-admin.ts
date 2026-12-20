@@ -27,6 +27,7 @@ interface Admin extends Authority {
   retention?: Retention;
   allowCoHosted?: true;
   allowHumans?: true;
+  eventDriven?: true;
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
@@ -75,7 +76,7 @@ function requireUnused(db: DatabaseSync): void {
 
 export async function initializeHosted(
   db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
-  allowCoHosted = false, allowHumans = false,
+  allowCoHosted = false, allowHumans = false, dailyRefresh = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
   const policy = requireRetention(retention);
@@ -119,6 +120,7 @@ export async function initializeHosted(
         ...(policy === 'persistent' ? { retention: policy } : {}),
         ...(allowCoHosted ? { allowCoHosted: true } : {}),
         ...(allowHumans ? { allowHumans: true } : {}),
+        ...(dailyRefresh ? {} : { eventDriven: true }),
       };
       admin = transaction(db, () => {
         requireUnused(db);
@@ -131,6 +133,7 @@ export async function initializeHosted(
       for (const privateSeed of [seed, master.privateSeed, administrator.privateSeed, revoker.privateSeed]) privateSeed.fill(0);
     }
   }
+  if (dailyRefresh && admin.eventDriven) throw new Error('This organization already uses event-driven revocation');
   if (admin.relay !== relay) throw new Error('This state directory already has a different relay');
   if (members !== undefined && admin.invites.length !== members) throw new Error('This room already has a different member count');
   if (fallbackDays !== undefined && admin.fallbackDays !== fallbackDays) throw new Error('This room already has a different fallback policy');
@@ -139,6 +142,9 @@ export async function initializeHosted(
   if ((admin.allowHumans === true) !== allowHumans) throw new Error('This room already has a different human membership policy');
   for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
+  console.error(admin.eventDriven
+    ? 'Event-driven revocation. Upgrade all participants before enrollment. A relay can hide a revocation until credentials expire.'
+    : 'Daily revocation lists. Keep the refresh schedule running.');
   console.error(`Keep ${masterPath} offline after initialization`);
 }
 
@@ -711,13 +717,20 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     if (proofs.some((proof) => proof === null)) throw new Error('All configured agents must submit enrollment proofs first');
     const approved = proofs as Proof[];
     check(approved);
+    if (admin.eventDriven) {
+      const health = await fetch(admin.relay + '/health', { redirect: 'error', signal: AbortSignal.timeout(10000) });
+      await health.body?.cancel();
+      if (!health.ok || health.headers.get('X-Darkband-Event-Revocation') !== '1') {
+        throw new Error('Upgrade the relay for event-driven revocation before approving enrollment');
+      }
+    }
     const adminSeed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
     const revokerSeed = decode(admin.revokerSeed, ML_DSA_SEED_BYTES);
     try {
       const now = nowSeconds();
       const manifest = await issueWithAdmin(decode(admin.adminCert), adminSeed, revokerSeed,
         admin.invites.map(({ grant }) => grant), approved, now, admin.fallbackDays, admin.retention,
-        admin.allowCoHosted === true, admin.allowHumans === true);
+        admin.allowCoHosted === true, admin.allowHumans === true, admin.eventDriven === true);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
         const concurrent = adminDirectoryState<Directory>(db, directoryKey);
@@ -877,6 +890,10 @@ export async function setSenderQuarantine(db: DatabaseSync, instance: string, ac
 }
 
 export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<void> {
+  const { eventDriven, list } = directoryDeadlines(wantedDirectory(db));
+  if (eventDriven && (follow || nowSeconds() < list - CLOCK_SKEW)) {
+    throw new Error('No scheduled refresh is needed for event-driven revocation. Use publish to retry a pending change.');
+  }
   for (;;) {
     try {
       await revise(db, 'refresh');

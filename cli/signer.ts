@@ -112,6 +112,9 @@ export async function initializeSigner(db: DatabaseSync, workspace: string, outp
   const admin = metadata<Identity>(db, 'hosted:admin');
   if (!admin) throw new Error('Initialize hosted administrator state with init --remote first');
   const { masterHash, relay, revokerSeed } = admin;
+  const snapshot = metadata<Directory>(db, directoryKey);
+  if (!snapshot) throw new Error('Approve hosted enrollment before initializing a signer');
+  if (directoryDeadlines(snapshot).eventDriven) throw new Error('Event-driven revocation does not use a refresh signer workspace');
   const contains = (parent: string, child: string) => {
     const path = relative(parent, child);
     return path !== '..' && !path.startsWith('../');
@@ -134,8 +137,6 @@ export async function initializeSigner(db: DatabaseSync, workspace: string, outp
     adminDirectoryState(db, directoryKey);
     return;
   }
-  const snapshot = metadata<Directory>(db, directoryKey);
-  if (!snapshot) throw new Error('Approve hosted enrollment before initializing a signer');
   await verifyDirectory(snapshot, masterHash, directoryDeadlines(snapshot).issuedAt);
   openState(destination, 'signer').close();
   attach(db, destination);

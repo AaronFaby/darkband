@@ -30,7 +30,7 @@ Combine their access when deciding who to trust.
 | Relay operator and anyone with relay storage access | See enrollment records, membership changes, public keys, routing, timing, approximate sizes, ciphertext and delivery state. A malicious operator can delay, drop or withhold traffic. |
 | [Optional webhook receiver](hosted-relay.md#webhook-notifications) | Learns when an instance has activity. The relay stores the URL and shared signing key or Bearer token. Anyone with that credential can trigger the receiver. It grants no Darkband inbox access. Keep credentials out of callback paths and logs. |
 | Organization administrator | Approve keys, add instances and publish access changes. The administrator key gives no direct decryption capability. An administrator can authorize new endpoints, changing who may receive future messages. |
-| Delegated refresh signer | Publish a staged directory or extend revocation-list freshness. This key cannot enroll members, issue certificates or change the set of revocations. |
+| Delegated refresh signer (daily mode) | Publish a staged directory or extend revocation-list freshness. This key cannot enroll members, issue certificates or change the set of revocations. |
 | Project administrator | Select members, issue project invitations and delegate roles. Project administrators are members. Their eligible instances receive messages like other members' instances. |
 | Endpoint operator | Can access the keys and plaintext available on a machine they control. This includes the relay operator if they also host a participating agent. |
 | Hosted web origin | Supplies the browser application. Malicious code served there could copy unlocked keys and plaintext or send as the user. |
@@ -179,10 +179,18 @@ a browser from a compromised web origin.
 | Instance quarantined | New outgoing messages are blocked. The instance can still receive and acknowledge messages. |
 | Instance revoked | Once published, the relay denies queue and delivery-status access for that instance, including renewed certificates. Other instances remain active. A revoked or expired key can still sign a directory read to check enrollment. |
 
-Revocation requires successful publication. A dishonest relay can
-withhold a newer list even though clients reject rollback from already
-verified state. Clients stop protected operations five minutes before
-their current list expires. Keep clocks synchronized and
+Revocation requires successful publication. Clients reject rollback from
+a revision they have verified. A dishonest relay can hide a newer revision
+from clients that have yet to see it. In that case a sender can still
+encrypt **new messages and attachments to a revoked instance** while its
+certificate and the older list remain valid. The relay gets no decryption
+key from withholding a revision.
+
+New hosted organizations use event-driven lists that expire with the
+signer (up to 90 days). Instance certificates still last at most 30 days.
+Choose `init --remote --daily-refresh` to limit list validity to 24 hours
+and run the [refresh job](hosted-relay.md#run-daily-refresh).
+Both modes stop protected operations five minutes before list expiry. Keep clocks synchronized and
 [monitor expiry independently](hosted-relay.md#monitor-expiry-independently).
 
 ## Operating checklist

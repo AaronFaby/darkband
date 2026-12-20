@@ -9,6 +9,7 @@ from typing import NamedTuple
 from .mldsa import MLDSA_SIGNATURE_SIZE, generate_signing_keypair, sign, verify
 
 _VERSION = 1
+_EVENT_LIST = 2
 _ADMIN = 1
 _INSTANCE = 2
 _REVOCATION_SIGNER = 3
@@ -157,19 +158,21 @@ def sign_revocation_signer(
     return _sign_as(body, _CERT_CONTEXT, admin_seed, admin.public_key)
 
 
-def _require_list_interval(issued_at: int, next_update: int, signer: _Certificate) -> None:
-    _require_interval(issued_at, next_update, _DAY)
+def _require_list_interval(issued_at: int, next_update: int, signer: _Certificate, event_driven: bool) -> None:
+    _require_interval(issued_at, next_update, 90 * _DAY if event_driven else _DAY)
+    if event_driven and next_update != signer.expires_at:
+        raise ValueError("Event-driven list must end at signer expiry")
     if issued_at < signer.valid_from or next_update > signer.expires_at:
         raise ValueError("Revocation list outlives signer interval")
 
 
 def sign_revocations(
     signer_cert: bytes, signer_seed: bytes, *, sequence: int, issued_at: int, next_update: int,
-    denied_instance_ids: Sequence[bytes], revoked_serials: Sequence[tuple[bytes, int]],
+    denied_instance_ids: Sequence[bytes], revoked_serials: Sequence[tuple[bytes, int]], event_driven: bool = False,
 ) -> bytes:
     signer = _read_certificate(signer_cert, _REVOCATION_SIGNER)
     _require_u53(sequence)
-    _require_list_interval(issued_at, next_update, signer)
+    _require_list_interval(issued_at, next_update, signer, event_driven)
     instances = tuple(denied_instance_ids)
     entries = tuple(revoked_serials)
     for instance_id in instances:
@@ -180,7 +183,7 @@ def sign_revocations(
     if len(set(instances)) != len(instances) or len(dict(entries)) != len(entries):
         raise ValueError("Duplicate revocation entry")
     header = _LIST_HEADER.pack(
-        _VERSION, signer.org, signer.serial, sequence, issued_at, next_update, len(instances), len(entries),
+        _EVENT_LIST if event_driven else _VERSION, signer.org, signer.serial, sequence, issued_at, next_update, len(instances), len(entries),
     )
     body = header + b"".join(sorted(instances)) + b"".join(_SERIAL_ENTRY.pack(*entry) for entry in sorted(entries))
     return _sign_as(body, _LIST_CONTEXT, signer_seed, signer.public_key)
@@ -196,18 +199,18 @@ def _require_fresh_list(issued_at: int, next_update: int, now: int) -> None:
         raise ValueError("Revocation list is not current")
 
 
-def _read_revocations(record: bytes, admin: _Certificate, signer: _Certificate, now: int) -> _Revocations:
+def _read_revocations(record: bytes, admin: _Certificate, signer: _Certificate, now: int, event_driven: bool) -> _Revocations:
     _require_bytes(record, "revocation list")
     if len(record) < _LIST_HEADER.size + MLDSA_SIGNATURE_SIZE:
         raise ValueError("Invalid revocation list length")
     version, org, signer_serial, sequence, issued_at, next_update, instance_count, serial_count = _LIST_HEADER.unpack_from(record)
-    if version != _VERSION or org != signer.org or signer_serial != signer.serial:
+    if version != (_EVENT_LIST if event_driven else _VERSION) or org != signer.org or signer_serial != signer.serial:
         raise ValueError("Invalid revocation list version or signer")
     serial_offset = _LIST_HEADER.size + instance_count * _ID_SIZE
     if len(record) != serial_offset + serial_count * _SERIAL_ENTRY.size + MLDSA_SIGNATURE_SIZE:
         raise ValueError("Invalid revocation list length")
     _require_u53(sequence)
-    _require_list_interval(issued_at, next_update, signer)
+    _require_list_interval(issued_at, next_update, signer, event_driven)
     _require_fresh_list(issued_at, next_update, now)
     _require_signature(record, _LIST_CONTEXT, signer.public_key)
 
@@ -241,7 +244,8 @@ def _require_current_certificate(cert: _Certificate, now: int) -> None:
 class Trust:
     """Verify identities with the pinned organization key and current revocations."""
 
-    def __init__(self, master_public_key: bytes):
+    def __init__(self, master_public_key: bytes, *, event_driven: bool = False):
+        self._event_driven = event_driven
         _require_bytes(master_public_key, "pinned master public key", _KEY_SIZE)
         self._master = master_public_key
         self._org = sha256(master_public_key).digest()
@@ -269,7 +273,7 @@ class Trust:
 
     def update(self, admin_cert: bytes, signer_cert: bytes, revocations: bytes, now: int) -> None:
         admin, signer = self._verify_chain(admin_cert, signer_cert, _REVOCATION_SIGNER, now)
-        candidate = _read_revocations(revocations, admin, signer, now)
+        candidate = _read_revocations(revocations, admin, signer, now, self._event_driven)
         with self._lock:
             current = self._current
             if current:

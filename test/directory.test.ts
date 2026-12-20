@@ -13,7 +13,7 @@ import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, dir
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
-import { decode, encode, issue, prove, readRoomManifest, relayOrigin, requireAgentName, requireGrant, type Grant, type Proof } from '../src/local.ts';
+import { decode, encode, issue, issueWithAdmin, verifyRoom, prove, readRoomManifest, relayOrigin, requireAgentName, requireGrant, type Grant, type Proof } from '../src/local.ts';
 
 const day = 86400;
 const now = 1_780_000_000;
@@ -818,4 +818,21 @@ test('rotation rejects foreign, out-of-sequence, reused and retired admin creden
     body.certificates[0][1] = encode(compactInstanceCertificate(decode(directoryCertificate(retired, 0))));
   }, seed(71));
   await assert.rejects(verifyDirectory(forged, masterHash, now + 2, rotated), /issuer/);
+});
+
+test('event-driven directories require hosted verification and retain denials across signer rotation', async () => {
+  const { data: { admin } } = readRoomManifest((await fixture).manifest);
+  const manifest = await issueWithAdmin(decode(admin), seed(2), seed(3), grants, proofs, now, 0, undefined, false, false, true);
+  await assert.rejects(verifyRoom(manifest, now), /hosted directory/);
+  const initial = await createDirectory(manifest, authority, now);
+  await verifyDirectory(initial, masterHash, now + day);
+  await assert.rejects(refreshDirectory(initial, authority.revokerSeed, masterHash, now + day), /disabled/);
+  const revoked = await reviseDirectory(initial, authority, 'revoke', 1, now + day);
+  const renewed = await reviseDirectory(revoked, authority, 'renew', 0, now + 65 * day);
+  const deadlines = directoryDeadlines(renewed);
+  assert.equal(deadlines.signer, deadlines.list);
+  assert.ok(deadlines.signer > directoryDeadlines(initial).signer);
+  const room = await verifyDirectory(renewed, masterHash, now + 66 * day, revoked);
+  assert.deepEqual(room.trust.revocations!.deniedInstanceIds.map(encode), [grants[1].instanceId]);
+  await assert.rejects(verifyDirectory(initial, masterHash, now + day, revoked));
 });

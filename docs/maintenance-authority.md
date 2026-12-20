@@ -1,6 +1,6 @@
 # Maintenance authority security design
 
-**Phase 2 proposal for review.** No authority service, delegation format or deployment change ships with this document. Today, follow the [operator guide](hosted-relay.md#automatic-renewal). New hosted CLI profiles can install a verified renewal on use. Only the administrator can issue it. Upgrade every administrator writer before relying on the new batch expiry rule. An older administrator can still issue a renewal after expiry.
+**Deferred proposal for daily refresh.** New hosted organizations use [event-driven revocation](hosted-relay.md#keep-the-signed-list-current) by default and need no separate freshness authority. No authority service, delegation format or deployment change ships with this document. Today, follow the [operator guide](hosted-relay.md#automatic-renewal). New hosted CLI profiles can install a verified renewal on use. Only the administrator can issue it. Upgrade every administrator writer before relying on the new batch expiry rule. An older administrator can still issue a renewal after expiry.
 
 ## Goal and limit
 
