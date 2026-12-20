@@ -584,7 +584,7 @@ test('hosted CLI renews due certificates and installs them only on opted-in or n
     using db = new DatabaseSync(join(cwd, 'author/state.sqlite'));
     assert.equal(db.prepare('DELETE FROM metadata WHERE name = ?').run('hosted:accepted-directory').changes, 1);
   }
-  const denial = /validity interval|Revoked instance/;
+  const denial = /Revoked instance/;
   await run(install(author, 'unpublished-renewal.json'), { failure: denial });
   assert.deepEqual(meta('author', 'hosted:accepted-directory'), pruned);
   assert.equal(installed(author), directoryCertificate(second, 0));

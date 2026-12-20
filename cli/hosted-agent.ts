@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { directoryCertificate, directoryDeadlines, directoryRoom, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
@@ -83,6 +83,9 @@ async function applyDirectory(
     if (!accepted) continue;
 
     // Record verified denials before failing authorization.
+    if (room.trust.revocations?.deniedInstanceIds.some((id) => encode(id) === enrollment.proof.grant.instanceId)) {
+      throw new RevokedCertificateError('Revoked instance. Contact your administrator.');
+    }
     const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds()).catch((error: unknown) => {
       if (error instanceof CertificateValidityError && nowSeconds() >= certificateMetadata(member.chain.instance).expiresAt) {
         throw new CertificateValidityError(expiredMessage);

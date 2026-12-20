@@ -213,7 +213,9 @@ async function makeAccess(profile: Profile, seed: Uint8Array<ArrayBuffer>, write
         throw new CertificateValidityError();
       }
     } catch (error) {
-      if (error instanceof RevokedCertificateError) throw new AccessDenied('The administrator revoked this browser identity');
+      if (error instanceof RevokedCertificateError || room.trust.revocations?.deniedInstanceIds.some((id) => encode(id) === instance)) {
+        throw new AccessDenied('The administrator revoked this browser identity');
+      }
       if (error instanceof CertificateValidityError) throw new AccessDenied('This browser’s membership certificate is no longer current. Keep this profile and ask the administrator to review this instance for renewal.');
       throw new AccessDenied('This browser’s membership could not be verified');
     }
