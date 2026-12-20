@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { certificateMetadata, RevocationListFreshnessError } from '../src/crypto/identity.ts';
+import { certificateMetadata, CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { directoryCertificate, directoryDeadlines, directoryRoom, sameDirectory, serialOrder, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInvite, type Invite } from '../src/enrollment.ts';
@@ -22,6 +22,7 @@ export interface HostedEnrollment {
 }
 
 const enrollmentKey = 'hosted:enrollment';
+const expiredMessage = 'Instance certificate expired. Ask the administrator to review and renew this instance individually.';
 const directoryKey = 'hosted:accepted-directory';
 
 export class HostedDirectoryChangedError extends RelayUnavailableError {}
@@ -42,8 +43,15 @@ function checkOrigin(room: Room, enrollment: HostedEnrollment): number {
   return own;
 }
 
+class StaleDirectoryError extends RelayUnavailableError {
+  constructor(cause: RevocationListFreshnessError) {
+    super(cause);
+    this.message = 'Revocation list is not current. Check the clock and ask the administrator to run darkband refresh. Keep this profile.';
+  }
+}
+
 function retryStaleList(error: unknown): never {
-  if (error instanceof RevocationListFreshnessError) throw new RelayUnavailableError(error);
+  if (error instanceof RevocationListFreshnessError) throw new StaleDirectoryError(error);
   throw error;
 }
 
@@ -75,11 +83,19 @@ async function applyDirectory(
     if (!accepted) continue;
 
     // Record verified denials before failing authorization.
-    const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds()).catch(retryStaleList);
+    if (room.trust.revocations?.deniedInstanceIds.some((id) => encode(id) === enrollment.proof.grant.instanceId)) {
+      throw new RevokedCertificateError('Revoked instance. Contact your administrator.');
+    }
+    const verified = await room.trust.verify(member.chain, member.agentId, member.instanceId, nowSeconds()).catch((error: unknown) => {
+      if (error instanceof CertificateValidityError && nowSeconds() >= certificateMetadata(member.chain.instance).expiresAt) {
+        throw new CertificateValidityError(expiredMessage);
+      }
+      return retryStaleList(error);
+    });
     const assertValidity = () => {
       const current = nowSeconds();
       if (current >= room.cutoff) throw new RelayUnavailableError(new Error('The signed revocation list is at its freshness cutoff'));
-      if (current >= verified.expiresAt) throw new Error('Instance certificate expired. Install a renewal');
+      if (current >= verified.expiresAt) throw new CertificateValidityError(expiredMessage);
     };
     const authorized = transaction(db, () => {
       if (!sameDirectory(candidate, metadata<Directory>(db, directoryKey))) return false;
@@ -123,8 +139,15 @@ export function setCertificateAutoRenew(db: DatabaseSync, enrollment: HostedEnro
 }
 
 export async function currentHostedRoom(db: DatabaseSync, enrollment: HostedEnrollment) {
-  const directory = await fetchDirectory(enrollment);
-  return applyDirectory(db, enrollment, directory as Directory);
+  const read = async () => applyDirectory(db, enrollment, await fetchDirectory(enrollment) as Directory);
+  try {
+    return await read();
+  } catch (error) {
+    // Retry only the read, before the caller can perform a protected operation.
+    if (!(error instanceof StaleDirectoryError)) throw error;
+    await sleep(1000);
+    return read();
+  }
 }
 
 async function fetchDirectory(enrollment: HostedEnrollment) {
@@ -155,7 +178,7 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
     const seed = randomBytes(ML_DSA_SEED_BYTES);
     try {
       const created: HostedEnrollment = {
-        hosted: true, masterHash, alias, seed: encode(seed), proof: prove(grant, seed, nowSeconds()), invite: submitted,
+        hosted: true, autoRenew: true, masterHash, alias, seed: encode(seed), proof: prove(grant, seed, nowSeconds()), invite: submitted,
       };
       storeMetadata(db, enrollmentKey, created);
       return created;

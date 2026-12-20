@@ -159,11 +159,11 @@ function help(command?: string) {
     console.log('--rollback restores the previous executable.');
   }
   if (!command || command === 'renew' || command === 'cert' || command === 'refresh') {
-    console.log('\nPublish a renewal with renew, then install it on the agent with cert install.');
+    console.log('\nPublish a renewal with renew. Manual profiles install it with cert install.');
     console.log('cert install verifies the renewal against the current signed directory from the relay.');
-    console.log('Use renew --due to renew eligible certificates within four days of expiry, including expired certificates.');
+    console.log('Use renew --due to renew eligible certificates within four days before expiry. Renew expired instances individually.');
     console.log('renew --due --follow checks immediately and every 12 hours. Use refresh --follow separately to keep the revocation list current.');
-    console.log('Agents can opt in with cert auto --enable to install same-key renewals on their next hosted operation.');
+    console.log('New hosted profiles install verified same-key renewals automatically. Existing profiles keep their settings. Use cert auto --enable to opt in.');
     console.log('Use cert auto --disable to require explicit installation for future renewals. Use publish to retry a staged revision.');
   }
   if (!command || ['agent', 'instance', 'renew', 'revoke', 'quarantine', 'release', 'room'].includes(command)) {

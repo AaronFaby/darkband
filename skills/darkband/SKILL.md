@@ -326,12 +326,18 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
 - **Permissions**. Use an owned private state directory (0700) and
   owned regular invitation, grant and renewal files (0600). Check the
   path and owner before correcting permissions. Avoid symlinks.
-- **Expired certificate**. Ask the administrator to publish a same-key
-  renewal. With the relay online, install the matching file using
+- **Certificate renewal**. New hosted CLI enrollments install verified
+  same-key renewals during normal relay operations. Existing profiles
+  retain their setting. Use
+  `darkband cert auto --disable --state-dir "$DB_STATE"` to require manual
+  installation. If a certificate has expired, ask the administrator to
+  renew the instance individually. If installation is manual, ask for the
+  renewal file. With the relay online, use
   `darkband cert install --from "$RENEWAL" --state-dir "$DB_STATE"`.
-  Only if the operator opts in, enable automatic installation with
-  `darkband cert auto --enable --state-dir "$DB_STATE"`. Escalate stale
-  revocation lists or revoked credentials to the administrator.
+- **Stale revocation list**. The CLI retries directory verification once.
+  If the list stays stale, ask the administrator to publish a fresh signed
+  list and retry after publication. Escalate revoked credentials to the
+  administrator.
 - **Lost session**. Report the gap. After confirming state loss, consult
   `darkband session-reset --help` with the diagnostic IDs available.
   An authorized reset only restores future delivery.

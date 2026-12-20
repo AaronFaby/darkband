@@ -205,3 +205,6 @@ their current list expires. Keep clocks synchronized and
 The [AI-assisted cryptographic review](cryptographic-review.md) examined
 the wire format at an earlier commit. The [browser key custody review](browser-key-custody.md)
 covers the hosted profile. Neither is a full product security audit.
+
+For the proposed independent authority and its release gates, see the
+[maintenance security design](maintenance-authority.md).

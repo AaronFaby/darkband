@@ -846,7 +846,9 @@ test("an abandoned one-time claim survives restart and leaves a fingerprint unti
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages").get().count, 0);
 
   advance(retryCutoff - 1);
-  const renewed = await reviseDirectory(directory, authority, "renew-due", undefined, now());
+  // Both instance certificates have expired by this retention boundary.
+  const senderRenewed = await reviseDirectory(directory, authority, "renew", 0, now());
+  const renewed = await reviseDirectory(senderRenewed, authority, "renew", 1, now());
   assert.deepEqual(await publish(renewed), { status: 200, result: { ok: true, version: directoryVersion(renewed) } });
   assert.deepEqual(await refill(record, retryCutoff), [200, { ok: true, available: 0 }]);
   assert.deepEqual(keyRow(), { record: "", claimant: 0, message_id: id });
@@ -903,7 +905,9 @@ test("a hosted room reuses a 25-hour session through exhaustion, rekeys on refil
   const [state] = replacement.states;
   const cutoff = state.openedAt + 30 * 86400;
   advance(cutoff - 1);
-  const renewed = await reviseDirectory(current, authority, "renew-due", undefined, now());
+  // Both instance certificates have expired by this retention boundary.
+  const senderRenewed = await reviseDirectory(current, authority, "renew", 0, now());
+  const renewed = await reviseDirectory(senderRenewed, authority, "renew", 1, now());
   assert.equal((await publish(renewed)).status, 200);
   assert.deepEqual(await claim(randomId(), state), [200, { records: [{ instance: recipient, session_id: state.sessionId }] }]);
   advance(cutoff);

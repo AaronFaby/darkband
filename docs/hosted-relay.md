@@ -1244,9 +1244,10 @@ second administrator from an older backup or edit the databases to resume.
 Check the monitor before treating the rotation as complete. Keep the
 administrator database and any bound signer database together. Restoring
 an old copy can conflict with a revision the relay has already accepted.
-If credentials have already expired, install the new administrator
-certificate, then run `darkband renew --due --state-dir "$admin"` and
-follow the [installation procedure](#automatic-renewal) on each host.
+After installing the new administrator certificate, run
+`darkband renew --due --state-dir "$admin"` for still-valid instances
+that need renewal. [Renew expired instances individually](#renew-or-revoke)
+after confirming they should regain access.
 Rotation cannot recover a lost master key or extend message retention.
 
 ## Monitor expiry independently
@@ -1397,8 +1398,9 @@ builds reject a directory that contains the new field.
 
 ## Automatic renewal
 
-Issuance and installation run on different hosts. First, on each enrolled
-instance that should install renewals automatically, run
+New hosted CLI enrollments install verified renewals during normal relay
+operations. Existing enrollments keep their current setting. To enable
+automatic installation on an existing profile, run
 
 ```sh
 darkband cert auto --enable --state-dir "$backend"
@@ -1406,17 +1408,22 @@ darkband cert auto --enable --state-dir "$backend"
 
 The setting persists across restarts. The next hosted operation checks
 the signed directory against the pinned organization and saved history.
-It can install a current certificate for the same instance and key.
+It can install a current certificate for the same instance and key,
+including after time offline.
 Both automatic and manual installation require a higher serial when
 replacing an installed certificate, even if the saved directory is missing.
 Keep the directory history so the client can also detect a rollback
 to a revision that predates a revocation.
 Revocation still blocks access. To require a renewal file again, run
 `darkband cert auto --disable --state-dir "$backend"`. This keeps the
-current certificate installed.
+current certificate installed. The browser installs eligible renewals
+during use. See [browser access recovery](browser.md#returning-and-recovering-access)
+if its certificate expires.
 
-On the administrator host, run a single check or supervise the second
-command for continuous operation.
+The administrator still issues and publishes renewals. Upgrade the
+administrator CLI first. Earlier versions of `renew --due` can also
+renew expired instances. Run a single check on the administrator host
+or supervise the second command for continuous operation.
 
 ```sh
 darkband renew --due --state-dir "$admin"
@@ -1424,8 +1431,13 @@ darkband renew --due --follow --state-dir "$admin"
 ```
 
 The administrator checks immediately and, with `--follow`, every 12 hours.
-It renews unrevoked instances with four days or less remaining, including
-expired instances, when the new certificate extends their validity.
+After a successful check, `refresh` and `renew --due` warn on standard
+error about instances due within four days, expired instances and the
+administrator's final 30 days. These are local warnings. Keep the
+[independent monitor](#monitor-expiry-independently) for publication failures.
+It renews valid, unrevoked instances with four days or less remaining
+when the new certificate extends their validity. Recover an expired
+instance through [individual renewal](#renew-or-revoke).
 It also extends the revocation signer's certificate at the same threshold.
 If the relay rejects a pending enrollment and the administrator clears
 the draft, renewal continues for the existing roster. An unresolved
@@ -1435,23 +1447,25 @@ within the last five minutes or after expiry fails because a new list
 can no longer meet the freshness requirement. Keep the
 [revocation list current](#keep-the-signed-list-current) separately.
 
-**The batch covers the entire organization.** An instance that still
+**The batch covers the entire organization.** A CLI instance that
 requires manual installation will pause when it sees its new certificate.
-Enable automatic installation on that host before the next operation,
-or use the manual procedure below. For a fleet that requires individual
-approval, continue renewing one instance at a time.
+Use the manual procedure below. For a fleet that requires individual
+issuance approval, continue renewing one instance at a time.
 
 ## Renew or revoke
 
 Renew the author's certificate on the administrator host before its
-30-day validity ends. An expired instance can also recover through this
-path. Transfer the renewal file through the provisioning channel.
+30-day validity ends. To restore access for an expired, unrevoked
+instance, confirm it should return and renew it individually.
 
 ```sh
 darkband renew author --state-dir "$admin" --out "$HOME/author-renewal.json"
 ```
 
-On the author host, run
+After publication, the browser and CLI profiles with automatic
+installation can pick up the renewal on their next operation. For a CLI
+profile that requires manual installation, transfer the file through
+the provisioning channel. On the author host, run
 
 ```sh
 darkband cert install --from "$HOME/author-renewal.json"
@@ -1468,13 +1482,12 @@ when it returns.
 The inbox command replenishes one-time prekeys after a long absence.
 The instance ID and public key stay the same. The session keeps its
 original certificate hashes across renewal. Clients check current
-authorization even when opening delayed traffic. If a sender's certificate expires while
-messages are queued, `inbox --follow` waits for a valid renewal. A one-shot
-inbox can be retried after the administrator publishes the renewal.
+authorization even when opening delayed traffic. After the administrator
+publishes a renewal and any required manual installation is complete,
+retry a one-shot inbox or start the follower again if it stopped.
 
 Choose a new output filename for each renewal. Retry with the original
-path to resume an interrupted renewal. Once published, the agent must
-install the new certificate before resuming normal operations.
+path to resume an interrupted renewal.
 The directory keeps the original and latest certificate for every instance.
 Signed [history checkpoints](identity.md#signed-certificate-history) let returning
 clients verify continuity after older renewals expire. Avoid repeated
