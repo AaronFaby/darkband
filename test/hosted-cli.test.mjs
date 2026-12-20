@@ -1899,6 +1899,18 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   assert.deepEqual(jsonSignals(offline.stdout), [{ ...signals.transport, status: 'unavailable' }, listWarning, signals.chain]);
 });
 
+test('a hosted follower with persistent identities wakes on a new enrollment', {
+  skip: Boolean(binary), timeout: 60000,
+}, async (t) => {
+  const harness = await clockedHosted(t, { identityPolicy: 'persistent', dailyRefresh: false });
+  const following = harness.start([...inbox(reviewer), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
+  await following.match('stderr', /WebSocket connected 1\n[\s\S]*?\/pull HTTP 200\n/);
+
+  await inviteAndApprove(harness, ['--state-dir', 'sibling'], 'sibling.json');
+  await following.match('stderr', /\/pull HTTP 200\n[\s\S]*?WebSocket wake 1\n[\s\S]*?\/pull HTTP 200\n/);
+  await following.stop();
+});
+
 test('a hosted follower shares send and room state and releases its inbox lock after a crash', {
   skip: Boolean(binary), timeout: 60000,
 }, async (t) => {

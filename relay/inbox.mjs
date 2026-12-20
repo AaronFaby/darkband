@@ -1,4 +1,4 @@
-import { certificateMetadata } from "../src/crypto/identity.ts";
+import { certificateMetadata, CLOCK_SKEW, NO_EXPIRY } from "../src/crypto/identity.ts";
 import { encode } from "../src/local.ts";
 
 const MAX_WAKE_ATTEMPTS = 6;
@@ -33,6 +33,8 @@ export class Inbox {
     let deadline = Infinity;
     for (const socket of this.#openSockets()) {
       const at = socket.deserializeAttachment()?.deadline;
+      // Persistent sockets still check revocations on wake, but their year-9999 cutoff exceeds the Worker alarm range.
+      if (at === NO_EXPIRY - CLOCK_SKEW) continue;
       deadline = Math.min(deadline, at ?? Math.floor(Date.now() / 1000));
     }
     return deadline;
