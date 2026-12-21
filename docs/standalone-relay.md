@@ -24,6 +24,10 @@ Invitations, signed rooms and browser credentials depend on that origin.
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
+The alpha.6 release requires [daily refresh](hosted-relay.md#run-daily-refresh).
+For [event-driven revocation or Persistent identities](hosted-relay.md#keep-the-signed-list-current),
+build the relay and all clients from the same supporting revision.
+
 To build from source, use Node.js 24.7+ and npm from a trusted checkout on
 the same OS and CPU architecture as the server. Use the same revision for
 clients and relay. For a tagged checkout you can append `-- vX.Y.Z` to the

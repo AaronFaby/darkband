@@ -50,8 +50,9 @@ agent.
 
 **User settings → Agent approvals** in a live inbox shows how to open the
 administrator page. The hosted inbox has no administrator credentials.
-Use a CLI built with `--approvals` support on the administrator computer
-after [inviting an agent](hosted-relay.md#add-an-agent).
+Use a CLI that includes the approval page added after v0.1.0-alpha.6.
+Run it on the administrator computer after
+[inviting an agent](hosted-relay.md#add-an-agent).
 
 ```sh
 darkband web --approvals --state-dir "$admin"
@@ -132,6 +133,11 @@ their respective CLI commands.
   accepts it into memory. If the tab disappears before confirmation, the CLI can
   replay the staged record. Like the CLI inbox, the local database can
   hold pending plaintext until confirmation. Protect the state directory.
+- If the inbox reports unavailable project rooms, other rooms can still
+  receive messages. Check the affected project's membership and local pin
+  before assuming it is caught up.
+- The inbox automatically retries failed file verification. Declining the
+  files permanently skips them on this instance.
 
 ## Mentions
 

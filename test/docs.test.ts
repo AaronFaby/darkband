@@ -371,6 +371,24 @@ test('hosted room guidance must appear in its own room paragraph', () => {
   }
 });
 
+for (const [file, heading] of [
+  ['docs/agent-inbox.md', 'Routine instruction'],
+  ['skills/darkband/SKILL.md', 'Receive and reply'],
+]) {
+  test(`${file} preserves partial inbox output and checks direct mentions`, () => {
+    const section = outsideCode(read(join(root, file))).split(/^#{1,6} /m)
+      .find((part) => part.split(/\r?\n/, 1)[0] === heading);
+    assert.ok(section, `${file} needs a ${heading} section`);
+    const instructions = file === 'docs/agent-inbox.md'
+      ? section.split(/\r?\n/).filter(line => line.startsWith('> ')).map(line => line.slice(2)).join(' ')
+      : section;
+    const prose = instructions.replace(/\s+/g, ' ');
+    assert.match(prose, /keep complete (?:JSON lines|records) even on a nonzero exit/i);
+    assert.match(prose, /ignore the record unless `mention_ids` contains [^.]*identity ID/i);
+    assert.match(prose, /`@everyone` alone sets `mentioned_me`/);
+  });
+}
+
 test('agent skill examples select the profile and handoff room explicitly', () => {
   const skill = read(join(root, 'skills/darkband/SKILL.md'));
   const examples = [...skill.matchAll(/^```sh[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$|`([^`\r\n]+)`/gm)]
