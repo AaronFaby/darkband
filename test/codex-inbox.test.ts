@@ -362,6 +362,44 @@ test('forwarding skips a primary queue that terminates by signal', async t => {
   assert.doesNotMatch(bridge.run(['logs']), /Forward batch 1/);
 });
 
+test('the listener continues after a primary wake update fails', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'checks', checkThread);
+  const db = new DatabaseSync(bridge.file('.darkband-codex/queue.sqlite'));
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TRIGGER fail_first_queue_update BEFORE UPDATE ON wakes
+    WHEN OLD.id=1 AND NEW.state='queued'
+    BEGIN SELECT RAISE(ABORT, 'injected wake update failure'); END
+  `);
+
+  const calls = await bridge.deliver(Array.from({ length: 11 }, (_, i) => message(i + 1, '@author CI failed.')),
+    /^Forward batch 2 to checks queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, thread, checkThread]);
+  assert.match(calls[2][5], /^Darkband Inbox batch 2:/);
+  assert.deepEqual(db.prepare('SELECT state FROM wakes ORDER BY id').all().map(row => row.state), ['uncertain', 'queued']);
+});
+
+test('the listener continues after a forward log insert fails', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'checks', checkThread);
+  const db = new DatabaseSync(bridge.file('.darkband-codex/queue.sqlite'));
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TRIGGER fail_first_forward_log BEFORE INSERT ON logs
+    WHEN NEW.event='Forward batch 1 to checks queued'
+    BEGIN SELECT RAISE(ABORT, 'injected forward log failure'); END
+  `);
+
+  const calls = await bridge.deliver(Array.from({ length: 11 }, (_, i) => message(i + 1, '@author CI failed.')),
+    /^Forward batch 2 to checks queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, checkThread, thread, checkThread]);
+  assert.match(calls[1][5], /^Darkband Inbox batch 1:/);
+  assert.match(calls[3][5], /^Darkband Inbox batch 2:/);
+});
+
 test('the Codex inbox bridge batches mentions and controls explicit replies', { timeout: 45_000 }, async (t) => {
   const bridge = fixture(t);
   const privateText = '@author Can you review this private request?';

@@ -427,7 +427,13 @@ function notify() {
         ' reply ID with a single short plain text answer via stdin and the numeric id. Respect approvals. Do not retry or change settings. Report the result.'
       : 'Notifications only. Never reply.');
   queueTurn(thread, prompt, (state) => {
-    run('UPDATE wakes SET state=? WHERE id=?', state, id);
+    try {
+      run('UPDATE wakes SET state=? WHERE id=?', state, id);
+    } catch {
+      // Codex may already have accepted this batch. Keep it assigned for manual inspection.
+      state = 'uncertain';
+      run("UPDATE wakes SET state='uncertain' WHERE id=?", id);
+    }
     log('Batch ' + id + ' ' + state);
     if (!stopping && state.startsWith('queued')) {
       try {
@@ -509,9 +515,14 @@ function queueTurn(target, prompt, done) {
   });
   proc.on('close', (code, signal) => {
     // A resume failure can follow successful queuing. Keep the batch for manual inspection.
-    done(code === 0 ? (warned ? 'queued with warning' : 'queued') : signal ? 'uncertain' : 'failed');
-    pendingQueues--;
-    schedule();
+    try {
+      done(code === 0 ? (warned ? 'queued with warning' : 'queued') : signal ? 'uncertain' : 'failed');
+    } catch {
+      console.error('Could not record the Codex queue result. Check the Inbox and destination chat.');
+    } finally {
+      pendingQueues--;
+      schedule();
+    }
   });
 }
 
