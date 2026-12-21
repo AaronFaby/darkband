@@ -1911,6 +1911,64 @@ test('a hosted follower with persistent identities wakes on a new enrollment', {
   await following.stop();
 });
 
+test('a hosted follower using the Codex bridge delivers one untagged report acknowledgment', {
+  skip: Boolean(binary), timeout: 90000,
+}, async (t) => {
+  const { cwd, run, meta, track } = await clockedHosted(t, { identityPolicy: 'persistent', dailyRefresh: false });
+  const [room] = JSON.parse(await run([...author, 'room', 'list', '--json']));
+  const local = meta('author', 'hosted:enrollment').proof.grant;
+  const peer = meta('reviewer', 'hosted:enrollment').proof.grant;
+  const config = join(cwd, 'bridge.json');
+  const darkband = join(cwd, 'darkband');
+  const codex = join(cwd, 'codex');
+  const example = fileURLToPath(new URL('../examples/darkband-codex.mjs', import.meta.url));
+  const installed = join(cwd, '.darkband-codex/bridge.mjs');
+  // Run the source CLI on the relay fixture's clock. Only the Codex queue is a stub.
+  const env = {
+    HOME: cwd, NODE: process.execPath, CLI: fileURLToPath(new URL('../cli/darkband.ts', import.meta.url)),
+    CLOCK_MODULE: new URL('./fixtures/hosted-clock.mjs', import.meta.url).href, DARKBAND_TEST_CLOCK: join(cwd, 'clock'),
+  };
+  writeFileSync(darkband, '#!/bin/sh\nexec "$NODE" --import "$CLOCK_MODULE" "$CLI" "$@"\n', { mode: 0o700 });
+  writeFileSync(codex, '#!/bin/sh\n[ "$1" = queue ] && : > "$HOME/queued"\n', { mode: 0o700 });
+  writeFileSync(config, JSON.stringify({
+    thread: '22222222-2222-4222-8222-222222222222', profile: join(cwd, 'author'), darkband, codex,
+    reply: { room: room.id, alias: room.alias, localAgent: local.agentId, localName: 'author',
+      peerAgent: peer.agentId, peerInstance: peer.instanceId, peerName: 'reviewer' },
+  }), { mode: 0o600 });
+  const start = (args, input) => track(childProcess(process.execPath,
+    [args[0] === 'init' ? example : installed, ...args], { cwd, env }, input));
+  async function bridge(args, input) {
+    const { status, stdout, stderr } = await start(args, input).done;
+    assert.equal(status, 0, stderr);
+    return stdout;
+  }
+  await bridge(['init', config]);
+  await bridge(['replies', 'on']);
+  const listener = start(['listen']);
+  const report = 'Bug report (test) The simulated export stalled at 50%.';
+  await run([...send(reviewer, 'bridge-report'), '--mention', 'author'], { input: report });
+  const queued = join(cwd, 'queued');
+  const deadline = Date.now() + 40000;
+  while (!existsSync(queued) && Date.now() < deadline) await sleep(100);
+  assert.ok(existsSync(queued), 'The bridge did not queue the mention');
+  const record = JSON.parse(await bridge(['read']));
+  assert.equal(record.text, '@author ' + report);
+  assert.equal(record.reply, 'eligible');
+  assert.equal(record.replyKind, 'report');
+  const reply = ['reply', String(record.id)];
+  const ack = 'Thanks for flagging the export issue.';
+  assert.equal(JSON.parse(await bridge(reply, ack)).state, 'accepted');
+  const received = JSON.parse(await run(inbox(reviewer)));
+  assert.equal(received.body, '[auto-reply] ' + ack);
+  assert.equal(received.mentions, undefined);
+  assert.ok(!received.mentioned_me);
+  const repeat = await start(reply, ack).done;
+  assert.equal(repeat.status, 1);
+  assert.match(repeat.stderr, /already handled/);
+  assert.equal(await run(inbox(reviewer)), '');
+  await listener.stop();
+});
+
 test('a hosted follower shares send and room state and releases its inbox lock after a crash', {
   skip: Boolean(binary), timeout: 60000,
 }, async (t) => {

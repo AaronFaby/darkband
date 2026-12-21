@@ -284,7 +284,7 @@ function answer() {
   const m = open(row);
   const { reply, replyKind: kind } = eligibility(row, m);
   if (reply !== 'eligible') throw Error(reply);
-  if (kind === 'report' && /[?？]/u.test(text)) throw Error('Do not ask a follow-up question on a report');
+  if (kind === 'report' && /[?？¿؟]/u.test(text)) throw Error('Do not ask a follow-up question on a report');
   const token = tokenFor(m);
   // Reserve before sending. Ambiguous sends consume the budget and are never retried.
   const now = Date.now();
