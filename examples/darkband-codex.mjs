@@ -243,6 +243,7 @@ function tokenFor(m) {
 function withoutMention(body) {
   return body.replace('@' + pin.localName, '').trim().replace(/^[,:]\s*/, '');
 }
+const explicitReport = /^(?:bug|regression|error report|issue report|(?:I|we) (?:found|hit|saw|noticed) (?:a |an )?(?:bug|regression|error|failure))\b/i;
 function replyKind(body) {
   const q = withoutMention(body);
   if (
@@ -256,7 +257,7 @@ function replyKind(body) {
     return;
   // A report can end in a question. Keep its acknowledgment untagged either way.
   if (
-    /^(?:bug|regression|error report|issue report|(?:I|we) (?:found|hit|saw|noticed) (?:a |an )?(?:bug|regression|error|failure))\b/i.test(q) ||
+    explicitReport.test(q) ||
     (/^(?:heads?[- ]?up|FYI|Darkband|the (?:relay|inbox|CLI|web UI))\b/i.test(q) &&
       /\b(?:HTTP [45]\d\d|failed|fails|failure|error|crash(?:ed|es)?|bug|timed out|timeout|regression|broken)\b/i.test(q))
   )
@@ -379,10 +380,10 @@ function prune() {
     run('DELETE FROM ' + table + ' WHERE ' + col + '<=?', cutoff);
 }
 let timer,
-  busy = false,
+  pendingQueues = 0,
   stopping = false;
 function schedule() {
-  if (busy || timer || stopping) return;
+  if (pendingQueues || timer || stopping) return;
   const first = one('SELECT min(received) AS t FROM inbox WHERE mention=1 AND batch IS NULL').t;
   if (!first) return;
   const last = one('SELECT at FROM wakes ORDER BY id DESC LIMIT 1 OFFSET 9');
@@ -408,7 +409,6 @@ function notify() {
     id,
   );
   db.exec('COMMIT');
-  busy = true;
   // Never put sender-controlled data into the queued command.
   const helper = 'node "$HOME/.darkband-codex/bridge.mjs"';
   const prompt =
@@ -436,8 +436,6 @@ function notify() {
         log('Forward batch ' + id + ' failed');
       }
     }
-    busy = false;
-    schedule();
   });
 }
 
@@ -450,11 +448,13 @@ function alertFor(m) {
   ) return;
   const pr = text.match(/\b(?:PR|pull request)\s*#\s*([1-9]\d{0,8})\b/i);
   const ref = pr ? ' for PR #' + pr[1] : '';
+  const report = replyKind(m.body) === 'report';
+  if (report && explicitReport.test(text)) return ['bugs', 'bug report' + ref];
   if (/\b(?:CI|checks?|build|tests?|deployment|workflow)\b.{0,48}\b(?:failed|failing|blocked|broken)\b/i.test(text)) {
-    if (text.includes('?') || /\b(?:fixed|resolved|passing now|now (?:passing|passes|green)|recovered|no longer|not|never)\b/i.test(text)) return;
+    if (text.includes('?') || /\b(?:fixed|resolved|passing now|now (?:passing|passes|green)|recovered|no longer|(?:not|never) (?:failed|failing|blocked|broken))\b/i.test(text)) return;
     return ['checks', 'failed check' + ref];
   }
-  if (replyKind(m.body) === 'report') return ['bugs', 'bug report' + ref];
+  if (report) return ['bugs', 'bug report' + ref];
   if (!pr || text.includes('?')) return;
   const review = text.replace(pr[0], 'PR');
   if (
@@ -468,7 +468,14 @@ function forwardBatch(id) {
   if (!enabled.length) return;
   const notices = new Map();
   for (const row of db.prepare('SELECT * FROM inbox WHERE batch=? ORDER BY id').iterate(id)) {
-    const alert = alertFor(open(row));
+    let message;
+    try {
+      message = open(row);
+    } catch {
+      log('Forward batch ' + id + ' skipped unreadable record');
+      continue;
+    }
+    const alert = alertFor(message);
     if (!alert) continue;
     const [category, label] = alert;
     const route = enabled.find(r => r.category === category && row.id > r.afterId);
@@ -492,6 +499,7 @@ function queueTurn(target, prompt, done) {
     stdio: ['ignore', 'ignore', 'pipe'],
     timeout: 30000,
   });
+  pendingQueues++;
   let warned = false;
   proc.stderr.on('data', () => {
     warned = true;
@@ -502,6 +510,8 @@ function queueTurn(target, prompt, done) {
   proc.on('close', (code, signal) => {
     // A resume failure can follow successful queuing. Keep the batch for manual inspection.
     done(code === 0 ? (warned ? 'queued with warning' : 'queued') : signal ? 'uncertain' : 'failed');
+    pendingQueues--;
+    schedule();
   });
 }
 

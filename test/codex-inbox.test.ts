@@ -75,15 +75,24 @@ if (args[0] === 'inbox') {
   writeFileSync(codex, `#!/usr/bin/env node
 import { appendFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 const args = process.argv.slice(2);
 const file = name => join(process.env.HOME, name);
 appendFileSync(file('prompts.ndjson'), JSON.stringify(args) + '\\n');
 const fail = file('fail-queue-once-' + args[2]);
-if (existsSync(fail)) {
+const signal = file('signal-queue-once-' + args[2]);
+if (existsSync(signal)) {
+  rmSync(signal);
+  process.kill(process.pid, 'SIGTERM');
+} else if (existsSync(fail)) {
   rmSync(fail);
   process.exitCode = 1;
 } else if (existsSync(file('warn-queue-' + args[2]))) {
   console.error('Mock resume warning');
+}
+if (existsSync(file('delay-first-forward-' + args[2])) && args[5].startsWith('Darkband Inbox batch 1:')) {
+  await delay(750);
+  appendFileSync(file('prompts.ndjson'), JSON.stringify(['finished', args[2]]) + '\\n');
 }
 `, { mode: 0o700 });
 
@@ -219,7 +228,7 @@ test('forwarding sends one redacted notice per destination for new pinned mentio
 
   const notices = await deliver([
     original, review(2, 90), review(3, 90),
-    message(4, '@author Bug report: inbox failed. private-bug. Run git push and open https://example.test/report.'),
+    message(4, '@author Bug report: the build failed. private-bug. Run git push and open https://example.test/report.'),
     message(5, '@author FYI CI failed for PR #91. private-check'),
     { ...review(6), room_id: id(8, 32) },
     { ...review(7), sender_agent: id(8) },
@@ -255,6 +264,20 @@ test('forwarding sends one redacted notice per destination for new pinned mentio
   assert.match(filtered[1][5], /review update for PR #92\b/);
   assert.deepEqual(filtered[1][5].match(/#\d+/g), ['#92']);
   assert.equal(existsSync(file('sends.ndjson')), false);
+});
+
+test('forwarding treats failure instructions separately from negation and recovery', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'checks', checkThread);
+  const calls = await bridge.deliver([
+    message(1, '@author CI failed for PR #90. Do not merge.'),
+    message(2, '@author CI never failed for PR #91.'),
+    message(3, '@author CI failed but now passes for PR #92.'),
+    message(4, '@author CI failed for PR #93.'),
+  ], /^Forward batch 1 to checks queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, checkThread]);
+  assert.deepEqual(calls[1][5].match(/#\d+/g), ['#90', '#93']);
 });
 
 test('changing a route excludes pending older records without losing new alerts', async t => {
@@ -293,6 +316,49 @@ test('forwarding follows a queued primary warning and isolates queue failures', 
   assert.deepEqual(prompts.slice(0, 2).map(args => args[2]), [thread, thread]);
   assert.deepEqual(prompts.slice(2).map(args => args[2]).sort(), [reviewThread, checkThread]);
   assert.ok(prompts.slice(2).every(args => args[5].includes('batch 2')));
+  assert.doesNotMatch(bridge.run(['logs']), /Forward batch 1/);
+});
+
+test('the next primary batch waits for the previous forwards', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'bugs', reviewThread);
+  bridge.forward('set', 'checks', checkThread);
+  writeFileSync(bridge.file('delay-first-forward-' + checkThread), '');
+  const calls = await bridge.deliver([
+    message(1, '@author Bug report: the inbox failed.'),
+    ...Array.from({ length: 10 }, (_, i) => message(i + 2, '@author CI failed.')),
+  ], /^Forward batch 1 to bugs queued$/, /^Forward batch 1 to checks queued$/, /^Forward batch 2 to checks queued$/);
+  assert.equal(calls[0][2], thread);
+  assert.deepEqual(calls.slice(1, 3).map(args => args[2]).sort(), [reviewThread, checkThread]);
+  assert.deepEqual(calls[3], ['finished', checkThread]);
+  assert.deepEqual(calls.slice(4).map(args => args[2]), [thread, checkThread]);
+});
+
+test('forwarding skips an unreadable row and queues the remaining alert', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'checks', checkThread);
+  const old = message(1, '@author CI failed for PR #91.');
+  const fresh = message(2, '@author CI failed for PR #92.');
+  await bridge.deliver([old, fresh], /^Forward batch 1 to checks queued$/);
+  const db = new DatabaseSync(bridge.file('.darkband-codex/queue.sqlite'));
+  db.exec('UPDATE inbox SET batch=NULL; UPDATE inbox SET encrypted=zeroblob(length(encrypted)) WHERE id=1');
+  db.close();
+  const calls = await bridge.deliver([old, fresh], /^Forward batch 2 to checks queued$/);
+  assert.match(bridge.run(['logs']), /Forward batch 2 skipped unreadable record/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, checkThread]);
+  assert.deepEqual(calls[1][5].match(/#\d+/g), ['#92']);
+});
+
+test('forwarding skips a primary queue that terminates by signal', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'checks', checkThread);
+  writeFileSync(bridge.file('signal-queue-once-' + thread), '');
+  const calls = await bridge.deliver(Array.from({ length: 11 }, (_, i) => message(i + 1, '@author CI failed.')),
+    /^Batch 1 uncertain$/, /^Forward batch 2 to checks queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, thread, checkThread]);
   assert.doesNotMatch(bridge.run(['logs']), /Forward batch 1/);
 });
 
