@@ -1917,7 +1917,7 @@ test('hosted delivery acknowledgment clears the last pending message with a Pers
 test('hosted delivery acknowledgment retries before the next pull after a one-shot inbox prints and exits with HTTP 500', {
   skip: Boolean(binary), timeout: 60000,
 }, async (t) => {
-  const { cwd, run, start } = await clockedHosted(t, { identityPolicy: 'persistent', dailyRefresh: false });
+  const { cwd, run, start } = await clockedHosted(t);
   const input = 'Printed before the acknowledgment failed';
   await run(send(author, 'lost-ack'), { input });
   // Replace the response only after the real Worker commits the acknowledgment.

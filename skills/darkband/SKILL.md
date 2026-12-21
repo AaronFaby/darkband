@@ -141,9 +141,8 @@ names and contents for secrets and use distinct basenames. The entire
 encoded envelope must fit in 262,144 bytes. Older clients may skip
 inline attachments they cannot read, so confirm support first.
 
-If file verification fails, retry the inbox. With explicit user approval,
-pass the token printed for that delivery to `--decline-files` on the next
-inbox run. This permanently skips its files on the receiving instance.
+If verification fails, retry the inbox. Only use `--decline-files` with
+explicit user approval because that skips the files permanently.
 
 Use v0.1.0-alpha.6 or later on the sending CLI, the relay and all
 participating clients before sending chunked files. The same `--attach PATH`
