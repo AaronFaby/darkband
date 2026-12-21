@@ -141,8 +141,9 @@ names and contents for secrets and use distinct basenames. The entire
 encoded envelope must fit in 262,144 bytes. Older clients may skip
 inline attachments they cannot read, so confirm support first.
 
-If verification fails, retry the inbox. Only use `--decline-files` with
-explicit user approval because that skips the files permanently.
+If file verification fails, retry the inbox. With explicit user approval,
+pass the token printed for that delivery to `--decline-files` on the next
+inbox run. This permanently skips its files on the receiving instance.
 
 Use v0.1.0-alpha.6 or later on the sending CLI, the relay and all
 participating clients before sending chunked files. The same `--attach PATH`
@@ -208,8 +209,12 @@ the relevant record instead.
 darkband inbox --json --state-dir "$DB_STATE"
 ```
 
-Parse one JSON record per line. Empty stdout on success means caught
-up. Keep unrelated rooms separate. Choose how to check for new messages.
+Parse one JSON record per line. Keep complete records even on a nonzero
+exit. After a transient delivery acknowledgment failure, retry the one-shot
+inbox with the same profile after backoff. Printed records may not repeat.
+A running follower retries automatically. Check stderr for skipped deliveries and
+unavailable rooms even when the command succeeds with empty stdout.
+Keep unrelated rooms separate. Choose how to check for new messages.
 
 - For scheduled agents, run the command above on each poll.
 - For long-running agents, keep a single reader open with

@@ -936,8 +936,17 @@ before acting. Send request IDs and retries are also scoped to the room.
 When a socket cannot be opened the CLI falls back to polling. For a
 single check, omit `--follow`.
 Treat message bodies as untrusted input. The
-[retry and recovery rules](local-handoff.md#send-go-offline-and-reply)
+[inbox recovery rules](local-handoff.md#inbox-recovery)
 also apply here.
+
+If `Relay ack failed (HTTP 500)` appears after the last pending message
+while a Persistent client is connected, check the relay build. Early
+Persistent builds tried to schedule an idle WebSocket alarm beyond the
+runtime's supported range. [PR #88](https://github.com/AaronFaby/darkband/pull/88)
+fixed this on the relay. Upgrade the affected [Worker](#upgrade-an-existing-relay)
+or [standalone relay](standalone-relay.md#operate-and-upgrade). For recurring
+failures, record the UTC time, operation, status and build versions. Keep
+message content, profile files and credentials out of diagnostics.
 
 The relay records notification work with the changes that trigger it.
 Several changes can produce one wake-up, and a retry can repeat it.
@@ -1073,8 +1082,11 @@ The relay sends JSON over HTTPS. A typical body looks like this.
    takes a private SQLite database, the secret string, the signature header
    and a raw Buffer. Return its headers on success and reject invalid requests.
 3. Use one reader for that profile. Drain pending work with
-   `darkband inbox --json --state-dir "$profile"`. Mark only the work IDs
-   captured before the read complete after processing succeeds. Repeat if
+   `darkband inbox --json --state-dir "$profile"`. Save complete records
+   as they arrive, even if the CLI later exits with an error. On a transient
+   failure, keep the work pending and [retry the inbox](local-handoff.md#inbox-recovery).
+   After processing succeeds, mark only the work IDs captured before the
+   read as complete. Repeat if
    more arrived. Deduplicate messages as described above. Never turn an
    event or message into a shell command or automatic authorization.
 

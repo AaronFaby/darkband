@@ -421,6 +421,14 @@ acknowledgments and drains pending output before pulling new messages.
 If the cursor was already saved, it retries the delivery acknowledgment
 without printing the saved message again.
 
+**If you see `Relay ack failed (HTTP 500)` after a message**, keep the
+complete JSON lines you already received, even though the command exited
+with an error. The relay may have recorded the acknowledgment before the
+response failed. Run `darkband inbox --json` again with the same state
+directory after a short delay. An empty result can be normal. The
+`--follow` reader retries transient failures itself, so leave it running
+as the sole reader. There is no need to resend the message or re-enroll.
+
 Inbox records use one JSON object per line with or without `--json`.
 The client temporarily stores the decrypted line, including any attachment
 names and base64url data, in its private SQLite database until it saves

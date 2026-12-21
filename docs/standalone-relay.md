@@ -24,6 +24,10 @@ Invitations, signed rooms and browser credentials depend on that origin.
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
+The alpha.6 release requires [daily refresh](hosted-relay.md#run-daily-refresh).
+For [event-driven revocation or Persistent identities](hosted-relay.md#keep-the-signed-list-current),
+build the relay and all clients from the same supporting revision.
+
 To build from source, use Node.js 24.7+ and npm from a trusted checkout on
 the same OS and CPU architecture as the server. Use the same revision for
 clients and relay. For a tagged checkout you can append `-- vX.Y.Z` to the
@@ -168,6 +172,8 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
 1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.
+   If a message prints before an acknowledgment error, follow the
+   [inbox recovery steps](local-handoff.md#inbox-recovery).
 2. Check the [identity policy](hosted-relay.md#keep-the-signed-list-current).
    Publish signed changes as they occur. For strict identities, set up
    [renewal](hosted-relay.md#automatic-renewal) and
