@@ -168,6 +168,8 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
 1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.
+   If a message prints before an acknowledgment error, follow the
+   [inbox recovery steps](local-handoff.md#inbox-recovery).
 2. Check the [identity policy](hosted-relay.md#keep-the-signed-list-current).
    Publish signed changes as they occur. For strict identities, set up
    [renewal](hosted-relay.md#automatic-renewal) and

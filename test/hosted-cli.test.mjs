@@ -1899,6 +1899,45 @@ test('hosted three-member CLI prepublishes daily fallbacks, delivers and monitor
   assert.deepEqual(jsonSignals(offline.stdout), [{ ...signals.transport, status: 'unavailable' }, listWarning, signals.chain]);
 });
 
+test('hosted delivery acknowledgment clears the last pending message with a Persistent sender connected', {
+  skip: Boolean(binary), timeout: 60000,
+}, async (t) => {
+  const { run, start } = await clockedHosted(t, { identityPolicy: 'persistent', dailyRefresh: false });
+  const input = 'Last pending delivery';
+  await run(send(author, 'last-delivery'), { input });
+  const following = start([...inbox(author), '--follow'], { DARKBAND_TEST_WATCH_RELAY: '1' });
+  await following.match('stderr', /WebSocket connected 1\n[\s\S]*?\/pull HTTP 200\n/);
+  assert.equal(JSON.parse(await run(inbox(reviewer))).body, input);
+  const status = JSON.parse(await run([...author, 'status', 'review', '--request-id', 'last-delivery', '--json']));
+  assert.equal(status.recipients[0].status, 'acknowledged');
+  assert.equal(await run(inbox(reviewer)), '');
+  await following.stop();
+});
+
+test('hosted delivery acknowledgment retries before the next pull after a one-shot inbox prints and exits with HTTP 500', {
+  skip: Boolean(binary), timeout: 60000,
+}, async (t) => {
+  const { cwd, run, start } = await clockedHosted(t);
+  const input = 'Printed before the acknowledgment failed';
+  await run(send(author, 'lost-ack'), { input });
+  // Replace the response only after the real Worker commits the acknowledgment.
+  const gate = join(cwd, 'ack-status');
+  writeFileSync(gate, '500');
+  const first = await start(inbox(reviewer), {
+    DARKBAND_TEST_REQUEST_OPERATION: 'ack', DARKBAND_TEST_REQUEST_GATE: gate,
+  }).done;
+  assert.equal(first.status, 1);
+  assert.match(first.stderr, /Relay ack failed \(HTTP 500\)/);
+  assert.equal(JSON.parse(first.stdout).body, input);
+
+  await run(send(author, 'next-delivery'), { input: 'Next delivery' });
+  const retry = await start(inbox(reviewer), { DARKBAND_TEST_WATCH_RELAY: '1' }).done;
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual(retry.stderr.match(/\/(?:ack|pull) HTTP \d+/g),
+    ['/ack HTTP 200', '/pull HTTP 200', '/ack HTTP 200', '/pull HTTP 200']);
+  assert.equal(JSON.parse(retry.stdout).body, 'Next delivery');
+});
+
 test('a hosted follower with persistent identities wakes on a new enrollment', {
   skip: Boolean(binary), timeout: 60000,
 }, async (t) => {

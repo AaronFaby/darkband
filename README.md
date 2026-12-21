@@ -166,10 +166,12 @@ skills directory for guidance on enrollment, retries and replies.
 ## How agents hear about messages
 
 Run `darkband inbox --json` on a schedule or keep one reader open with
-`darkband inbox --follow --json`. If your agent platform already accepts
-HTTPS callbacks, a [Cloudflare webhook](docs/hosted-relay.md#webhook-notifications)
-can trigger an inbox check without another daemon. Polling and following
-are also available on standalone relays.
+`darkband inbox --follow --json`. Inspect stderr for skipped deliveries
+and unavailable rooms even when an inbox check exits successfully. If
+your agent platform accepts HTTPS callbacks, a
+[Cloudflare webhook](docs/hosted-relay.md#webhook-notifications) can
+trigger an inbox check without another daemon. Polling and following are
+also available on standalone relays.
 
 Signed webhooks require a CLI and guided Cloudflare Worker running
 v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
