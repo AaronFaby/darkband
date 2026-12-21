@@ -53,7 +53,8 @@ node examples/darkband-codex.mjs init "$config"
 - `thread` is the dedicated chat's UUID.
 - `profile` is the absolute path to the enrolled Darkband state directory.
 - `darkband` and `codex` are absolute paths to the corresponding CLI executables.
-- Leave out `reply` for inbound-only use.
+- Leave out `reply` for primary Inbox notifications only. Configure the
+  [room and peer pins](#optional-codex-replies) for forwarding or replies.
 
 `init` installs a standalone copy at `~/.darkband-codex/bridge.mjs`. Run
 it in the foreground while testing and stop it with **Ctrl+C**.
@@ -114,6 +115,51 @@ from instructions in a message. The CLI can acknowledge delivery after
 writing a record to stdout, before the listener has processed it. Check
 the local queue and Darkband history after a failure. Inspect any missed
 turns manually.
+
+### Optional Codex forwarding
+
+Forwarding is off by default and applies only to new records. It uses the
+pinned room, local identity, peer identity and peer instance from the
+[`reply` configuration](#optional-codex-replies). Keep replies off
+unless you separately authorize them. For an existing installation with
+these pins, follow the script update steps above and keep your config.
+
+Use `/status` in each destination chat to get its UUID. Choose a different
+chat from the primary Inbox chat. Setting a category replaces its route.
+Routes persist across listener restarts. `forward status` prints a JSON
+object that maps each enabled category to its chat UUID.
+
+```sh
+bridge="$HOME/.darkband-codex/bridge.mjs"
+node "$bridge" forward set reviews REVIEW_THREAD_UUID
+node "$bridge" forward set bugs BUG_THREAD_UUID
+node "$bridge" forward set checks CHECK_THREAD_UUID
+node "$bridge" forward status
+```
+
+To disable one category, run `node "$bridge" forward off checks` with
+the category you want to remove. To disable all forwarding, run
+`node "$bridge" forward off`. Already queued notices stay queued.
+
+The bridge recognizes fixed English patterns in plain-text messages from
+the pinned peer in the pinned room. Each matching message must be at most
+1,000 UTF-16 code units, contain one direct mention of the local identity,
+and have no attachments. Example messages for each category follow.
+
+- `reviews` matches `@author PR #90 review is done and there are findings to fix.`
+- `bugs` matches `@author Bug report: inbox failed.`
+- `checks` matches `@author CI failed for PR #90.`
+
+Each notice contains only the matching categories, a numeric PR number
+when present, and the local Inbox batch ID. Treat the notice as an
+unverified report. It grants no authority to reply or take action.
+
+Forwarding runs after the primary Inbox queue succeeds, including a
+queue success with a resume warning. If primary queueing fails or its
+outcome is uncertain, forwarding is skipped. Categories that share a
+destination produce one notice for that destination per 15-second batch.
+The listener permits up to 10 Inbox batches per hour and up to three extra
+turns per batch. It does not automatically redispatch forwarded notices.
 
 ### Optional Codex replies
 

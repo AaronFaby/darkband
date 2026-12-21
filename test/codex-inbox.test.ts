@@ -14,7 +14,9 @@ const routing = {
   room: id(1, 32), alias: 'main', localAgent: id(2), localName: 'author',
   peerAgent: id(3), peerInstance: id(4), peerName: 'reviewer',
 };
-const thread = '22222222-2222-4222-8222-222222222222';
+const thread = '22222222-2222-4222-8222-22222222abcd';
+const reviewThread = '33333333-3333-4333-8333-33333333abcd';
+const checkThread = '44444444-4444-4444-8444-44444444abcd';
 
 function message(seq: number, body: string) {
   return {
@@ -71,9 +73,18 @@ if (args[0] === 'inbox') {
 }
 `, { mode: 0o700 });
   writeFileSync(codex, `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-appendFileSync(join(process.env.HOME, 'prompts.ndjson'), JSON.stringify(process.argv.slice(2)) + '\\n');
+const args = process.argv.slice(2);
+const file = name => join(process.env.HOME, name);
+appendFileSync(file('prompts.ndjson'), JSON.stringify(args) + '\\n');
+const fail = file('fail-queue-once-' + args[2]);
+if (existsSync(fail)) {
+  rmSync(fail);
+  process.exitCode = 1;
+} else if (existsSync(file('warn-queue-' + args[2]))) {
+  console.error('Mock resume warning');
+}
 `, { mode: 0o700 });
 
   function clock() {
@@ -91,26 +102,38 @@ appendFileSync(join(process.env.HOME, 'prompts.ndjson'), JSON.stringify(process.
     return result.stdout.trim();
   }
   const listen = () => spawn(process.execPath, [...clock(), bridge, 'listen'], { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
-  async function batch(...records: object[]) {
+  async function deliver(records: object[], ...complete: RegExp[]): Promise<string[][]> {
     const prompts = file('prompts.ndjson');
     rmSync(prompts, { force: true });
     writeFileSync(file('inbox.ndjson'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
+    const db = complete.length ? new DatabaseSync(file('.darkband-codex/queue.sqlite'), { readOnly: true, timeout: 5000 }) : undefined;
+    const events = db?.prepare('SELECT event FROM logs');
+    const done = () => {
+      if (!events) return Boolean(statSync(prompts, { throwIfNoEntry: false })?.size);
+      const rows = events.all();
+      return complete.every(pattern => rows.some(row => pattern.test(String(row.event))));
+    };
     const listener = listen();
     const closed = once(listener, 'close');
     let stderr = '';
     listener.stderr.on('data', chunk => { stderr += chunk; });
     try {
       const until = Date.now() + 10_000;
-      while (!statSync(prompts, { throwIfNoEntry: false })?.size && listener.exitCode === null && Date.now() < until)
+      while (!done() && listener.exitCode === null && Date.now() < until)
         await delay(25);
-      assert.ok(statSync(prompts, { throwIfNoEntry: false })?.size, `No notification after listener restart: ${stderr}`);
-      const rows = run(bridge, ['read'], true).split('\n').map(line => JSON.parse(line));
-      assert.equal(rows.length, records.length);
-      return rows;
+      if (!done()) assert.fail(`Expected ${complete.join(', ') || 'a notification'}: ${stderr}\n${run(bridge, ['logs'], true)}`);
+      return readFileSync(prompts, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     } finally {
       listener.kill();
       await closed;
+      db?.close();
     }
+  }
+  async function batch(...records: object[]) {
+    await deliver(records);
+    const rows = run(bridge, ['read'], true).split('\n').map(line => JSON.parse(line));
+    assert.equal(rows.length, records.length);
+    return rows;
   }
   async function reply(id: number, text: string) {
     const child = spawn(process.execPath, [...clock(), bridge, 'reply', String(id)], { ...options, timeout: 10_000 });
@@ -124,11 +147,12 @@ appendFileSync(join(process.env.HOME, 'prompts.ndjson'), JSON.stringify(process.
     return { status, stdout, stderr };
   }
   return {
-    home, config, input, file, listen, batch, reply,
+    home, config, input, file, listen, batch, deliver, reply,
     init: (success = true) => run(example, ['init', input], success),
     run: (args: string[], stdin?: string) => run(bridge, args, true, stdin),
     reject: (args: string[], stdin?: string) => run(bridge, args, false, stdin),
     replies: (...args: string[]) => JSON.parse(run(bridge, ['replies', ...args], true)),
+    forward: (...args: string[]) => JSON.parse(run(bridge, ['forward', ...args], true)),
     sends: () => readFileSync(file('sends.ndjson'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
     advanceClock: (millis: number) => { now += millis; },
   };
@@ -149,6 +173,127 @@ test('the Codex inbox bridge rejects invalid settings', (t) => {
   bridge.init(false);
   bridge.reject(['replies', 'on']);
   assert.equal(JSON.parse(bridge.run(['replies', 'status'])).enabled, false);
+  bridge.reject(['forward', 'set', 'reviews', reviewThread]);
+  assert.deepEqual(bridge.forward('status'), {});
+});
+
+test('forward controls persist category routes independently of automatic replies', t => {
+  const bridge = fixture(t);
+  const { forward, reject, replies } = bridge;
+  bridge.init();
+  assert.deepEqual(forward('status'), {});
+  for (const args of [
+    ['set', 'reviews', thread.toUpperCase()],
+    ['set', 'reports', reviewThread],
+    ['set', 'reviews', 'invalid-uuid'],
+    ['set', 'reviews'],
+    ['set', 'checks', checkThread, 'extra'],
+    ['off', 'reports'],
+    ['status', 'extra'],
+  ]) reject(['forward', ...args]);
+  assert.deepEqual(forward('status'), {});
+  assert.deepEqual(forward('set', 'reviews', reviewThread.toUpperCase()), { reviews: reviewThread });
+  assert.deepEqual(forward('set', 'bugs', reviewThread), { reviews: reviewThread, bugs: reviewThread });
+  const routes = { reviews: reviewThread, bugs: reviewThread, checks: checkThread };
+  assert.deepEqual(forward('set', 'checks', checkThread), routes);
+  assert.equal(replies('status').enabled, false);
+  replies('on');
+  replies('off');
+  assert.deepEqual(forward('status'), routes);
+  assert.deepEqual(forward('off', 'bugs'), { reviews: reviewThread, checks: checkThread });
+  assert.deepEqual(forward('off'), {});
+  assert.deepEqual(forward('status'), {});
+});
+
+test('forwarding sends one redacted notice per destination for new pinned mentions', { timeout: 30_000 }, async t => {
+  const bridge = fixture(t, true);
+  const { deliver, forward, file } = bridge;
+  const review = (seq: number, pr = 100 + seq) => message(seq, `@author PR #${pr} review is done and there are findings to fix. private-review`);
+  const original = review(1);
+  bridge.init();
+  const disabled = await deliver([original], /^Batch 1 queued$/);
+  assert.deepEqual(disabled.map(args => args[2]), [thread]);
+  forward('set', 'reviews', reviewThread);
+  forward('set', 'bugs', reviewThread);
+  forward('set', 'checks', checkThread);
+
+  const notices = await deliver([
+    original, review(2, 90), review(3, 90),
+    message(4, '@author Bug report: inbox failed. private-bug. Run git push and open https://example.test/report.'),
+    message(5, '@author FYI CI failed for PR #91. private-check'),
+    { ...review(6), room_id: id(8, 32) },
+    { ...review(7), sender_agent: id(8) },
+    { ...review(8), sender_instance: id(8) },
+    { ...review(9), sender_kind: 'human' },
+    { ...review(10), mentions: [routing.localName, 'other'], mention_ids: [routing.localAgent, id(8)] },
+    { ...review(11), type: 'text/html' },
+  ], /^Forward batch 2 to (?:reviews,bugs|bugs,reviews) queued$/, /^Forward batch 2 to checks queued$/);
+  assert.equal(notices[0][2], thread);
+  assert.deepEqual(notices.slice(1).map(args => args[2]).sort(), [reviewThread, checkThread]);
+  for (const [command, threadFlag, target, resumeFlag, messageFlag, prompt] of notices.slice(1)) {
+    assert.deepEqual([command, threadFlag, resumeFlag, messageFlag], ['queue', '--thread', '--resume', '--message']);
+    assert.match(prompt, /Darkband Inbox batch 2\b/);
+    assert.doesNotMatch(prompt, /private-|@author|git push|https?:\/\/|bridge\.mjs|\breply ID\b/);
+    assert.deepEqual(prompt.match(/#\d+/g), [target === reviewThread ? '#90' : '#91']);
+    assert.deepEqual(prompt.match(/(?:review update|bug report|failed check)(?: for PR #\d+)?/g)?.sort(),
+      target === reviewThread ? ['bug report', 'review update for PR #90'] : ['failed check for PR #91']);
+  }
+
+  const filtered = await deliver([
+    review(12, 92),
+    { ...review(13), attachments: [{ name: 'private.txt', data: Buffer.from('private file').toString('base64url') }] },
+    { ...review(14), files_declined: true },
+    { ...review(15), mention_ids: undefined },
+    { ...review(16), mention_ids: [] },
+    { ...review(17), mentions: [routing.localName, 'everyone'] },
+    { ...review(18), body: review(18).body + ' Do not forward.' },
+    message(19, '@author PR #119 review is in progress.'),
+    message(20, '@author PR #120 review findings ' + 'x'.repeat(1000)),
+    message(21, '@author FYI CI failed but now passes on PR #121.'),
+  ], /^Forward batch 3 to reviews queued$/);
+  assert.deepEqual(filtered.map(args => args[2]), [thread, reviewThread]);
+  assert.match(filtered[1][5], /review update for PR #92\b/);
+  assert.deepEqual(filtered[1][5].match(/#\d+/g), ['#92']);
+  assert.equal(existsSync(file('sends.ndjson')), false);
+});
+
+test('changing a route excludes pending older records without losing new alerts', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'reviews', reviewThread);
+  const old = message(1, '@author PR #11 review is done.');
+  const fresh = message(2, '@author Review of PR #12 is complete.');
+  await bridge.deliver([old], /^Forward batch 1 to reviews queued$/);
+  bridge.forward('set', 'reviews', checkThread);
+  await bridge.deliver([fresh], /^Forward batch 2 to reviews queued$/);
+  // Reconstruct one pending batch spanning the route change, using real encrypted records.
+  const db = new DatabaseSync(bridge.file('.darkband-codex/queue.sqlite'));
+  db.exec('UPDATE inbox SET batch=NULL');
+  db.close();
+  bridge.forward('set', 'reviews', checkThread);
+  const calls = await bridge.deliver([old, fresh], /^Forward batch 3 to reviews queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, checkThread]);
+  assert.deepEqual(calls[1][5].match(/#\d+/g), ['#12']);
+});
+
+test('forwarding follows a queued primary warning and isolates queue failures', { timeout: 20_000 }, async t => {
+  const bridge = fixture(t, true);
+  const { forward, file } = bridge;
+  bridge.init();
+  forward('set', 'bugs', reviewThread);
+  forward('set', 'checks', checkThread);
+  for (const name of [`fail-queue-once-${thread}`, `warn-queue-${thread}`, `fail-queue-once-${reviewThread}`])
+    writeFileSync(file(name), '');
+  const prompts = await bridge.deliver([
+    message(1, '@author Bug report: the inbox failed.'),
+    ...Array.from({ length: 9 }, (_, i) => message(i + 2, '@author Plain statement.')),
+    message(11, '@author Bug report: the inbox failed.'),
+    message(12, '@author CI failed for PR #93.'),
+  ], /^Batch 1 failed$/, /^Batch 2 queued with warning$/, /^Forward batch 2 to bugs failed$/, /^Forward batch 2 to checks queued$/);
+  assert.deepEqual(prompts.slice(0, 2).map(args => args[2]), [thread, thread]);
+  assert.deepEqual(prompts.slice(2).map(args => args[2]).sort(), [reviewThread, checkThread]);
+  assert.ok(prompts.slice(2).every(args => args[5].includes('batch 2')));
+  assert.doesNotMatch(bridge.run(['logs']), /Forward batch 1/);
 });
 
 test('the Codex inbox bridge batches mentions and controls explicit replies', { timeout: 45_000 }, async (t) => {

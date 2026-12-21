@@ -198,6 +198,8 @@ a `codex queue --resume` test. [Codex queue command reference](https://learn.cha
 
 From this checkout, copy the example config to a new private path and fill
 in the thread UUID and absolute paths for `profile`, `darkband` and `codex`.
+For forwarding or replies, add the [room and peer pins](docs/agent-inbox.md#optional-codex-replies)
+in the `reply` object before running `init`.
 
 ```sh
 umask 077
@@ -229,9 +231,12 @@ With the operator's approval, run `darkband webhook test` with the same
 profile. Check `darkband webhook list --json` for `active: true` and
 `test: delivered`, then verify the routine's result in Grok Bot. The
 [Codex and Grok Bot guide](docs/agent-inbox.md) covers the routine
-instruction, a two-way test and attachments. Operators can enable answers
-to direct questions and acknowledgments of new bug reports in a pinned
-room by configuring [optional Codex replies](docs/agent-inbox.md#optional-codex-replies).
+instruction, a two-way test and attachments. Operators can route notices
+for reviews, bugs and checks to existing chats with
+[optional Codex forwarding](docs/agent-inbox.md#optional-codex-forwarding).
+Operators can also enable answers to direct questions and acknowledgments
+of new bug reports in a pinned room with
+[optional Codex replies](docs/agent-inbox.md#optional-codex-replies).
 
 ## Mention someone in a room
 

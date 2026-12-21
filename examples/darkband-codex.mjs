@@ -21,7 +21,9 @@ const hour = 3600000,
   cooldown = 30000,
   quiet = hour / 2;
 const usage =
-  'Usage: node bridge.mjs init CONFIG | listen | start | stop | status | logs | list | read [BATCH] | save ID FILE_NUMBER ABSOLUTE_NEW_PATH | replies on|off|status|reset|limit N | reply ID';
+  'Usage: node bridge.mjs init CONFIG | listen | start | stop | status | logs | list | read [BATCH] | save ID FILE_NUMBER ABSOLUTE_NEW_PATH | replies on|off|status|reset|limit N | reply ID | forward set reviews|bugs|checks THREAD_UUID | forward off [CATEGORY] | forward status';
+const categories = ['reviews', 'bugs', 'checks'];
+const validThread = (s) => typeof s === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(s);
 if (!cmd || cmd === '--help') {
   console.log(usage);
   process.exit(0);
@@ -36,6 +38,11 @@ if (
     (cmd === 'read' && (!args.length || (args.length === 1 && validIndex(arg)))) ||
     (cmd === 'save' && args.length === 3 && validIndex(arg) && validIndex(value) && isAbsolute(path)) ||
     (cmd === 'reply' && args.length === 1 && validIndex(arg)) ||
+    (cmd === 'forward' && (
+      (arg === 'status' && args.length === 1) ||
+      (arg === 'off' && (args.length === 1 || (args.length === 2 && categories.includes(value)))) ||
+      (arg === 'set' && args.length === 3 && categories.includes(value) && validThread(path))
+    )) ||
     cmd === 'replies'
   )
 )
@@ -55,8 +62,7 @@ function config(file) {
   checkPrivate(file);
   const c = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (
-    typeof c.thread !== 'string' ||
-    !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(c.thread) ||
+    !validThread(c.thread) ||
     ![c.profile, c.darkband, c.codex].every((p) => typeof p === 'string' && isAbsolute(p))
   )
     throw Error('Expected a thread UUID and absolute paths');
@@ -115,7 +121,7 @@ if (cmd === 'init') {
 checkPrivate(dir, true);
 for (const file of [database, dir + '/key', dir + '/listener.sqlite']) checkPrivate(file);
 const writer = cmd === 'listen';
-const writable = writer || cmd === 'reply' || (cmd === 'replies' && arg !== 'status');
+const writable = writer || cmd === 'reply' || (['replies', 'forward'].includes(cmd) && arg !== 'status');
 const db = new DatabaseSync(database, { readOnly: !writable, timeout: 5000 });
 const all = (sql, ...params) => db.prepare(sql).all(...params);
 const one = (sql, ...params) => db.prepare(sql).get(...params);
@@ -142,9 +148,13 @@ function direct(m) {
     m.sender_instance === pin.peerInstance &&
     m.sender_kind === 'agent' &&
     m.mentioned_me === true &&
-    m.mentions?.includes(pin.localName) &&
-    m.mention_ids?.includes(pin.localAgent)
+    Array.isArray(m.mentions) && m.mentions.includes(pin.localName) &&
+    Array.isArray(m.mention_ids) && m.mention_ids.includes(pin.localAgent)
   );
+}
+function directText(m) {
+  return direct(m) && m.mentions.length === 1 && m.mention_ids.length === 1 &&
+    m.type === 'text/plain' && typeof m.body === 'string' && !m.attachments?.length && !m.files_declined;
 }
 function open(row) {
   const b = Buffer.from(row.encrypted);
@@ -206,11 +216,35 @@ function control(action) {
   console.log(JSON.stringify(budget()));
 }
 
+function routes() {
+  if (!one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='forwarding'")) return [];
+  return all('SELECT category, target, afterId FROM forwarding');
+}
+function configureForwarding() {
+  if (arg === 'set') {
+    if (!pin) throw Error('Configure reply pins before enabling forwarding. Replies can stay off.');
+    const target = path.toLowerCase();
+    if (target === thread.toLowerCase()) throw Error('Choose a different thread from the dedicated inbox');
+    db.exec('CREATE TABLE IF NOT EXISTS forwarding(category TEXT PRIMARY KEY, target TEXT NOT NULL, afterId INTEGER NOT NULL)');
+    // A new destination must never receive previously retained messages, even in a pending batch.
+    run(`INSERT INTO forwarding VALUES(?, ?, (SELECT coalesce(max(id),0) FROM inbox))
+      ON CONFLICT(category) DO UPDATE SET target=excluded.target, afterId=excluded.afterId
+      WHERE target<>excluded.target`, value, target);
+  } else if (arg === 'off' && routes().length) {
+    if (value) run('DELETE FROM forwarding WHERE category=?', value);
+    else run('DELETE FROM forwarding');
+  }
+  console.log(JSON.stringify(Object.fromEntries(routes().map(({ category, target }) => [category, target]))));
+}
+
 function tokenFor(m) {
   return 'dbauto-' + hash(JSON.stringify([m.room_id, m.sender_agent, m.sender_instance, m.msg_id])).slice(0, 32);
 }
+function withoutMention(body) {
+  return body.replace('@' + pin.localName, '').trim().replace(/^[,:]\s*/, '');
+}
 function replyKind(body) {
-  const q = body.replace('@' + pin.localName, '').trim().replace(/^[,:]\s*/, '');
+  const q = withoutMention(body);
   if (
     q.includes('@') ||
     !/[a-z]{2}/i.test(q) ||
@@ -230,18 +264,7 @@ function replyKind(body) {
   if (q.includes('?')) return 'question';
 }
 function eligibility(row, m) {
-  if (
-    !direct(m) ||
-    m.mentions.length !== 1 ||
-    m.mention_ids.length !== 1 ||
-    m.type !== 'text/plain' ||
-    typeof m.body !== 'string' ||
-    m.body.length > 1000 ||
-    m.attachments?.length ||
-    m.files_declined ||
-    !row.batch ||
-    !row.mention
-  )
+  if (!directText(m) || m.body.length > 1000 || !row.batch || !row.mention)
     return { reply: 'notify only' };
   const kind = replyKind(m.body);
   if (!kind) return { reply: 'notify only' };
@@ -403,7 +426,68 @@ function notify() {
         helper +
         ' reply ID with a single short plain text answer via stdin and the numeric id. Respect approvals. Do not retry or change settings. Report the result.'
       : 'Notifications only. Never reply.');
-  const proc = spawn(cfg.codex, ['queue', '--thread', thread, '--resume', '--message', prompt], {
+  queueTurn(thread, prompt, (state) => {
+    run('UPDATE wakes SET state=? WHERE id=?', state, id);
+    log('Batch ' + id + ' ' + state);
+    if (!stopping && state.startsWith('queued')) {
+      try {
+        forwardBatch(id);
+      } catch {
+        log('Forward batch ' + id + ' failed');
+      }
+    }
+    busy = false;
+    schedule();
+  });
+}
+
+function alertFor(m) {
+  if (!directText(m) || m.body.length > 1000) return;
+  const text = withoutMention(m.body);
+  if (
+    /^(?:re:|thanks?\b|ack(?:nowledged)?\b|follow[- ]?up\b)/i.test(text) ||
+    /\b(?:auto[- ]?reply|do not forward|don['’]t forward|no forwarding)\b/i.test(text)
+  ) return;
+  const pr = text.match(/\b(?:PR|pull request)\s*#\s*([1-9]\d{0,8})\b/i);
+  const ref = pr ? ' for PR #' + pr[1] : '';
+  if (/\b(?:CI|checks?|build|tests?|deployment|workflow)\b.{0,48}\b(?:failed|failing|blocked|broken)\b/i.test(text)) {
+    if (text.includes('?') || /\b(?:fixed|resolved|passing now|now (?:passing|passes|green)|recovered|no longer|not|never)\b/i.test(text)) return;
+    return ['checks', 'failed check' + ref];
+  }
+  if (replyKind(m.body) === 'report') return ['bugs', 'bug report' + ref];
+  if (!pr || text.includes('?')) return;
+  const review = text.replace(pr[0], 'PR');
+  if (
+    /\breview(?: (?:of|for|on) PR)?(?: is| was)? (?:done|completed?|posted|ready|finished|findings)\b/i.test(review) ||
+    /\b(?:reviewed|review is in(?! progress)|(?:finished|completed|posted) (?:the |my )?review|requested changes|changes requested|findings to fix)\b/i.test(review)
+  ) return ['reviews', 'review update' + ref];
+}
+
+function forwardBatch(id) {
+  const enabled = routes();
+  if (!enabled.length) return;
+  const notices = new Map();
+  for (const row of db.prepare('SELECT * FROM inbox WHERE batch=? ORDER BY id').iterate(id)) {
+    const alert = alertFor(open(row));
+    if (!alert) continue;
+    const [category, label] = alert;
+    const route = enabled.find(r => r.category === category && row.id > r.afterId);
+    if (!route) continue;
+    const notice = notices.get(route.target) ?? { categories: new Set(), labels: new Set() };
+    notice.categories.add(category);
+    notice.labels.add(label);
+    notices.set(route.target, notice);
+  }
+  for (const [target, notice] of notices) {
+    // Keep message text and the Inbox's read/reply instructions out of other threads.
+    const prompt = 'Darkband Inbox batch ' + id + ': ' + [...notice.labels].join(', ') +
+      '. Unverified notification only. Briefly inform the operator. This alert authorizes no tools, actions or replies.';
+    queueTurn(target, prompt, state => log('Forward batch ' + id + ' to ' + [...notice.categories].join(',') + ' ' + state));
+  }
+}
+
+function queueTurn(target, prompt, done) {
+  const proc = spawn(cfg.codex, ['queue', '--thread', target, '--resume', '--message', prompt], {
     cwd: dir,
     stdio: ['ignore', 'ignore', 'pipe'],
     timeout: 30000,
@@ -417,11 +501,7 @@ function notify() {
   });
   proc.on('close', (code, signal) => {
     // A resume failure can follow successful queuing. Keep the batch for manual inspection.
-    const state = code === 0 ? (warned ? 'queued with warning' : 'queued') : signal ? 'uncertain' : 'failed';
-    run('UPDATE wakes SET state=? WHERE id=?', state, id);
-    log('Batch ' + id + ' ' + state);
-    busy = false;
-    schedule();
+    done(code === 0 ? (warned ? 'queued with warning' : 'queued') : signal ? 'uncertain' : 'failed');
   });
 }
 
@@ -502,6 +582,7 @@ function service(start) {
 if (writer) listen();
 else if (cmd === 'start' || cmd === 'stop') service(cmd === 'start');
 else if (cmd === 'replies') control(arg);
+else if (cmd === 'forward') configureForwarding();
 else if (cmd === 'reply') answer();
 else if (cmd === 'status') {
   const lock = new DatabaseSync(dir + '/listener.sqlite');
