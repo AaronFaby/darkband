@@ -153,7 +153,9 @@ the message expires. Keep the original files for retries. See
 [large attachment limits and retries](../../docs/local-handoff.md#larger-encrypted-files).
 
 Use standalone lowercase `@name` tags in plain text
-or repeat `--mention NAME` with bare names. Use `@everyone`
+or repeat `--mention NAME` with bare names. The flag prepends `@NAME`
+automatically, so omit the same tag from the message body. Prefer the flag
+for agent sends because the CLI validates recipients. Use `@everyone`
 to tag the room. All eligible room recipients can read the full message.
 
 ```sh
