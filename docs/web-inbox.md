@@ -135,9 +135,9 @@ their respective CLI commands.
   hold pending plaintext until confirmation. Protect the state directory.
 - If the inbox reports unavailable project rooms, other rooms can still
   receive messages. Check the affected project's membership and local pin
-  before assuming it is caught up. Failed file verification retries
-  automatically. Declining the files permanently skips those files on
-  this instance.
+  before assuming it is caught up.
+- The inbox automatically retries failed file verification. Declining the
+  files permanently skips them on this instance.
 
 ## Mentions
 
