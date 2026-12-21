@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -15,7 +16,15 @@ const routing = {
 };
 const thread = '22222222-2222-4222-8222-222222222222';
 
-function fixture(t: TestContext) {
+function message(seq: number, body: string) {
+  return {
+    record_type: 'message', room_id: routing.room, seq, msg_id: id(seq), sender_agent: routing.peerAgent,
+    sender_instance: routing.peerInstance, sender_kind: 'agent', co_hosted: false, type: 'text/plain', body,
+    mentions: [routing.localName], mention_ids: [routing.localAgent], mentioned_me: true,
+  };
+}
+
+function fixture(t: TestContext, fast = false) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'darkband-codex-test-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = { HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` };
@@ -26,13 +35,15 @@ function fixture(t: TestContext) {
   const bridge = join(home, '.darkband-codex/bridge.mjs');
   const options = { cwd: home, env };
   const config = { thread, darkband, codex, profile, reply: routing };
-  let clockOffset = 0;
+  const file = (name: string) => join(home, name);
+  let now = Date.now();
   mkdirSync(profile, { mode: 0o700 });
   writeFileSync(input, JSON.stringify(config), { mode: 0o600 });
   writeFileSync(darkband, `#!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 const args = process.argv.slice(2);
 const file = name => join(process.env.HOME, name);
 const flag = name => args[args.indexOf(name) + 1];
@@ -48,11 +59,14 @@ if (args[0] === 'inbox') {
 } else {
   assert.equal(args[0], 'send');
   assert.equal(args[1], ${JSON.stringify(routing.alias)});
-  assert.equal(flag('--mention'), ${JSON.stringify(routing.peerName)});
+  const mention = args.includes('--mention') ? flag('--mention') : undefined;
   const requestId = flag('--request-id');
   assert.ok(args.includes('--request-id') && requestId);
   const body = readFileSync(0, 'utf8');
-  appendFileSync(file('sends.ndjson'), JSON.stringify({ requestId, body }) + '\\n');
+  appendFileSync(file('sends.ndjson'), JSON.stringify({ requestId, body, mention }) + '\\n');
+  if (existsSync(file('fail-send'))) process.exit(1);
+  const parent = process.ppid;
+  while (existsSync(file('hold-send')) && process.ppid === parent) await delay(10);
   console.log(JSON.stringify({ status: 'accepted', request_id: requestId, seq: 1 }));
 }
 `, { mode: 0o700 });
@@ -62,10 +76,13 @@ import { join } from 'node:path';
 appendFileSync(join(process.env.HOME, 'prompts.ndjson'), JSON.stringify(process.argv.slice(2)) + '\\n');
 `, { mode: 0o700 });
 
+  function clock() {
+    const code = `Date.now = () => ${now};` +
+      (fast ? 'const timer = setTimeout; globalThis.setTimeout = (fn, ms) => timer(fn, ms === 15000 ? 0 : ms);' : '');
+    return ['--import', `data:text/javascript,${encodeURIComponent(code)}`];
+  }
   function run(script: string, args: string[], expectedSuccess: boolean, input?: string) {
-    const code = `Date.now = () => new Date().getTime() + ${clockOffset}`;
-    const clock = clockOffset ? ['--import', `data:text/javascript,${encodeURIComponent(code)}`] : [];
-    const result = spawnSync(process.execPath, [...clock, script, ...args], {
+    const result = spawnSync(process.execPath, [...clock(), script, ...args], {
       ...options, encoding: 'utf8', input, timeout: 5_000,
     });
     assert.ifError(result.error);
@@ -73,13 +90,47 @@ appendFileSync(join(process.env.HOME, 'prompts.ndjson'), JSON.stringify(process.
     assert.equal(result.status === 0, expectedSuccess, result.stderr || result.stdout);
     return result.stdout.trim();
   }
+  const listen = () => spawn(process.execPath, [...clock(), bridge, 'listen'], { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
+  async function batch(...records: object[]) {
+    const prompts = file('prompts.ndjson');
+    rmSync(prompts, { force: true });
+    writeFileSync(file('inbox.ndjson'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
+    const listener = listen();
+    const closed = once(listener, 'close');
+    let stderr = '';
+    listener.stderr.on('data', chunk => { stderr += chunk; });
+    try {
+      const until = Date.now() + 10_000;
+      while (!statSync(prompts, { throwIfNoEntry: false })?.size && listener.exitCode === null && Date.now() < until)
+        await delay(25);
+      assert.ok(statSync(prompts, { throwIfNoEntry: false })?.size, `No notification after listener restart: ${stderr}`);
+      const rows = run(bridge, ['read'], true).split('\n').map(line => JSON.parse(line));
+      assert.equal(rows.length, records.length);
+      return rows;
+    } finally {
+      listener.kill();
+      await closed;
+    }
+  }
+  async function reply(id: number, text: string) {
+    const child = spawn(process.execPath, [...clock(), bridge, 'reply', String(id)], { ...options, timeout: 10_000 });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const closed = once(child, 'close');
+    child.stdin.end(text);
+    const [status, signal] = await closed;
+    assert.equal(signal, null, stderr);
+    return { status, stdout, stderr };
+  }
   return {
-    home, config, input,
+    home, config, input, file, listen, batch, reply,
     init: (success = true) => run(example, ['init', input], success),
     run: (args: string[], stdin?: string) => run(bridge, args, true, stdin),
     reject: (args: string[], stdin?: string) => run(bridge, args, false, stdin),
-    listen: () => spawn(process.execPath, [bridge, 'listen'], { ...options, stdio: ['ignore', 'ignore', 'pipe'] }),
-    advanceClock: (millis: number) => { clockOffset += millis; },
+    replies: (...args: string[]) => JSON.parse(run(bridge, ['replies', ...args], true)),
+    sends: () => readFileSync(file('sends.ndjson'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+    advanceClock: (millis: number) => { now += millis; },
   };
 }
 
@@ -105,14 +156,7 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
   const privateText = '@author Can you review this private request?';
   const attachment = 'Private attachment contents';
   const unmentioned = 'Unmentioned private message';
-  const file = (name: string) => join(bridge.home, name);
-  function message(seq: number, body: string) {
-    return {
-      record_type: 'message', room_id: routing.room, seq, msg_id: id(seq), sender_agent: routing.peerAgent,
-      sender_instance: routing.peerInstance, sender_kind: 'agent', co_hosted: false, type: 'text/plain', body,
-      mentions: [routing.localName], mention_ids: [routing.localAgent], mentioned_me: true,
-    };
-  }
+  const { file } = bridge;
   const first = {
     ...message(10, '@author Can you review this attachment?'),
     attachments: [{ name: 'notes.txt', data: Buffer.from(attachment).toString('base64url') }],
@@ -154,6 +198,7 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     assert.notEqual(withFile.reply, 'eligible');
     assert.equal(eligible.text, privateText);
     assert.equal(eligible.reply, 'eligible');
+    assert.equal(eligible.replyKind, 'question');
     assert.equal(next.reply, 'eligible');
     assert.notEqual(differentPeer.reply, 'eligible');
     assert.equal(broadcast.text, '@everyone Can anyone review this?');
@@ -173,6 +218,7 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
       ['queue', '--thread', thread, '--resume', '--message', 6]);
     assert.ok(prompt.includes(`node "$HOME/.darkband-codex/bridge.mjs" read ${eligible.batch}`), prompt);
     assert.match(prompt, /optional reply if exactly one item/);
+    assert.match(prompt, /acknowledge one clear new bug report/);
     const listing = bridge.run(['list']);
     const listed = listing.split('\n').map(line => JSON.parse(line));
     assert.equal(listed.length, 9);
@@ -225,12 +271,161 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     bridge.run(['replies', 'off']);
     checkStatus(false, 0, 3);
     const sent = readFileSync(sends, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(sent.map(reply => reply.mention), [routing.peerName, routing.peerName]);
     assert.deepEqual(sent.map(reply => reply.body.trim()), ['[auto-reply] Review finished.', '[auto-reply] Second review finished.']);
     assert.notEqual(sent[0].requestId, sent[1].requestId);
   } finally {
     listener.kill();
     await closed;
   }
+});
+
+test('a report closes automatic replies across restarts, follow-ups and failed sends', { timeout: 45_000 }, async t => {
+  const bridge = fixture(t, true);
+  const { batch, file, replies, sends } = bridge;
+  const status = () => replies('status');
+
+  bridge.init();
+  replies('on');
+  replies('limit', '2');
+  const [report, ...blocked] = await batch(
+    message(1, '@author Bug report (test) The simulated export stalled at 50%.'),
+    message(2, '@author Heads-up, everything looks good.'),
+    message(3, '@author [auto-reply] Bug report: it failed.'),
+    message(4, '@author Bug report: it failed. No reply needed.'),
+    message(5, '@author Thanks! Did you see the issue?'),
+    message(6, '@author Follow-up: the error is gone.'),
+    message(7, '@author Bug report: FYI @other'),
+    { ...message(8, '@author Error report: it failed.'), sender_instance: id(8) },
+    { ...message(9, '@author Bug report: file error.'), files_declined: true },
+    message(10, '@author: Bug report acknowledged. Anything else?'),
+  );
+  assert.equal(report.reply, 'eligible');
+  assert.equal(report.replyKind, 'report');
+  assert.ok(blocked.every(r => r.reply === 'notify only' && r.replyKind === undefined));
+  for (const text of ['More details?', 'More details？', '¿Más detalles', 'More details؟', '@reviewer Thanks'])
+    bridge.reject(['reply', report.id], text);
+  assert.equal(status().remaining, 2);
+  assert.equal(existsSync(file('sends.ndjson')), false);
+  const ack = 'Thanks for reporting the export issue.';
+  bridge.run(['reply', report.id], ack);
+  assert.equal(sends()[0].body, '[auto-reply] ' + ack);
+  assert.equal(sends()[0].mention, undefined);
+  assert.equal(JSON.parse(bridge.run(['read']).split('\n')[0]).reply, 'already handled');
+  const closed = status();
+  assert.deepEqual([closed.reportClosed, closed.used, closed.remaining, closed.limit], [true, 1, 0, 2]);
+  bridge.advanceClock(31_000);
+  assert.equal(replies('limit', '10').remaining, 0);
+  replies('off');
+  assert.equal(replies('on').reportClosed, true);
+  const more = await batch(message(11, '@author Can you confirm?'), message(12, '@author Bug report: still broken.'));
+  for (const row of more) {
+    assert.equal(row.reply, 'notify only');
+    bridge.reject(['reply', row.id], ack);
+  }
+  assert.equal(sends().length, 1);
+  bridge.advanceClock(30 * 60_000 - 1);
+  assert.equal(status().reportClosed, true);
+  bridge.advanceClock(1);
+  assert.equal(status().remaining, 10);
+
+  const [failed] = await batch(message(13, '@author, heads-up, the inbox failed with HTTP 500. Any ideas?'));
+  assert.equal(failed.replyKind, 'report');
+  writeFileSync(file('fail-send'), '');
+  assert.equal(JSON.parse(bridge.reject(['reply', failed.id], ack)).state, 'unconfirmed');
+  rmSync(file('fail-send'));
+  bridge.advanceClock(31_000);
+  assert.equal(status().reportClosed, true);
+  bridge.reject(['reply', failed.id], ack);
+  assert.equal(replies('reset').reportClosed, false);
+  bridge.reject(['reply', failed.id], ack);
+  assert.equal(sends().length, 2);
+  assert.equal(sends()[1].mention, undefined);
+  const [question, fresh] = await batch(
+    message(14, '@author Which day follows Monday?'),
+    message(15, '@author Bug report: the export now stops at 75%.'),
+  );
+  assert.equal(question.replyKind, 'question');
+  assert.equal(fresh.replyKind, 'report');
+  assert.equal(JSON.parse(bridge.run(['reply', fresh.id], ack)).state, 'accepted');
+  assert.equal(sends().length, 3);
+  assert.equal(sends()[2].mention, undefined);
+  const { reportClosed, used } = status();
+  assert.deepEqual([reportClosed, used], [true, 1]);
+});
+
+test('concurrent replies reserve only one report acknowledgment', { timeout: 20_000 }, async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.replies('on');
+  const [first] = await bridge.batch(message(1, '@author Bug report: export stalled at 50%.'));
+  const [second] = await bridge.batch(message(2, '@author Bug report: the inbox failed.'));
+  const reports = [first, second];
+  assert.deepEqual(reports.map(row => [row.reply, row.replyKind]), [['eligible', 'report'], ['eligible', 'report']]);
+  assert.notEqual(first.id, second.id);
+  assert.notEqual(first.batch, second.batch);
+  // Keep the accepted send in flight until the competing command returns.
+  const hold = bridge.file('hold-send');
+  writeFileSync(hold, '');
+  const ack = 'Thanks for reporting the issue.';
+  const attempts = reports.map(row => bridge.reply(row.id, ack));
+  try {
+    const refused = await Promise.race(attempts);
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /^Error: notify only$/m);
+  } finally {
+    rmSync(hold, { force: true });
+    await Promise.allSettled(attempts);
+  }
+  const results = await Promise.all(attempts);
+  assert.deepEqual(results.map(result => result.status).sort(), [0, 1]);
+  assert.equal(JSON.parse(results.find(result => result.status === 0)!.stdout).state, 'accepted');
+  const sent = bridge.sends();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].mention, undefined);
+  const { used, reportClosed } = bridge.replies('status');
+  assert.deepEqual([used, reportClosed], [1, true]);
+});
+
+test('the bridge upgrades a question-only queue with retained messages and replies', { timeout: 20_000 }, async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.replies('on');
+  bridge.replies('limit', '2');
+  const text = '@author Which day follows Monday?';
+  const [question] = await bridge.batch(message(1, text));
+  assert.equal(question.replyKind, 'question');
+  assert.equal(JSON.parse(bridge.run(['reply', question.id], 'Tuesday.')).state, 'accepted');
+  const before = bridge.replies('status');
+  assert.deepEqual([before.enabled, before.limit, before.used, before.hourlyRemaining, before.cooldownSeconds],
+    [true, 2, 1, 9, 30]);
+  const settings = bridge.file('.darkband-codex/config.json');
+  const key = bridge.file('.darkband-codex/key');
+  const originalSettings = readFileSync(settings);
+  const originalKey = readFileSync(key);
+  const db = new DatabaseSync(bridge.file('.darkband-codex/queue.sqlite'));
+  try {
+    const record = db.prepare('SELECT * FROM inbox WHERE id=?').get(question.id);
+    assert.ok(record?.encrypted instanceof Uint8Array);
+    assert.equal(Buffer.from(record.encrypted).includes(text), false);
+    const attempt = db.prepare('SELECT * FROM attempts').get();
+    assert.equal(attempt?.state, 'accepted');
+    const policy = db.prepare('SELECT * FROM policy').get();
+    // Re-create the question-only schema while preserving the retained data.
+    db.exec('ALTER TABLE policy DROP COLUMN reportClosed');
+    assert.deepEqual(bridge.replies('status'), before);
+    assert.deepEqual(bridge.replies('on'), before);
+    assert.deepEqual(db.prepare('SELECT * FROM policy').get(), policy);
+    assert.deepEqual(db.prepare('SELECT * FROM attempts').all(), [attempt]);
+    assert.deepEqual(db.prepare('SELECT * FROM inbox').all(), [record]);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(readFileSync(settings), originalSettings);
+  assert.deepEqual(readFileSync(key), originalKey);
+  const retained = JSON.parse(bridge.run(['read', question.batch]));
+  assert.equal(retained.text, text);
+  assert.equal(retained.reply, 'already handled');
 });
 
 test('the Codex LaunchAgent escapes paths and starts the installed listener', (t) => {

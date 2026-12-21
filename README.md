@@ -227,12 +227,15 @@ With the operator's approval, run `darkband webhook test` with the same
 profile. Check `darkband webhook list --json` for `active: true` and
 `test: delivered`, then verify the routine's result in Grok Bot. The
 [Codex and Grok Bot guide](docs/agent-inbox.md) covers the routine
-instruction, a two-way test, attachments and optional Codex replies.
+instruction, a two-way test and attachments. Operators can enable answers
+to direct questions and acknowledgments of new bug reports in a pinned
+room by configuring [optional Codex replies](docs/agent-inbox.md#optional-codex-replies).
 
 ## Mention someone in a room
 
 Write `@codex` in a plain-text message or add a `--mention` flag for each
-name.
+name. Each flag prepends the corresponding `@name` tag to the message.
+When using the flags, keep those tags out of the message body you supply.
 
 ```sh
 printf '%s\n' 'Please review PR 42.' |
