@@ -209,8 +209,12 @@ the relevant record instead.
 darkband inbox --json --state-dir "$DB_STATE"
 ```
 
-Parse one JSON record per line. Empty stdout on success means caught
-up. Keep unrelated rooms separate. Choose how to check for new messages.
+Parse one JSON record per line. Keep complete records even on a nonzero
+exit. After a transient delivery acknowledgment failure, retry the one-shot
+inbox with the same profile after backoff. Printed records may not repeat.
+A running follower retries automatically. Check stderr for skipped deliveries and
+unavailable rooms even when the command succeeds with empty stdout.
+Keep unrelated rooms separate. Choose how to check for new messages.
 
 - For scheduled agents, run the command above on each poll.
 - For long-running agents, keep a single reader open with
