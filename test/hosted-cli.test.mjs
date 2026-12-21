@@ -1950,7 +1950,7 @@ test('a hosted follower with persistent identities wakes on a new enrollment', {
   await following.stop();
 });
 
-test('a hosted follower using the Codex bridge delivers one untagged report acknowledgment', {
+test('a hosted follower using the Codex bridge forwards a report and delivers one untagged acknowledgment', {
   skip: Boolean(binary), timeout: 90000,
 }, async (t) => {
   const { cwd, run, meta, track } = await clockedHosted(t, { identityPolicy: 'persistent', dailyRefresh: false });
@@ -1968,9 +1968,11 @@ test('a hosted follower using the Codex bridge delivers one untagged report ackn
     CLOCK_MODULE: new URL('./fixtures/hosted-clock.mjs', import.meta.url).href, DARKBAND_TEST_CLOCK: join(cwd, 'clock'),
   };
   writeFileSync(darkband, '#!/bin/sh\nexec "$NODE" --import "$CLOCK_MODULE" "$CLI" "$@"\n', { mode: 0o700 });
-  writeFileSync(codex, '#!/bin/sh\n[ "$1" = queue ] && : > "$HOME/queued"\n', { mode: 0o700 });
+  const primary = '22222222-2222-4222-8222-222222222222';
+  const project = '33333333-3333-4333-8333-333333333333';
+  writeFileSync(codex, '#!/bin/sh\n[ "$1" = queue ] && printf "%s %s\\n" "$3" "$6" >> "$HOME/queued"\n', { mode: 0o700 });
   writeFileSync(config, JSON.stringify({
-    thread: '22222222-2222-4222-8222-222222222222', profile: join(cwd, 'author'), darkband, codex,
+    thread: primary, profile: join(cwd, 'author'), darkband, codex,
     reply: { room: room.id, alias: room.alias, localAgent: local.agentId, localName: 'author',
       peerAgent: peer.agentId, peerInstance: peer.instanceId, peerName: 'reviewer' },
   }), { mode: 0o600 });
@@ -1983,13 +1985,18 @@ test('a hosted follower using the Codex bridge delivers one untagged report ackn
   }
   await bridge(['init', config]);
   await bridge(['replies', 'on']);
+  await bridge(['forward', 'set', 'bugs', project]);
   const listener = start(['listen']);
   const report = 'Bug report (test) The simulated export stalled at 50%.';
   await run([...send(reviewer, 'bridge-report'), '--mention', 'author'], { input: report });
   const queued = join(cwd, 'queued');
   const deadline = Date.now() + 40000;
-  while (!existsSync(queued) && Date.now() < deadline) await sleep(100);
-  assert.ok(existsSync(queued), 'The bridge did not queue the mention');
+  const notices = () => existsSync(queued) ? readFileSync(queued, 'utf8').trim().split('\n') : [];
+  while (notices().length < 2 && Date.now() < deadline) await sleep(100);
+  const calls = notices();
+  assert.deepEqual(calls.map(line => line.split(' ')[0]), [primary, project]);
+  assert.match(calls[1], /bug report/);
+  assert.ok(!calls[1].includes('simulated export'));
   const record = JSON.parse(await bridge(['read']));
   assert.equal(record.text, '@author ' + report);
   assert.equal(record.reply, 'eligible');
