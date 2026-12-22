@@ -1,0 +1,68 @@
+#setup { max-width: 840px; }
+#setup-heading:focus { outline: none; }
+.setup-header { display: grid; gap: 12px; margin-bottom: 20px; }
+.setup-header p { max-width: 65ch; }
+.setup-progress {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  list-style: none;
+  margin: 0 0 7px;
+  padding: 0;
+}
+.setup-progress li {
+  border-top: 3px solid var(--line);
+  padding-top: 7px;
+  color: var(--muted);
+  font-size: .83rem;
+  overflow-wrap: anywhere;
+}
+.setup-progress li.complete { border-color: var(--accent); }
+.setup-progress li[aria-current] {
+  border-color: var(--accent-fill);
+  color: var(--accent);
+  font-weight: 700;
+}
+.setup-panel {
+  padding: clamp(16px, 3vw, 30px);
+  background: linear-gradient(145deg, var(--raised), var(--surface) 65%);
+}
+.setup-panel small { font-weight: 400; color: var(--muted); }
+.setup-panel .form-grid > label { align-content: start; }
+.setup-panel input[type="checkbox"] { flex: none; margin: 3px 0 0; }
+.setup-panel a { text-decoration: none; }
+.setup-facts { margin: 0; }
+.setup-facts > div:first-child { border-top: 0; padding-top: 0; }
+.setup-note, .setup-actions, .setup-approval, .setup-resume { margin-top: 16px; }
+.setup-note {
+  border-left: 2px solid var(--accent);
+  padding-left: 13px;
+  max-width: 70ch;
+}
+.setup-panel .setup-config {
+  padding: 12px;
+  color: var(--accent);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.setup-approval {
+  display: grid;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.setup-approval button { justify-self: start; }
+.setup-approval input { font: .87em/1.5 "SFMono-Regular", Consolas, monospace; }
+.setup-resume { font-size: 13px; }
+@media (min-width: 486px) {
+  .setup-facts > div { grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr); }
+}
+@media (max-width: 430px) {
+  .setup-progress { grid-template-columns: repeat(5, auto); gap: 4px; }
+  .setup-progress li { font-size: .72rem; }
+  .setup-actions { display: grid; }
+}

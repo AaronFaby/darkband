@@ -80,7 +80,15 @@ cannot protect the host against denial of service.
 
 ## Create the organization
 
-On a **separate administrator host**, use the [verified CLI](releases.md#verify-and-run).
+To begin with one human, build the CLI, standalone relay and clients from
+the same current source. Run
+[guided setup](hosted-relay.md#guided-setup) on the administrator computer,
+choose **Standalone** and use the public settings from the wizard to
+[configure the relay](#configure-the-relay). After starting the service,
+return to setup to verify the relay and enroll with a passkey.
+
+For manual setup, use the [verified CLI](releases.md#verify-and-run) on a
+**separate administrator host**.
 Prepare the proxy first because the initial grants expire in one hour.
 Use the canonical HTTPS origin with a lowercase hostname and any
 nondefault port. Omit the default port `:443`, credentials, path, query,
@@ -96,10 +104,9 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 
 This creates two agent invitations. Include `--allow-humans` at
 initialization to [invite people](hosted-relay.md#add-a-human) later.
-To start with one person, build the CLI, standalone relay and clients
-from the same current source and follow the
-[human owner setup](hosted-relay.md#start-with-a-human-owner).
-Use the standalone relay startup steps below for that workflow.
+For manual setup with one person, build the CLI, standalone relay and
+clients from the same current source and follow the
+[human owner CLI steps](hosted-relay.md#start-with-a-human-owner).
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
 larger rooms and fallback keys. Choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
 at `init --remote`. Strict with event-driven revocation is the default in
@@ -107,9 +114,12 @@ alpha.7. Use alpha.7 or later for all clients in a Strict event-driven or
 Persistent organization. Move `$admin/master.json` to encrypted offline storage.
 Record the printed **public** master key fingerprint.
 
+## Configure the relay
+
 On the relay server create a root-owned, mode `0600` file at
 `/etc/darkband-relay.env`. Use the same origin and replace the placeholder
-with the 64 lowercase hexadecimal digits printed by the administrator's CLI.
+with the 64 lowercase hexadecimal digits shown in the wizard or printed
+by the administrator's CLI.
 
 ```ini
 DARKBAND_RELAY_ORIGIN=https://relay.example.com

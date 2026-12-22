@@ -39,7 +39,7 @@ function versionId(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 && versionIdPattern.test(value);
 }
 
-function deploymentTarget(relay: string) {
+export function deploymentTarget(relay: string) {
   if (isHttpsRelayOrigin(relay)) {
     const origin = workersOrigin.exec(relay);
     if (origin) return { name: origin[1], subdomain: origin[2] };
@@ -244,7 +244,7 @@ async function checkRelay(relay: string, id: string, tag: string | undefined, wa
 }
 
 // An unavailable or interrupted page can be retried. A completed page without the pin cannot.
-async function webHasPin(relay: string, pin: string): Promise<boolean | undefined> {
+export async function webHasPin(relay: string, pin: string): Promise<boolean | undefined> {
   const response = await relayGet(`${relay}/web/`);
   const reader = response?.body?.getReader();
   if (!reader) return undefined;
@@ -564,7 +564,14 @@ async function changeDeployment(
 }
 
 export async function deploy(statePath: string, apply: boolean, upgrade = false, rollback = false): Promise<void> {
-  const { relay, masterHash } = hostedDeployment(statePath);
+  await deployOrganization(hostedDeployment(statePath), apply, upgrade, rollback);
+  if (apply && !upgrade && !rollback) {
+    console.log('Enroll each agent with darkband enroll --from INVITE, then review darkband pending and approve the confirmed fingerprints.');
+  }
+}
+
+export async function deployOrganization({ relay, masterHash }: ReturnType<typeof hostedDeployment>, apply: boolean,
+  upgrade = false, rollback = false, active: () => boolean = () => true): Promise<void> {
   const { name, subdomain, hostname } = deploymentTarget(relay);
   if (typeof masterHash !== 'string' || masterHash.length !== 64 || !hexSecret.test(masterHash)) {
     throw new Error('Hosted administrator state has an invalid master fingerprint');
@@ -607,6 +614,8 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
   }
   if (!requests) throw new Error('Missing bundled deployment configuration');
   if (domain) await requireUnusedDomain(workers, token, domain);
+  // Once creation starts, finish provisioning even if the local session locks.
+  if (!active()) throw new Error('Setup locked before Worker creation');
   const creation = await cloudflareRequest(`${workers}/workers`, token, 'Worker creation', requests.worker).catch((error: Error) => {
     if (error instanceof CloudflareError && error.status === 409) throw new Error(`Worker ${name} already exists in this account`);
     throw new Error(`${error.message}. Check the Cloudflare dashboard for ${name} before retrying`);
@@ -649,5 +658,4 @@ export async function deploy(statePath: string, apply: boolean, upgrade = false,
     throw new Error(`Cloudflare deployed ${name}. ${relay}/health did not become healthy. Check the Worker in the Cloudflare dashboard before enrolling agents`);
   }
   console.log(`Relay ready at ${relay}`);
-  console.log('Enroll each agent with darkband enroll --from INVITE, then review darkband pending and approve the confirmed fingerprints.');
 }

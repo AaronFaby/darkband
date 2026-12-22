@@ -6,9 +6,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { dashboardClient } from './admin-dashboard.ts';
 import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
 import { RelayResponseError } from './http.ts';
+import { setupClient, setupIdentity } from './setup.ts';
 import { version } from './version.ts';
 import { requireEnrollment } from './provision.ts';
-import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
+import { directory, lockSession, metadata, openExistingState, openState } from './state.ts';
 import { createWebClient, WebClientError } from './web-client.ts';
 
 const assets = new Map([
@@ -30,6 +31,11 @@ const adminAssets = new Map([
 ]);
 const adminActions = new Set(['open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
   'quarantine', 'release', 'revoke', 'revoke-agent']);
+const setupActions = new Set([...adminActions, 'setup', 'initialize', 'backup', 'deploy', 'verify',
+  'owner-invite', 'replace', 'approve-owner', 'publish']);
+const setupAssets = new Map(adminAssets);
+setupAssets.set('/setup.js', { file: 'setup.js', type: 'text/javascript; charset=utf-8' });
+setupAssets.set('/setup.css', { file: 'setup.css', type: 'text/css; charset=utf-8' });
 const approvalActions = new Set(['open', 'lock', 'pending', 'approve']);
 const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status', 'history', 'idle']);
 const launchLifetime = 5 * 60 * 1000;
@@ -136,15 +142,17 @@ function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hosted
   };
 }
 
-export async function startWeb(path?: string, approvals: boolean | 'admin' = false) {
-  const dashboard = approvals === 'admin';
+export async function startWeb(path?: string, approvals: boolean | 'admin' | 'setup' = false) {
+  const setup = approvals === 'setup';
+  const dashboard = approvals === 'admin' || setup;
   const lockedMessage = dashboard ? 'The administration dashboard is locked.' : 'The web inbox is locked.';
   if (approvals && !path) throw new Error('Approvals require a hosted administrator directory');
-  const target = approvals && path ? hostedDeployment(path, dashboard) : undefined;
+  const target = approvals && path && !setup ? hostedDeployment(path, dashboard) : undefined;
   if (!approvals && path !== undefined) checkState(path);
-  const workspace = path === undefined ? undefined : directory(path, false, true);
-  const routes = dashboard ? adminActions : approvals ? approvalActions : actions;
-  const files = new Map([...(dashboard ? adminAssets : approvals ? approvalAssets : assets)].map(([route, { file, type }]) => {
+  const workspace = path === undefined ? undefined : directory(path, setup, true);
+  const setupId = setup && workspace ? setupIdentity(workspace) : undefined;
+  const routes = setup ? setupActions : dashboard ? adminActions : approvals ? approvalActions : actions;
+  const files = new Map([...(setup ? setupAssets : dashboard ? adminAssets : approvals ? approvalAssets : assets)].map(([route, { file, type }]) => {
     const body = isSea() ? getAsset(`web/${file}`, 'utf8') : readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8');
     return [route, { type, body: route === '/' ? body.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`) : body }];
   }));
@@ -153,7 +161,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
   let expiresAt = 0;
   let wallDeadline = 0;
   let expiry: NodeJS.Timeout | undefined;
-  let inboxLock: DatabaseSync | undefined;
+  let sessionLock: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
   let client: ReturnType<typeof createWebClient> | undefined;
   let busy = false;
@@ -166,8 +174,8 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
     try { db?.close(); }
     finally {
       db = undefined;
-      inboxLock?.close();
-      inboxLock = undefined;
+      sessionLock?.close();
+      sessionLock = undefined;
     }
   }
 
@@ -261,7 +269,19 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
         confirmed = true;
         return reply(response, 200, { ok: true });
       }
-      if (approvals) {
+      if (setup) {
+        try {
+          db = openState(workspace);
+          if (metadata(db, 'setup:id') !== setupId) {
+            lock();
+            return failure(response, 409, 'Setup directory changed. Start a new session.');
+          }
+          client = setupClient(db, workspace, () => !!sessionToken && active());
+        } catch (error) {
+          lock();
+          throw error;
+        }
+      } else if (approvals) {
         const organization = hostedDeployment(workspace, dashboard);
         if (target?.masterHash !== organization.masterHash || target.relay !== organization.relay) {
           lock();
@@ -277,7 +297,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
       } else {
         checkState(workspace);
         try {
-          inboxLock = lockInbox(workspace);
+          sessionLock = lockSession(workspace, 'inbox');
         } catch (error) {
           if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
             return failure(response, 409, 'Another inbox is running for this state directory.');
@@ -298,7 +318,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
       confirmed = false;
       const lifetime = approvals ? launchLifetime : sessionLifetime;
       startExpiry(lifetime);
-      return reply(response, 200, { token: sessionToken, expiresAt: wallDeadline });
+      return reply(response, 200, { token: sessionToken, expiresAt: wallDeadline, ...(setup && { setup: true }) });
     }
 
     if (!approvals && action !== 'rooms' && !confirmed) return failure(response, 403, 'Confirm access before opening the inbox.');
@@ -333,12 +353,16 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
   server.maxConnections = 16;
   server.on('checkContinue', (_request, response) => failure(response, 417, 'Unsupported request expectation.'));
   server.on('close', lock);
+  if (setup && workspace) sessionLock = lockSession(workspace, 'setup');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', reject);
       resolve();
     });
+  }).catch(error => {
+    lock();
+    throw error;
   });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Unable to bind the local web inbox');

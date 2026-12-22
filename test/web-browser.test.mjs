@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
@@ -116,6 +116,108 @@ test('the first human opens a hosted inbox before enrolling an agent', { timeout
   const message = 'A message from the first agent';
   await cli([...builder, 'send', 'review', '--request-id', 'first-agent-message'], { input: message });
   await page.locator('#thread-content').getByText(message, { exact: true }).waitFor();
+});
+
+test('guided standalone setup resumes and hands a verified owner to administration', { timeout: 90_000 }, async t => {
+  const harness = await workspace(t, { tls: true, hostname: 'localhost' });
+  const { cwd, origin, launch } = harness;
+  const admin = ['--state-dir', 'admin'];
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 375, height: 760 } });
+  t.after(() => context.close());
+  const wizard = await context.newPage();
+  wizard.setDefaultTimeout(15_000);
+  async function checkStage(name) {
+    await wizard.locator('#setup[data-stage="' + name + '"]').waitFor();
+    assert.equal(await wizard.evaluate(() => document.documentElement.scrollWidth), 375, name);
+  }
+  async function openSetup(name) {
+    const service = launch([...admin, 'setup']);
+    const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
+    const [opened] = await Promise.all([wizard.waitForResponse('**/api/open'), wizard.goto(url)]);
+    await assertLocalApiResponse(opened);
+    await checkStage(name);
+    assert.equal(new URL(wizard.url()).hash, '');
+    return service;
+  }
+  async function lock() {
+    const [locked] = await Promise.all([wizard.waitForResponse('**/api/lock'), wizard.click('#lock')]);
+    await assertLocalApiResponse(locked);
+    await wizard.locator('#locked').waitFor();
+  }
+
+  const service = await openSetup('new');
+  await wizard.selectOption('#setup-provider', 'standalone');
+  await wizard.fill('#setup-label', 'Workshop');
+  await wizard.fill('#setup-owner', 'alice');
+  await wizard.fill('#setup-relay', origin);
+  await wizard.selectOption('#setup-policy', 'strict');
+  await wizard.click('#setup-initialize');
+  await checkStage('backup');
+  const pin = await wizard.locator('#setup-master-hash').textContent();
+  assert.match(pin, /^[a-f0-9]{64}$/);
+  await lock();
+  assert.equal(await wizard.locator('#setup-master-hash').count(), 0);
+  await service.stop();
+
+  await openSetup('backup');
+  assert.equal(await wizard.locator('#setup-master-hash').textContent(), pin);
+  await rename(join(cwd, 'admin/master.json'), join(cwd, 'offline-master.json'));
+  await wizard.check('#setup-backup-confirmed');
+  await wizard.click('#setup-backup');
+  await checkStage('deploy');
+  const { bundle } = JSON.parse(await buildWorkerOutput());
+  await startWorkerd(harness, bundle, pin);
+  await wizard.click('#setup-verify');
+  await checkStage('enroll');
+  const instance = await wizard.locator('#setup-instance').textContent();
+  const [invitation] = await Promise.all([wizard.waitForEvent('download'), wizard.click('#setup-download')]);
+  const file = await invitation.path();
+  const downloaded = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(downloaded.grant.instanceId, instance);
+  assert.equal(downloaded.grant.relay, origin);
+  assert.equal(downloaded.owner, true);
+
+  const [inbox] = await Promise.all([wizard.waitForEvent('popup'), wizard.click('#setup-inbox')]);
+  inbox.setDefaultTimeout(15_000);
+  await inbox.waitForURL(origin + '/web/');
+  const cdp = await context.newCDPSession(inbox);
+  await cdp.send('WebAuthn.enable');
+  await passkeyAuthenticator(cdp, true);
+  await inbox.locator('#invite-file').setInputFiles(file);
+  await inbox.fill('#org-fingerprint', pin);
+  await inbox.click('#review-invitation');
+  await inbox.click('#create-passkey');
+  await inbox.click('#verify-passkey');
+  const enrollmentFingerprint = inbox.locator('#enrollment-fingerprint');
+  await enrollmentFingerprint.waitFor();
+  const fingerprint = await enrollmentFingerprint.textContent();
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(await wizard.inputValue('#setup-fingerprint'), '');
+  const wrongFingerprint = (fingerprint[0] === '0' ? '1' : '0') + fingerprint.slice(1);
+  await wizard.fill('#setup-fingerprint', wrongFingerprint);
+  const [rejected] = await Promise.all([wizard.waitForResponse('**/api/approve-owner'), wizard.click('#setup-approve')]);
+  assert.equal(rejected.ok(), false);
+  assert.ok(!(await rejected.text()).includes(fingerprint));
+  assert.equal(await inbox.locator('#confirm-access').isVisible(), false);
+  await wizard.fill('#setup-fingerprint', fingerprint);
+  await wizard.click('#setup-approve');
+  await checkStage('ready');
+  await inbox.locator('#confirm-access').waitFor();
+  assert.equal(await inbox.locator('#access-instance').textContent(), instance);
+  await inbox.click('#confirm-access');
+  await inbox.locator('#app').waitFor();
+  assert.equal(await inbox.locator('#profile-name').textContent(), 'alice');
+
+  await wizard.click('#setup-finish');
+  await wizard.locator('#admin-shell').waitFor();
+  assert.equal(await wizard.locator('#pin').textContent(), pin);
+  await wizard.locator('#invitations').waitFor();
+  assert.equal(await wizard.locator('#navigation [data-page="invitations"]').getAttribute('aria-current'), 'page');
+  await wizard.fill('#invite-name', 'builder');
+  await wizard.click('#create-invitation');
+  await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
+  await lock();
+  assert.equal(await wizard.locator('#pin').textContent(), '');
 });
 
 test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI',

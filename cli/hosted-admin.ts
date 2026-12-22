@@ -16,7 +16,7 @@ import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, Rela
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
   PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, rotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
-import { directory, metadata, openExistingState, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
+import { directory, metadata, openExistingState, readDocument, requireManualProvisioning, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
   relay: string;
@@ -58,6 +58,30 @@ function requireAdmin(db: DatabaseSync): Admin {
   return admin;
 }
 
+export function ownerSetup(db: DatabaseSync) {
+  const { relay, masterHash, invites, allowCoHosted, adminCert } = requireAdmin(db);
+  if (!invites[0].owner) throw new Error('Expected a human-first organization');
+  const persistent = certificateMetadata(decode(adminCert)).expiresAt === NO_EXPIRY;
+  return { relay, masterHash, invitation: invites[0], allowCoHosted: !!allowCoHosted, policy: persistent ? 'persistent' : 'strict' };
+}
+
+export function replaceExpiredOwner(db: DatabaseSync, instance: string) {
+  return transaction(db, () => {
+    const admin = requireAdmin(db);
+    const original = admin.invites[0];
+    const now = nowSeconds();
+    if (!original.owner || original.grant.instanceId !== instance || original.grant.expiresAt > now
+      || adminDirectoryState(db, directoryKey)) return false;
+    const seed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
+    try {
+      const grant = { ...original.grant, instanceId: randomId(), nonce: randomId(), expiresAt: now + 3600 };
+      admin.invites = [invite(grant, seed, admin.adminCert, true)];
+      setMetadata(db, adminKey, admin);
+      return true;
+    } finally { seed.fill(0); }
+  });
+}
+
 export function hostedDeployment(workspace: string, dashboard = false): Pick<Admin, 'relay' | 'masterHash'> {
   const db = openExistingState(workspace);
   try {
@@ -69,14 +93,15 @@ export function hostedDeployment(workspace: string, dashboard = false): Pick<Adm
   }
 }
 
-function requireUnused(db: DatabaseSync): void {
+function requireUnused(db: DatabaseSync, manual: boolean): void {
+  if (manual) requireManualProvisioning(db);
   if (metadata(db, 'admin') || metadata(db, 'enrollment') || metadata(db, 'hosted:enrollment')) {
     throw new Error('This state directory already serves another Darkband role');
   }
 }
 
 export async function initializeHosted(
-  db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
+  db: DatabaseSync, workspace: string, origin: string, output: string | { provider: string; label: string }, members?: number, fallbackDays?: number, retention?: Retention,
   allowCoHosted = false, allowHumans = false, dailyRefresh = false, identityPolicy?: 'strict' | 'persistent', owner?: string, coHosted = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
@@ -88,11 +113,11 @@ export async function initializeHosted(
   }
   if (identityPolicy === 'persistent' && dailyRefresh) throw new Error('--daily-refresh requires strict identities');
   const policy = requireRetention(retention);
-  const destination = directory(output, true, true);
+  const destination = typeof output === 'string' ? directory(output, true, true) : undefined;
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
   const masterPath = join(workspace, 'master.json');
   const setup = transaction<{ admin?: Admin; masterSeed?: string }>(db, () => {
-    requireUnused(db);
+    requireUnused(db, typeof output === 'string');
     const saved = metadata<Admin>(db, adminKey);
     if (saved) return { admin: saved };
     if (existsSync(masterPath)) return readDocument<{ masterSeed: string }>(masterPath);
@@ -134,9 +159,10 @@ export async function initializeHosted(
         ...(dailyRefresh ? {} : { eventDriven: true }),
       };
       admin = transaction(db, () => {
-        requireUnused(db);
+        requireUnused(db, typeof output === 'string');
         const saved = metadata<Admin>(db, adminKey);
         if (saved) return saved;
+        if (typeof output !== 'string') storeMetadata(db, 'setup:organization', output);
         storeMetadata(db, adminKey, created);
         return created;
       });
@@ -160,7 +186,11 @@ export async function initializeHosted(
   if (retention !== undefined && (admin.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
   if ((admin.allowCoHosted === true) !== allowCoHosted) throw new Error('This room already has a different hosting policy');
   if ((admin.allowHumans === true) !== allowHumans) throw new Error('This room already has a different human membership policy');
-  for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${invite.owner ? 'owner' : roles[index]}.json`), invite);
+  if (destination) {
+    for (const [index, invite] of admin.invites.entries()) {
+      writeDocument(join(destination, `${invite.owner ? 'owner' : roles[index]}.json`), invite);
+    }
+  }
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(persistent
     ? 'Persistent identities. Stolen keys and concealed revocations can expose new messages indefinitely.'
@@ -750,7 +780,8 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
   if (rejected) throw rejected;
 }
 
-export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[], owner?: string): Promise<void> {
+export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[], owner?: string,
+  active: () => boolean = () => true): Promise<void> {
   const admin = requireAdmin(db);
   if (admin.invites[0].owner ? !owner : owner !== undefined) throw new Error('Use --owner only for a human-first organization');
   const expected = owner ? [owner] : requiredMembers(confirmed, admin.invites.length);
@@ -787,6 +818,9 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
         admin.allowCoHosted === true, admin.allowHumans === true, admin.eventDriven === true);
       const issued = await createDirectory(manifest, admin, now);
       transaction(db, () => {
+        if (!active() || requireAdmin(db).invites[0].grant.nonce !== admin.invites[0].grant.nonce) {
+          throw new Error('Initial approval is no longer active');
+        }
         const concurrent = adminDirectoryState<Directory>(db, directoryKey);
         if (concurrent) check(directoryMembers(concurrent));
         else storeMetadata(db, directoryKey, issued);

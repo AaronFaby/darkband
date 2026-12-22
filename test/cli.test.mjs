@@ -216,7 +216,7 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
   assert.deepEqual(readdirSync(cwd), ['darkband']);
 });
 
-test('packaged web approvals and dashboard serve their bundled administrator assets', { skip: !process.env.DARKBAND_BIN }, async (t) => {
+test('packaged web approvals, dashboard, and setup serve their bundled administrator assets', { skip: !process.env.DARKBAND_BIN }, async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-web-approvals-'));
   let web;
   t.after(async () => {
@@ -234,12 +234,14 @@ test('packaged web approvals and dashboard serve their bundled administrator ass
   const { cli, command, prefix, options } = localCli(cwd);
   const version = cli(['--version']).trim();
   cli(['admin'], { failure: /Usage: darkband admin/ });
+  const adminAssets = [['/', 'admin.html'], ['/admin.css', 'admin.css'], ['/admin-view.js', 'admin-view.js'], ['/admin.js', 'admin.js']];
   const pages = [
     { args: ['web', '--approvals'], assets: [['/', 'approvals.html'], ['/app.js', 'approvals.js'], ['/approvals.css', 'approvals.css']] },
-    { args: ['admin'], assets: [['/', 'admin.html'], ['/admin.css', 'admin.css'], ['/admin-view.js', 'admin-view.js'], ['/admin.js', 'admin.js']] },
+    { args: ['admin'], assets: adminAssets },
+    { args: ['setup'], state: join(cwd, 'setup'), assets: [...adminAssets, ['/setup.js', 'setup.js'], ['/setup.css', 'setup.css']] },
   ];
-  for (const { args, assets } of pages) {
-    web = launch(command, [...prefix, ...args, '--state-dir', workspace], options);
+  for (const { args, assets, state = workspace } of pages) {
+    web = launch(command, [...prefix, ...args, '--state-dir', state], options);
     const url = await web.line;
     for (const [route, asset] of assets) {
       const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
