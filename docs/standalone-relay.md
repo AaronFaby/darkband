@@ -96,6 +96,10 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 
 This creates two agent invitations. Include `--allow-humans` at
 initialization to [invite people](hosted-relay.md#add-a-human) later.
+To start with one person, build the CLI, standalone relay and clients
+from the same current source and follow the
+[human owner setup](hosted-relay.md#start-with-a-human-owner).
+Use the standalone relay startup steps below for that workflow.
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
 larger rooms and fallback keys. Choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
 at `init --remote`. Strict with event-driven revocation is the default in

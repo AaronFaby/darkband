@@ -151,8 +151,15 @@ export function prove(grant: Grant, seed: Uint8Array, now: number): Proof {
   return { grant: approved, publicKey, signature: encode(sign(ENROLL_CONTEXT, proofBody(approved, publicKey), seed)) };
 }
 
-function requireDistinctMembers(grants: Grant[]) {
+function requireDistinctMembers(grants: Grant[], allowHumans: boolean, allowCoHosted: boolean) {
   const [first] = grants;
+  if (grants.length === 1) {
+    if (!allowHumans || first.kind !== 'human' || (first.coHosted && !allowCoHosted)) {
+      throw new Error('Enrollment requires two to four agents or a permitted human owner');
+    }
+    requireAgentName(first.name);
+    return;
+  }
   if (grants.some(({ name }) => name !== undefined)) throw new Error('Genesis enrollment grants cannot name agents');
   if (grants.some(({ coHosted }) => coHosted)) throw new Error('Genesis enrollment requires independently hosted agents');
   if (grants.some(({ kind }) => kind === 'human')) throw new Error('Genesis enrollment requires agent grants');
@@ -214,23 +221,25 @@ export async function issueWithAdmin(
 ): Promise<Manifest> {
   requireBytes(adminRecord, CERTIFICATE_BYTES, 'Admin certificate');
   const adminCert = new Uint8Array(adminRecord);
-  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, allowCoHosted, allowHumans, () => adminCert, eventDriven);
+  return issueRoom(adminSeed, revokerSeed, grants, proofs, now, fallbackDays, retention, allowCoHosted, allowHumans, () => adminCert, eventDriven, true);
 }
 
 async function issueRoom(
   adminSeed: Uint8Array, revokerSeed: Uint8Array, grants: Grant[], proofs: Proof[], now: number, fallbackDays: number,
   retention: Retention | undefined, allowCoHosted: boolean, allowHumans: boolean,
-  issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>, eventDriven = false,
+  issuerCertificate: (adminKey: Uint8Array, grant: Grant) => Uint8Array | Promise<Uint8Array>, eventDriven = false, hosted = false,
 ): Promise<Manifest> {
   requireInteger(now);
   const policy = roomPolicy(fallbackDays, requireRetention(retention), allowCoHosted, allowHumans);
   if (!Array.isArray(grants) || !Array.isArray(proofs)
-    || grants.length < 2 || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
-    throw new Error('Enrollment requires two to four matching grants and proofs');
+    || grants.length < (hosted ? 1 : 2) || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
+    throw new Error(hosted
+      ? 'Enrollment requires matching grants and proofs for two to four agents or one human owner'
+      : 'Enrollment requires two to four matching grants and proofs');
   }
   const approved = Array.from(grants, requireGrant);
   const enrolled = Array.from(proofs, requireProof);
-  requireDistinctMembers(approved);
+  requireDistinctMembers(approved, allowHumans, allowCoHosted);
   for (const [index, grant] of approved.entries()) {
     fresh(grant, now);
     if (JSON.stringify(grant) !== JSON.stringify(enrolled[index].grant)) throw new Error('Enrollment proof does not match its issued grant');
@@ -262,7 +271,7 @@ async function issueRoom(
       const { publicKey } = enrolled[index];
       const instance = await signInstance(adminCert, admin, {
         publicKey: decode(publicKey), serial: serials[index + 1], validFrom, expiresAt,
-        agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), kind: 'agent', coHosted: false,
+        agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), kind: grant.kind ?? 'agent', coHosted: !!grant.coHosted,
       });
       members.push({ grant, publicKey, instance: encode(instance) });
     }
@@ -270,7 +279,7 @@ async function issueRoom(
       epoch: 1, ...policy, admin: encode(adminCert), signer: encode(signer), list: encode(list), members,
     }));
     const manifest = { body: encode(body), signature: encode(sign(ROOM_CONTEXT, body, admin)) };
-    await verifyRoom(manifest, now, enrolled[0], eventDriven);
+    await verifyRoom(manifest, now, enrolled[0], hosted);
     return manifest;
   } finally {
     for (const seed of [admin, revoker]) seed.fill(0);
@@ -298,14 +307,14 @@ export function readRoomManifest(manifest: Manifest) {
   if (hasHumans && object.allowHumans !== true) throw new Error('Invalid room human participation policy');
   const policy = roomPolicy(fallback ? object.fallbackDays : 0, hasRetention ? 'persistent' : 'ephemeral', hasHosting, hasHumans);
   if (object.strict !== policy.strict) throw new Error('Invalid strict room policy');
-  if (object.epoch !== 1 || !Array.isArray(object.members) || object.members.length < 2 || object.members.length > MAX_ROOM_MEMBERS) {
-    throw new Error('Expected an epoch 1 room with two to four members');
+  if (object.epoch !== 1 || !Array.isArray(object.members) || object.members.length < 1 || object.members.length > MAX_ROOM_MEMBERS) {
+    throw new Error('Expected an epoch 1 room with two to four agents or one human owner');
   }
   const members = object.members.map((entry) => {
     const { grant, publicKey, instance } = fields(entry, 'grant', 'publicKey', 'instance');
     return { grant: requireGrant(grant), publicKey: encodedField(publicKey, KEY_BYTES), instance: encodedField(instance, CERTIFICATE_BYTES) };
   });
-  requireDistinctMembers(members.map(({ grant }) => grant));
+  requireDistinctMembers(members.map(({ grant }) => grant), hasHumans, hasHosting);
   const data = {
     epoch: 1, ...policy, admin: encodedField(object.admin, CERTIFICATE_BYTES), signer: encodedField(object.signer, CERTIFICATE_BYTES),
     list: encodedField(object.list), members,
@@ -315,9 +324,10 @@ export function readRoomManifest(manifest: Manifest) {
 }
 
 // shortcut: without an enrollment proof, verification trusts the organization key supplied in the manifest.
-export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof, allowEventDriven = false): Promise<Room> {
+export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Proof, hosted = false): Promise<Room> {
   requireInteger(now);
   const { body, signature, data } = readRoomManifest(manifest);
+  if (data.members.length === 1 && !hosted) throw new Error('Human-first enrollment requires a hosted directory');
   const own = ownProof === undefined ? undefined : requireProof(ownProof);
   if (own && !data.members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
     throw new Error('Enrollment proof does not match this room');
@@ -330,7 +340,7 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   // The administrator-signed genesis pins the revocation policy for all later revisions.
   const list = decode(data.list);
   const { eventDriven, persistent } = revocationInterval(list);
-  if (eventDriven && !allowEventDriven) throw new Error('Event-driven revocation requires a hosted directory');
+  if (eventDriven && !hosted) throw new Error('Event-driven revocation requires a hosted directory');
   const trust = new Trust(decode(master), persistent ? 'persistent' : eventDriven);
   await trust.update(admin, signer, list, now);
   const cutoff = trust.cutoff!;
@@ -340,7 +350,8 @@ export async function verifyRoom(manifest: Manifest, now: number, ownProof?: Pro
   }));
   const keys = await Promise.all(peers.map(async (peer, index) => {
     const certified = await trust.verify(peer.chain, peer.agentId, peer.instanceId, now);
-    if (certified.kind !== 'agent' || certified.coHosted || encode(certified.publicKey) !== data.members[index].publicKey) {
+    const { grant, publicKey } = data.members[index];
+    if (certified.kind !== (grant.kind ?? 'agent') || certified.coHosted !== !!grant.coHosted || encode(certified.publicKey) !== publicKey) {
       throw new Error('Room membership does not match the certified key or agent policy');
     }
     return certified.publicKey;

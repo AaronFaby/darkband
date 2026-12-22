@@ -158,6 +158,42 @@ test("hosted pre-auth budgets isolate sources and bound shared coordinator work"
   }
 });
 
+test("human-first publication binds the pending owner to the inviting administrator certificate", async (t) => {
+  const { Room } = await loadWorker(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const [master, admin, revoker, human] = Array.from({ length: 4 }, () => generateSigningKeyPair());
+  const pin = createHash("sha256").update(master.publicKey).digest("hex");
+  const worker = new Room(sqliteRoomContext(db), { DARKBAND_MASTER_SHA256: pin });
+  const origin = "https://relay.example.com";
+  const at = now();
+  const certificate = () => signAdmin(master.privateSeed, {
+    publicKey: admin.publicKey, serial: decode(randomId()), validFrom: at - CLOCK_SKEW, expiresAt: at + 365 * 86400,
+  });
+  const issuer = await certificate();
+  const grant = { master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(),
+    nonce: randomId(), expiresAt: at + 600, name: "alice", kind: "human" };
+  const proof = prove(grant, human.privateSeed, at);
+  async function enroll(candidate, key) {
+    const body = JSON.stringify({ invite: invite(candidate.grant, admin.privateSeed, encode(issuer), true), proof: candidate });
+    const auth = await signHostedRequest("enroll", body, key.privateSeed, at);
+    return worker.directoryRequest("enroll", origin, { body, auth });
+  }
+  async function publish(cert) {
+    const manifest = await issueWithAdmin(cert, admin.privateSeed, revoker.privateSeed, [grant], [proof], at, 0, undefined, false, true);
+    const directory = await createDirectory(manifest, { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) }, at);
+    return worker.directoryRequest("publish", origin, { directory });
+  }
+  assert.deepEqual(await enroll(proof, human), { status: 200, result: { status: "pending" } });
+  // Same signing key, different certificate serial. A rejected publication must leave the proof usable.
+  assert.deepEqual(await publish(await certificate()), { status: 403, result: { error: "invalid_invite" } });
+  assert.deepEqual(await publish(issuer), { status: 200, result: { ok: true, version: 1 } });
+  const other = generateSigningKeyPair();
+  const second = { ...grant, name: "bob", agentId: randomId(), instanceId: randomId(), nonce: randomId() };
+  assert.deepEqual(await enroll(prove(second, other.privateSeed, at), other),
+    { status: 403, result: { error: "enrollment_closed" } });
+});
+
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
@@ -214,6 +250,14 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await hosted("publish", largeDirectory), [400, { error: "invalid_directory" }]);
   assert.deepEqual(await hosted("directory", largeDirectory), [413, { error: "request_too_large" }]);
   const adminCert = readRoomManifest(initialDirectory.manifest).data.admin;
+  const founder = member();
+  const grant = { ...founder.grant, name: "founder", kind: "human" };
+  const owner = { key: founder.key, invite: invite(grant, admin.privateSeed, adminCert, true),
+    proof: prove(grant, founder.key.privateSeed, enrolledAt) };
+  const { owner: marker, ...stripped } = owner.invite;
+  assert.deepEqual(await enroll({ ...owner, invite: stripped }), [400, { error: "invalid_invite" }]);
+  assert.deepEqual(await enroll({ ...owner, invite: invite(grant, admin.privateSeed, adminCert) }),
+    [403, { error: "enrollment_closed" }]);
   const pending = { invites, adminCert };
   const denial = { invites: [author.invite, denied.invite], adminCert, target: 1 };
   const adminCall = async (action, input) => hosted(action, await signed(action, input, admin));
@@ -271,6 +315,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const approved = [200, { ok: true, version: 1 }];
   assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
     [approved, approved]);
+  assert.deepEqual(await enroll(owner), [403, { error: "enrollment_closed" }]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
   const joining = member();
   const sibling = { ...joining.grant, agentId: reviewer.grant.agentId };

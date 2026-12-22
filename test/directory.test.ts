@@ -58,6 +58,34 @@ function sibling(value: number, grant: Grant = grants[0], key = value) {
   return prove({ ...grant, instanceId: encode(id(value)), nonce: encode(id(value)), expiresAt: now + 60 }, seed(key), now);
 }
 
+test('only an explicitly invited human can bootstrap a hosted directory alone', async () => {
+  const { admin } = readRoomManifest((await fixture).manifest).data;
+  const owner = { ...grants[0], name: 'alice', kind: 'human' as const, coHosted: true as const };
+  const first = invite(owner, seed(2), admin, true);
+  assert.deepEqual(await verifyInvite(first, masterHash, now), owner);
+  const { owner: _, ...ordinary } = first;
+  await assert.rejects(verifyInvite(ordinary, masterHash, now), /signature/);
+  await assert.rejects(verifyInvite({ ...invite(owner, seed(2), admin), owner: true }, masterHash, now), /signature/);
+  assert.throws(() => invite(grants[0], seed(2), admin, true), /named human/);
+  assert.throws(() => invite(owner, master.privateSeed, undefined, true), /named human/);
+
+  const bootstrap = (grant: Grant, hosting = true, humans = true) => issueWithAdmin(decode(admin), seed(2), seed(3),
+    [grant], [prove(grant, seed(4), now)], now, 0, undefined, hosting, humans);
+  await assert.rejects(bootstrap(grants[0]), /permitted human owner/);
+  await assert.rejects(bootstrap(owner, false), /permitted human owner/);
+  await assert.rejects(bootstrap(owner, true, false), /permitted human owner/);
+  await assert.rejects(issue(master.privateSeed, seed(2), seed(3), [owner], [prove(owner, seed(4), now)], now), /two to four/);
+  const manifest = await bootstrap(owner);
+  await assert.rejects(verifyRoom(manifest, now), /hosted directory/);
+  const initial = await createDirectory(manifest, authority, now);
+  await verifyDirectory(initial, masterHash, now);
+  const enroll = async (proof: Proof) => verifyDirectory(
+    await reviseDirectory(initial, authority, 'enroll', undefined, now + 1, proof), masterHash, now + 1);
+  await enroll(sibling(53, { ...grants[0], kind: 'human' }));
+  await assert.rejects(enroll(sibling(54, { ...grants[1], name: 'alice' })), /name/i);
+  await assert.rejects(enroll(sibling(55)), /kind|human/i);
+});
+
 test('delegated freshness preserves the admin baseline and exact revocation entries', async () => {
   const initial = await fixture;
   const refresh = (directory: Directory, at: number) => refreshDirectory(directory, authority.revokerSeed, masterHash, at);

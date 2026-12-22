@@ -1609,6 +1609,27 @@ test('source hosted CLI handles denial, list cutoffs, expired certificates and s
   await run(enrollment(['--state-dir', 'denied'], 'deny-grants/reviewer.json'), { failure: /enrollment_denied/ });
   await relay.stop();
 
+  await t.test('denies a pending human owner', async (ownerTest) => {
+    const ownerAdmin = ['--state-dir', 'owner-admin'];
+    const ownerPin = await initializedMasterPin(start([...ownerAdmin, 'init', '--remote', '--owner', 'alice',
+      '--relay', origin, '--out', 'owner-grants']));
+    const ownerRelay = await startWorkerd(harness, bundle, ownerPin, { now });
+    ownerTest.after(() => ownerRelay.stop());
+    const ownerCommand = enrollment(['--state-dir', 'owner'], 'owner-grants/owner.json');
+    const enrolling = start(ownerCommand);
+    const [, ownerKey] = await enrolling.match('stderr', fingerprint);
+    const pendingOwner = async () => JSON.parse(await run([...ownerAdmin, 'pending']));
+    await eventually(async () => (await pendingOwner())[0]?.fingerprint === ownerKey, 'Owner proof did not arrive');
+    await run([...ownerAdmin, 'deny', 'author'], { failure: /role is not configured/ });
+    await run([...ownerAdmin, 'deny', 'owner']);
+    const result = await enrolling.done;
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /enrollment_denied/);
+    assert.deepEqual(await pendingOwner(), [{ role: 'owner', name: 'alice', kind: 'human', co_hosted: false,
+      status: 'awaiting_enrollment' }]);
+    await run(ownerCommand, { failure: /enrollment_denied/ });
+  });
+
   const pin = await init(admin, 'grants');
   unlinkSync(join(cwd, 'admin/master.json'));
   const restart = () => startWorkerd(harness, bundle, pin, { now });
