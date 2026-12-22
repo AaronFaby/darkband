@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -273,6 +273,101 @@ test('a completed web send upload can wait for a relay response beyond the recei
   assert.equal(receipt.status, 'accepted');
   assert.equal(receipt.seq, 1);
   assert.equal(sends, 1);
+});
+
+test('guided setup rejects foreign state, protects secrets and resumes owner publication', async t => {
+  const root = temporary(t);
+  const path = join(root, 'setup');
+  const existing = join(root, 'existing');
+  const foreign = await startWeb(existing, 'setup');
+  close(t, foreign.server);
+  const swapped = await startWeb(path, 'setup');
+  close(t, swapped.server);
+  renameSync(path, join(root, 'prior'));
+  renameSync(existing, path);
+  const link = new URL(swapped.url);
+  assert.equal((await post(link.origin, 'open', link.hash.slice(1))).status, 409);
+  const agent = temporary(t);
+  await enroll(agent);
+  await assert.rejects(startWeb(agent, 'setup'), /empty private/);
+
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  async function session() {
+    const { url, server } = await startWeb(path, 'setup');
+    close(t, server);
+    const { origin, hash } = new URL(url);
+    const launch = hash.slice(1);
+    assert.equal((await post(origin, 'open', launch, '{}', { Origin: 'https://other.example' })).status, 403);
+    const opened = await post(origin, 'open', launch);
+    const { token, setup } = JSON.parse(opened.body);
+    assert.equal(setup, true);
+    assert.equal((await post(origin, 'open', launch)).status, 401);
+    return async (action: string, body = {}, status = 200) => {
+      const response = await post(origin, action, token, JSON.stringify(body));
+      assert.equal(response.status, status, action + ' ' + response.body.slice(0, 100));
+      assert.doesNotMatch(response.body, /masterSeed|adminSeed|revokerSeed/);
+      return JSON.parse(response.body);
+    };
+  }
+  const call = await session();
+  const relay = 'https://relay.example';
+  const options = { label: 'Test', provider: 'standalone', relay, owner: 'alice', policy: 'persistent',
+    coHosted: true, allowCoHosted: true };
+  assert.equal((await call('setup')).stage, 'new');
+  await call('initialize', { ...options, owner: 'everyone' }, 400);
+  await call('initialize', { ...options, relay: relay + '/web/' }, 400);
+  await call('initialize', { ...options, allowCoHosted: false }, 400);
+  assert.equal(existsSync(join(path, 'master.json')), false);
+  const initial = await call('initialize', options);
+  assert.equal(initial.stage, 'backup');
+  await call('backup', { confirmed: true }, 409);
+  await call('owner-invite', {}, 400);
+  await call('snapshot', {}, 400);
+  renameSync(join(path, 'master.json'), join(root, 'offline.json'));
+  await call('backup', { confirmed: false }, 400);
+  assert.equal((await call('backup', { confirmed: true })).stage, 'deploy');
+  await call('deploy', { relay, confirmed: true }, 400);
+  let pin = '0'.repeat(64);
+  let proof: ReturnType<typeof prove>;
+  const publications: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url === relay + '/health') return Response.json({ ok: true, version: 'dev', compatibility: 1 }, { headers: {
+      'X-Darkband-Event-Revocation': '1', 'X-Darkband-Persistent-Identities': '1',
+    } });
+    if (url === relay + '/web/') return new Response(`<meta name="darkband-master" content="${pin}">`);
+    if (url === relay + '/v1/hosted/pending') return Response.json({ proofs: [proof] });
+    assert.equal(url, relay + '/v1/hosted/publish');
+    publications.push(String(init.body));
+    return publications.length === 1 ? Response.json({}, { status: 503 }) : Response.json({ ok: true, version: 1 });
+  });
+  await call('verify', {}, 409);
+  pin = initial.masterHash;
+  assert.equal((await call('verify')).stage, 'enroll');
+  await call('replace', { instance: initial.instance }, 409);
+  const original = (await call('owner-invite')).invite;
+  clock += 3601_000;
+  await call('owner-invite', {}, 401);
+  const resume = await session();
+  assert.equal((await resume('setup')).stage, 'enroll');
+  await resume('owner-invite', {}, 409);
+  const renewed = await resume('replace', { instance: initial.instance });
+  assert.equal(renewed.masterHash, pin);
+  assert.notEqual(renewed.instance, initial.instance);
+  const { invite } = await resume('owner-invite');
+  assert.notEqual(invite.grant.nonce, original.grant.nonce);
+  assert.equal(invite.grant.agentId, original.grant.agentId);
+  proof = prove(invite.grant, generateSigningKeyPair().privateSeed, nowSeconds());
+  const confirmation = { instance: renewed.instance, fingerprint: fingerprint(decode(proof.publicKey)) };
+  await resume('approve-owner', { ...confirmation, instance: initial.instance }, 400);
+  assert.equal((await resume('approve-owner', confirmation)).stage, 'publish');
+  await resume('owner-invite', {}, 400);
+  await resume('lock');
+  const retry = await session();
+  assert.equal((await retry('setup')).stage, 'publish');
+  assert.equal((await retry('publish')).stage, 'ready');
+  assert.equal(publications.length, 2);
+  assert.equal(publications[0], publications[1]);
 });
 
 test('agent approvals isolate administrator actions and expire after five minutes', async t => {

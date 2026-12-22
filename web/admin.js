@@ -3,6 +3,7 @@ import { createView } from './admin-view.js';
 const launch = location.hash.slice(1);
 history.replaceState(null, '', '/');
 let token;
+let clearSetup;
 let expiresAt;
 let timer;
 let data;
@@ -26,6 +27,7 @@ function lock() {
   token = data = undefined;
   for (const url of downloads) URL.revokeObjectURL(url);
   downloads.clear();
+  clearSetup?.();
   view.clear();
 }
 
@@ -154,6 +156,20 @@ async function open() {
   expiresAt = session.expiresAt;
   timer = setInterval(tick, 1000);
   tick();
+  if (session.setup) {
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = '/setup.css';
+    document.head.append(style);
+    const { startSetup } = await import('./setup.js');
+    if (!token) return;
+    clearSetup = startSetup({ request, download, finish: async () => {
+      await refresh();
+      document.querySelector('[data-page="invitations"]').click();
+      view.message('Setup complete. Invite your first collaborator.');
+    } });
+    return;
+  }
   await refresh();
   view.message('');
 }

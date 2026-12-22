@@ -25,6 +25,7 @@ import { startWeb } from './web.ts';
 import { webhookCommand } from './webhook.ts';
 
 const usage: Record<string, string> = {
+  setup: 'setup',
   init: 'init [--remote [--owner NAME [--co-hosted]] [--identity-policy {strict|persistent}] [--daily-refresh] [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   deploy: 'deploy [--upgrade|--rollback] [--apply]',
   update: 'update [--check|--rollback]',
@@ -57,6 +58,7 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
+  setup: [],
   init: ['owner', 'co-hosted', 'remote', 'identity-policy', 'daily-refresh', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
   deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out', 'owner'],
@@ -125,6 +127,11 @@ function normalizeDashValues(args: string[]): string[] {
 function help(command?: string) {
   if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n       darkband --version [--json]\n\n${Object.values(usage).join('\n')}`);
+  if (command === 'setup') {
+    console.log('Create or resume a human-first organization on Cloudflare or a standalone relay.');
+    console.log('Default private directory: ~/.darkband-admin. Open the entire one-time link on this computer.');
+    console.log('For Cloudflare creation set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN before launching.');
+  }
   if (!command || command === 'init' || command === 'enroll' || command === 'approve') {
     console.log('\nFor a hosted relay, use init --remote, enroll without --out, and review pending fingerprints before approve.');
     console.log('Confirm each fingerprint over the provisioning channel and supply it to approve.');
@@ -328,6 +335,13 @@ async function main() {
   if (command === 'update') {
     if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
     return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
+  }
+  if (command === 'setup') {
+    const path = values['state-dir'] === undefined ? join(homedir(), '.darkband-admin') : required(values['state-dir'], 'state-dir');
+    const { url } = await startWeb(path, 'setup');
+    console.log(url);
+    console.error('Private setup link. Open on this computer within five minutes. Press Ctrl+C to stop. Run setup again to resume.');
+    return;
   }
   if (command === 'web' || dashboard) {
     if (values.demo ? values.approvals || values['state-dir'] !== undefined : !values['state-dir']) {

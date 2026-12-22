@@ -6,7 +6,7 @@ import { responseJSON } from './http.ts';
 import { isReleaseVersion, version } from './version.ts';
 import { WebClientError } from './web-client.ts';
 
-async function relayHealth(relay: string) {
+export async function relayHealth(relay: string) {
   try {
     const response = await fetch(relay + '/health', { redirect: 'error', signal: AbortSignal.timeout(5000) });
     const { ok, version, compatibility } = await responseJSON(response, 4096);

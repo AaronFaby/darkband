@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import { hash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import timers from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { deploy } from '../cli/deploy.ts';
+import { setupClient, setupIdentity } from '../cli/setup.ts';
 import { openState, setMetadata } from '../cli/state.ts';
 import { compatibility, version } from '../cli/version.ts';
 
@@ -110,6 +111,60 @@ function recordDelays(t: TestContext) {
   t.mock.method(timers, 'setTimeout', async (ms = 0) => { delays.push(ms); });
   return delays;
 }
+
+test('guided Cloudflare deployment requires the reviewed target and keeps credentials local', async t => {
+  credentials(t);
+  const root = temporary(t);
+  setupIdentity(root);
+  using db = openState(root);
+  let active = true;
+  let lockDuringLookup = true;
+  const request = setupClient(db, root, () => active);
+  const call = async (action: string, input = {}) => {
+    const result = await request(action, input);
+    const json = JSON.stringify(result);
+    for (const secret of [apiToken, monitorToken, account]) assert.ok(!json.includes(secret));
+    return JSON.parse(json);
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    const auth = new Headers(options.headers).get('authorization');
+    if (url.startsWith(workers + '/')) {
+      assert.equal(auth, 'Bearer ' + apiToken);
+      if (url === workers + '/subdomain') {
+        if (lockDuringLookup) active = false;
+        return success({ subdomain: 'example' });
+      }
+      if (url === workers + '/workers') return success({ id: workerId, name: 'staging-darkband' });
+      assert.equal(url, workers + '/workers/' + workerId + '/versions?deploy=true');
+      const upload = JSON.parse(String(options.body));
+      assert.equal(upload.bindings.find((b: {name: string}) => b.name === 'DARKBAND_MASTER_SHA256').text, pin);
+      return success({ id: oldVersion });
+    }
+    assert.equal(auth, null);
+    if (url === relay + '/health') return Response.json({ ok: true, version, compatibility, workerVersionId: oldVersion });
+    assert.equal(url, relay + '/web/');
+    return new Response(`<meta name="darkband-master" content="${pin}">`);
+  });
+  await call('setup');
+  const options = { provider: 'cloudflare', label: 'Team', owner: 'alice', relay, policy: 'strict',
+    allowCoHosted: false, coHosted: false };
+  await assert.rejects(call('initialize', { ...options, relay: 'https://workers.dev' }), /custom domain/);
+  const { masterHash: pin } = await call('initialize', options);
+  renameSync(join(root, 'master.json'), join(root, 'offline.json'));
+  const preview = await call('backup', { confirmed: true });
+  assert.equal(preview.worker, 'staging-darkband');
+  assert.equal(preview.accountSuffix, account.slice(-6));
+  await assert.rejects(call('deploy', { relay }), /Invalid setup/);
+  await assert.rejects(call('deploy', { relay: customRelay, confirmed: true }), /Invalid setup/);
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(call('deploy', { relay, confirmed: true }), /Check the terminal/);
+  assert.equal(fetch.mock.callCount(), 1);
+  lockDuringLookup = false;
+  active = true;
+  assert.equal((await call('deploy', { relay, confirmed: true })).stage, 'enroll');
+  await assert.rejects(call('deploy', { relay, confirmed: true }), /Invalid setup/);
+  assert.equal(fetch.mock.calls.filter(c => c.arguments[0] === workers + '/workers').length, 1);
+});
 
 test('apply creates the named relay, deploys to the created ID, and keeps the short workers.dev wait', async (t) => {
   credentials(t);
