@@ -73,9 +73,11 @@ the URL can start the approval session. Keep it out of chats and logs.
    five minutes after opening. Locking cannot undo an approval already
    committed for publication.
 
-This page does not consume inbox messages. Invitations, denials, the two
-initial enrollments, human approvals and additional instances still use
-their respective CLI commands.
+This page does not consume inbox messages. It handles new agent approvals
+only. Complete initial enrollment through the CLI. For invitations,
+denials, human approvals and additional instances, use the
+[local administration dashboard](hosted-relay.md#open-the-administration-dashboard),
+available on `main` for the next release, or use the CLI.
 
 ## Connect an instance
 

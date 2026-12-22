@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { approveHosted, initializeHosted, inviteEnrollment } from '../cli/hosted-admin.ts';
+import { approveHosted, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
 import { fingerprint, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
-import { lockInbox, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
+import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/signer.ts';
+import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
+import { directoryVersion, type Directory } from '../src/directory.ts';
 import type { Invite } from '../src/enrollment.ts';
 import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
 // @ts-expect-error Reuse the untyped CLI integration fixture.
@@ -290,7 +292,7 @@ test('agent approvals isolate administrator actions and expire after five minute
   assert.equal(opened.status, 200);
   const { token } = JSON.parse(opened.body);
   assert.equal((await post(origin, 'open', launch)).status, 401);
-  for (const action of ['rooms', 'confirm', 'history', 'inbox', 'send']) {
+  for (const action of ['rooms', 'confirm', 'history', 'inbox', 'send', 'snapshot', 'invite', 'download', 'deny', 'revoke']) {
     assert.equal((await post(origin, action, token)).status, 404);
   }
   assert.equal((await post(origin, 'approve', token, '{}')).status, 400);
@@ -361,4 +363,243 @@ test('approval retries keep the reviewed key and recheck the current proof', asy
   assert.equal(accepted.status, 200, accepted.body);
   assert.equal(version, 2);
   assert.equal((await approve()).status, 409);
+});
+
+test('local administrator dashboard manages enrollment and membership without exposing private state', async t => {
+  const path = temporary(t);
+  const grants = join(path, 'grants');
+  const relay = 'https://relay.example';
+  using db = openState(path);
+  await initializeHosted(db, path, relay, grants, undefined, undefined, undefined, true, true, false, 'persistent');
+  await assert.rejects(startWeb(path, 'admin'), /Approve hosted enrollment first/);
+  const admin = metadata<{ adminSeed: string; revokerSeed: string; masterHash: string }>(db, 'hosted:admin')!;
+  const { masterSeed } = readDocument<{ masterSeed: string }>(join(path, 'master.json'));
+  const proofFor = (invite: Invite) => prove(invite.grant, generateSigningKeyPair().privateSeed, nowSeconds());
+  const digest = (proof: ReturnType<typeof prove>) => fingerprint(decode(proof.publicKey));
+  const initial = ['author.json', 'reviewer.json'].map(name => proofFor(readDocument<Invite>(join(grants, name))));
+  const proofs = new Map(initial.map(proof => [proof.grant.instanceId, proof]));
+  const denied = new Set<string>();
+  let published = 0;
+  let relayUnavailable = false;
+  let failPublication = false;
+  let pendingError: string | undefined;
+  let denialError: string | undefined;
+  let onPending: (() => void) | undefined;
+  t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
+    if (relayUnavailable) return Response.json({ error: 'private_relay_diagnostic' }, { status: 503 });
+    if (url === relay + '/health') {
+      return Response.json({ ok: true, version: 'v0.1.0-alpha.7', compatibility: 1 }, { headers: {
+        'X-Darkband-Event-Revocation': '1', 'X-Darkband-Persistent-Identities': '1',
+      } });
+    }
+    assert.ok(url.startsWith(relay + '/v1/hosted/'));
+    const payload = JSON.parse(String(options?.body));
+    if (url.endsWith('/publish')) {
+      if (failPublication) return Response.json({ error: 'private_relay_diagnostic' }, { status: 503 });
+      published = directoryVersion(payload.directory as Directory);
+      return Response.json({ ok: true, version: published });
+    }
+    const input = JSON.parse(payload.body) as { invites: Invite[]; target: number };
+    if (url.endsWith('/deny')) {
+      if (denialError) return Response.json({ error: denialError }, { status: 403 });
+      denied.add(input.invites[input.target].grant.instanceId);
+      return Response.json({ ok: true });
+    }
+    assert.equal(url, relay + '/v1/hosted/pending');
+    if (pendingError) return Response.json({ error: pendingError }, { status: 403 });
+    onPending?.();
+    return Response.json({ proofs: input.invites.map(({ grant }) => proofs.get(grant.instanceId) ?? null) });
+  });
+  await approveHosted(db, initial.map(digest));
+  assert.equal(published, 1);
+
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const { server, url } = await startWeb(path, 'admin');
+  close(t, server);
+  const { origin, hash } = new URL(url);
+  const launch = hash.slice(1);
+  const page = await http(origin, '/', 'GET');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers['cache-control'], 'no-store');
+  assert.match(String(page.headers['content-security-policy'] ?? ''), /frame-ancestors 'none'/);
+  assert.ok(!page.body.includes(launch));
+  assert.equal((await post(origin, 'open', launch, '{}', { Origin: relay })).status, 403);
+  const opened = await post(origin, 'open', launch);
+  assert.equal(opened.status, 200, opened.body);
+  const { token } = JSON.parse(opened.body);
+  assert.equal((await post(origin, 'open', launch)).status, 401);
+  const locked = await post(origin, 'snapshot', launch);
+  assert.equal(locked.status, 401);
+  assert.equal(JSON.parse(locked.body).error, 'The administration dashboard is locked.');
+  for (const action of ['rooms', 'inbox', 'send', 'renew', 'deploy']) {
+    assert.equal((await post(origin, action, token)).status, 404, action);
+  }
+  const action = (name: string, data = {}) => post(origin, name, token, JSON.stringify(data));
+  const inviteOptions = { revision: published, kind: 'agent', name: 'cancel-me', coHosted: false };
+  assert.equal((await action('invite', inviteOptions)).status, 409);
+  const success = async (name: string, data = {}) => {
+    const response = await action(name, data);
+    assert.equal(response.status, 200, response.body);
+    assert.equal(response.headers['cache-control'], 'no-store');
+    for (const secret of [launch, token, masterSeed, admin.adminSeed, admin.revokerSeed, path, 'private_relay_diagnostic']) {
+      assert.ok(!response.body.includes(secret), 'The response must omit private state and diagnostics');
+    }
+    return JSON.parse(response.body);
+  };
+  const snapshot = async () => {
+    const view = await success('snapshot');
+    assert.equal(view.relay, relay);
+    assert.equal(view.masterHash, admin.masterHash);
+    assert.equal(view.revision, published);
+    assert.equal(view.policy, 'persistent');
+    assert.equal(view.eventDriven, true);
+    assert.equal(view.blocked, null);
+    assert.deepEqual(view.health, relayUnavailable ? null : { version: 'v0.1.0-alpha.7', compatibility: 1 });
+    return view;
+  };
+
+  let view = await snapshot();
+  assert.deepEqual(view.instances.map((instance: { role: string }) => instance.role), ['author', 'reviewer']);
+  assert.deepEqual(view.invitations, []);
+  assert.equal((await action('invite', { ...inviteOptions, output: path })).status, 400);
+  const author = initial[0].grant.instanceId;
+  await setSenderQuarantine(db, author, 'quarantine');
+  assert.equal(published, view.revision + 1);
+  assert.equal((await action('revoke', { revision: view.revision, instance: author })).status, 409);
+  view = await snapshot();
+  assert.equal(view.instances.find((entry: { instance_id: string }) => entry.instance_id === author).quarantined, true);
+  const enrollFromDashboard = async (kind: 'human' | 'instance', name: string) => {
+    let { revision } = await snapshot();
+    const { instance } = await success('invite', { revision, kind, name, coHosted: true });
+    const waiting = await snapshot();
+    revision = waiting.revision;
+    assert.equal(waiting.invitations.length, 1);
+    assert.equal(waiting.invitations[0].instance, instance);
+    assert.equal(waiting.invitations[0].kind, 'human');
+    assert.equal(waiting.invitations[0].additional, kind === 'instance');
+    assert.equal(waiting.invitations[0].coHosted, true);
+    assert.equal(waiting.invitations[0].ready, false);
+    const { invite } = await success('download', { revision, instance }) as { invite: Invite };
+    assert.equal(invite.grant.instanceId, instance);
+    assert.equal(invite.grant.coHosted, true);
+    assert.equal(invite.grant.kind, 'human');
+    assert.ok(!JSON.stringify(waiting).includes(invite.grant.nonce));
+    const proof = proofFor(invite);
+    proofs.set(instance, proof);
+    const submitted = await snapshot();
+    assert.equal(submitted.invitations[0].ready, true);
+    const keyFingerprint = digest(proof);
+    assert.ok(!JSON.stringify(submitted).includes(keyFingerprint));
+    assert.equal((await action('approve', { revision, instance, fingerprint: 'f'.repeat(64) })).status, 409);
+    revision = (await snapshot()).revision;
+    if (kind === 'instance') {
+      // Reproduce the state left by another publisher between staging and the dashboard's next read.
+      db.exec(`CREATE TRIGGER finish_approval AFTER INSERT ON metadata WHEN NEW.name = '${enrollmentPublicationKey}'
+        BEGIN
+          UPDATE metadata SET value = NEW.value WHERE name = '${directoryKey}';
+          UPDATE metadata SET value = '${revision + 1}' WHERE name = '${publicationKey}';
+          DELETE FROM metadata WHERE name = NEW.name;
+        END`);
+    }
+    await success('approve', { revision, instance, fingerprint: keyFingerprint });
+    if (kind === 'instance') {
+      db.exec('DROP TRIGGER finish_approval');
+      assert.equal(published, revision, 'the dashboard must not republish a cleared draft');
+      published = revision + 1;
+    }
+    const enrolled = await snapshot();
+    assert.deepEqual(enrolled.invitations, []);
+    assert.ok(enrolled.instances.some((entry: { instance_id: string; status: string; kind: string }) =>
+      entry.instance_id === instance && entry.status === 'active' && entry.kind === 'human'));
+    return invite.grant;
+  };
+  const human = await enrollFromDashboard('human', 'operator-human');
+  const sibling = await enrollFromDashboard('instance', 'operator-human');
+  assert.equal(sibling.agentId, human.agentId);
+  assert.notEqual(sibling.instanceId, human.instanceId);
+
+  view = await snapshot();
+  const { instance: cancel } = await success('invite', { ...inviteOptions, revision: view.revision });
+  assert.equal((await action('deny', { revision: view.revision, instance: cancel })).status, 409);
+  proofs.set(cancel, initial[0]);
+  assert.equal((await action('snapshot')).status, 503, 'reject a proof for the wrong grant');
+  proofs.delete(cancel);
+  pendingError = 'unauthorized';
+  assert.equal((await action('snapshot')).status, 503);
+  assert.equal((await action('deny', { revision: view.revision, instance: cancel })).status, 409);
+  for (const code of ['enrollment_expired', 'agent_revoked']) {
+    pendingError = code;
+    assert.deepEqual((await snapshot()).invitations, []);
+  }
+  pendingError = undefined;
+  for (const code of ['enrollment_expired', 'enrollment_denied']) {
+    denialError = code;
+    const { revision } = await snapshot();
+    const result = await action('deny', { revision, instance: cancel });
+    assert.equal(result.status, 403);
+    assert.match(JSON.parse(result.body).error, code === 'enrollment_expired' ? /invitation expired/i : /invitation was denied/i);
+  }
+  denialError = undefined;
+  relayUnavailable = true;
+  const unavailable = await snapshot();
+  assert.equal(unavailable.invitations[0].instance, cancel);
+  assert.equal(unavailable.invitations[0].ready, null);
+  const unconfirmed = await action('deny', { revision: unavailable.revision, instance: cancel });
+  assert.equal(unconfirmed.status, 503);
+  assert.ok(!unconfirmed.body.includes('private_relay_diagnostic'));
+  assert.equal(denied.has(cancel), false);
+  relayUnavailable = false;
+  view = await snapshot();
+  await success('deny', { revision: view.revision, instance: cancel });
+  view = await snapshot();
+  assert.ok(denied.has(cancel));
+  assert.deepEqual(view.invitations, []);
+  assert.equal((await action('download', { revision: view.revision, instance: cancel })).status, 409);
+
+  const change = async (name: string, data: object) => {
+    const { revision } = await snapshot();
+    await success(name, { revision, ...data });
+    const updated = await snapshot();
+    assert.equal(updated.revision, revision + 1);
+    return updated.instances;
+  };
+  type Member = { instance_id: string; status: string; quarantined: boolean; identityRevoked: boolean };
+  const find = (instances: Member[], instance: string) => instances.find(entry => entry.instance_id === instance)!;
+  const instance = sibling.instanceId;
+  const beforeQuarantine = await snapshot();
+  failPublication = true;
+  const pendingQuarantine = await action('quarantine', { revision: beforeQuarantine.revision, instance });
+  assert.equal(pendingQuarantine.status, 503);
+  assert.ok(!pendingQuarantine.body.includes('private_relay_diagnostic'));
+  assert.equal(published, beforeQuarantine.revision);
+  const blocked = await success('snapshot');
+  assert.match(blocked.blocked, /publication pending/i);
+  assert.equal(blocked.revision, beforeQuarantine.revision + 1);
+  assert.equal((await action('release', { revision: blocked.revision, instance })).status, 409);
+  failPublication = false;
+  await publishHosted(db);
+  const recovered = await snapshot();
+  assert.equal(recovered.revision, blocked.revision);
+  assert.equal(find(recovered.instances, instance).quarantined, true);
+  assert.equal(find(await change('release', { instance }), instance).quarantined, false);
+  assert.equal(find(await change('revoke', { instance }), instance).status, 'revoked');
+  const members = await change('revoke-agent', { agent: human.agentId });
+  for (const id of [human.instanceId, sibling.instanceId]) {
+    assert.equal(find(members, id).status, 'revoked');
+    assert.equal(find(members, id).identityRevoked, true);
+  }
+
+  view = await snapshot();
+  const { instance: expiring } = await success('invite', { revision: view.revision, kind: 'agent', name: 'expiring', coHosted: false });
+  view = await snapshot();
+  const { invite } = await success('download', { revision: view.revision, instance: expiring }) as { invite: Invite };
+  const proof = proofFor(invite);
+  proofs.set(expiring, proof);
+  view = await snapshot();
+  assert.equal(view.invitations[0].ready, true);
+  onPending = () => { now += 5 * 60 * 1000; };
+  assert.equal((await action('approve', { revision: view.revision, instance: expiring, fingerprint: digest(proof) })).status, 401);
+  assert.equal(published, view.revision);
+  assert.equal((await action('snapshot')).status, 401);
 });

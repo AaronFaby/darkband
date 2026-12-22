@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Administration · Darkband</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script type="module" src="/admin.js"></script>
+</head>
+<body>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 24 24"><path d="M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6Z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="i-members" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M2 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M17 5a3 3 0 0 1 0 6m5 9v-2a5 5 0 0 0-4-5"/></symbol>
+    <symbol id="i-invite" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></symbol>
+    <symbol id="i-approve" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-health" viewBox="0 0 24 24"><path d="M2 12h4l3-7 5 14 3-7h5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 8a7 7 0 0 1 12-2l2 6M4 12l2 6a7 7 0 0 0 12-2"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <div class="layout">
+    <header class="rail">
+      <div class="brand">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-brand"/></svg></span>
+        <div><strong>Darkband</strong><span>Administration</span></div>
+      </div>
+      <nav id="navigation" aria-label="Administration" hidden>
+        <button type="button" data-page="overview" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg>Overview</button>
+        <button type="button" data-page="members"><svg class="icon" aria-hidden="true"><use href="#i-members"/></svg>Members</button>
+        <button type="button" data-page="invitations"><svg class="icon" aria-hidden="true"><use href="#i-invite"/></svg>Invitations</button>
+        <button type="button" data-page="approvals"><svg class="icon" aria-hidden="true"><use href="#i-approve"/></svg>Approvals<span id="approvals-count" class="nav-count" hidden></span></button>
+        <button type="button" data-page="security"><svg class="icon" aria-hidden="true"><use href="#i-health"/></svg>Security</button>
+      </nav>
+      <footer><span>Local administrator</span><code id="app-version">dev</code></footer>
+    </header>
+
+    <main>
+      <div class="topbar" id="session-bar" hidden>
+        <div class="session-state"><span class="dot"></span>Private session <span id="session-time" role="timer"></span></div>
+        <div class="row">
+          <button id="refresh" type="button" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+          <button id="lock" type="button" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Lock</button>
+        </div>
+      </div>
+      <div id="status" class="status" role="status" aria-live="polite" aria-atomic="true">Opening private session…</div>
+      <section id="locked" class="panel lock-screen" hidden>
+        <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span>
+        <h1 tabindex="-1">Dashboard locked</h1>
+        <p>Run <code>darkband admin --state-dir PATH</code> to open a fresh private session.</p>
+      </section>
+
+      <div id="admin-shell" hidden>
+        <p id="blocked" class="status warning" role="status" hidden></p>
+        <section id="overview" class="page" aria-labelledby="overview-title">
+          <header class="hero">
+            <div class="hero-content">
+              <div class="eyebrow"><span class="dot"></span>Organization</div>
+              <h1 id="overview-title" tabindex="-1">Overview</h1>
+              <p id="relay" class="relay"></p>
+              <div class="row">
+                <span class="badge" id="relay-status"></span>
+                <span class="badge" id="identity-policy"></span>
+              </div>
+            </div>
+            <div class="hero-mark" aria-hidden="true"><svg class="icon"><use href="#i-brand"/></svg></div>
+          </header>
+          <div class="metric-grid">
+            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-members"/></svg>Identities</div><p class="metric-value"><strong id="identity-count"></strong><span id="identity-limit"></span></p><button type="button" class="text-button" data-page="members">View members <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
+            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg>Instances</div><p class="metric-value"><strong id="instance-count"></strong><span id="instance-limit"></span></p><p id="active-instances" class="muted"></p></article>
+            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-approve"/></svg>Waiting for approval</div><p class="metric-value"><strong id="ready-count"></strong></p><button type="button" class="text-button" data-page="approvals">Review approvals <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
+          </div>
+          <div class="overview-grid">
+            <article class="panel">
+              <h2>Organization details</h2>
+              <dl class="facts">
+                <div><dt>Directory revision</dt><dd id="revision"></dd></div>
+                <div><dt>Human identities</dt><dd id="human-policy"></dd></div>
+                <div><dt>Co-hosted instances</dt><dd id="hosting-policy"></dd></div>
+                <div><dt>Organization fingerprint</dt><dd><code id="pin"></code></dd></div>
+              </dl>
+            </article>
+            <article class="panel next-action">
+              <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-invite"/></svg></span>
+              <h2>Add a participant</h2>
+              <p>Send a private invitation. Review the enrollment key fingerprint once the recipient submits it.</p>
+              <button type="button" class="primary" data-page="invitations">Manage invitations <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+            </article>
+          </div>
+        </section>
+        <section id="members" class="page" aria-labelledby="members-title" hidden>
+          <header class="page-heading"><h1 id="members-title" tabindex="-1">Members</h1><p>View identities and the devices or profiles that can act for them.</p></header>
+          <div class="panel filters">
+            <label for="member-search">Search members<input id="member-search" type="search" placeholder="Name or ID" autocomplete="off"></label>
+            <div class="field"><label for="member-status">Status</label><select id="member-status"><option value="">All statuses</option><option value="active">Active</option><option value="expired">Expired</option><option value="revoked">Revoked</option><option value="quarantined">Quarantined</option></select></div>
+          </div>
+          <div id="member-list" class="list"></div>
+        </section>
+        <section id="invitations" class="page" aria-labelledby="invitations-title" hidden>
+          <header class="page-heading"><h1 id="invitations-title" tabindex="-1">Invitations</h1><p>Create an invitation and share its file privately with the intended recipient.</p></header>
+          <form id="invite-form" class="panel">
+            <fieldset id="invite-fields">
+              <legend>Create an invitation</legend>
+              <div class="form-grid">
+                <div class="field"><label for="invite-kind">Enrollment type</label><select id="invite-kind"><option value="agent">New agent</option><option value="human">New human</option><option value="instance">Additional instance</option></select></div>
+                <label for="invite-name" id="new-identity">Identity name<input id="invite-name" required maxlength="21" pattern="(?!(?:author|reviewer|tester|operator|everyone)$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*" placeholder="e.g. code-assistant" title="Use 1–21 lowercase letters, numbers and hyphens, starting with a letter. Choose a name outside Darkband’s reserved names." autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+                <div class="field" id="existing-identity" hidden><label for="invite-identity">Existing identity</label><select id="invite-identity"></select></div>
+              </div>
+              <label class="checkbox"><input id="invite-cohosted" type="checkbox"><span>Co-hosted instance<small>Choose when an operator can access multiple participants’ private files.</small></span></label>
+              <button id="create-invitation" type="submit" class="primary">Create invitation</button>
+            </fieldset>
+          </form>
+          <div class="section-heading"><h2>Outstanding invitations</h2><p>Invitations are single-use and expire after one hour.</p></div>
+          <div id="invitation-list" class="list"></div>
+        </section>
+        <section id="approvals" class="page" aria-labelledby="approvals-title" hidden>
+          <header class="page-heading"><h1 id="approvals-title" tabindex="-1">Approvals</h1><p>Confirm the instance ID and key fingerprint with the recipient through a trusted channel before granting access.</p></header>
+          <div id="approval-list" class="list"></div>
+        </section>
+        <section id="security" class="page" aria-labelledby="security-title" hidden>
+          <header class="page-heading"><h1 id="security-title" tabindex="-1">Security</h1><p>Check the relay, identity policy and credential deadlines.</p></header>
+          <div class="overview-grid">
+            <article class="panel">
+              <h2>Credential policy</h2>
+              <p id="policy-description"></p>
+              <dl class="facts">
+                <div><dt>Administrator expires</dt><dd id="admin-expiry"></dd></div>
+                <div><dt>Revocation signer expires</dt><dd id="signer-expiry"></dd></div>
+                <div><dt>Revocation list refresh</dt><dd id="list-expiry"></dd></div>
+                <div><dt>Instance renewals due</dt><dd id="renewal-count"></dd></div>
+              </dl>
+            </article>
+            <article class="panel">
+              <h2>Relay health</h2>
+              <p id="health-detail"></p>
+              <dl class="facts">
+                <div><dt>Relay version</dt><dd id="relay-version"></dd></div>
+                <div><dt>Compatibility generation</dt><dd id="compatibility"></dd></div>
+                <div><dt>Local version</dt><dd id="local-version"></dd></div>
+              </dl>
+              <p>Keep the recovery key in encrypted offline storage. Use the CLI to preview or apply deployment changes.</p>
+            </article>
+          </div>
+          <article class="panel security-note"><h2>Access controls</h2><p>Quarantine pauses an instance’s sends while allowing it to receive messages. Revoking an instance permanently removes its access. Revoking an identity removes all of its instances. Revocation cannot recall data already delivered.</p><button type="button" class="text-button" data-page="members">Manage member access <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="confirmation" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-description"></p>
+      <label id="confirm-entry" for="confirm-input" hidden>Type <code id="confirm-expected"></code> to confirm<input id="confirm-input" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+      <div class="row dialog-actions"><button value="cancel" class="secondary" autofocus>Cancel</button><button value="confirmed" id="confirm-action" class="danger"></button></div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
+import { dashboardClient } from './admin-dashboard.ts';
 import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
 import { RelayResponseError } from './http.ts';
 import { version } from './version.ts';
@@ -21,6 +22,14 @@ const approvalAssets = new Map([
   ['/style.css', assets.get('/style.css')!],
   ['/approvals.css', { file: 'approvals.css', type: 'text/css; charset=utf-8' }],
 ]);
+const adminAssets = new Map([
+  ['/', { file: 'admin.html', type: 'text/html; charset=utf-8' }],
+  ['/admin.js', { file: 'admin.js', type: 'text/javascript; charset=utf-8' }],
+  ['/admin-view.js', { file: 'admin-view.js', type: 'text/javascript; charset=utf-8' }],
+  ['/admin.css', { file: 'admin.css', type: 'text/css; charset=utf-8' }],
+]);
+const adminActions = new Set(['open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
+  'quarantine', 'release', 'revoke', 'revoke-agent']);
 const approvalActions = new Set(['open', 'lock', 'pending', 'approve']);
 const actions = new Set(['open', 'confirm', 'lock', 'rooms', 'inbox', 'send', 'status', 'history', 'idle']);
 const launchLifetime = 5 * 60 * 1000;
@@ -127,20 +136,22 @@ function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hosted
   };
 }
 
-export async function startWeb(path?: string, approvals = false) {
-  if (approvals) {
-    if (!path) throw new Error('Approvals require a hosted administrator directory');
-    hostedDeployment(path);
-  } else if (path !== undefined) checkState(path);
+export async function startWeb(path?: string, approvals: boolean | 'admin' = false) {
+  const dashboard = approvals === 'admin';
+  const lockedMessage = dashboard ? 'The administration dashboard is locked.' : 'The web inbox is locked.';
+  if (approvals && !path) throw new Error('Approvals require a hosted administrator directory');
+  const target = approvals && path ? hostedDeployment(path, dashboard) : undefined;
+  if (!approvals && path !== undefined) checkState(path);
   const workspace = path === undefined ? undefined : directory(path, false, true);
-  const routes = approvals ? approvalActions : actions;
-  const files = new Map([...(approvals ? approvalAssets : assets)].map(([route, { file, type }]) => {
+  const routes = dashboard ? adminActions : approvals ? approvalActions : actions;
+  const files = new Map([...(dashboard ? adminAssets : approvals ? approvalAssets : assets)].map(([route, { file, type }]) => {
     const body = isSea() ? getAsset(`web/${file}`, 'utf8') : readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8');
     return [route, { type, body: route === '/' ? body.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`) : body }];
   }));
   let launchToken = workspace === undefined ? undefined : randomBytes(32).toString('base64url');
   let sessionToken: string | undefined;
   let expiresAt = 0;
+  let wallDeadline = 0;
   let expiry: NodeJS.Timeout | undefined;
   let inboxLock: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
@@ -172,11 +183,17 @@ export async function startWeb(path?: string, approvals = false) {
   function startExpiry(lifetime: number) {
     clearTimeout(expiry);
     expiresAt = performance.now() + lifetime;
+    wallDeadline = Date.now() + lifetime;
     expiry = setTimeout(lock, lifetime).unref();
   }
 
+  // The monotonic clock can pause while a laptop sleeps.
+  function active() {
+    return performance.now() < expiresAt && Date.now() < wallDeadline;
+  }
+
   function authorized(header: string | undefined, opening = false) {
-    if ((launchToken || sessionToken) && performance.now() >= expiresAt) lock();
+    if ((launchToken || sessionToken) && !active()) lock();
     return matches(header, opening ? launchToken : sessionToken);
   }
 
@@ -218,7 +235,7 @@ export async function startWeb(path?: string, approvals = false) {
     }
     const authorization = headers.authorization;
     if (request.headersDistinct.authorization?.length !== 1 || !authorized(authorization, action === 'open')) {
-      return failure(response, 401, 'The web inbox is locked.');
+      return failure(response, 401, lockedMessage);
     }
     if (headers['content-type'] !== 'application/json' || headers['content-encoding'] !== undefined
       || headers['transfer-encoding'] !== undefined) {
@@ -233,7 +250,7 @@ export async function startWeb(path?: string, approvals = false) {
       const input = await readBody(request, length);
       if (!input || Object.keys(input).length !== 0) return failure(response, 400, 'Expected an empty JSON object.');
       if (!authorized(authorization, action === 'open')) {
-        return failure(response, 401, 'The web inbox is locked.');
+        return failure(response, 401, lockedMessage);
       }
       if (action === 'lock') {
         lock();
@@ -245,10 +262,14 @@ export async function startWeb(path?: string, approvals = false) {
         return reply(response, 200, { ok: true });
       }
       if (approvals) {
-        const organization = hostedDeployment(workspace);
+        const organization = hostedDeployment(workspace, dashboard);
+        if (target?.masterHash !== organization.masterHash || target.relay !== organization.relay) {
+          lock();
+          return failure(response, 409, 'Administrator state changed. Start a new session.');
+        }
         try {
           db = openState(workspace);
-          client = approvalClient(db, organization, () => !!sessionToken && performance.now() < expiresAt);
+          client = (dashboard ? dashboardClient : approvalClient)(db, organization, () => !!sessionToken && active());
         } catch (error) {
           closeState();
           throw error;
@@ -277,7 +298,7 @@ export async function startWeb(path?: string, approvals = false) {
       confirmed = false;
       const lifetime = approvals ? launchLifetime : sessionLifetime;
       startExpiry(lifetime);
-      return reply(response, 200, { token: sessionToken, expiresAt: Date.now() + lifetime });
+      return reply(response, 200, { token: sessionToken, expiresAt: wallDeadline });
     }
 
     if (!approvals && action !== 'rooms' && !confirmed) return failure(response, 403, 'Confirm access before opening the inbox.');
@@ -286,14 +307,15 @@ export async function startWeb(path?: string, approvals = false) {
     try {
       const input = await readBody(request, length);
       if (!input) return failure(response, 400, 'Expected a JSON object.');
-      if (!authorized(authorization) || !client) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization) || !client) return failure(response, 401, lockedMessage);
       const result = await client(action, input);
-      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (action === 'rooms') previewed = true;
       reply(response, 200, result);
     } catch (error) {
-      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (error instanceof WebClientError) return failure(response, error.status, error.message);
+      if (dashboard && action !== 'approve' && action !== 'deny') return failure(response, 503, 'Could not confirm the operation. Check the relay and refresh before retrying.');
       if (approvals) return approvalFailure(response, error);
       throw error;
     } finally {
