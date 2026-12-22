@@ -8,7 +8,7 @@ import { verifyInvite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, prove, requireGrant, type Proof, type Room } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, RelayResponseError, RelayUnavailableError } from './http.ts';
 import { fingerprint, nowSeconds, pinRoom, requireAlias } from './provision.ts';
-import { metadata, readDocument, setMetadata, storeMetadata, transaction } from './state.ts';
+import { metadata, readDocument, requireManualProvisioning, setMetadata, storeMetadata, transaction } from './state.ts';
 
 export interface HostedEnrollment {
   hosted: true;
@@ -164,6 +164,7 @@ export async function enrollHosted(db: DatabaseSync, source: string, alias: stri
   const saved = hostedEnrollment(db);
   if (!saved) await verifyInvite(submitted, masterHash, nowSeconds());
   const enrollment = transaction(db, () => {
+    requireManualProvisioning(db);
     if (metadata(db, 'admin') || metadata(db, 'hosted:admin') || metadata(db, 'enrollment')) {
       throw new Error('This state directory already serves another Darkband role');
     }

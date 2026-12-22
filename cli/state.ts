@@ -242,13 +242,18 @@ export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' 
 }
 
 export function lockInbox(workspace: string): DatabaseSync {
-  const lock = openDatabase(join(workspace, 'inbox.sqlite'));
+  return lockSession(workspace, 'inbox');
+}
+
+export function lockSession(workspace: string, kind: 'inbox' | 'setup'): DatabaseSync {
+  const lock = openDatabase(join(workspace, kind + '.sqlite'));
   try {
     lock.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
     return lock;
   } catch (error) {
     lock.close();
     if (error instanceof Error && (error as Error & { errcode?: number }).errcode === 5) {
+      if (kind === 'setup') throw new Error('Setup is already running for this state directory. Lock or stop the other session first.');
       throw new Error('An inbox is already running for this state directory');
     }
     throw error;
@@ -295,6 +300,12 @@ export function pruneSecrets(db: DatabaseSync, now: number): void {
 export function metadata<T>(db: DatabaseSync, name: string, schema: 'main' | 'signer' = 'main'): T | undefined {
   const row = db.prepare(`SELECT value FROM ${schema}.metadata WHERE name = ?`).get(name);
   return row === undefined ? undefined : JSON.parse(String(row.value)) as T;
+}
+
+export function requireManualProvisioning(db: DatabaseSync) {
+  if (metadata(db, 'setup:id') && !metadata(db, 'setup:organization')) {
+    throw new Error('This directory is reserved for guided setup. Resume with darkband setup or choose a different state directory.');
+  }
 }
 
 export function storeMetadata(db: DatabaseSync, name: string, value: unknown, schema: 'main' | 'signer' = 'main') {

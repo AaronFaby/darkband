@@ -16,7 +16,7 @@ import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, Rela
 import { fingerprint, nowSeconds, randomId, requiredMembers, roles } from './provision.ts';
 import { adminDirectoryState, clearAdminEnrollmentDraft, connectBoundSigner, directoryKey, enrollmentPublicationKey,
   PendingRotationError, postDirectory, publicationKey, requireNoRotationClaim, rotationClaim, setAdminDirectoryState, setRotationClaim } from './signer.ts';
-import { directory, metadata, openExistingState, readDocument, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
+import { directory, metadata, openExistingState, readDocument, requireManualProvisioning, setMetadata, storeMetadata, transaction, writeDocument } from './state.ts';
 
 interface Admin extends Authority {
   relay: string;
@@ -93,7 +93,8 @@ export function hostedDeployment(workspace: string, dashboard = false): Pick<Adm
   }
 }
 
-function requireUnused(db: DatabaseSync): void {
+function requireUnused(db: DatabaseSync, manual: boolean): void {
+  if (manual) requireManualProvisioning(db);
   if (metadata(db, 'admin') || metadata(db, 'enrollment') || metadata(db, 'hosted:enrollment')) {
     throw new Error('This state directory already serves another Darkband role');
   }
@@ -116,7 +117,7 @@ export async function initializeHosted(
   if (destination === workspace) throw new Error('Choose a grant output directory separate from administrator state');
   const masterPath = join(workspace, 'master.json');
   const setup = transaction<{ admin?: Admin; masterSeed?: string }>(db, () => {
-    requireUnused(db);
+    requireUnused(db, typeof output === 'string');
     const saved = metadata<Admin>(db, adminKey);
     if (saved) return { admin: saved };
     if (existsSync(masterPath)) return readDocument<{ masterSeed: string }>(masterPath);
@@ -158,7 +159,7 @@ export async function initializeHosted(
         ...(dailyRefresh ? {} : { eventDriven: true }),
       };
       admin = transaction(db, () => {
-        requireUnused(db);
+        requireUnused(db, typeof output === 'string');
         const saved = metadata<Admin>(db, adminKey);
         if (saved) return saved;
         if (typeof output !== 'string') storeMetadata(db, 'setup:organization', output);

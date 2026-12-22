@@ -6,7 +6,7 @@ import {
   decode, encode, issue, prove, relayOrigin, roles, requireGrant, requireProof, requireRetention, verifyRoom,
   type Grant, type Manifest, type Proof, type Retention, type Room,
 } from '../src/local.ts';
-import { directory, metadata, readDocument, storeMetadata, transaction, writeDocument } from './state.ts';
+import { directory, metadata, readDocument, requireManualProvisioning, storeMetadata, transaction, writeDocument } from './state.ts';
 import type { HostedEnrollment } from './hosted-agent.ts';
 
 interface Admin {
@@ -92,6 +92,7 @@ export function initialize(
   const policy = requireRetention(retention);
   if (!origin.startsWith('http://127.0.0.1:')) throw new Error('Use init --remote with an HTTPS relay');
   const admin = transaction(db, () => {
+    requireManualProvisioning(db);
     if (metadata(db, 'hosted:admin') || metadata(db, 'hosted:enrollment')) throw new Error('This is a hosted state directory');
     if (metadata<LocalEnrollment>(db, 'enrollment')) throw new Error('This is an agent state directory');
     const saved = metadata<Admin>(db, 'admin');
@@ -116,6 +117,7 @@ export function enroll(db: DatabaseSync, source: string, output: string): void {
   if (grant.coHosted) throw new Error('A co-hosted instance requires a signed hosted enrollment invitation');
   if (!grant.relay.startsWith('http://127.0.0.1:')) throw new Error('Use a signed hosted enrollment invite with an HTTPS relay');
   const enrollment = transaction(db, () => {
+    requireManualProvisioning(db);
     if (metadata(db, 'hosted:admin') || metadata(db, 'hosted:enrollment')) throw new Error('This is a hosted state directory');
     if (metadata<Admin>(db, 'admin')) throw new Error('This is an administrator state directory');
     const saved = metadata<LocalEnrollment>(db, 'enrollment');

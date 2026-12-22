@@ -17,7 +17,7 @@
   font-size: .83rem;
   overflow-wrap: anywhere;
 }
-.setup-progress li.complete { border-color: #715a94; }
+.setup-progress li.complete { border-color: var(--accent); }
 .setup-progress li[aria-current] {
   border-color: var(--accent-fill);
   color: var(--accent);
@@ -25,7 +25,7 @@
 }
 .setup-panel {
   padding: clamp(16px, 3vw, 30px);
-  background: linear-gradient(145deg, #241d31, var(--surface) 65%);
+  background: linear-gradient(145deg, var(--raised), var(--surface) 65%);
 }
 .setup-panel small { font-weight: 400; color: var(--muted); }
 .setup-panel .form-grid > label { align-content: start; }
@@ -35,7 +35,7 @@
 .setup-facts > div:first-child { border-top: 0; padding-top: 0; }
 .setup-note, .setup-actions, .setup-approval, .setup-resume { margin-top: 16px; }
 .setup-note {
-  border-left: 2px solid #715a94;
+  border-left: 2px solid var(--accent);
   padding-left: 13px;
   max-width: 70ch;
 }

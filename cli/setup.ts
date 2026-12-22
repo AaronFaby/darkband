@@ -37,7 +37,7 @@ function progress(db: DatabaseSync, workspace: string) {
   const setup = metadata<Setup>(db, 'setup:organization');
   const base = { workspace, version };
   if (!setup) {
-    if (metadata(db, 'hosted:admin')) throw new Error('Existing administrator state');
+    if (metadata(db, 'hosted:admin')) throw new WebClientError('This directory already has administrator state. Use darkband admin or choose an empty setup directory.', 409);
     return { ...base, stage: 'new' as const, instance: undefined };
   }
   const { relay, masterHash, invitation: { grant }, policy, allowCoHosted } = ownerSetup(db);
@@ -60,8 +60,12 @@ async function verifyTarget(relay: string, masterHash: string) {
   if (!health || health.compatibility !== compatibility || health.version !== version) {
     throw new WebClientError('Check HTTPS and /health. Use the same Darkband build for the relay and setup.', 409);
   }
-  if (!await webHasPin(relay, masterHash)) {
-    throw new WebClientError('Could not verify the organization fingerprint at /web/. Check the relay configuration.', 409);
+  const pinned = await webHasPin(relay, masterHash);
+  if (pinned === undefined) {
+    throw new WebClientError('The web inbox at /web/ is unavailable. Retry verification.', 503);
+  }
+  if (pinned === false) {
+    throw new WebClientError('The organization fingerprint at /web/ does not match. Check the relay configuration.', 409);
   }
 }
 

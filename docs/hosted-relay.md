@@ -442,11 +442,15 @@ darkband setup
 ```
 
 The default state directory is `~/.darkband-admin`. To use another
-directory, run `darkband setup --state-dir PATH`. Open the full private
-link from the terminal on the administrator computer within five minutes.
-Keep the link out of chats, screenshots and logs. The session lasts five
-minutes. Run the same command with the same state directory for a fresh
-link and to resume. Stop the local session with Ctrl+C.
+directory, run `darkband setup --state-dir PATH`. Use separate state
+directories for guided setup and manual `darkband init`. Open the full
+private link from the terminal on the administrator computer within five
+minutes. Keep the link out of chats, screenshots and logs.
+
+Each state directory allows one setup session at a time. The session
+lasts five minutes. Before relaunching, choose **Lock** in the wizard or
+press Ctrl+C in the terminal. Run the same command with the same state
+directory to resume.
 
 1. Choose **Cloudflare** or **Standalone**, enter the relay's permanent
    HTTPS origin and choose a name for the first human identity. The
@@ -462,9 +466,9 @@ link and to resume. Stop the local session with Ctrl+C.
    environment before launching setup. Check the last six characters of
    the account ID, the Worker name and the origin. Confirm the target in
    the checkbox before creating the Worker. Cloudflare usage charges may
-   apply. If the session locks after creation begins, provisioning can
-   still finish. Resume setup and verify the relay before retrying
-   creation. See the
+   apply. Once Worker creation begins, provisioning can finish after
+   you choose **Lock**. Wait for it to finish, then resume setup and
+   verify the relay before retrying creation. See the
    [token permissions and custom domain checks](#create-a-worker-with-the-cli).
    For standalone, [prepare the server](standalone-relay.md#install-and-prepare-the-server),
    copy the public origin and fingerprint shown in the wizard into the

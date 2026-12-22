@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { approveHosted, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
-import { fingerprint, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
+import { fingerprint, initialize, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
 import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/signer.ts';
 import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
@@ -275,12 +275,36 @@ test('a completed web send upload can wait for a relay response beyond the recei
   assert.equal(sends, 1);
 });
 
+test('guided setup reserves its directory and allows only one active session', async t => {
+  const path = temporary(t);
+  const first = await startWeb(path, 'setup');
+  close(t, first.server);
+  await assert.rejects(startWeb(path, 'setup'), /Setup is already running/);
+  using db = openState(path);
+  const grants = join(path, 'grants');
+  await assert.rejects(initializeHosted(db, path, 'https://relay.example', grants), /Resume with darkband setup/);
+  assert.throws(() => initialize(db, 'http://127.0.0.1:1234', grants), /Resume with darkband setup/);
+  assert.equal(metadata(db, 'hosted:admin'), undefined);
+  assert.equal(existsSync(join(path, 'master.json')), false);
+  await first.server[Symbol.asyncDispose]();
+  const second = await startWeb(path, 'setup');
+  close(t, second.server);
+  const { origin, hash } = new URL(second.url);
+  const { token } = JSON.parse((await post(origin, 'open', hash.slice(1))).body);
+  await assert.rejects(startWeb(path, 'setup'), /Setup is already running/);
+  // A workspace mixed by an older build should explain how to recover.
+  storeMetadata(db, 'hosted:admin', { relay: 'https://relay.example' });
+  const conflict = await post(origin, 'setup', token);
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.body, /darkband admin/);
+});
+
 test('guided setup rejects foreign state, protects secrets and resumes owner publication', async t => {
   const root = temporary(t);
   const path = join(root, 'setup');
   const existing = join(root, 'existing');
   const foreign = await startWeb(existing, 'setup');
-  close(t, foreign.server);
+  await foreign.server[Symbol.asyncDispose]();
   const swapped = await startWeb(path, 'setup');
   close(t, swapped.server);
   renameSync(path, join(root, 'prior'));
@@ -328,20 +352,26 @@ test('guided setup rejects foreign state, protects secrets and resumes owner pub
   await call('backup', { confirmed: false }, 400);
   assert.equal((await call('backup', { confirmed: true })).stage, 'deploy');
   await call('deploy', { relay, confirmed: true }, 400);
-  let pin = '0'.repeat(64);
+  let pin: string | undefined;
+  let duringPending: (() => Promise<void>) | undefined;
   let proof: ReturnType<typeof prove>;
   const publications: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     if (url === relay + '/health') return Response.json({ ok: true, version: 'dev', compatibility: 1 }, { headers: {
       'X-Darkband-Event-Revocation': '1', 'X-Darkband-Persistent-Identities': '1',
     } });
-    if (url === relay + '/web/') return new Response(`<meta name="darkband-master" content="${pin}">`);
-    if (url === relay + '/v1/hosted/pending') return Response.json({ proofs: [proof] });
+    if (url === relay + '/web/') return new Response(pin === undefined ? null : `<meta name="darkband-master" content="${pin}">`);
+    if (url === relay + '/v1/hosted/pending') {
+      await duringPending?.();
+      return Response.json({ proofs: [proof] });
+    }
     assert.equal(url, relay + '/v1/hosted/publish');
     publications.push(String(init.body));
     return publications.length === 1 ? Response.json({}, { status: 503 }) : Response.json({ ok: true, version: 1 });
   });
-  await call('verify', {}, 409);
+  assert.match((await call('verify', {}, 503)).error, /unavailable.*Retry verification/);
+  pin = '0'.repeat(64);
+  assert.match((await call('verify', {}, 409)).error, /fingerprint.*does not match/);
   pin = initial.masterHash;
   assert.equal((await call('verify')).stage, 'enroll');
   await call('replace', { instance: initial.instance }, 409);
@@ -360,9 +390,29 @@ test('guided setup rejects foreign state, protects secrets and resumes owner pub
   proof = prove(invite.grant, generateSigningKeyPair().privateSeed, nowSeconds());
   const confirmation = { instance: renewed.instance, fingerprint: fingerprint(decode(proof.publicKey)) };
   await resume('approve-owner', { ...confirmation, instance: initial.instance }, 400);
-  assert.equal((await resume('approve-owner', confirmation)).stage, 'publish');
-  await resume('owner-invite', {}, 400);
-  await resume('lock');
+  // Simulate a concurrent invitation change while the first proof is in flight.
+  {
+    using db = openState(path);
+    const admin = metadata<{ invites: Invite[] }>(db, 'hosted:admin')!;
+    duringPending = async () => setMetadata(db, 'hosted:admin', { ...admin, invites: [original] });
+    await assert.rejects(approveHosted(db, [], confirmation.fingerprint), /Initial approval is no longer active/);
+    assert.equal(metadata(db, directoryKey), undefined);
+    setMetadata(db, 'hosted:admin', admin);
+  }
+  // Lock while the relay is returning a valid proof. A 401 alone could hide a committed approval.
+  duringPending = async () => { await resume('lock'); };
+  await resume('approve-owner', confirmation, 401);
+  duringPending = undefined;
+  {
+    using db = openState(path);
+    assert.equal(metadata(db, directoryKey), undefined);
+    assert.equal(publications.length, 0);
+  }
+  const reopened = await session();
+  assert.equal((await reopened('setup')).stage, 'enroll');
+  assert.equal((await reopened('approve-owner', confirmation)).stage, 'publish');
+  await reopened('owner-invite', {}, 400);
+  await reopened('lock');
   const retry = await session();
   assert.equal((await retry('setup')).stage, 'publish');
   assert.equal((await retry('publish')).stage, 'ready');

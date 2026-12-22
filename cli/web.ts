@@ -9,7 +9,7 @@ import { RelayResponseError } from './http.ts';
 import { setupClient, setupIdentity } from './setup.ts';
 import { version } from './version.ts';
 import { requireEnrollment } from './provision.ts';
-import { directory, lockInbox, metadata, openExistingState, openState } from './state.ts';
+import { directory, lockSession, metadata, openExistingState, openState } from './state.ts';
 import { createWebClient, WebClientError } from './web-client.ts';
 
 const assets = new Map([
@@ -161,7 +161,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
   let expiresAt = 0;
   let wallDeadline = 0;
   let expiry: NodeJS.Timeout | undefined;
-  let inboxLock: DatabaseSync | undefined;
+  let sessionLock: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
   let client: ReturnType<typeof createWebClient> | undefined;
   let busy = false;
@@ -174,8 +174,8 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
     try { db?.close(); }
     finally {
       db = undefined;
-      inboxLock?.close();
-      inboxLock = undefined;
+      sessionLock?.close();
+      sessionLock = undefined;
     }
   }
 
@@ -278,7 +278,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
           }
           client = setupClient(db, workspace, () => !!sessionToken && active());
         } catch (error) {
-          closeState();
+          lock();
           throw error;
         }
       } else if (approvals) {
@@ -297,7 +297,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
       } else {
         checkState(workspace);
         try {
-          inboxLock = lockInbox(workspace);
+          sessionLock = lockSession(workspace, 'inbox');
         } catch (error) {
           if (error instanceof Error && error.message === 'An inbox is already running for this state directory') {
             return failure(response, 409, 'Another inbox is running for this state directory.');
@@ -353,12 +353,16 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
   server.maxConnections = 16;
   server.on('checkContinue', (_request, response) => failure(response, 417, 'Unsupported request expectation.'));
   server.on('close', lock);
+  if (setup && workspace) sessionLock = lockSession(workspace, 'setup');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', reject);
       resolve();
     });
+  }).catch(error => {
+    lock();
+    throw error;
   });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Unable to bind the local web inbox');
