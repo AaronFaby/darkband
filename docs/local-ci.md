@@ -79,6 +79,12 @@ gh auth status --hostname github.com
 bash scripts/install-local-ci.sh
 ```
 
+For additional coverage of Safari’s request handling, run
+`./node_modules/.bin/playwright-core install webkit` after `npm ci`.
+The browser suite automatically tests opening and locking the local
+dashboard in WebKit when the pinned browser is installed. Otherwise it
+reports that subtest as skipped and still runs the Chromium checks.
+
 The installer copies the reviewed scripts into the common Git directory.
 It refuses to replace unrelated hooks or override `core.hooksPath`.
 Rerun the installer after reviewing changes to `scripts/ci-hooks/` or

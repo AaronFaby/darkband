@@ -118,6 +118,7 @@ test('live web API checks request provenance and authenticates exactly one sessi
   }
   assert.equal((await http(origin, '/api/open', 'OPTIONS')).status, 405);
   assert.equal((await post(origin, 'open', token, '{}', { Origin: 'https://other.example' })).status, 403);
+  assert.equal((await post(origin, 'open', token, '{}', { Origin: 'null' })).status, 403);
   assert.equal((await http(origin, '/api/open', 'POST')).status, 403);
   assert.equal((await post(origin, 'open', token, '{}', { 'Sec-Fetch-Mode': 'cors' })).status, 403);
   assert.equal((await post(origin, 'open', token, '{}', { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
@@ -288,6 +289,7 @@ test('agent approvals isolate administrator actions and expire after five minute
   const { origin, hash } = new URL(url);
   const launch = hash.slice(1);
   assert.equal((await post(origin, 'open', launch, '{}', { Origin: 'https://relay.example' })).status, 403);
+  assert.equal((await post(origin, 'open', launch, '{}', { Origin: 'null' })).status, 403);
   const opened = await post(origin, 'open', launch);
   assert.equal(opened.status, 200);
   const { token } = JSON.parse(opened.body);

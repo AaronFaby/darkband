@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { chromium } from 'playwright-core';
+import { chromium, webkit } from 'playwright-core';
 import { lockInbox } from '../cli/state.ts';
 import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
@@ -35,7 +36,8 @@ async function tab(t) {
 
 async function assertLocalApiResponse(response) {
   assert.equal(response.status(), 200);
-  // Safari sends Origin: null for these POSTs when they inherit no-referrer.
+  // Chromium sends the page Origin either way, so Referer catches a missing policy override.
+  // Safari sends a null Origin when these POSTs inherit no-referrer.
   const { origin } = new URL(response.url());
   assert.equal(await response.request().headerValue('referer'), origin + '/');
   assert.equal(await response.request().headerValue('origin'), origin);
@@ -1416,6 +1418,20 @@ test('local administrator verifies a new agent without exposing signing authorit
     'Missing initial proofs');
   await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer]);
   for (const proc of pair) assert.equal((await proc.done).status, 0);
+  await t.test('WebKit preserves the local dashboard origin on open and lock', {
+    skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+  }, async t => {
+    const engine = await webkit.launch();
+    t.after(() => engine.close());
+    const page = await engine.newPage();
+    const service = launch([...admin, 'admin']);
+    const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
+    const [opened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
+    await assertLocalApiResponse(opened);
+    await page.locator('#admin-shell').waitFor();
+    const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
+    await assertLocalApiResponse(locked);
+  });
   await cli([...admin, 'agent', 'invite', 'alice', '--human', '--out', 'grants/alice.json']);
   const instance = (await cli([...admin, 'agent', 'invite', 'builder', '--out', 'grants/builder.json'])).trim();
   const service = launch([...admin, 'web', '--approvals']);
