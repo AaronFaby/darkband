@@ -5,7 +5,7 @@ let busy = false;
 
 async function request(action, body = {}) {
   const response = await fetch('/api/' + action, {
-    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin', credentials: 'omit', redirect: 'error',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
     body: JSON.stringify(body), keepalive: action === 'lock',
   });

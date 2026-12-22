@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { chromium } from 'playwright-core';
+import { chromium, webkit } from 'playwright-core';
 import { lockInbox } from '../cli/state.ts';
 import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
@@ -31,6 +32,15 @@ async function tab(t) {
   page.setDefaultTimeout(15_000);
   t.after(() => page.close());
   return page;
+}
+
+async function assertLocalApiResponse(response) {
+  assert.equal(response.status(), 200);
+  // Chromium sends the page Origin either way, so Referer catches a missing policy override.
+  // Safari sends a null Origin when these POSTs inherit no-referrer.
+  const { origin } = new URL(response.url());
+  assert.equal(await response.request().headerValue('referer'), origin + '/');
+  assert.equal(await response.request().headerValue('origin'), origin);
 }
 
 test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI',
@@ -1215,7 +1225,7 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     if (path.startsWith('/api/')) apiRequests.push(path);
   });
   const [opened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
-  assert.equal(opened.status(), 200);
+  await assertLocalApiResponse(opened);
   const { token } = await opened.json();
   assert.equal(new URL(page.url()).hash, '');
   await page.getByRole('heading', { name: 'Open live inbox' }).waitFor();
@@ -1291,7 +1301,7 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.locator('#file-input').setInputFiles({ name: 'draft.bin', mimeType: 'application/octet-stream', buffer: files[0] });
   await page.getByRole('button', { name: 'Remove draft.bin' }).waitFor();
   const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.clock.fastForward('01:00')]);
-  assert.equal(locked.status(), 200);
+  await assertLocalApiResponse(locked);
   await page.getByText(/Inbox locked after 1 minute of inactivity/).waitFor();
   assert.equal(await page.locator('#app').isVisible(), false);
   assert.equal(await page.locator('#message-input').inputValue(), '');
@@ -1408,13 +1418,38 @@ test('local administrator verifies a new agent without exposing signing authorit
     'Missing initial proofs');
   await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer]);
   for (const proc of pair) assert.equal((await proc.done).status, 0);
+  await t.test('WebKit preserves the local dashboard origin on open and lock', {
+    skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+  }, async t => {
+    let engine;
+    try {
+      engine = await webkit.launch();
+    } catch (error) {
+      if (process.platform !== 'linux' || !(error instanceof Error)
+        || !/Host system is missing dependencies to run browsers\.|error while loading shared libraries: [^\n]+: cannot open shared object file: No such file or directory/.test(error.message)) {
+        throw error;
+      }
+      t.skip('WebKit needs Linux libraries. Run ./node_modules/.bin/playwright-core install-deps webkit');
+      return;
+    }
+    t.after(() => engine.close());
+    const page = await engine.newPage();
+    const service = launch([...admin, 'admin']);
+    const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
+    const [opened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
+    await assertLocalApiResponse(opened);
+    await page.locator('#admin-shell').waitFor();
+    const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
+    await assertLocalApiResponse(locked);
+  });
   await cli([...admin, 'agent', 'invite', 'alice', '--human', '--out', 'grants/alice.json']);
   const instance = (await cli([...admin, 'agent', 'invite', 'builder', '--out', 'grants/builder.json'])).trim();
   const service = launch([...admin, 'web', '--approvals']);
   const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
   const page = await tab(t);
   await page.setViewportSize({ width: 375, height: 760 });
-  await page.goto(url);
+  const [approvalsOpened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
+  await assertLocalApiResponse(approvalsOpened);
   await page.locator('.waiting').waitFor();
   assert.equal(new URL(page.url()).hash, '');
   assert.equal(await page.locator('article').count(), 1);
@@ -1440,7 +1475,8 @@ test('local administrator verifies a new agent without exposing signing authorit
   assert.equal(result.status, 0, result.stderr);
   await page.click('#refresh');
   await page.locator('#status', { hasText: 'No pending' }).waitFor();
-  await page.click('#lock');
+  const [approvalsLocked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
+  await assertLocalApiResponse(approvalsLocked);
   assert.equal(await page.locator('#pin').textContent(), '');
   await page.goto(url);
   await page.locator('#status', { hasText: 'Locked' }).waitFor();
@@ -1448,7 +1484,8 @@ test('local administrator verifies a new agent without exposing signing authorit
   const dashboard = launch([...admin, 'admin']);
   const [link] = await dashboard.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
   await page.setViewportSize({ width: 1280, height: 850 });
-  await page.goto(link);
+  const [dashboardOpened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(link)]);
+  await assertLocalApiResponse(dashboardOpened);
   await page.locator('#admin-shell').waitFor();
   assert.equal(new URL(page.url()).hash, '');
   assert.equal(await page.locator('#pin').textContent(), pin);
@@ -1491,9 +1528,19 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.fill('#confirm-input', grant.instanceId);
   assert.equal(await page.isEnabled('#confirm-action'), true);
   await page.keyboard.press('Escape');
-  await page.click('#lock');
+  const [dashboardLocked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
+  await assertLocalApiResponse(dashboardLocked);
   assert.equal(await page.locator('#pin').textContent(), '');
   assert.equal(await page.locator('#member-list').textContent(), '');
+  // A fragment-only navigation would leave the existing locked document in place.
+  await page.goto('about:blank');
   await page.goto(link);
   await page.locator('#locked').waitFor();
+  await page.getByText(/link has expired or already been used/).waitFor();
+  await page.reload();
+  await page.getByText(/Open the entire one-time link/).waitFor();
+  await page.route('**/api/open', route => route.fulfill({ status: 403, body: '{}' }));
+  await page.goto('about:blank');
+  await page.goto(link);
+  await page.getByText(/could not verify the browser request/).waitFor();
 });
