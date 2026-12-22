@@ -564,7 +564,10 @@ async function changeDeployment(
 }
 
 export async function deploy(statePath: string, apply: boolean, upgrade = false, rollback = false): Promise<void> {
-  return deployOrganization(hostedDeployment(statePath), apply, upgrade, rollback);
+  await deployOrganization(hostedDeployment(statePath), apply, upgrade, rollback);
+  if (apply && !upgrade && !rollback) {
+    console.log('Enroll each agent with darkband enroll --from INVITE, then review darkband pending and approve the confirmed fingerprints.');
+  }
 }
 
 export async function deployOrganization({ relay, masterHash }: ReturnType<typeof hostedDeployment>, apply: boolean,
@@ -655,5 +658,4 @@ export async function deployOrganization({ relay, masterHash }: ReturnType<typeo
     throw new Error(`Cloudflare deployed ${name}. ${relay}/health did not become healthy. Check the Worker in the Cloudflare dashboard before enrolling agents`);
   }
   console.log(`Relay ready at ${relay}`);
-  console.log('Continue enrollment in setup or review pending fingerprints with darkband pending.');
 }
