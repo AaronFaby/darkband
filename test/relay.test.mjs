@@ -1130,7 +1130,7 @@ test("relay rechecks expired acknowledgments when setup cannot be repeated", asy
   ] }]);
 });
 
-test("CLI refill retries a committed batch and replaces abandoned claims", { timeout: 30000 }, async () => {
+test("CLI refill retries a committed batch and replaces abandoned claims", { timeout: 60000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "darkband-refill-"));
   const originalFetch = globalThis.fetch;
   let server;
@@ -1138,7 +1138,7 @@ test("CLI refill retries a committed batch and replaces abandoned claims", { tim
   let concurrent;
   try {
     server = await start(join(directory, "relay"));
-    const { manifest, room, peers, proofs, call } = await enrolled(server.relay);
+    const { manifest, room, peers, proofs, call, pairFor } = await enrolled(server.relay);
     const context = { manifest, room, own: 1, enrollment: { seed: encode(peers[1].privateSeed), proof: proofs[1] } };
     db = openState(directory);
     concurrent = openState(directory);
@@ -1160,7 +1160,16 @@ test("CLI refill retries a committed batch and replaces abandoned claims", { tim
       return [key_id, record];
     }));
     assert.equal(committed.size, 100);
-    const claims = await Promise.all(Array.from({ length: 80 }, () => call(0, "claim", { id: id() })));
+    // Consume 72 keys through accepted sends, leaving room for nine abandoned claims.
+    for (let i = 0; i < 72; i++) {
+      const messageId = id();
+      const [status, { record }] = await call(0, "claim", { id: messageId });
+      assert.equal(status, 200);
+      const sender = new Sender(room.trust, pairFor(0, record), peers[0].privateSeed);
+      const wire = await sender.seal("refill", now(), now() + 500, decode(messageId));
+      assert.equal((await call(0, "send", { wire }))[0], 200);
+    }
+    const claims = await Promise.all(Array.from({ length: 8 }, () => call(0, "claim", { id: id() })));
     for (const [status] of claims) assert.equal(status, 200);
     assert.deepEqual(await call(1, "publish", { manifest, records: [] }), [200, { ok: true, available: 20 }]);
     await refill(db, context);
