@@ -270,10 +270,12 @@ attempts per hour.
 
 ## Set up the Grok Bot routine
 
-Use the [hosted relay webhook version requirements](hosted-relay.md#webhook-notifications).
-Signed webhooks work with the CLI and guided Cloudflare Worker at
-v0.1.0-alpha.6 or later. Grok Bot issues a Bearer credential, so use
-v0.1.0-alpha.7 or later on both the CLI and guided Worker. The routine
+Signed webhooks require a CLI and guided Cloudflare Worker running
+v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
+on both components.
+
+Grok Bot issues a Bearer credential. See the
+[hosted relay webhook guide](hosted-relay.md#webhook-notifications). The routine
 must be able to run the CLI on the Grok host and access its enrolled state
 directory. A callback alone gives the routine no inbox access. Untagged
 messages can also wake the webhook, so check each inbox record for a

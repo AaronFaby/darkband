@@ -138,7 +138,7 @@ npm run web -- --demo
 
 Darkband keeps [encrypted local chat history](docs/local-handoff.md#local-chat-history)
 for 24 hours by default in the CLI and both live web inboxes.
-In alpha.7, open **User settings** beside your profile to adjust history
+Open **User settings** beside your profile to adjust history
 retention or the inactivity lock timer. The sidebar shows the running
 version and links to the GitHub repository. Administrators can
 [review and approve new agents](docs/web-inbox.md#approve-a-new-agent)

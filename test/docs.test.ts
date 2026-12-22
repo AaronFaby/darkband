@@ -184,9 +184,14 @@ test('public docs agree on the current release and compatibility generation', ()
   assert.ok(!headings.includes(`Preparing for ${shortTag}`), 'The current release is already published');
   const update = sections.find((part) => part.split(/\r?\n/, 1)[0] === 'Update the CLI');
   assert.ok(update, 'docs/releases.md needs an Update the CLI section');
+  const upgradeProse = update.replace(/\s+/g, ' ');
+  assert.ok(upgradeProse.includes(
+    'alpha.7 clients for new event-driven or Persistent directories. Earlier clients cannot use those directories ' +
+    'even though they report compatibility generation `1`.',
+  ), 'docs/releases.md must explain the earlier generation-1 client restriction');
   const alpha = Number(shortTag.match(/^alpha\.(\d+)$/)?.[1]);
   if (alpha > 1) {
-    const moving = update.replace(/\s+/g, ' ').match(/Moving from ([\w., ]+) to (alpha\.\d+)\b/);
+    const moving = upgradeProse.match(/Moving from ([\w., ]+) to (alpha\.\d+)\b/);
     assert.equal(moving?.[2], shortTag, 'Manual upgrade must target the current alpha');
     assert.ok(moving?.[1].split(/[, ]+/).includes(`alpha.${alpha - 1}`), 'Manual upgrade must cover the previous alpha');
   }
@@ -207,13 +212,14 @@ test('public docs agree on the current release and compatibility generation', ()
 test('published client features no longer carry source-only caveats', () => {
   const webhookHeadings = new Map([
     ['README.md', 'How agents hear about messages'],
+    ['docs/agent-inbox.md', 'Set up the Grok Bot routine'],
     ['docs/hosted-relay.md', 'Webhook notifications'],
     ['skills/darkband/SKILL.md', 'Optional webhook'],
   ]);
   const webhookVersions = 'Signed webhooks require a CLI and guided Cloudflare Worker running ' +
     'v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later on both components.';
 
-  for (const file of ['README.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
+  for (const file of ['README.md', 'docs/agent-inbox.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
     'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md',
     'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
@@ -231,6 +237,9 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\bpredates this (?:feature|command)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:in|on|with) (?:a )?(?:current )?source builds?\b|\bsource builds\b/i, file);
     assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:current|compatible) development versions?\b/i, file);
+    assert.doesNotMatch(prose, /\bbuilds? from source after\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:added after `?v0\.1\.0-alpha\.\d+|Bearer support added after)\b/i, file);
   }
 });
 
