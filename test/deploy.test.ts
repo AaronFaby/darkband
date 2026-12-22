@@ -398,6 +398,7 @@ function existingRelay(t: TestContext, origin = relay) {
     drift: false, webPin: masterHash, deployedWebPin: masterHash, unavailablePages: 0,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
     recheckedMigration: undefined as string | undefined, deployedMigration: undefined as string | undefined,
+    stagedLookupStatuses: [] as number[],
     switchResponse: undefined as ((deployment: typeof deployments[number]) => object) | undefined,
   };
   let staged: typeof previous | undefined;
@@ -473,6 +474,10 @@ function existingRelay(t: TestContext, origin = relay) {
     if (url === `${versionsURL}/${oldVersion}`) return success(previous);
     assert.equal(url, `${versionsURL}/${newVersion}`);
     assert.ok(staged);
+    const stagedLookupStatus = scenario.stagedLookupStatuses.shift();
+    if (stagedLookupStatus !== undefined && stagedLookupStatus !== 200) {
+      return Response.json({ success: false, errors: [{ code: 10090 }] }, { status: stagedLookupStatus });
+    }
     if (liveVersion === newVersion) return success({
       ...staged, migration_tag: scenario.deployedMigration,
       bindings: staged.bindings.map((binding) => binding.name === 'ROOMS'
@@ -545,6 +550,38 @@ test('upgrade and rollback retry an unavailable inbox after switching traffic', 
   assert.equal(deployments[0].versions[0].version_id, oldVersion);
   assert.deepEqual(delays, [1000, 1000]);
 });
+
+test('upgrade waits for a newly staged version without uploading it again', async (t) => {
+  const { state, scenario, posts, versionsURL, deploymentsURL, deployments } = existingRelay(t, customRelay);
+  t.mock.method(console, 'log', () => {});
+  const delays = recordDelays(t);
+  scenario.stagedLookupStatuses = [404, 200, 404, 200, 404];
+  await deploy(state, true, true);
+  assert.deepEqual(delays, [1000, 2000, 4000]);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
+  assert.equal(deployments[0].versions[0].version_id, newVersion);
+});
+
+for (const [status, expectedDelays] of [
+  [404, [1000, 2000, 4000, 4000, 4000]],
+  [403, []],
+] as const) {
+  test(`upgrade leaves the active version alone after staged lookup HTTP ${status}`, async (t) => {
+    const { state, scenario, posts, versionsURL, deployments } = existingRelay(t);
+    t.mock.method(console, 'log', () => {});
+    const delays = recordDelays(t);
+    scenario.stagedLookupStatuses = Array(expectedDelays.length + 1).fill(status);
+    await assert.rejects(deploy(state, true, true), error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, new RegExp(`HTTP ${status}`));
+      assert.ok(error.message.includes(newVersion), error.message);
+      return true;
+    });
+    assert.deepEqual(delays, expectedDelays);
+    assert.deepEqual(posts, [`${versionsURL}?deploy=false`]);
+    assert.equal(deployments[0].versions[0].version_id, oldVersion);
+  });
+}
 
 for (const [endpoint, failure, message] of [
   ['/health', { healthy: false }, /Timed out.*\/health/],
@@ -680,8 +717,11 @@ test('preflight blocks split traffic, foreign or unexpected bindings, and an unr
 test('a staged Room namespace change or deployment drift blocks the traffic switch', async (t) => {
   const { state, posts, scenario, versionsURL } = existingRelay(t);
   t.mock.method(console, 'log', () => {});
+  const delays = recordDelays(t);
+  scenario.stagedLookupStatuses = [404];
   scenario.stagedNamespace = 'f'.repeat(32);
   await assert.rejects(deploy(state, true, true), /change the Room namespace/);
+  assert.deepEqual(delays, [1000]);
   scenario.stagedNamespace = namespaceId;
   scenario.stagedMigration = 'unexpected-migration';
   await assert.rejects(deploy(state, true, true), /conflicting Durable Object migration tag/);

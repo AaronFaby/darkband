@@ -405,8 +405,25 @@ async function changeDeployment(
   const versionsURL = `${workers}/workers/${target.id}/versions`;
   const [latest, previous] = await recentDeployments(deploymentsURL, token);
   const active = fullDeployment(latest);
+  let uploadedId: string | undefined;
+  // One visibility budget across all reads of this upload, including the pre-switch recheck.
+  const visibilityDelays = relayDelays.slice(1);
   async function readVersion(id: string) {
-    const version = relayVersion(await cf(`${versionsURL}/${id}`, 'Version lookup'), id, name, pin);
+    let result: Fields;
+    for (;;) {
+      try {
+        result = await cf(`${versionsURL}/${id}`, 'Version lookup');
+        break;
+      } catch (error) {
+        if (id !== uploadedId || !(error instanceof CloudflareError)) throw error;
+        const delay = error.status === 404 ? visibilityDelays.shift() : undefined;
+        if (delay === undefined) {
+          throw new Error(`${error.message}. Inspect uploaded Worker version ${id} before retrying.`);
+        }
+        await timers.setTimeout(delay);
+      }
+    }
+    const version = relayVersion(result, id, name, pin);
     return { ...version, namespace: version.namespace ?? await ownedRoomNamespace(workers, token, name) };
   }
   const current = await readVersion(active.version);
@@ -485,7 +502,8 @@ async function changeDeployment(
       reconciliation[key] != null && (!Array.isArray(reconciliation[key]) || reconciliation[key].length !== 0))) {
       throw new Error('Cloudflare reported a Durable Object lifecycle change during staging. Inspect the staged version.');
     }
-    next = await readVersion(upload.id);
+    uploadedId = upload.id;
+    next = await readVersion(uploadedId);
     verifyRelayState(next);
     verifyStagedMigration(next, beforeUpload);
     if (next.tag !== releaseVersion) throw new Error('Cloudflare staged a different Darkband release');

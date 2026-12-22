@@ -287,7 +287,11 @@ the Room namespace, bindings and current deployment before switching traffic,
 then checks the deployed version, health response and web inbox pin.
 The switch requests an immediate Durable Object code update, which
 can interrupt active connections. If staging fails, an unused version
-can remain in Cloudflare.
+can remain in Cloudflare. If Cloudflare returns HTTP 404 while looking up the
+version just uploaded, the CLI retries the lookup after 1, 2, 4, 4 and 4
+seconds. All reads of that version share this retry budget. The CLI never
+repeats the upload or traffic switch automatically. If the lookup still
+fails, check the printed version ID and active deployment before retrying.
 
 The CLI rechecks the live deployment during apply. A separate deployer
 could still race the final switch. Keep other deployers paused until
