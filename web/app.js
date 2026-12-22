@@ -229,7 +229,7 @@ function lock(message, revoke = true) {
   $('gate-message').textContent = message ?? 'Inbox locked. Run darkband web again and open the new private link.';
   nativeGate?.lock(message, hostedSuspended);
   if (revoke && session) fetch('/api/lock', {
-    method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
+    method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session },
     body: '{}',
   }).catch(() => {});
@@ -238,7 +238,7 @@ function lock(message, revoke = true) {
 async function request(action, input, credential) {
   if (mode === 'locked') throw new Error('Inbox locked');
   const response = await fetch('/api/' + action, {
-    method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', signal: apiAbort.signal,
+    method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin', credentials: 'omit', cache: 'no-store', signal: apiAbort.signal,
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
     body: JSON.stringify(input),
   });

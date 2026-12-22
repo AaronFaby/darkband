@@ -425,6 +425,7 @@ test('local administrator dashboard manages enrollment and membership without ex
   assert.match(String(page.headers['content-security-policy'] ?? ''), /frame-ancestors 'none'/);
   assert.ok(!page.body.includes(launch));
   assert.equal((await post(origin, 'open', launch, '{}', { Origin: relay })).status, 403);
+  assert.equal((await post(origin, 'open', launch, '{}', { Origin: 'null' })).status, 403);
   const opened = await post(origin, 'open', launch);
   assert.equal(opened.status, 200, opened.body);
   const { token } = JSON.parse(opened.body);

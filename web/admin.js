@@ -12,7 +12,7 @@ const downloads = new Set();
 
 function post(action, body, credential) {
   return fetch('/api/' + action, {
-    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', cache: 'no-store',
+    method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin', credentials: 'omit', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
     body: JSON.stringify(body), keepalive: action === 'lock',
   });
@@ -135,9 +135,19 @@ document.addEventListener('visibilitychange', tick);
 window.addEventListener('focus', tick);
 
 async function open() {
-  if (!/^[A-Za-z0-9_-]{43}$/.test(launch)) return lock();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(launch)) {
+    lock();
+    view.message('Open the entire one-time link from the terminal, including the part after #. Reloading clears the session.', true);
+    return;
+  }
   const response = await post('open', {}, launch);
-  if (!response.ok) return lock();
+  if (!response.ok) {
+    lock();
+    view.message(response.status === 401 ? 'This link has expired or already been used.'
+      : response.status === 403 ? 'Darkband could not verify the browser request. Open a fresh link directly on this computer.'
+      : 'Could not start the administration session. Check the terminal and try again.', true);
+    return;
+  }
   const session = await response.json();
   if (closed) return void post('lock', {}, session.token).catch(() => {});
   token = session.token;
