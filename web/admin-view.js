@@ -44,6 +44,9 @@ export function createView(handlers) {
   }
   $('refresh').onclick = () => handlers.refresh();
   $('lock').onclick = () => handlers.lock();
+  $('create-backup').onclick = () => {
+    if (data && !working && !data.blocked) handlers.backup();
+  };
 
   function updateInviteFields() {
     const additional = $('invite-kind').value === 'instance';

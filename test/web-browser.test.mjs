@@ -1702,8 +1702,58 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.fill('#confirm-input', grant.instanceId);
   assert.equal(await page.isEnabled('#confirm-action'), true);
   await page.keyboard.press('Escape');
+
+  await page.click('#navigation [data-page="security"]');
+  const backupBytes = Buffer.from([0x44, 0x42, 0x00, 0x80, 0xff]);
+  const backupId = createHash('sha256').update(backupBytes).digest('hex').slice(0, 16);
+  const validBackup = { id: backupId, file: backupBytes.toString('base64') };
+  let backupResponse = validBackup;
+  await page.route('**/api/backup', route => route.fulfill({ json: backupResponse }));
+  const backupDownloads = [];
+  page.on('download', download => backupDownloads.push(download));
+  for (const invalid of [
+    { ...validBackup, id: 'invalid' },
+    { ...validBackup, file: 123 },
+    { ...validBackup, file: '?' },
+    { ...validBackup, file: Buffer.from([0]).toString('base64') },
+  ]) {
+    backupResponse = invalid;
+    await page.click('#create-backup');
+    await page.click('#confirm-action');
+    await page.locator('#status', { hasText: 'Invalid backup response' }).waitFor();
+    assert.equal(backupDownloads.length, 0);
+  }
+  backupResponse = validBackup;
+  async function assertBackupDownload(download) {
+    const file = await download;
+    assert.equal(file.suggestedFilename(), 'darkband-admin-' + backupId + '.dbak');
+    assert.deepEqual(await readFile(await file.path()), backupBytes);
+  }
+  await page.click('#create-backup');
+  const normalBackup = page.waitForEvent('download');
+  await page.click('#confirm-action');
+  await assertBackupDownload(normalBackup);
+  assert.equal(backupDownloads.length, 1);
+
+  await page.evaluate(() => {
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    crypto.subtle.digest = async (...args) => {
+      const result = await digest(...args);
+      await new Promise(resolve => { window.releaseBackupDigest = resolve; });
+      return result;
+    };
+  });
+  await page.click('#create-backup');
+  await page.click('#confirm-action');
+  await page.waitForFunction(() => typeof window.releaseBackupDigest === 'function');
   const [dashboardLocked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
   await assertLocalApiResponse(dashboardLocked);
+  await page.locator('#locked').waitFor();
+  const backup = page.waitForEvent('download', { timeout: 5_000 });
+  await page.evaluate(() => window.releaseBackupDigest());
+  await assertBackupDownload(backup);
+  assert.equal(backupDownloads.length, 2);
+  assert.equal(await page.locator('#status').textContent(), '');
   assert.equal(await page.locator('#pin').textContent(), '');
   assert.equal(await page.locator('#member-list').textContent(), '');
   // A fragment-only navigation would leave the existing locked document in place.

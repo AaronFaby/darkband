@@ -1081,6 +1081,25 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
   } };
 }
 
+// Capture only portable administrator state, including a bound signer's latest publication.
+export function backupRecords(db: DatabaseSync, directory: Directory, guard: () => void) {
+  return transaction(db, () => {
+    guard();
+    if (metadata(db, pendingRotationKey)) return;
+    const { relay, masterHash, adminSeed, revokerSeed, adminCert, invites, fallbackDays, retention,
+      allowCoHosted, allowHumans, eventDriven } = requireAdmin(db);
+    const setup = metadata<{ label: string; provider: string; backedUp?: boolean; verified?: boolean }>(db, 'setup:organization');
+    return {
+      [adminKey]: { relay, masterHash, adminSeed, revokerSeed, adminCert, invites, fallbackDays, retention,
+        allowCoHosted, allowHumans, eventDriven },
+      [directoryKey]: directory,
+      [publicationKey]: adminDirectoryState<number>(db, publicationKey),
+      [enrollmentInvitesKey]: enrollmentInvites(db).map(({ invite, denied }) => ({ invite, denied })),
+      'setup:organization': setup && { label: setup.label, provider: setup.provider, backedUp: setup.backedUp, verified: setup.verified },
+    };
+  });
+}
+
 export function currentDashboard(db: DatabaseSync, reviewed: Directory) {
   return sameDirectory(wantedDirectory(db), reviewed) && !dashboardBlock(db, reviewed);
 }

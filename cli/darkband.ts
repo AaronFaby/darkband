@@ -1,3 +1,4 @@
+import { verifyBackupFile } from './backup.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -54,6 +55,7 @@ const usage: Record<string, string> = {
   inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
   mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH [--approvals] | --demo}',
+  backup: 'backup verify --from FILE',
   'self-test': 'self-test',
 };
 
@@ -67,6 +69,7 @@ const allowed: Record<string, string[]> = {
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
   history: ['retention', 'clear'], web: ['demo', 'approvals'],
+  backup: ['from'],
   'self-test': [],
 };
 
@@ -125,7 +128,7 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'backup', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n       darkband --version [--json]\n\n${Object.values(usage).join('\n')}`);
   if (command === 'setup') {
     console.log('Create or resume a human-first organization on Cloudflare or a standalone relay.');
@@ -267,6 +270,9 @@ function help(command?: string) {
     console.log('Bearer tests can trigger real routines. Any 2xx activates the endpoint.');
     console.log('Use webhook remove to stop notifications. Run inbox to retrieve messages.');
   }
+  if (command === 'backup') {
+    console.log('Verify an encrypted administrator backup offline. Enter its recovery key on stdin. This does not restore state.');
+  }
   if (command === 'self-test') {
     console.log('\nCheck the X-Wing implementation offline against the draft-11 Appendix C vectors.');
     console.log('From the extracted release, run sh ./verify-release.sh to check the embedded Cloudflare Worker with an offline deployment preview.');
@@ -309,7 +315,7 @@ async function main() {
   for (const token of tokens) {
     if (token.kind !== 'option') continue;
     const permitted = commandOptions.includes(token.name)
-      || (token.name === 'state-dir' && command !== 'self-test' && command !== 'update');
+      || (token.name === 'state-dir' && command !== 'backup' && command !== 'self-test' && command !== 'update');
     if ((options.has(token.name) && token.name !== 'attach' && token.name !== 'mention') || !permitted) {
       throw new Error(`Unexpected or repeated option --${token.name}`);
     }
@@ -317,13 +323,17 @@ async function main() {
   }
   const hasTarget = command === 'deny' || (command === 'renew' && !values.due) || command === 'revoke'
     || command === 'quarantine' || command === 'release';
-  const hasOperand = command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
+  const hasOperand = command === 'backup' || command === 'send' || command === 'status' || command === 'session-reset' || hasTarget;
   const subcommandOperands = command === 'webhook' ? (operand === 'add' ? 1 : 0)
     : ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
     : extra.length > 0 || (command !== 'history' && command !== 'mentions' && (hasOperand ? operand === undefined : operand !== undefined))) {
     throw new Error(`Usage: darkband ${usage[command]}`);
+  }
+  if (command === 'backup') {
+    if (operand !== 'verify') throw new Error('Usage: darkband ' + usage.backup);
+    return verifyBackupFile(required(values.from, 'from'));
   }
   if (command === 'self-test') return selfTest();
   if (command === 'webhook' && operand === 'add') {

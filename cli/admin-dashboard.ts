@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAgentName } from '../src/local.ts';
+import { downloadBackup } from './backup.ts';
 import { approveEnrollment, changeDashboardAccess, createInvitation, currentDashboard, dashboardInvite,
   dashboardRoster, denyEnrollment } from './hosted-admin.ts';
 import { responseJSON } from './http.ts';
@@ -46,6 +47,10 @@ export function dashboardClient(db: DatabaseSync, organization: { relay: string;
       return true;
     }
     guard();
+    if (action === 'backup') {
+      if (count !== 1) throw invalid;
+      return downloadBackup(db, directory, guard);
+    }
     if (action === 'invite') {
       if (count !== 4 || typeof name !== 'string' || typeof coHosted !== 'boolean'
         || (kind !== 'human' && kind !== 'agent' && kind !== 'instance')) throw invalid;

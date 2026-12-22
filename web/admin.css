@@ -101,6 +101,9 @@ button .icon { width: 15px; height: 15px; }
 .next-action { background: linear-gradient(150deg, #282035, #211c2b 80%); }
 .next-action .feature-icon { margin-bottom: 13px; }
 .next-action button, .security-note { margin-top: 14px; }
+.backup-panel { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px; }
+.backup-panel > div { flex: 1 1 24rem; min-width: 0; }
+.backup-panel p + p { margin-top: 8px; }
 .page-heading { margin-bottom: 21px; }
 .page-heading p { margin-top: 8px; max-width: 64ch; }
 .section-heading { margin: 23px 0 11px; }

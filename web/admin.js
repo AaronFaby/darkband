@@ -46,7 +46,8 @@ async function request(action, body = {}) {
   if (response.status === 401) lock();
   const result = await response.json();
   tick();
-  if (!token) throw Error();
+  // Only a confirmed encrypted download can finish after lock. Setup also uses "backup".
+  if (!token && !(action === 'backup' && 'revision' in body && response.ok)) throw Error();
   if (!response.ok) throw new RequestError(result.error);
   return result;
 }
@@ -57,12 +58,12 @@ async function refresh() {
   view.render(data);
 }
 
-function download(invite) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(invite) + '\n'], { type: 'application/json' }));
+function saveDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
   downloads.add(url);
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'darkband-' + invite.grant.instanceId + '.json';
+  link.download = filename;
   link.click();
   setTimeout(() => {
     downloads.delete(url);
@@ -70,8 +71,14 @@ function download(invite) {
   }, 10000);
 }
 
+function download(invite) {
+  saveDownload(new Blob([JSON.stringify(invite) + '\n'], { type: 'application/json' }),
+    'darkband-' + invite.grant.instanceId + '.json');
+}
+
 async function run(action, body, message, confirmation) {
   if (!token || busy) return;
+  const isDownload = action === 'download' || action === 'backup';
   busy = true;
   view.busy(true);
   view.message('');
@@ -81,13 +88,28 @@ async function run(action, body, message, confirmation) {
     if (action !== 'snapshot') {
       const result = await request(action, { ...body, revision: data.revision });
       if (action === 'download') download(result.invite);
+      if (action === 'backup') {
+        const invalid = new RequestError('Invalid backup response. Create a new backup.');
+        if (typeof result?.id !== 'string' || !/^[a-f0-9]{16}$/.test(result.id) || typeof result.file !== 'string') throw invalid;
+        let bytes;
+        try { bytes = Uint8Array.from(atob(result.file), char => char.charCodeAt(0)); }
+        catch { throw invalid; }
+        if (!bytes.length) throw invalid;
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        const id = Array.from(new Uint8Array(digest, 0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
+        if (id !== result.id) throw invalid;
+        tick();
+        const filename = 'darkband-admin-' + result.id + '.dbak';
+        saveDownload(new Blob([bytes], { type: 'application/octet-stream' }), filename);
+        message = 'Download requested. Save the recovery key for ' + result.id + ' from the administrator terminal and keep it separate from the backup.';
+      }
     }
-    if (action !== 'download') await refresh();
-    view.message(message);
+    if (!isDownload) await refresh();
+    if (token) view.message(message);
   } catch (error) {
     if (!token) return;
     const detail = error instanceof RequestError ? error.message : 'Request interrupted. Check the current state before retrying.';
-    if (action !== 'snapshot' && action !== 'download') {
+    if (action !== 'snapshot' && !isDownload) {
       try { await refresh(); } catch { lock(); }
     }
     if (token) view.message(detail, true);
@@ -108,6 +130,10 @@ const view = createView({
   download: instance => run('download', { instance }, 'Remove downloaded copies after enrollment.', {
     title: 'Download private invitation?', label: 'Download',
     description: recipient(instance) + '. Save this file privately and share it only with the intended recipient.',
+  }),
+  backup: () => run('backup', {}, '', {
+    title: 'Download encrypted administrator backup?', label: 'Download backup',
+    description: 'Use the terminal running this dashboard. It shows a fresh recovery key once, with the backup ID. Check the ID against the filename and store the key separately from the file.',
   }),
   approve: (instance, fingerprint) => run('approve', { instance, fingerprint: fingerprint.trim() }, 'Enrollment approved.', {
     title: 'Approve enrollment?', label: 'Approve',

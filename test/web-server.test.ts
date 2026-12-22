@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createDecipheriv, hash as digestFile } from 'node:crypto';
+import { existsSync, writeFileSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -607,13 +609,124 @@ test('local administrator dashboard manages enrollment and membership without ex
     return view;
   };
 
+  const requestBackup = () => action('backup', { revision: published });
+  assert.equal((await requestBackup()).status, 409);
   let view = await snapshot();
+  assert.equal((await action('backup', { revision: published, key: 'chosen' })).status, 400);
+  const tty = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
+  const lines: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  const capture = t.mock.method(process.stderr, 'write', (text: string, callback: () => void) => {
+    if (!String(text).startsWith('Darkband backup ')) return write(text, callback);
+    lines.push(text);
+    callback();
+    return true;
+  });
+  try {
+    Object.defineProperty(process.stderr, 'isTTY', { configurable: true, value: false });
+    const redirected = await requestBackup();
+    assert.equal(redirected.status, 409);
+    assert.match(redirected.body, /interactive terminal/);
+    Object.defineProperty(process.stderr, 'isTTY', { configurable: true, value: true });
+    storeMetadata(db, 'hosted:admin-rotation', { seed: 'pending' });
+    const pending = await requestBackup();
+    assert.equal(pending.status, 409);
+    assert.match(pending.body, /rotation/);
+    db.prepare("DELETE FROM metadata WHERE name = 'hosted:admin-rotation'").run();
+    const keys = new Set<string>();
+    for (let index = 0; index < 2; index++) {
+      const response = await success('backup', { revision: published });
+      assert.deepEqual(Object.keys(response).sort(), ['file', 'id']);
+      const file = Buffer.from(response.file, 'base64');
+      assert.equal(response.id, digestFile('sha256', file).slice(0, 16));
+      assert.equal(lines.length, index + 1);
+      const match = /^Darkband backup ([a-f0-9]{16}) recovery key: ([a-f0-9]{64})\n$/.exec(lines[index]);
+      assert.ok(match);
+      const [, id, key] = match;
+      assert.equal(id, response.id);
+      assert.ok(!JSON.stringify(response).includes(key));
+      keys.add(key);
+      if (index) continue;
+      // Read the documented format independently and reconstruct an isolated workspace.
+      const header = Buffer.from('Darkband-admin-v1\n');
+      const offset = header.length + 12;
+      const cipher = createDecipheriv('aes-256-gcm', Buffer.from(key, 'hex'), file.subarray(header.length, offset));
+      cipher.setAAD(header);
+      cipher.setAuthTag(file.subarray(-16));
+      const plaintext = Buffer.concat([cipher.update(file.subarray(offset, -16)), cipher.final()]).toString();
+      assert.ok(!plaintext.includes(masterSeed) && !plaintext.includes(path));
+      const { records } = JSON.parse(plaintext);
+      using copy = openState(temporary(t));
+      for (const [name, value] of Object.entries(records)) storeMetadata(copy, name, value);
+      assert.deepEqual(metadata(copy, 'hosted:admin'), admin);
+      assert.deepEqual(metadata(copy, directoryKey), metadata(db, directoryKey));
+      assert.equal(metadata(copy, publicationKey), published);
+      const from = join(path, 'download.dbak');
+      writeFileSync(from, file);
+      const verify = (input: string) => spawnSync(process.execPath, ['cli/darkband.ts', 'backup', 'verify', '--from', from],
+        { input: input + '\n', encoding: 'utf8', timeout: 15000 });
+      const result = verify(key);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes(id) && result.stdout.includes(admin.masterHash));
+      assert.ok(!(result.stdout + result.stderr).includes(key));
+      if (process.platform !== 'win32') {
+        const interactive = spawnSync(process.env.PYTHON || 'python3',
+          ['test/fixtures/backup-terminal.py', process.execPath, from, id], { input: key, encoding: 'utf8', timeout: 30000 });
+        assert.equal(interactive.status, 0, interactive.stderr);
+      }
+      assert.equal(verify('0'.repeat(64)).status, 1);
+      file[offset] ^= 1;
+      writeFileSync(from, file);
+      assert.equal(verify(key).status, 1);
+    }
+    assert.equal(keys.size, 2);
+
+    // Expire a separate session between preparing the ciphertext and the final HTTP authorization check.
+    const other = await startWeb(path, 'admin');
+    close(t, other.server);
+    const target = new URL(other.url);
+    const session = JSON.parse((await post(target.origin, 'open', target.hash.slice(1))).body).token;
+    assert.equal((await post(target.origin, 'snapshot', session)).status, 200);
+    const encodeBuffer = Buffer.prototype.toString;
+    const encoding = t.mock.method(Buffer.prototype, 'toString', function (this: Buffer, ...args: Parameters<typeof encodeBuffer>) {
+      if (args[0] === 'base64' && this.indexOf('Darkband-admin-v1\n') === 0) {
+        queueMicrotask(() => { now += 5 * 60 * 1000; });
+      }
+      return encodeBuffer.apply(this, args);
+    });
+    const expired = await post(target.origin, 'backup', session, JSON.stringify({ revision: published }));
+    encoding.mock.restore();
+    now -= 5 * 60 * 1000;
+    assert.equal(expired.status, 401);
+    assert.equal(lines.length, 2);
+
+    // Once the server commits the 200, expiry must not strand the encrypted file.
+    const delivered = await startWeb(path, 'admin');
+    close(t, delivered.server);
+    const url = new URL(delivered.url);
+    const credential = JSON.parse((await post(url.origin, 'open', url.hash.slice(1))).body).token;
+    assert.equal((await post(url.origin, 'snapshot', credential)).status, 200);
+    delivered.server.once('request', (_, response) => {
+      response.once('finish', () => { now += 5 * 60 * 1000; });
+    });
+    const saved = await post(url.origin, 'backup', credential, JSON.stringify({ revision: published }));
+    assert.equal(saved.status, 200);
+    assert.equal((await post(url.origin, 'snapshot', credential)).status, 401);
+    now -= 5 * 60 * 1000;
+    assert.equal(lines.length, 3);
+    assert.ok(lines[2].startsWith('Darkband backup ' + JSON.parse(saved.body).id + ' recovery key: '));
+  } finally {
+    capture.mock.restore();
+    if (tty) Object.defineProperty(process.stderr, 'isTTY', tty);
+    else Reflect.deleteProperty(process.stderr, 'isTTY');
+  }
   assert.deepEqual(view.instances.map((instance: { role: string }) => instance.role), ['author', 'reviewer']);
   assert.deepEqual(view.invitations, []);
   assert.equal((await action('invite', { ...inviteOptions, output: path })).status, 400);
   const author = initial[0].grant.instanceId;
   await setSenderQuarantine(db, author, 'quarantine');
   assert.equal(published, view.revision + 1);
+  assert.equal((await action('backup', { revision: view.revision })).status, 409);
   assert.equal((await action('revoke', { revision: view.revision, instance: author })).status, 409);
   view = await snapshot();
   assert.equal(view.instances.find((entry: { instance_id: string }) => entry.instance_id === author).quarantined, true);

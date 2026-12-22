@@ -714,7 +714,7 @@ function signedDirectory(manifest: Manifest, body: Body, seed: Uint8Array): Dire
   return { manifest, body: encode(bytes), signature: encode(sign(CONTEXT, bytes, seed)) };
 }
 
-function requireSignerSeed(seed: Uint8Array, cert: Uint8Array, role = 'Revocation') {
+export function requireSignerSeed(seed: Uint8Array, cert: Uint8Array, role = 'Revocation') {
   const key = generateSigningKeyPair(seed);
   key.privateSeed.fill(0);
   if (!equalBytes(readCertificatePublicKey(cert), key.publicKey)) throw new Error(`${role} seed does not match the certified signer`);

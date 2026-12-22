@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
+import { BackupDownload } from './backup.ts';
 import { dashboardClient } from './admin-dashboard.ts';
 import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
 import { RelayResponseError } from './http.ts';
@@ -29,9 +30,9 @@ const adminAssets = new Map([
   ['/admin-view.js', { file: 'admin-view.js', type: 'text/javascript; charset=utf-8' }],
   ['/admin.css', { file: 'admin.css', type: 'text/css; charset=utf-8' }],
 ]);
-const adminActions = new Set(['open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
+const adminActions = new Set(['backup', 'open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
   'quarantine', 'release', 'revoke', 'revoke-agent']);
-const setupActions = new Set([...adminActions, 'setup', 'initialize', 'backup', 'deploy', 'verify',
+const setupActions = new Set([...adminActions, 'setup', 'initialize', 'deploy', 'verify',
   'owner-invite', 'replace', 'approve-owner', 'publish']);
 const setupAssets = new Map(adminAssets);
 setupAssets.set('/setup.js', { file: 'setup.js', type: 'text/javascript; charset=utf-8' });
@@ -329,10 +330,14 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
       if (!input) return failure(response, 400, 'Expected a JSON object.');
       if (!authorized(authorization) || !client) return failure(response, 401, lockedMessage);
       const result = await client(action, input);
+      using backup = result instanceof BackupDownload ? result : undefined;
       if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (action === 'rooms') previewed = true;
       reply(response, 200, result);
+      // Expiry after committing the encrypted response must not strand it without its key.
+      if (backup) await backup.disclose();
     } catch (error) {
+      if (response.headersSent || response.destroyed) throw error;
       if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (error instanceof WebClientError) return failure(response, error.status, error.message);
       if (dashboard && action !== 'approve' && action !== 'deny') return failure(response, 503, 'Could not confirm the operation. Check the relay and refresh before retrying.');
