@@ -92,6 +92,8 @@ test("pre-auth budgets ignore untrusted proxy headers and unknown room IDs acros
 });
 
 test("hosted pre-auth budgets isolate sources and bound shared coordinator work", async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
   const { Room, default: worker } = await loadWorker(t);
   const origin = "https://relay.example";
   const pin = "ab".repeat(32);
@@ -112,22 +114,47 @@ test("hosted pre-auth budgets isolate sources and bound shared coordinator work"
     }), env);
     return [response.status, await response.json()];
   };
-  const globalScope = "preauth:hosted:global";
+  const globalScope = "preauth:hosted:member:global";
   const count = db.prepare("SELECT count FROM request_rates WHERE scope = ?");
   assert.deepEqual(await attempt(sources[0]), [401, { error: "invalid_auth" }]);
-  const sourceScope = `preauth:hosted:${sources[0].bucket}`;
+  const sourceScope = `preauth:hosted:member:${sources[0].bucket}`;
   assert.equal(count.get(sourceScope).count, 1);
   assert.equal(count.get(globalScope).count, 1);
   db.prepare("UPDATE request_rates SET count = 240 WHERE scope = ?").run(sourceScope);
-  for (const operation of ["enroll", "pending", "publish", "claim-rotation", "rotation-base", "directory", "deny", "monitor"]) {
+  for (const operation of ["enroll", "directory"]) {
     assert.deepEqual(await room.directoryRequest(operation, origin, {}, sources[0].source),
       { status: 429, result: { error: "request_rate_limited" } }, operation);
   }
   assert.equal(count.get(globalScope).count, 1);
   assert.deepEqual(await attempt(sources[1]), [401, { error: "invalid_auth" }]);
   assert.equal(count.get(globalScope).count, 2);
-  db.prepare("UPDATE request_rates SET count = 720 WHERE scope = ?").run(globalScope);
+  db.prepare("UPDATE request_rates SET count = 600 WHERE scope = ?").run(globalScope);
   assert.deepEqual(await attempt(sources[2]), [429, { error: "request_rate_limited" }]);
+  const admin = (op) => room.directoryRequest(op, origin, {}, sources[0].source);
+  assert.equal((await admin("pending")).status, 401);
+  db.prepare("UPDATE request_rates SET count = 60 WHERE scope = ?").run(`preauth:hosted:admin:${sources[0].bucket}`);
+  for (const op of ["pending", "publish", "claim-rotation", "rotation-base", "deny"]) {
+    assert.equal((await admin(op)).status, 429, op);
+  }
+  assert.equal(count.get("preauth:hosted:admin:global").count, 1);
+  db.prepare("UPDATE request_rates SET count = 120 WHERE scope = ?").run("preauth:hosted:admin:global");
+  assert.equal((await room.directoryRequest("publish", origin, {}, sources[1].source)).status, 429);
+  assert.equal((await admin("monitor")).status, 404);
+  db.prepare("UPDATE request_rates SET count = 60 WHERE scope = ?").run("preauth:hosted:monitor:global");
+  assert.equal((await admin("monitor")).status, 429);
+
+  clock += 60000;
+  globalThis.DARKBAND_STANDALONE_RELAY = true;
+  try {
+    env.DARKBAND_RELAY_ORIGIN = origin;
+    assert.equal((await attempt(sources[0]))[0], 401);
+    db.prepare("UPDATE request_rates SET count = 599 WHERE scope = ?").run(globalScope);
+    assert.equal((await attempt(sources[1]))[0], 401);
+    assert.equal((await attempt(sources[2]))[0], 429);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 1);
+  } finally {
+    delete globalThis.DARKBAND_STANDALONE_RELAY;
+  }
 });
 
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {

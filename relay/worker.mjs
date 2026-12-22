@@ -30,8 +30,9 @@ const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const PREAUTH_REQUESTS_PER_MINUTE = 1440;
-const HOSTED_PREAUTH_SOURCE_REQUESTS_PER_MINUTE = 240;
-const HOSTED_PREAUTH_GLOBAL_REQUESTS_PER_MINUTE = 720;
+const HOSTED_MEMBER_LIMIT = { scope: "member", source: 240, total: 600 };
+const HOSTED_ADMIN_LIMIT = { scope: "admin", source: 60, total: 120 };
+const HOSTED_MONITOR_LIMIT = { scope: "monitor", total: 60 };
 const ROOM_MESSAGE_LIMIT = 4096;
 const ROOM_WIRE_BYTES = 32 * 1024 * 1024;
 const SENDER_MESSAGE_LIMIT = 1024;
@@ -555,22 +556,24 @@ export class Room extends DurableObject {
     require(count <= limit, 429, error);
   }
 
-  async #acceptRequestAttempt(source, roomId, hosted = false) {
+  async #acceptRequestAttempt(source, roomId, hosted) {
     // Two base64url digits bound each namespace to 4,096 source buckets. Never allocate a scope for an unknown path.
     const bucket = source ? (await hash(utf8.encode(source))).slice(0, 2) : "shared";
     const project = roomId && this.pin && first(this.sql, "SELECT id FROM projects WHERE id = ?", roomId);
-    const root = hosted ? "hosted" : project?.id ?? "root";
     const now = nowSeconds();
     const window = Math.floor(now / 60);
     if (this.#preauthWindow !== window) {
       this.sql.exec("DELETE FROM request_rates WHERE scope LIKE 'preauth:%' AND window < ?", window);
       this.#preauthWindow = window;
     }
-    // Charge the smaller hosted source share first so rejected replays cannot consume the coordinator-wide budget.
-    this.#limitRequest(`preauth:${root}:${bucket}`, now,
-      hosted ? HOSTED_PREAUTH_SOURCE_REQUESTS_PER_MINUTE : PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
-    if (hosted) this.#limitRequest("preauth:hosted:global", now,
-      HOSTED_PREAUTH_GLOBAL_REQUESTS_PER_MINUTE, "request_rate_limited");
+    if (!hosted) {
+      this.#limitRequest(`preauth:${project?.id ?? "root"}:${bucket}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+      return;
+    }
+    const scope = `preauth:hosted:${hosted.scope}`;
+    // Charge trusted sources first. Proxied standalone clients share only the total.
+    if (source && hosted.source) this.#limitRequest(`${scope}:${bucket}`, now, hosted.source, "request_rate_limited");
+    this.#limitRequest(`${scope}:global`, now, hosted.total, "request_rate_limited");
   }
 
   #acceptRoomRequest(room, caller, auth, now) {
@@ -849,7 +852,9 @@ export class Room extends DurableObject {
   async directoryRequest(operation, origin, input, source) {
     try {
       require(this.pin, 503, "unconfigured_relay");
-      await this.#acceptRequestAttempt(source, undefined, true);
+      const limit = operation === "monitor" ? HOSTED_MONITOR_LIMIT
+        : operation === "enroll" || operation === "directory" ? HOSTED_MEMBER_LIMIT : HOSTED_ADMIN_LIMIT;
+      await this.#acceptRequestAttempt(source, undefined, limit);
       let result;
       switch (operation) {
         case "enroll":
