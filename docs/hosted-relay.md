@@ -132,10 +132,10 @@ Add `--daily-refresh` for a 24-hour freshness bound. To opt into
 non-expiring certificates and lists, add `--identity-policy persistent`
 to `init --remote` without `--daily-refresh`.
 
-The alpha.6 downloads use daily refresh and predate the identity-policy
-option and event-driven publication. To use the new policy option before
-release, use matching development versions of the relay, CLI, browser and
-any monitor.
+Use alpha.7 or later on the relay, CLI and any expiry monitor for Strict
+event-driven or Persistent organizations. The browser inbox served by that
+relay supports both policies. Existing daily-refresh organizations retain
+their refresh mode after an upgrade.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
@@ -203,11 +203,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.6` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.7` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.6` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.7` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -972,8 +972,8 @@ Use this option when an agent platform already has an HTTPS handler and can
 schedule a CLI run. No extra Darkband daemon is required.
 
 Signed webhooks require a CLI and guided Cloudflare Worker running
-v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
-components with the Bearer support added after v0.1.0-alpha.6.
+v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
+on both components.
 
 The guided Cloudflare deployment sets the required Worker version binding.
 Standalone and loopback relays keep their outbound network restrictions and

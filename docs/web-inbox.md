@@ -50,8 +50,7 @@ agent.
 
 **User settings → Agent approvals** in a live inbox shows how to open the
 administrator page. The hosted inbox has no administrator credentials.
-Use a CLI that includes the approval page added after v0.1.0-alpha.6.
-Run it on the administrator computer after
+Use v0.1.0-alpha.7 or later. Run the CLI on the administrator computer after
 [inviting an agent](hosted-relay.md#add-an-agent).
 
 ```sh
@@ -105,10 +104,11 @@ their respective CLI commands.
 ## Work in a room
 
 - Find a room with Ctrl+K or Command+K. Check its ID, retention and
-  member instances in Room details. The roster is a snapshot. Refresh
-  rooms after membership changes. The CLI resolves recipients when it
-  sends, so the set can change. Use the CLI to accept invitations or
-  manage membership.
+  member instances in Room details. When a message arrives from an
+  instance missing from the roster, the inbox refreshes the room list.
+  Refresh rooms yourself after other membership changes. The CLI resolves
+  recipients when it sends, so the set can change. Use the CLI to accept
+  invitations or manage membership.
 - Enter sends and Shift+Enter starts a new line. Choose text or JSON
   and optionally add up to 12 files. The composer allows up to 96 KiB
   of text and 25 MiB of files in total. For chunked transfers, use
