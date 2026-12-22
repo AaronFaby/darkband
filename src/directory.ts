@@ -563,6 +563,10 @@ export async function verifyDirectory(
     const priorList = decode(prior.list);
     const priorIssuedAt = revocationInterval(priorList).issuedAt;
     const sameBaseline = base.version === priorBase.version;
+    if (data.refresh && data.version > prior.version
+      && data.version - 1 !== Math.max(prior.version, base.version)) {
+      throw new Error('Delegated refresh must advance exactly one directory revision');
+    }
     await requireAppendOnly(base, sameBaseline ? priorBase : prior, priorIssuedAt);
     if (prior.version === data.version && previous.body !== directory.body) throw new Error('Conflicting directory at the same revision');
     if (issuedAt < priorIssuedAt) throw new Error('Directory issuance time rollback');

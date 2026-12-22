@@ -63,9 +63,21 @@ test('delegated freshness preserves the admin baseline and exact revocation entr
   const refresh = (directory: Directory, at: number) => refreshDirectory(directory, authority.revokerSeed, masterHash, at);
   const fresh = await refresh(initial, now + day);
   assert.deepEqual(directoryBaseline(fresh), initial);
+  for (const version of [directoryVersion(fresh) + 1, Number.MAX_SAFE_INTEGER]) {
+    const jumped = JSON.parse(Buffer.from(decode(fresh.body)).toString('utf8'));
+    jumped.version = version;
+    jumped.list = encode(await signRevocations(decode(jumped.signer), seed(3), {
+      sequence: version, issuedAt: now + day, nextUpdate: now + 2 * day, deniedInstanceIds: [], revokedSerials: [],
+    }));
+    jumped.refresh.signature = encode(sign('asm/v1/directory-refresh',
+      Buffer.from(JSON.stringify({ adminSignature: fresh.signature, version, list: jumped.list })), seed(3)));
+    const directory = { ...fresh, body: encode(Buffer.from(JSON.stringify(jumped))) };
+    await assert.rejects(verifyDirectory(directory, masterHash, now + day, initial), /advance exactly one directory revision/i);
+  }
   const revoked = await reviseDirectory(fresh, authority, 'revoke', 1, now + day + 1);
   assert.deepEqual(directoryBaseline(revoked), revoked);
   const after = await refresh(revoked, now + day + 2);
+  await verifyDirectory(after, masterHash, now + day + 2, fresh);
   const latest = await refresh(after, now + 2 * day);
   assert.deepEqual(directoryBaseline(latest), revoked);
   assert.equal(directoryVersion(latest), directoryVersion(revoked) + 2);
