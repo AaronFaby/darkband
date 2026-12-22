@@ -140,9 +140,18 @@
                 <div><dt>Compatibility generation</dt><dd id="compatibility"></dd></div>
                 <div><dt>Local version</dt><dd id="local-version"></dd></div>
               </dl>
-              <p>Keep the recovery key in encrypted offline storage. Use the CLI to preview or apply deployment changes.</p>
+              <p>Keep the organization master key in encrypted offline storage. Use the CLI to preview or apply deployment changes.</p>
             </article>
           </div>
+          <article class="panel security-note backup-panel" aria-labelledby="backup-title">
+            <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span>
+            <div>
+              <h2 id="backup-title">Administrator backup</h2>
+              <p>Download an encrypted copy of your administrator signing keys and organization state. Create a fresh backup after organization changes.</p>
+              <p>Store the download safely and keep its recovery key separately. The backup excludes <code>master.json</code>, participant profiles, messages, and relay storage.</p>
+            </div>
+            <button type="button" id="create-backup" class="primary" data-control="write" disabled>Download encrypted backup</button>
+          </article>
           <article class="panel security-note"><h2>Access controls</h2><p>Quarantine pauses an instance’s sends while allowing it to receive messages. Revoking an instance permanently removes its access. Revoking an identity removes all of its instances. Revocation cannot recall data already delivered.</p><button type="button" class="text-button" data-page="members">Manage member access <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
         </section>
       </div>

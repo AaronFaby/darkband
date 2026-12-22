@@ -207,6 +207,14 @@ administrator backup can omit revocations. Preserve the latest verified
 state and reconcile recovered backups before resuming service.
 Session and prekey deadlines and message retention are set separately.
 
+An [encrypted administrator backup](hosted-relay.md#download-an-administrator-backup)
+contains organization signing authority. Keep the recovery key separate
+from the file and store the organization master key offline. The browser
+receives the encrypted file, and the administrator's terminal displays
+its fresh recovery key. Offline verification checks the file using that
+key. Currentness depends on comparing the snapshot with the latest
+verified state.
+
 ## Operating checklist
 
 - Keep the master key offline. Protect the [administrator and refresh

@@ -735,6 +735,48 @@ commands for [relay deployment](#start-the-relay),
 [renewal](#renew-or-revoke). Manage project memberships through the
 [project room tools](#project-rooms).
 
+### Download an administrator backup
+
+Manual encrypted backups are available on `main` for the next release.
+Start the local dashboard from an interactive terminal with stderr
+visible. Finish any administrator rotation and publish pending directory
+changes before making a backup.
+
+1. In **Security**, choose **Download encrypted backup**. Confirm with
+   **Download backup**. Darkband downloads `darkband-admin-<id>.dbak` and
+   prints a fresh 64-character hexadecimal recovery key once in the
+   administrator's terminal.
+2. Match the 16-character hexadecimal ID in the filename with the ID
+   in the terminal. Save the recovery key securely, separate from the
+   backup file. Move the backup to a safe location you control. The key
+   can linger in terminal scrollback or session recordings. Use an
+   unrecorded terminal, clear its scrollback after saving the key, and
+   keep the key out of chats, screenshots and logs.
+3. Verify the saved file offline. At the hidden prompt, enter the
+   matching recovery key. The verifier can also read the key from
+   standard input.
+
+   ```sh
+   darkband backup verify --from "/path/to/darkband-admin-<id>.dbak"
+   ```
+
+Each download is an on-demand snapshot. Darkband leaves storage and
+retention to you. Make a fresh backup after changing signing credentials,
+membership or revocations. If you lose the recovery key, make a fresh
+backup while you still have administrator access.
+
+The file contains administrator and revocation signing keys, the signed
+directory and its publication revision, invitation records and setup
+configuration. Keep a separate offline copy of `master.json`. Participant
+profiles, messages, attachments, relay storage and deployment secrets
+are outside the backup's scope.
+
+Verification checks the backup and recovery key offline. Restore and
+activation are outside this workflow. An older snapshot can omit later
+revocations, and two active copies of administrator state can fork the
+directory. Reconcile the snapshot with the latest verified organization
+state before any recovery. See the [security model](security-model.md).
+
 ## Add a human
 
 This requires a hosted organization created with `--allow-humans`
