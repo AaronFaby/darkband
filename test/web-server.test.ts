@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { approveHosted, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
 import { fingerprint, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
+import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/signer.ts';
 import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
@@ -381,6 +382,8 @@ test('local administrator dashboard manages enrollment and membership without ex
   let published = 0;
   let relayUnavailable = false;
   let failPublication = false;
+  let pendingError: string | undefined;
+  let denialError: string | undefined;
   let onPending: (() => void) | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
     if (relayUnavailable) return Response.json({ error: 'private_relay_diagnostic' }, { status: 503 });
@@ -398,10 +401,12 @@ test('local administrator dashboard manages enrollment and membership without ex
     }
     const input = JSON.parse(payload.body) as { invites: Invite[]; target: number };
     if (url.endsWith('/deny')) {
+      if (denialError) return Response.json({ error: denialError }, { status: 403 });
       denied.add(input.invites[input.target].grant.instanceId);
       return Response.json({ ok: true });
     }
     assert.equal(url, relay + '/v1/hosted/pending');
+    if (pendingError) return Response.json({ error: pendingError }, { status: 403 });
     onPending?.();
     return Response.json({ proofs: input.invites.map(({ grant }) => proofs.get(grant.instanceId) ?? null) });
   });
@@ -424,7 +429,9 @@ test('local administrator dashboard manages enrollment and membership without ex
   assert.equal(opened.status, 200, opened.body);
   const { token } = JSON.parse(opened.body);
   assert.equal((await post(origin, 'open', launch)).status, 401);
-  assert.equal((await post(origin, 'snapshot', launch)).status, 401);
+  const locked = await post(origin, 'snapshot', launch);
+  assert.equal(locked.status, 401);
+  assert.equal(JSON.parse(locked.body).error, 'The administration dashboard is locked.');
   for (const action of ['rooms', 'inbox', 'send', 'renew', 'deploy']) {
     assert.equal((await post(origin, action, token)).status, 404, action);
   }
@@ -486,7 +493,21 @@ test('local administrator dashboard manages enrollment and membership without ex
     assert.ok(!JSON.stringify(submitted).includes(keyFingerprint));
     assert.equal((await action('approve', { revision, instance, fingerprint: 'f'.repeat(64) })).status, 409);
     revision = (await snapshot()).revision;
+    if (kind === 'instance') {
+      // Reproduce the state left by another publisher between staging and the dashboard's next read.
+      db.exec(`CREATE TRIGGER finish_approval AFTER INSERT ON metadata WHEN NEW.name = '${enrollmentPublicationKey}'
+        BEGIN
+          UPDATE metadata SET value = NEW.value WHERE name = '${directoryKey}';
+          UPDATE metadata SET value = '${revision + 1}' WHERE name = '${publicationKey}';
+          DELETE FROM metadata WHERE name = NEW.name;
+        END`);
+    }
     await success('approve', { revision, instance, fingerprint: keyFingerprint });
+    if (kind === 'instance') {
+      db.exec('DROP TRIGGER finish_approval');
+      assert.equal(published, revision, 'the dashboard must not republish a cleared draft');
+      published = revision + 1;
+    }
     const enrolled = await snapshot();
     assert.deepEqual(enrolled.invitations, []);
     assert.ok(enrolled.instances.some((entry: { instance_id: string; status: string; kind: string }) =>
@@ -501,6 +522,25 @@ test('local administrator dashboard manages enrollment and membership without ex
   view = await snapshot();
   const { instance: cancel } = await success('invite', { ...inviteOptions, revision: view.revision });
   assert.equal((await action('deny', { revision: view.revision, instance: cancel })).status, 409);
+  proofs.set(cancel, initial[0]);
+  assert.equal((await action('snapshot')).status, 503, 'reject a proof for the wrong grant');
+  proofs.delete(cancel);
+  pendingError = 'unauthorized';
+  assert.equal((await action('snapshot')).status, 503);
+  assert.equal((await action('deny', { revision: view.revision, instance: cancel })).status, 409);
+  for (const code of ['enrollment_expired', 'agent_revoked']) {
+    pendingError = code;
+    assert.deepEqual((await snapshot()).invitations, []);
+  }
+  pendingError = undefined;
+  for (const code of ['enrollment_expired', 'enrollment_denied']) {
+    denialError = code;
+    const { revision } = await snapshot();
+    const result = await action('deny', { revision, instance: cancel });
+    assert.equal(result.status, 403);
+    assert.match(JSON.parse(result.body).error, code === 'enrollment_expired' ? /invitation expired/i : /invitation was denied/i);
+  }
+  denialError = undefined;
   relayUnavailable = true;
   const unavailable = await snapshot();
   assert.equal(unavailable.invitations[0].instance, cancel);

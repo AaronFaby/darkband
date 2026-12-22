@@ -138,6 +138,7 @@ function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hosted
 
 export async function startWeb(path?: string, approvals: boolean | 'admin' = false) {
   const dashboard = approvals === 'admin';
+  const lockedMessage = dashboard ? 'The administration dashboard is locked.' : 'The web inbox is locked.';
   if (approvals && !path) throw new Error('Approvals require a hosted administrator directory');
   const target = approvals && path ? hostedDeployment(path, dashboard) : undefined;
   if (!approvals && path !== undefined) checkState(path);
@@ -234,7 +235,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
     }
     const authorization = headers.authorization;
     if (request.headersDistinct.authorization?.length !== 1 || !authorized(authorization, action === 'open')) {
-      return failure(response, 401, 'The web inbox is locked.');
+      return failure(response, 401, lockedMessage);
     }
     if (headers['content-type'] !== 'application/json' || headers['content-encoding'] !== undefined
       || headers['transfer-encoding'] !== undefined) {
@@ -249,7 +250,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
       const input = await readBody(request, length);
       if (!input || Object.keys(input).length !== 0) return failure(response, 400, 'Expected an empty JSON object.');
       if (!authorized(authorization, action === 'open')) {
-        return failure(response, 401, 'The web inbox is locked.');
+        return failure(response, 401, lockedMessage);
       }
       if (action === 'lock') {
         lock();
@@ -306,15 +307,15 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' = fal
     try {
       const input = await readBody(request, length);
       if (!input) return failure(response, 400, 'Expected a JSON object.');
-      if (!authorized(authorization) || !client) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization) || !client) return failure(response, 401, lockedMessage);
       const result = await client(action, input);
-      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (action === 'rooms') previewed = true;
       reply(response, 200, result);
     } catch (error) {
-      if (!authorized(authorization)) return failure(response, 401, 'The web inbox is locked.');
+      if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (error instanceof WebClientError) return failure(response, error.status, error.message);
-      if (dashboard && action !== 'approve') return failure(response, 503, 'Could not confirm the operation. Check the relay and refresh before retrying.');
+      if (dashboard && action !== 'approve' && action !== 'deny') return failure(response, 503, 'Could not confirm the operation. Check the relay and refresh before retrying.');
       if (approvals) return approvalFailure(response, error);
       throw error;
     } finally {

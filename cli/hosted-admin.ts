@@ -295,6 +295,10 @@ export function createInvitation(db: DatabaseSync, value: string, newAgent: bool
   return record.invite;
 }
 
+function inactiveInvitation(error: unknown) {
+  return error instanceof RelayResponseError && (error.code === 'enrollment_expired' || error.code === 'agent_revoked');
+}
+
 export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, agentsOnly = false) {
   const admin = requireAdmin(db);
   const directory = wantedDirectory(db);
@@ -309,7 +313,7 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, ag
     try {
       [proof] = await enrollmentProofs(admin, [invite]);
     } catch (error) {
-      if (error instanceof RelayResponseError && (error.code === 'enrollment_expired' || error.code === 'agent_revoked')) continue;
+      if (inactiveInvitation(error)) continue;
       throw error;
     }
     entries.push({
@@ -618,8 +622,8 @@ async function publishDirectory(admin: Admin, directory: Directory): Promise<voi
 
 async function publishEnrollment(db: DatabaseSync, admin: Admin, expected?: Directory): Promise<RelayResponseError | undefined> {
   const draft = adminDirectoryState<Directory>(db, enrollmentPublicationKey);
-  if (expected && !sameDirectory(draft, expected)) throw new Error('Staged enrollment changed');
   if (!draft) return;
+  if (expected && !sameDirectory(draft, expected)) throw new Error('Staged enrollment changed');
   let rejected: RelayResponseError | undefined;
   try {
     // Replaying the exact draft can recover a committed approval after the invite expires.
@@ -999,7 +1003,9 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
         ready = !!proof;
         if (proof) fingerprints.set(grant.instanceId, publicKeyFingerprint(proof.publicKey));
       } catch (error) {
-        if (error instanceof RelayUnavailableError) unavailable = true;
+        if (inactiveInvitation(error)) continue;
+        if (!(error instanceof RelayUnavailableError)) throw error;
+        unavailable = true;
       }
     }
     invitations.push({
