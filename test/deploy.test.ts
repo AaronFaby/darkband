@@ -575,6 +575,10 @@ for (const [status, expectedDelays] of [
       assert.ok(error instanceof Error);
       assert.match(error.message, new RegExp(`HTTP ${status}`));
       assert.ok(error.message.includes(newVersion), error.message);
+      if (status === 403) {
+        assert.match(error.message, /Workers Scripts Write/);
+        assert.doesNotMatch(error.message, /before retrying/);
+      }
       return true;
     });
     assert.deepEqual(delays, expectedDelays);
@@ -582,6 +586,23 @@ for (const [status, expectedDelays] of [
     assert.equal(deployments[0].versions[0].version_id, oldVersion);
   });
 }
+
+test('upgrade reports the active and prior version IDs when final lookup returns HTTP 403', async (t) => {
+  const { state, scenario, posts, deployments, versionsURL, deploymentsURL } = existingRelay(t);
+  t.mock.method(console, 'log', () => {});
+  const delays = recordDelays(t);
+  scenario.stagedLookupStatuses = [200, 200, 403];
+  await assert.rejects(deploy(state, true, true), (error: Error) => {
+    assert.match(error.message, /HTTP 403/);
+    assert.match(error.message, /Workers Scripts Write/);
+    assert.doesNotMatch(error.message, /before retrying/);
+    assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
+    return true;
+  });
+  assert.deepEqual(delays, []);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
+  assert.equal(deployments[0].versions[0].version_id, newVersion);
+});
 
 for (const [endpoint, failure, message] of [
   ['/health', { healthy: false }, /Timed out.*\/health/],

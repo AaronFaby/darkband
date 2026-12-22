@@ -479,8 +479,9 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     assert.ok(prompt.includes(`node "$HOME/.darkband-codex/bridge.mjs" read ${eligible.batch}`), prompt);
     assert.match(prompt, /optional reply if exactly one item/);
     assert.match(prompt, /acknowledge one clear new bug report/);
+    assert.match(prompt, /If approval is required, identify the intended answer and recipient/);
     assert.match(prompt, /Respect any denial/);
-    assert.match(prompt, /Do not retry/);
+    assert.match(prompt, /Do not retry, reset or change settings/);
     const listing = bridge.run(['list']);
     const listed = listing.split('\n').map(line => JSON.parse(line));
     assert.equal(listed.length, 9);

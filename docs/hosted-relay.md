@@ -291,7 +291,8 @@ can remain in Cloudflare. If Cloudflare returns HTTP 404 while looking up the
 version just uploaded, the CLI retries the lookup after 1, 2, 4, 4 and 4
 seconds. All reads of that version share this retry budget. The CLI never
 repeats the upload or traffic switch automatically. If the lookup still
-fails, check the printed version ID and active deployment before retrying.
+fails, check the printed version ID and active deployment. For HTTP 403,
+verify the token has Workers Scripts Write access to the target account.
 
 The CLI rechecks the live deployment during apply. A separate deployer
 could still race the final switch. Keep other deployers paused until

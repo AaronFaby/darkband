@@ -418,7 +418,7 @@ async function changeDeployment(
         if (id !== uploadedId || !(error instanceof CloudflareError)) throw error;
         const delay = error.status === 404 ? visibilityDelays.shift() : undefined;
         if (delay === undefined) {
-          throw new Error(`${error.message}. Inspect uploaded Worker version ${id} before retrying.`);
+          throw new Error(`${error.message}. Inspect uploaded Worker version ${id}.`);
         }
         await timers.setTimeout(delay);
       }
@@ -557,7 +557,8 @@ async function changeDeployment(
       throw new Error('Cloudflare version configuration changed during the traffic switch');
     }
   } catch (error) {
-    throw new Error(`${error instanceof Error ? error.message : 'Worker traffic switch failed'}. Inspect Cloudflare deployments for ${name} before retrying. Previous version ${current.id}, requested version ${next.id}.`);
+    const reason = error instanceof Error ? error.message.replace(/\.$/, '') : 'Worker traffic switch failed';
+    throw new Error(`${reason}. Check Cloudflare deployments for ${name} to confirm which version is active. Previous version ${current.id}, requested version ${next.id}.`);
   }
   console.log(`Relay ready at ${relay} on ${next.tag ?? 'legacy'} (${next.id}).`);
 }
