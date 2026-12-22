@@ -212,6 +212,23 @@ export function directoryVersion(directory: Directory): number {
   return directoryBody(directory).version;
 }
 
+// Only the publishing relay knows the latest accepted revision. Readers can miss any number of publications.
+export function directoryPublicationVersion(directory: Directory, previous?: Directory): number {
+  const data = directoryBody(directory);
+  if (data.refresh) {
+    const prior = previous && directoryBody(previous);
+    const last = prior && prior.version > data.refresh.version ? prior : data.refresh;
+    if (data.version > last.version + 1) {
+      // An unpublished refresh can be replaced when it is within an hour of its freshness cutoff.
+      const elapsed = revocationInterval(decode(data.list)).issuedAt - revocationInterval(decode(last.list)).issuedAt;
+      if (data.version - last.version - 1 > Math.floor(elapsed / (DAY - CLOCK_SKEW - 3600))) {
+        throw new Error('Delegated refresh skipped a directory revision');
+      }
+    }
+  }
+  return data.version;
+}
+
 export function directoryRoom(directory: Directory): string {
   return directoryBody(directory).room;
 }
@@ -307,6 +324,8 @@ async function requireUnchangedRevocations(
   data: Body, admin: Uint8Array, signer: Uint8Array, master: string, updated: RevocationFields,
 ) {
   if (!data.refresh) return;
+  // Even a first-time reader must reject exhaustion. This exceeds 120 publications/minute for a 90-day delegation.
+  if (data.version - data.refresh.version > 2 ** 24) throw new Error('Delegated refresh revision limit exceeded');
   const baselineList = decode(data.refresh.list);
   const { issuedAt } = revocationInterval(baselineList);
   const trust = new Trust(decode(master));
@@ -563,10 +582,6 @@ export async function verifyDirectory(
     const priorList = decode(prior.list);
     const priorIssuedAt = revocationInterval(priorList).issuedAt;
     const sameBaseline = base.version === priorBase.version;
-    if (data.refresh && data.version > prior.version
-      && data.version - 1 !== Math.max(prior.version, base.version)) {
-      throw new Error('Delegated refresh must advance exactly one directory revision');
-    }
     await requireAppendOnly(base, sameBaseline ? priorBase : prior, priorIssuedAt);
     if (prior.version === data.version && previous.body !== directory.body) throw new Error('Conflicting directory at the same revision');
     if (issuedAt < priorIssuedAt) throw new Error('Directory issuance time rollback');
