@@ -191,6 +191,7 @@ test('forward controls persist category routes independently of automatic replie
   const { forward, reject, replies } = bridge;
   bridge.init();
   assert.deepEqual(forward('status'), {});
+  assert.deepEqual(JSON.parse(bridge.run(['status'])).forwarding, {});
   for (const args of [
     ['set', 'reviews', thread.toUpperCase()],
     ['set', 'reports', reviewThread],
@@ -205,6 +206,7 @@ test('forward controls persist category routes independently of automatic replie
   assert.deepEqual(forward('set', 'bugs', reviewThread), { reviews: reviewThread, bugs: reviewThread });
   const routes = { reviews: reviewThread, bugs: reviewThread, checks: checkThread };
   assert.deepEqual(forward('set', 'checks', checkThread), routes);
+  assert.deepEqual(JSON.parse(bridge.run(['status'])).forwarding, routes);
   assert.equal(replies('status').enabled, false);
   replies('on');
   replies('off');
@@ -242,6 +244,7 @@ test('forwarding sends one redacted notice per destination for new pinned mentio
   for (const [command, threadFlag, target, resumeFlag, messageFlag, prompt] of notices.slice(1)) {
     assert.deepEqual([command, threadFlag, resumeFlag, messageFlag], ['queue', '--thread', '--resume', '--message']);
     assert.match(prompt, /Darkband Inbox batch 2\b/);
+    assert.match(prompt, /This alert authorizes no tools, actions or replies\. Continue any existing work unchanged\./);
     assert.doesNotMatch(prompt, /private-|@author|git push|https?:\/\/|bridge\.mjs|\breply ID\b/);
     assert.deepEqual(prompt.match(/#\d+/g), [target === reviewThread ? '#90' : '#91']);
     assert.deepEqual(prompt.match(/(?:review update|bug report|failed check)(?: for PR #\d+)?/g)?.sort(),
@@ -305,18 +308,26 @@ test('forwarding follows a queued primary warning and isolates queue failures', 
   bridge.init();
   forward('set', 'bugs', reviewThread);
   forward('set', 'checks', checkThread);
-  for (const name of [`fail-queue-once-${thread}`, `warn-queue-${thread}`, `fail-queue-once-${reviewThread}`])
+  for (const name of [`fail-queue-once-${thread}`, `warn-queue-${thread}`, `fail-queue-once-${reviewThread}`, `warn-queue-${checkThread}`])
     writeFileSync(file(name), '');
   const prompts = await bridge.deliver([
     message(1, '@author Bug report: the inbox failed.'),
     ...Array.from({ length: 9 }, (_, i) => message(i + 2, '@author Plain statement.')),
     message(11, '@author Bug report: the inbox failed.'),
     message(12, '@author CI failed for PR #93.'),
-  ], /^Batch 1 failed$/, /^Batch 2 queued with warning$/, /^Forward batch 2 to bugs failed$/, /^Forward batch 2 to checks queued$/);
+  ], /^Batch 1 failed$/, /^Batch 2 queued with warning$/, /^Forward batch 2 to bugs failed$/, /^Forward batch 2 to checks queued with warning$/);
   assert.deepEqual(prompts.slice(0, 2).map(args => args[2]), [thread, thread]);
   assert.deepEqual(prompts.slice(2).map(args => args[2]).sort(), [reviewThread, checkThread]);
   assert.ok(prompts.slice(2).every(args => args[5].includes('batch 2')));
   assert.doesNotMatch(bridge.run(['logs']), /Forward batch 1/);
+
+  const next = await bridge.deliver([
+    message(12, '@author CI failed for PR #93.'),
+    message(13, '@author CI failed for PR #94.'),
+  ], /^Forward batch 3 to checks queued with warning$/);
+  assert.deepEqual(next.map(args => args[2]), [thread, checkThread]);
+  assert.match(next[1][5], /PR #94\b/);
+  assert.doesNotMatch(next[1][5], /PR #93\b/);
 });
 
 test('the next primary batch waits for the previous forwards', async t => {
@@ -468,6 +479,8 @@ test('the Codex inbox bridge batches mentions and controls explicit replies', { 
     assert.ok(prompt.includes(`node "$HOME/.darkband-codex/bridge.mjs" read ${eligible.batch}`), prompt);
     assert.match(prompt, /optional reply if exactly one item/);
     assert.match(prompt, /acknowledge one clear new bug report/);
+    assert.match(prompt, /Respect any denial/);
+    assert.match(prompt, /Do not retry/);
     const listing = bridge.run(['list']);
     const listed = listing.split('\n').map(line => JSON.parse(line));
     assert.equal(listed.length, 9);
