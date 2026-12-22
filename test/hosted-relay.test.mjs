@@ -976,13 +976,13 @@ test("one sender cannot reserve a recipient's one-time pool without accepted sen
   assert.deepEqual(await call(2, "publish", { manifest: directory.manifest, records: keys.map(({ record }) => record) }),
     [200, { ok: true, available: keys.length }]);
   const claim = (caller, id) => call(caller, "claim", { id, sessions: [] });
-  const claimed = [];
-  for (let i = 0; i < MAX_OUTSTANDING_CLAIMS; i++) {
+  const claimed = await Promise.all(Array.from({ length: MAX_OUTSTANDING_CLAIMS }, async () => {
     const id = randomId();
     const response = await claim(0, id);
     assert.equal(response[0], 200);
-    claimed.push({ id, record: response[1].records[1].record });
-  }
+    return { id, record: response[1].records[1].record };
+  }));
+  assert.equal(new Set(claimed.map(({ record }) => record)).size, MAX_OUTSTANDING_CLAIMS);
   assert.deepEqual(listener.sends, ["wake"]);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM prekeys WHERE owner = 2 AND claimant IS NULL").get().count, 2);
 
