@@ -80,9 +80,10 @@ export async function initializeHosted(
   allowCoHosted = false, allowHumans = false, dailyRefresh = false, identityPolicy?: 'strict' | 'persistent', owner?: string, coHosted = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
+  if (coHosted && (owner === undefined || !allowCoHosted)) throw new Error('--co-hosted requires --owner and --allow-co-hosted');
   if (owner !== undefined) {
     requireAgentName(owner);
-    if (members !== undefined || (coHosted && !allowCoHosted)) throw new Error('Invalid owner enrollment policy');
+    if (members !== undefined) throw new Error('--owner requires omitting --members');
     allowHumans = true;
   }
   if (identityPolicy === 'persistent' && dailyRefresh) throw new Error('--daily-refresh requires strict identities');
@@ -144,7 +145,10 @@ export async function initializeHosted(
     }
   }
   const first = admin.invites[0].grant;
-  if (first.name !== owner || !!first.coHosted !== coHosted) throw new Error('This organization already has a different bootstrap configuration');
+  if (first.name !== owner || !!first.coHosted !== coHosted) {
+    const hint = first.name === undefined ? '' : ` Retry with --owner ${first.name} and the original hosting flags.`;
+    throw new Error(`This organization already has a different bootstrap configuration.${hint}`);
+  }
   const persistent = certificateMetadata(decode(admin.adminCert)).expiresAt === NO_EXPIRY;
   if (identityPolicy !== undefined && persistent !== (identityPolicy === 'persistent')) {
     throw new Error('This organization already has a different identity policy');

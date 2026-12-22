@@ -346,10 +346,6 @@ async function main() {
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
-  if (command === 'init') {
-    if (values.owner !== undefined && (!values.remote || values.members !== undefined)) throw new Error('--owner requires --remote without --members');
-    if (values['co-hosted'] && (!values.owner || !values['allow-co-hosted'])) throw new Error('--co-hosted requires --owner and --allow-co-hosted');
-  }
   if (command === 'approve' && values.owner !== undefined && (values.out !== undefined || roles.some(role => values[role] !== undefined))) {
     throw new Error('Use --owner alone for human-first approval');
   }
@@ -358,6 +354,8 @@ async function main() {
     throw new Error('--identity-policy requires init --remote and either strict or persistent');
   }
   if (command === 'init' && values['daily-refresh'] && !values.remote) throw new Error('--daily-refresh requires init --remote');
+  if (command === 'init' && values.owner !== undefined && !values.remote) throw new Error('--owner requires init --remote');
+  if (command === 'init' && values['co-hosted'] && !values.remote) throw new Error('--co-hosted requires init --remote');
   if (command === 'init' && values['allow-co-hosted'] && !values.remote) throw new Error('--allow-co-hosted requires init --remote');
   if (command === 'init' && values['allow-humans'] && !values.remote) throw new Error('--allow-humans requires init --remote');
   const requestId = command === 'status' ? required(values['request-id'], 'request-id') : values['request-id'];

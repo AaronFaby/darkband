@@ -233,7 +233,9 @@ async function issueRoom(
   const policy = roomPolicy(fallbackDays, requireRetention(retention), allowCoHosted, allowHumans);
   if (!Array.isArray(grants) || !Array.isArray(proofs)
     || grants.length < (hosted ? 1 : 2) || grants.length > MAX_ROOM_MEMBERS || grants.length !== proofs.length) {
-    throw new Error('Enrollment requires two to four matching grants and proofs');
+    throw new Error(hosted
+      ? 'Enrollment requires matching grants and proofs for two to four agents or one human owner'
+      : 'Enrollment requires two to four matching grants and proofs');
   }
   const approved = Array.from(grants, requireGrant);
   const enrolled = Array.from(proofs, requireProof);

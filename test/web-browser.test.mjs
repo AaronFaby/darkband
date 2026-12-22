@@ -54,10 +54,12 @@ test('the first human opens a hosted inbox before enrolling an agent', { timeout
   const harness = await workspace(t, { tls: true, hostname: 'localhost' });
   const { cwd, origin, cli, launch } = harness;
   const admin = ['--state-dir', 'admin'];
-  const init = name => [...admin, 'init', '--remote', '--owner', name, '--allow-co-hosted', '--co-hosted',
+  const init = [...admin, 'init', '--remote', '--allow-co-hosted',
     '--identity-policy', 'persistent', '--relay', origin, '--out', 'grants'];
-  const [{ bundle }, pin] = await Promise.all([buildWorkerOutput().then(JSON.parse), initializedMasterPin(launch(init('alice')))]);
-  await cli(init('bob'), { failure: /different bootstrap configuration/ });
+  const [{ bundle }, pin] = await Promise.all([buildWorkerOutput().then(JSON.parse),
+    initializedMasterPin(launch([...init, '--owner', 'alice', '--co-hosted']))]);
+  await cli([...init, '--owner', 'bob', '--co-hosted'], { failure: /different bootstrap configuration/ });
+  await cli(init, { failure: /Retry with --owner alice and the original hosting flags/ });
   await startWorkerd(harness, bundle, pin);
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   t.after(() => context.close());
@@ -98,6 +100,7 @@ test('the first human opens a hosted inbox before enrolling an agent', { timeout
   await page.locator('#app').waitFor();
   assert.equal(await page.locator('#profile-name').textContent(), 'alice');
   assert.equal(await page.locator('#member-stack .avatar').count(), 1);
+  await cli([...admin, 'deny', 'owner'], { failure: /enrollment_closed/ });
 
   const invitation = 'grants/builder.json';
   const instance = (await cli([...admin, 'agent', 'invite', 'builder', '--out', invitation])).trim();
