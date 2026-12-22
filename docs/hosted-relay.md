@@ -1363,7 +1363,7 @@ warning. The monitor reports problems and leaves renewal to the administrator.
 
 ## Request limits
 
-The relay counts authenticated requests in fixed one-minute windows
+The relay counts requests in fixed one-minute windows
 using the relay clock. Counters live in the room's SQLite database and
 survive restarts.
 
@@ -1372,13 +1372,25 @@ bucket per room in each fixed one-minute window. Room HTTP requests and
 event WebSocket upgrades share this allowance, including attempts that
 later fail verification. Room HTTP requests for known projects use the
 project's allowance. Requests with unknown project IDs and all event
-upgrades use the original room's allowance. Hosted directory endpoints
-are outside this pre-authentication limit.
+upgrades use the original room's allowance.
 
 Cloudflare hashes the edge-provided `CF-Connecting-IP` into one of 4,096
 source buckets per room. Clients behind the same IP and IPs that hash to
 the same bucket share an allowance. Standalone and loopback relays ignore
 incoming IP headers and use one shared allowance per room.
+
+Hosted endpoints use separate limits per relay in each one-minute window.
+The enrollment and administration limits apply before signature verification.
+The relay verifies the monitoring Bearer token before counting the request.
+
+| Hosted operations | Requests per relay per minute | Requests per Cloudflare source bucket per minute |
+| --- | ---: | ---: |
+| Enrollment polls and directory reads | 600 | 240 |
+| Pending enrollments, denials, directory publication and administrator rotation | 120 | 60 |
+| Expiry monitoring | 60 | — |
+
+Standalone and loopback relays apply the per-relay limits for hosted
+endpoints without dividing the allowance by source.
 
 The original room counts project listings, membership changes and the
 shared WebSocket. Each project counts its own message and prekey traffic.
@@ -1401,11 +1413,18 @@ request, it counts even if the operation fails. The administrator can still
 publish changes and the independent monitor
 can still check expiry when a room reaches its limit.
 
-On HTTP 429, slow down and retry after the window resets. For sends, use
-the original request ID with `--retry=ID` and the original input. The
-separate limits on new prekey claims (120 per sender and recipient per
-ten-minute window) and session resets (one per pair per minute) still
-apply.
+For a timed request limit, slow down and retry after the window resets.
+New prekey claims are limited to 120 per sender and recipient per
+ten-minute window. Session resets are limited to one per pair per minute.
+In addition, each sender can hold up to ten live one-time prekey claims
+per recipient that are still awaiting an accepted send. A claim stops
+counting toward this cap once the relay accepts its send or the key
+expires. The cap persists across restarts and rate-limit windows. To
+retry a send, use the original request ID with `--retry=ID` and the
+original input. This reuses any still-valid claims. Fallback prekey
+claims retain their existing limits. When a claim leaves fewer than 20
+one-time prekeys available, the relay queues a single refill wake-up
+until the recipient refills its pool to at least 20 available keys.
 
 ## Relay storage limits
 

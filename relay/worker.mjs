@@ -30,6 +30,9 @@ const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const PREAUTH_REQUESTS_PER_MINUTE = 1440;
+const HOSTED_MEMBER_LIMIT = { scope: "member", source: 240, total: 600 };
+const HOSTED_ADMIN_LIMIT = { scope: "admin", source: 60, total: 120 };
+const HOSTED_MONITOR_LIMIT = { scope: "monitor", total: 60 };
 const ROOM_MESSAGE_LIMIT = 4096;
 const ROOM_WIRE_BYTES = 32 * 1024 * 1024;
 const SENDER_MESSAGE_LIMIT = 1024;
@@ -553,8 +556,8 @@ export class Room extends DurableObject {
     require(count <= limit, 429, error);
   }
 
-  async #acceptRequestAttempt(source, roomId) {
-    // Two base64url digits bound each room to 4,096 source buckets. Never allocate a scope for an unknown path.
+  async #acceptRequestAttempt(source, roomId, hosted) {
+    // Two base64url digits bound each namespace to 4,096 source buckets. Never allocate a scope for an unknown path.
     const bucket = source ? (await hash(utf8.encode(source))).slice(0, 2) : "shared";
     const project = roomId && this.pin && first(this.sql, "SELECT id FROM projects WHERE id = ?", roomId);
     const now = nowSeconds();
@@ -563,7 +566,14 @@ export class Room extends DurableObject {
       this.sql.exec("DELETE FROM request_rates WHERE scope LIKE 'preauth:%' AND window < ?", window);
       this.#preauthWindow = window;
     }
-    this.#limitRequest(`preauth:${project?.id ?? "root"}:${bucket}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+    if (!hosted) {
+      this.#limitRequest(`preauth:${project?.id ?? "root"}:${bucket}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+      return;
+    }
+    const scope = `preauth:hosted:${hosted.scope}`;
+    // Charge trusted sources first. Proxied standalone clients share only the total.
+    if (source && hosted.source) this.#limitRequest(`${scope}:${bucket}`, now, hosted.source, "request_rate_limited");
+    this.#limitRequest(`${scope}:global`, now, hosted.total, "request_rate_limited");
   }
 
   #acceptRoomRequest(room, caller, auth, now) {
@@ -839,9 +849,12 @@ export class Room extends DurableObject {
     });
   }
 
-  async directoryRequest(operation, origin, input) {
+  async directoryRequest(operation, origin, input, source) {
     try {
       require(this.pin, 503, "unconfigured_relay");
+      const limit = operation === "monitor" ? HOSTED_MONITOR_LIMIT
+        : operation === "enroll" || operation === "directory" ? HOSTED_MEMBER_LIMIT : HOSTED_ADMIN_LIMIT;
+      await this.#acceptRequestAttempt(source, undefined, limit);
       let result;
       switch (operation) {
         case "enroll":
@@ -1007,7 +1020,8 @@ export class Room extends DurableObject {
         case "claim":
           this.#checkSender(room, caller);
           require(!room.membership || input?.epoch === roomEpoch(room), 409, "membership_changed");
-          result = this.claim(input, room, caller, auth.ts, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
+          result = await this.claim(input, room, caller, auth.ts,
+            await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
           break;
         case "send":
         case "status":
@@ -1091,7 +1105,7 @@ export class Room extends DurableObject {
       caller, recipient, next, MAX_SESSION_MESSAGES - 1);
   }
 
-  claim(input, room, caller, ts, { recipients, check }, checkAccess) {
+  async claim(input, room, caller, ts, { recipients, check }, checkAccess) {
     const persistent = Object.hasOwn(input ?? {}, "sessions");
     const hasExpiry = persistent && Object.hasOwn(input, "exp");
     const hasReconcile = persistent && Object.hasOwn(input, "reconcile");
@@ -1118,7 +1132,8 @@ export class Room extends DurableObject {
         offered.set(binding, { next, acknowledged });
       }
     }
-    return this.ctx.storage.transactionSync(() => {
+    const refill = [];
+    const result = this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
       checkAccess(now);
       check(now);
@@ -1175,12 +1190,22 @@ export class Room extends DurableObject {
       });
       if (Object.keys(unavailable).length) return { active: live, unavailable };
       require(records.some(({ pending }) => !pending), 409, "pending");
-      for (const [recipient, key] of claims) this.#prekeys.recordClaim(caller, id, recipient, key, now);
-      if (!persistent) return roomSize(room) === 2 ? { record: records[0].record } : { records };
-      this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
-        "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
-      return { records, ...(reconcile ? { active: live } : {}) };
+      for (const [recipient, key] of claims) {
+        if (this.#prekeys.recordClaim(caller, id, recipient, key, now)) refill.push(recipient);
+      }
+      let response;
+      if (persistent) {
+        this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
+          "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
+        response = { records, ...(reconcile ? { active: live } : {}) };
+      } else {
+        response = roomSize(room) === 2 ? { record: records[0].record } : { records };
+      }
+      if (refill.length) this.#queueNotices(room, refill);
+      return response;
     });
+    if (refill.length) await this.#scheduleAndWake();
+    return result;
   }
 
   async sessionControl(kind, input, room, caller, authenticatedAt, checkAccess) {
@@ -1511,7 +1536,7 @@ export default {
       const envelope = await readRequest(request, directoryUpload ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
-        ? await stub.directoryRequest(hosted[1], url.origin, envelope)
+        ? await stub.directoryRequest(hosted[1], url.origin, envelope, edgeSource(request))
         : await stub.request(path, url.origin, envelope, { source: edgeSource(request) });
       return Response.json(result, { status, headers });
     } catch (error) {
