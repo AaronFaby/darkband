@@ -30,6 +30,8 @@ const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
 const ROOM_REQUESTS_PER_MINUTE = 720;
 const PREAUTH_REQUESTS_PER_MINUTE = 1440;
+const HOSTED_PREAUTH_SOURCE_REQUESTS_PER_MINUTE = 240;
+const HOSTED_PREAUTH_GLOBAL_REQUESTS_PER_MINUTE = 720;
 const ROOM_MESSAGE_LIMIT = 4096;
 const ROOM_WIRE_BYTES = 32 * 1024 * 1024;
 const SENDER_MESSAGE_LIMIT = 1024;
@@ -553,17 +555,22 @@ export class Room extends DurableObject {
     require(count <= limit, 429, error);
   }
 
-  async #acceptRequestAttempt(source, roomId) {
-    // Two base64url digits bound each room to 4,096 source buckets. Never allocate a scope for an unknown path.
+  async #acceptRequestAttempt(source, roomId, hosted = false) {
+    // Two base64url digits bound each namespace to 4,096 source buckets. Never allocate a scope for an unknown path.
     const bucket = source ? (await hash(utf8.encode(source))).slice(0, 2) : "shared";
     const project = roomId && this.pin && first(this.sql, "SELECT id FROM projects WHERE id = ?", roomId);
+    const root = hosted ? "hosted" : project?.id ?? "root";
     const now = nowSeconds();
     const window = Math.floor(now / 60);
     if (this.#preauthWindow !== window) {
       this.sql.exec("DELETE FROM request_rates WHERE scope LIKE 'preauth:%' AND window < ?", window);
       this.#preauthWindow = window;
     }
-    this.#limitRequest(`preauth:${project?.id ?? "root"}:${bucket}`, now, PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+    // Charge the smaller hosted source share first so rejected replays cannot consume the coordinator-wide budget.
+    this.#limitRequest(`preauth:${root}:${bucket}`, now,
+      hosted ? HOSTED_PREAUTH_SOURCE_REQUESTS_PER_MINUTE : PREAUTH_REQUESTS_PER_MINUTE, "request_rate_limited");
+    if (hosted) this.#limitRequest("preauth:hosted:global", now,
+      HOSTED_PREAUTH_GLOBAL_REQUESTS_PER_MINUTE, "request_rate_limited");
   }
 
   #acceptRoomRequest(room, caller, auth, now) {
@@ -839,9 +846,10 @@ export class Room extends DurableObject {
     });
   }
 
-  async directoryRequest(operation, origin, input) {
+  async directoryRequest(operation, origin, input, source) {
     try {
       require(this.pin, 503, "unconfigured_relay");
+      await this.#acceptRequestAttempt(source, undefined, true);
       let result;
       switch (operation) {
         case "enroll":
@@ -1511,7 +1519,7 @@ export default {
       const envelope = await readRequest(request, directoryUpload ? MAX_DIRECTORY_POST_BYTES : MAX_POST_BYTES);
       const stub = env.ROOMS.getByName(pin ? `hosted:${pin}` : route[1]);
       const { status, result } = hosted
-        ? await stub.directoryRequest(hosted[1], url.origin, envelope)
+        ? await stub.directoryRequest(hosted[1], url.origin, envelope, edgeSource(request))
         : await stub.request(path, url.origin, envelope, { source: edgeSource(request) });
       return Response.json(result, { status, headers });
     } catch (error) {

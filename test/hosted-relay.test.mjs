@@ -91,6 +91,45 @@ test("pre-auth budgets ignore untrusted proxy headers and unknown room IDs acros
   }
 });
 
+test("hosted pre-auth budgets isolate sources and bound shared coordinator work", async (t) => {
+  const { Room, default: worker } = await loadWorker(t);
+  const origin = "https://relay.example";
+  const pin = "ab".repeat(32);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const env = { DARKBAND_MASTER_SHA256: pin };
+  const room = new Room(sqliteRoomContext(db), env);
+  env.ROOMS = { getByName: () => room };
+  const sources = [];
+  for (let i = 1; sources.length < 3; i++) {
+    const source = `192.0.2.${i}`;
+    const bucket = createHash("sha256").update(source).digest("base64url").slice(0, 2);
+    if (!sources.some((entry) => entry.bucket === bucket)) sources.push({ source, bucket });
+  }
+  const attempt = async ({ source }) => {
+    const response = await worker.fetch(new Request(`${origin}/v1/hosted/directory`, {
+      method: "POST", headers: { "CF-Connecting-IP": source }, body: "{}",
+    }), env);
+    return [response.status, await response.json()];
+  };
+  const globalScope = "preauth:hosted:global";
+  const count = db.prepare("SELECT count FROM request_rates WHERE scope = ?");
+  assert.deepEqual(await attempt(sources[0]), [401, { error: "invalid_auth" }]);
+  const sourceScope = `preauth:hosted:${sources[0].bucket}`;
+  assert.equal(count.get(sourceScope).count, 1);
+  assert.equal(count.get(globalScope).count, 1);
+  db.prepare("UPDATE request_rates SET count = 240 WHERE scope = ?").run(sourceScope);
+  for (const operation of ["enroll", "pending", "publish", "claim-rotation", "rotation-base", "directory", "deny", "monitor"]) {
+    assert.deepEqual(await room.directoryRequest(operation, origin, {}, sources[0].source),
+      { status: 429, result: { error: "request_rate_limited" } }, operation);
+  }
+  assert.equal(count.get(globalScope).count, 1);
+  assert.deepEqual(await attempt(sources[1]), [401, { error: "invalid_auth" }]);
+  assert.equal(count.get(globalScope).count, 2);
+  db.prepare("UPDATE request_rates SET count = 720 WHERE scope = ?").run(globalScope);
+  assert.deepEqual(await attempt(sources[2]), [429, { error: "request_rate_limited" }]);
+});
+
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
@@ -474,7 +513,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const socketAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
   const limited = await room.fetch(handshake(socketAuth));
   assert.deepEqual([limited.status, await limited.json()], [429, { error: "instance_rate_limited" }]);
-  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope LIKE 'preauth:%'").run();
+  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope LIKE 'preauth:root:%'").run();
   const attemptLimited = await room.fetch(handshake(socketAuth));
   assert.deepEqual([attemptLimited.status, await attemptLimited.json()], [429, { error: "request_rate_limited" }]);
   rate.run(author.grant.instanceId, window, 239);
