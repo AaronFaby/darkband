@@ -405,8 +405,25 @@ async function changeDeployment(
   const versionsURL = `${workers}/workers/${target.id}/versions`;
   const [latest, previous] = await recentDeployments(deploymentsURL, token);
   const active = fullDeployment(latest);
+  let uploadedId: string | undefined;
+  // One visibility budget across all reads of this upload, including the pre-switch recheck.
+  const visibilityDelays = relayDelays.slice(1);
   async function readVersion(id: string) {
-    const version = relayVersion(await cf(`${versionsURL}/${id}`, 'Version lookup'), id, name, pin);
+    let result: Fields;
+    for (;;) {
+      try {
+        result = await cf(`${versionsURL}/${id}`, 'Version lookup');
+        break;
+      } catch (error) {
+        if (id !== uploadedId || !(error instanceof CloudflareError)) throw error;
+        const delay = error.status === 404 ? visibilityDelays.shift() : undefined;
+        if (delay === undefined) {
+          throw new Error(`${error.message}. Inspect uploaded Worker version ${id}.`);
+        }
+        await timers.setTimeout(delay);
+      }
+    }
+    const version = relayVersion(result, id, name, pin);
     return { ...version, namespace: version.namespace ?? await ownedRoomNamespace(workers, token, name) };
   }
   const current = await readVersion(active.version);
@@ -485,7 +502,8 @@ async function changeDeployment(
       reconciliation[key] != null && (!Array.isArray(reconciliation[key]) || reconciliation[key].length !== 0))) {
       throw new Error('Cloudflare reported a Durable Object lifecycle change during staging. Inspect the staged version.');
     }
-    next = await readVersion(upload.id);
+    uploadedId = upload.id;
+    next = await readVersion(uploadedId);
     verifyRelayState(next);
     verifyStagedMigration(next, beforeUpload);
     if (next.tag !== releaseVersion) throw new Error('Cloudflare staged a different Darkband release');
@@ -539,7 +557,8 @@ async function changeDeployment(
       throw new Error('Cloudflare version configuration changed during the traffic switch');
     }
   } catch (error) {
-    throw new Error(`${error instanceof Error ? error.message : 'Worker traffic switch failed'}. Inspect Cloudflare deployments for ${name} before retrying. Previous version ${current.id}, requested version ${next.id}.`);
+    const reason = error instanceof Error ? error.message.replace(/\.$/, '') : 'Worker traffic switch failed';
+    throw new Error(`${reason}. Check Cloudflare deployments for ${name} to confirm which version is active. Previous version ${current.id}, requested version ${next.id}.`);
   }
   console.log(`Relay ready at ${relay} on ${next.tag ?? 'legacy'} (${next.id}).`);
 }
