@@ -1020,7 +1020,8 @@ export class Room extends DurableObject {
         case "claim":
           this.#checkSender(room, caller);
           require(!room.membership || input?.epoch === roomEpoch(room), 409, "membership_changed");
-          result = this.claim(input, room, caller, auth.ts, await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
+          result = await this.claim(input, room, caller, auth.ts,
+            await this.#recipientAccess(room, caller, authenticatedAt), checkAccess);
           break;
         case "send":
         case "status":
@@ -1104,7 +1105,7 @@ export class Room extends DurableObject {
       caller, recipient, next, MAX_SESSION_MESSAGES - 1);
   }
 
-  claim(input, room, caller, ts, { recipients, check }, checkAccess) {
+  async claim(input, room, caller, ts, { recipients, check }, checkAccess) {
     const persistent = Object.hasOwn(input ?? {}, "sessions");
     const hasExpiry = persistent && Object.hasOwn(input, "exp");
     const hasReconcile = persistent && Object.hasOwn(input, "reconcile");
@@ -1131,7 +1132,8 @@ export class Room extends DurableObject {
         offered.set(binding, { next, acknowledged });
       }
     }
-    return this.ctx.storage.transactionSync(() => {
+    const refill = [];
+    const result = this.ctx.storage.transactionSync(() => {
       const now = nowSeconds();
       checkAccess(now);
       check(now);
@@ -1188,12 +1190,22 @@ export class Room extends DurableObject {
       });
       if (Object.keys(unavailable).length) return { active: live, unavailable };
       require(records.some(({ pending }) => !pending), 409, "pending");
-      for (const [recipient, key] of claims) this.#prekeys.recordClaim(caller, id, recipient, key, now);
-      if (!persistent) return roomSize(room) === 2 ? { record: records[0].record } : { records };
-      this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
-        "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
-      return { records, ...(reconcile ? { active: live } : {}) };
+      for (const [recipient, key] of claims) {
+        if (this.#prekeys.recordClaim(caller, id, recipient, key, now)) refill.push(recipient);
+      }
+      let response;
+      if (persistent) {
+        this.sql.exec("INSERT INTO send_plans VALUES (?,?,?,?) ON CONFLICT (sender,message_id) DO UPDATE SET " +
+          "expires = excluded.expires, openings = excluded.openings", caller, id, planExpiry, JSON.stringify(openings));
+        response = { records, ...(reconcile ? { active: live } : {}) };
+      } else {
+        response = roomSize(room) === 2 ? { record: records[0].record } : { records };
+      }
+      if (refill.length) this.#queueNotices(room, refill);
+      return response;
     });
+    if (refill.length) await this.#scheduleAndWake();
+    return result;
   }
 
   async sessionControl(kind, input, room, caller, authenticatedAt, checkAccess) {

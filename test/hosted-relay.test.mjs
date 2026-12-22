@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { MAX_OUTSTANDING_CLAIMS } from "../relay/prekey-pool.mjs";
 import { deliveryUsage } from "../relay/sql.mjs";
 import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
@@ -933,6 +934,92 @@ test("an abandoned one-time claim survives restart and leaves a fingerprint unti
   assert.deepEqual(await refill(fresh), [401, { error: "invalid_auth" }]);
 });
 
+test("refill wakes start below 20 available keys and rearm only after replenishment", async (t) => {
+  const { call, directory, peers, subscribe } = await hostedAlarmRoom(t);
+  const listener = await subscribe(1);
+  const publish = async (count, available) => {
+    const records = await Promise.all(Array.from({ length: count }, async () => {
+      const { publicKey } = generateKeyPair(XWING_SUITE);
+      return encode(await signPrekey(publicKey, "one-time", now(), now() + 600, peers[1].privateSeed));
+    }));
+    assert.deepEqual(await call(1, "publish", { manifest: directory.manifest, records }),
+      [200, { ok: true, available }]);
+  };
+  const claim = async () => assert.equal((await call(0, "claim", { id: randomId() }))[0], 200);
+  await publish(21, 21);
+  await claim();
+  assert.deepEqual(listener.sends, []);
+  await claim();
+  assert.deepEqual(listener.sends, ["wake"]);
+  await claim();
+  await publish(1, 19);
+  await claim();
+  assert.deepEqual(listener.sends, ["wake"]);
+  await publish(2, 20);
+  await claim();
+  assert.deepEqual(listener.sends, ["wake", "wake"]);
+});
+
+test("one sender cannot reserve a recipient's one-time pool without accepted sends", async (t) => {
+  const { call, db, directory, peers, room, subscribe, advance, restart } = await hostedAlarmRoom(t, { memberCount: 3 });
+  const started = now();
+  const nextWindow = (Math.floor(started / 600) + 1) * 600;
+  advance(nextWindow - 1);
+  const recipient = encode(room.peers[2].instanceId);
+  const listener = await subscribe(2);
+  const keys = await Promise.all(Array.from({ length: MAX_OUTSTANDING_CLAIMS + 2 }, async () => {
+    const { publicKey } = generateKeyPair(XWING_SUITE);
+    const record = encode(await signPrekey(publicKey, "one-time", now(), started + 900, peers[2].privateSeed));
+    const keyId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)));
+    return { keyId, record };
+  }));
+  assert.deepEqual(await call(2, "publish", { manifest: directory.manifest, records: keys.map(({ record }) => record) }),
+    [200, { ok: true, available: keys.length }]);
+  const claim = (caller, id) => call(caller, "claim", { id, sessions: [] });
+  const claimed = await Promise.all(Array.from({ length: MAX_OUTSTANDING_CLAIMS }, async () => {
+    const id = randomId();
+    const response = await claim(0, id);
+    assert.equal(response[0], 200);
+    return { id, record: response[1].records[1].record };
+  }));
+  assert.equal(new Set(claimed.map(({ record }) => record)).size, MAX_OUTSTANDING_CLAIMS);
+  assert.deepEqual(listener.sends, ["wake"]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM prekeys WHERE owner = 2 AND claimant IS NULL").get().count, 2);
+
+  await restart();
+  assert.deepEqual(await claim(0, randomId()), [429, { error: "claim_rate_limited" }]);
+  advance(nextWindow);
+  assert.deepEqual(await claim(0, randomId()), [429, { error: "claim_rate_limited" }]);
+  const honest = await claim(1, randomId());
+  assert.equal(honest[0], 200);
+  assert.equal(honest[1].records[1].instance, recipient);
+
+  const committed = claimed[0];
+  const retry = await claim(0, committed.id);
+  assert.equal(retry[0], 200);
+  assert.equal(retry[1].records[1].record, committed.record);
+  const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0],
+    recipient: room.peers[2], prekey: decode(committed.record) };
+  const { wire, states: [state] } = await sealSessions(room.trust, [{ pair, acknowledged: false }], peers[0].privateSeed,
+    "committed claim", now(), now() + 120, decode(committed.id));
+  const accepted = await call(0, "send", { wire });
+  assert.equal(accepted[0], 200);
+  assert.equal(accepted[1].msg_id, committed.id);
+  const acceptedId = randomId();
+  const continuation = await call(0, "claim", { id: acceptedId, sessions: [{ instance: recipient,
+    session_id: state.sessionId, next: state.next }] });
+  assert.equal(continuation[0], 200);
+  const next = await sealSessions(room.trust, [{ pair, state, acknowledged: false }], peers[0].privateSeed,
+    "accepted before claim", now(), now() + 120, decode(acceptedId));
+  assert.equal((await call(0, "send", { wire: next.wire }))[0], 200);
+  assert.deepEqual(await claim(0, acceptedId), [409, { error: "message_conflict" }]);
+  const replacement = await claim(0, randomId());
+  assert.equal(replacement[0], 200);
+  assert.notEqual(replacement[1].records[1].record, committed.record);
+  const committedKey = keys.find(({ record }) => record === committed.record).keyId;
+  assert.equal(db.prepare("SELECT claimant FROM prekeys WHERE owner = 2 AND key_id = ?").get(committedKey).claimant, 0);
+});
+
 test("a hosted room reuses a 25-hour session through exhaustion, rekeys on refill, and enforces the age cutoff", async (t) => {
   const { authority, call, directory, peers, pin, room, stage, advance, publish } = await hostedAlarmRoom(t);
   const opening = await stage(now() + 120);
@@ -1763,10 +1850,10 @@ test("hosted wakes survive committed append interruption, coalesce during backof
   });
   const { db, room, call, stage, subscribe, close, scheduled, alarm, restart } = fixture;
   t.mock.method(console, "error", () => {});
-  const reviewer = await subscribe(1);
   const expiry = room.cutoff + 60;
   const first = await stage(expiry);
   const second = await stage(expiry);
+  const reviewer = await subscribe(1);
   const send = ({ wire }) => call(0, "send", { wire });
   const count = (table) => db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
   rollback = true;
@@ -1935,10 +2022,10 @@ test("hosted socket errors discard unshared wake retries and their socket deadli
 
 test("hosted session and directory wakes coalesce and never notify a revoked socket", async (t) => {
   const { authority, db, room, grants, peers, directory, call, stage, subscribe, scheduled, publish, alarm } = await hostedAlarmRoom(t);
-  const recipient = await subscribe(1);
-  const sender = await subscribe(0);
   const expiry = now() + 120;
   const message = await stage(expiry);
+  const recipient = await subscribe(1);
+  const sender = await subscribe(0);
   assert.deepEqual(await call(0, "send", { wire: message.wire }), [200, { seq: 1, msg_id: message.msg_id }]);
   assert.deepEqual(recipient.sends, ["wake"]);
   const control = (action) => makeControl(action, {

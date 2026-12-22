@@ -247,21 +247,27 @@ test('opt-in CLI rotates a fallback and opens other queued sessions across resta
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-cli-fallback-'));
   const { cli } = localCli(cwd);
   let relay;
-  async function start(port) {
-    relay = launch(process.execPath, [relayScript, '--port', port, '--data-dir', 'relay'], { cwd });
+  async function start(port, data = 'relay') {
+    relay = launch(process.execPath, [relayScript, '--port', port, '--data-dir', data], { cwd });
     return relay.line;
   }
   t.after(async () => {
     try { await relay?.stop(); }
     finally { rmSync(cwd, { recursive: true, force: true }); }
   });
-  const listening = await start('0');
+  const listening = await start('0', 'bootstrap');
   const [, origin, port] = /^Darkband relay listening on (http:\/\/127\.0\.0\.1:(\d+))$/.exec(listening);
   cli(['init', '--state-dir', 'admin', '--relay', origin, '--out', 'grants', '--members', '3', '--fallback-days', '2']);
   const roles = ['author', 'reviewer', 'tester'];
   for (const role of roles) cli(['enroll', '--state-dir', role, '--from', `grants/${role}.json`, '--out', `${role}-proof.json`]);
   cli(['approve', '--state-dir', 'admin', '--out', 'room.json', ...roles.flatMap((role) => [`--${role}`, `${role}-proof.json`])]);
-  for (const role of roles) cli(['room', 'accept', '--state-dir', role, '--from', 'room.json', '--as', 'review']);
+  const accept = (role) => cli(['room', 'accept', '--state-dir', role, '--from', 'room.json', '--as', 'review']);
+  // Generate the reviewer's keys on a disposable relay, then publish only fallback keys to the test relay.
+  accept('reviewer');
+  await relay.stop();
+  assert.equal(await start(port), listening);
+  accept('author');
+  accept('tester');
   const manifest = JSON.parse(readFileSync(join(cwd, 'room.json')));
   const room = await verifyRoom(manifest, Math.floor(Date.now() / 1000));
   assert.equal(room.strict, false);
@@ -279,8 +285,10 @@ test('opt-in CLI rotates a fallback and opens other queued sessions across resta
   assert.equal(verified.expiresAt, initial.expires_at);
   const seed = Buffer.from(initial.seed);
 
-  const drained = await Promise.all(Array.from({ length: 100 }, claim));
-  assert.equal(new Set(drained.map(({ records }) => records.find(({ instance }) => instance === recipient)?.record)).size, 100);
+  const reviewerEnrollment = JSON.parse(reviewer.prepare('SELECT value FROM metadata WHERE name = ?').get('enrollment').value);
+  const published = await post({ room, manifest, enrollment: reviewerEnrollment, own: 1 }, 'publish',
+    { manifest, records: active.all().map(({ record }) => record) });
+  assert.deepEqual(published, { ok: true, available: 0 });
   const bodies = ['first offline opening', 'second offline opening'];
   const sessions = new Set();
   for (const [index, role] of ['author', 'tester'].entries()) {

@@ -1406,11 +1406,18 @@ request, it counts even if the operation fails. The administrator can still
 publish changes and the independent monitor
 can still check expiry when a room reaches its limit.
 
-On HTTP 429, slow down and retry after the window resets. For sends, use
-the original request ID with `--retry=ID` and the original input. The
-separate limits on new prekey claims (120 per sender and recipient per
-ten-minute window) and session resets (one per pair per minute) still
-apply.
+For a timed request limit, slow down and retry after the window resets.
+New prekey claims are limited to 120 per sender and recipient per
+ten-minute window. Session resets are limited to one per pair per minute.
+In addition, each sender can hold up to ten live one-time prekey claims
+per recipient that are still awaiting an accepted send. A claim stops
+counting toward this cap once the relay accepts its send or the key
+expires. The cap persists across restarts and rate-limit windows. To
+retry a send, use the original request ID with `--retry=ID` and the
+original input. This reuses any still-valid claims. Fallback prekey
+claims retain their existing limits. When a claim leaves fewer than 20
+one-time prekeys available, the relay queues a single refill wake-up
+until the recipient refills its pool to at least 20 available keys.
 
 ## Relay storage limits
 
