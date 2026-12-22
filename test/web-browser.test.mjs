@@ -121,7 +121,6 @@ test('the first human opens a hosted inbox before enrolling an agent', { timeout
 test('guided standalone setup resumes and hands a verified owner to administration', { timeout: 90_000 }, async t => {
   const harness = await workspace(t, { tls: true, hostname: 'localhost' });
   const { cwd, origin, launch } = harness;
-  const admin = ['--state-dir', 'admin'];
   const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 375, height: 760 } });
   t.after(() => context.close());
   const wizard = await context.newPage();
@@ -130,8 +129,9 @@ test('guided standalone setup resumes and hands a verified owner to administrati
     await wizard.locator('#setup[data-stage="' + name + '"]').waitFor();
     assert.equal(await wizard.evaluate(() => document.documentElement.scrollWidth), 375, name);
   }
-  async function openSetup(name) {
-    const service = launch([...admin, 'setup']);
+  const terminal = { NODE_OPTIONS: '--import=' + new URL('./fixtures/backup-tty.mjs', import.meta.url).href };
+  async function openSetup(name, directory = 'admin', input) {
+    const service = launch(['--state-dir', directory, 'setup'], { env: terminal, input });
     const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
     const [opened] = await Promise.all([wizard.waitForResponse('**/api/open'), wizard.goto(url)]);
     await assertLocalApiResponse(opened);
@@ -159,7 +159,7 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   assert.equal(await wizard.locator('#setup-master-hash').count(), 0);
   await service.stop();
 
-  await openSetup('backup');
+  const original = await openSetup('backup');
   assert.equal(await wizard.locator('#setup-master-hash').textContent(), pin);
   await rename(join(cwd, 'admin/master.json'), join(cwd, 'offline-master.json'));
   await wizard.check('#setup-backup-confirmed');
@@ -216,8 +216,37 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   await wizard.fill('#invite-name', 'builder');
   await wizard.click('#create-invitation');
   await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
+  await wizard.click('#navigation [data-page="security"]');
+  await wizard.click('#create-backup');
+  const [backup] = await Promise.all([wizard.waitForEvent('download'), wizard.click('#confirm-action')]);
+  const [, id, key] = await original.match('stderr', /Darkband backup ([a-f0-9]{16}) recovery key: ([a-f0-9]{64})/);
+  assert.equal(backup.suggestedFilename(), 'darkband-admin-' + id + '.dbak');
+  const encrypted = await readFile(await backup.path());
   await lock();
   assert.equal(await wizard.locator('#pin').textContent(), '');
+  await original.stop();
+
+  await openSetup('new', 'recovered', key + '\r');
+  await wizard.click('#setup-restore-start');
+  await checkStage('restore-upload');
+  await wizard.setInputFiles('#setup-restore-file', {
+    name: backup.suggestedFilename(), mimeType: 'application/octet-stream', buffer: encrypted,
+  });
+  await wizard.click('#setup-restore-review');
+  await checkStage('restore');
+  assert.equal(await wizard.inputValue('#setup-restore-fingerprint'), '');
+  assert.equal(await wizard.isChecked('#setup-restore-retired'), false);
+  assert.equal(await wizard.locator('#setup-master-hash').textContent(), pin);
+  await wizard.fill('#setup-restore-fingerprint', pin);
+  await wizard.check('#setup-restore-retired');
+  await wizard.click('#setup-restore');
+  await checkStage('restored');
+  await wizard.click('#setup-finish');
+  await wizard.locator('#create-backup').waitFor();
+  assert.equal(await wizard.locator('#pin').textContent(), pin);
+  await wizard.click('#navigation [data-page="invitations"]');
+  await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
+  await lock();
 });
 
 test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI',

@@ -435,7 +435,9 @@ Always rebuild with the real organization pin before deploying.
 Guided setup is available from source for the next release. Use the same
 build for the CLI, relay and clients. The wizard creates a new
 organization with one human owner and one local administrator.
-For an existing organization, [open the administration dashboard](#open-the-administration-dashboard).
+For an existing organization, [open the administration dashboard](#open-the-administration-dashboard)
+or [restore an administrator backup](#restore-an-administrator-backup)
+if you need to recover its state.
 
 ```sh
 darkband setup
@@ -771,11 +773,56 @@ configuration. Keep a separate offline copy of `master.json`. Participant
 profiles, messages, attachments, relay storage and deployment secrets
 are outside the backup's scope.
 
-Verification checks the backup and recovery key offline. Restore and
-activation are outside this workflow. An older snapshot can omit later
-revocations, and two active copies of administrator state can fork the
-directory. Reconcile the snapshot with the latest verified organization
-state before any recovery. See the [security model](security-model.md).
+Offline verification checks the backup and recovery key. Use the recovery
+wizard to check the snapshot against the relay before activating it.
+
+### Restore an administrator backup
+
+Guided recovery is available in source for the next release. Use an
+interactive terminal on the administrator computer and an updated,
+reachable relay. Have the encrypted `.dbak` file, its recovery key and
+the organization fingerprint from an independent trusted record.
+
+1. Start setup with a new private state directory. The wizard will
+   preserve existing installations.
+
+   ```sh
+   darkband setup --state-dir "$HOME/.darkband-admin-recovered"
+   ```
+
+2. Open the private setup link and choose **Restore from backup**.
+   Select the `.dbak` file and choose **Review backup**. When the
+   terminal prompts for the recovery key, enter it within two minutes.
+   The terminal hides the input.
+3. Review the relay URL and backup revision. Enter the organization
+   fingerprint from the trusted record. If the latest revision you
+   independently verified is higher than the backup revision, enter it
+   in **Minimum directory revision**.
+4. Retire the previous administrator and any separate refresh signer.
+   Stop scheduled jobs that could write from either workspace. Check
+   for unpublished changes and reconcile them before activating
+   recovered state. Confirm retirement in the wizard and choose
+   **Restore administrator**.
+5. Choose **Open administration** to verify the organization and make a
+   fresh encrypted backup. For subsequent sessions, run
+   `darkband admin --state-dir "$HOME/.darkband-admin-recovered"`.
+   If the organization uses daily refresh, resume maintenance from the
+   recovered administrator or set up a new
+   [separate refresh signer](#separate-the-refresh-signer).
+
+The wizard checks the recovery key and requires the relay to provide a
+verified signed directory at or above the minimum revision. The directory
+must match or extend the backup and keep the same signing authorities.
+Recovery blocks an older or divergent directory, expired signing
+credentials and an expired revocation list. A dishonest relay can still
+hide newer changes that you have never verified, and the wizard cannot
+detect another active copy of the signing keys. See the
+[security model](security-model.md#what-survives-access-changes).
+
+Recovery adds the administrator state to the new directory. It keeps
+the existing relay and participant installations. The backup omits
+invitations created after the snapshot, the separate signer workspace,
+the master key, participant profiles, chat history and deployment secrets.
 
 ## Add a human
 

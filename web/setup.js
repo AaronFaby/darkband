@@ -1,5 +1,8 @@
 const headings = {
   new: ['Set up your organization', 'Choose where the relay runs and create the first human profile.'],
+  'restore-upload': ['Restore from backup', 'Choose an encrypted administrator backup. Have its recovery key ready in your terminal.'],
+  restore: ['Review administrator recovery', 'Confirm the organization and compare the saved directory with the relay before restoring.'],
+  restored: ['Administrator restored', 'You can now manage the organization from this state directory.'],
   backup: ['Protect the recovery key', 'Move the organization master key to encrypted offline storage. You’ll need it to replace the administrator’s signing authority.'],
   deploy: ['Connect the relay', 'Set up the relay at the address chosen for this organization.'],
   enroll: ['Enroll your first participant', 'Create a passkey in the relay’s web inbox and verify the enrollment here.'],
@@ -10,6 +13,8 @@ const headings = {
 const steps = [
   ['new', 'Organization'], ['backup', 'Recovery'], ['deploy', 'Relay'], ['enroll', 'Enrollment'], ['ready', 'Ready'],
 ];
+const restoreSteps = [['restore-upload', 'Backup'], ['restore', 'Review'], ['restored', 'Ready']];
+const maxBackupBytes = 32 * 1024 * 1024;
 const relayGuides = {
   cloudflare: 'https://github.com/AaronFaby/darkband/blob/main/docs/hosted-relay.md',
   standalone: 'https://github.com/AaronFaby/darkband/blob/main/docs/standalone-relay.md',
@@ -62,6 +67,15 @@ function facts(entries) {
   return list;
 }
 
+function readEncryptedBackup(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ file: reader.result.split(',', 2)[1] });
+    reader.onerror = () => reject(new Error('Unable to read the backup file. Choose it again.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function startSetup({ request, download, finish }) {
   const wizard = element('section', '', { id: 'setup' });
   wizard.setAttribute('aria-labelledby', 'setup-heading');
@@ -101,14 +115,16 @@ export function startSetup({ request, download, finish }) {
     message(notice ?? '');
     try {
       if (action === 'finish') {
-        await finish();
+        await finish(state.stage === 'restored');
         if (active) {
           locked.replaceChildren(...dashboardLockedMessage);
           clear();
         }
         return;
       }
-      const result = await request(action, body);
+      const payload = typeof body === 'function' ? await body() : body;
+      if (!active) return;
+      const result = await request(action, payload);
       if (!active) return;
       if (action === 'owner-invite') {
         download(result.invite);
@@ -123,7 +139,10 @@ export function startSetup({ request, download, finish }) {
       if (action !== 'setup' && action !== 'finish') {
         try {
           const latest = await request('setup');
-          if (active && (latest.stage !== state.stage || latest.instance !== state.instance)) render(latest);
+          if (active) {
+            const stage = state.stage === 'restore-upload' ? 'new' : state.stage;
+            if (latest.stage !== stage || latest.instance !== state.instance) render(latest);
+          }
         } catch {}
       }
       if (active) message(error.message || 'Unable to confirm the operation. Check the terminal and run darkband setup again to resume.', true);
@@ -184,11 +203,61 @@ export function startSetup({ request, download, finish }) {
     };
     policy.onchange = updatePolicy;
     updatePolicy();
-    fields.append(grid, policyHelp, hosting, ownerHosting, submit('setup-initialize', 'Create organization'));
+    const actions = element('div', '', { className: 'row setup-actions' });
+    actions.append(submit('setup-initialize', 'Create organization'), element('button', 'Restore from backup', {
+      id: 'setup-restore-start', type: 'button', className: 'secondary',
+      onclick: () => { message(''); render({ ...state, stage: 'restore-upload' }); },
+    }));
+    fields.append(grid, policyHelp, hosting, ownerHosting, actions);
     return form(fields, () => run('initialize', {
       label: label.value.trim(), relay: relay.value.trim(), owner: owner.value.trim(), provider: provider.value, policy: policy.value,
       allowCoHosted: hostingInput.checked, coHosted: ownerHostingInput.checked,
     }, 'Creating the organization…'));
+  }
+
+  function restoreUpload(fields) {
+    const input = element('input', '', { id: 'setup-restore-file', type: 'file', accept: '.dbak', required: true });
+    const actions = element('div', '', { className: 'row setup-actions' });
+    actions.append(submit('setup-restore-review', 'Review backup'), element('button', 'Back', {
+      type: 'button', className: 'secondary',
+      onclick: () => { message(''); render({ ...state, stage: 'new' }); },
+    }));
+    fields.append(field('Encrypted backup file', input, 'Choose a .dbak file up to 32 MiB.'), actions);
+    return form(fields, () => {
+      const file = input.files[0];
+      if (!file?.size || file.size > maxBackupBytes || !/\.dbak$/i.test(file.name)) {
+        message('Choose a nonempty .dbak file up to 32 MiB.', true);
+        return;
+      }
+      void run('restore-review', () => readEncryptedBackup(file), 'Enter the recovery key in the administrator terminal when prompted…');
+    });
+  }
+
+  function restoreReview(fields) {
+    const fingerprint = element('input', '', { id: 'setup-restore-fingerprint', required: true, pattern: '[a-fA-F0-9]{64}',
+      maxLength: 64, spellcheck: false, autocapitalize: 'none' });
+    const minimum = element('input', '', { id: 'setup-restore-minimum', type: 'number', required: true,
+      min: state.revision, max: Number.MAX_SAFE_INTEGER, step: 1, value: state.revision });
+    const retired = checkbox('setup-restore-retired', 'I have retired all other administrator and signer copies.',
+      'Confirm the previous hosts are offline and have no unpublished changes before continuing.');
+    retired.querySelector('input').required = true;
+    const actions = element('div', '', { className: 'row setup-actions' });
+    actions.append(submit('setup-restore', 'Restore administrator'),
+      button('setup-restore-cancel', 'Cancel', 'restore-cancel', {}, 'secondary'));
+    const review = element('div', '', { className: 'setup-approval' });
+    review.append(field('Trusted organization fingerprint', fingerprint, 'Enter the fingerprint from an independent, trusted record.'),
+      field('Minimum directory revision', minimum, 'Raise this to the latest revision from a trusted record, if known.'),
+      retired, actions);
+    fields.append(facts([
+      ['Backup ID', state.id],
+      ['Backup created', date.format(state.createdAt * 1000)],
+      ['Backup revision', state.revision],
+      ['Relay address', state.relay],
+      ['Organization fingerprint', state.masterHash, 'setup-master-hash'],
+      ['Restore location', state.workspace],
+    ]), review);
+    return form(fields, () => run('restore', { id: state.id, fingerprint: fingerprint.value.toLowerCase(),
+      minimum: minimum.valueAsNumber, retired: true }, 'Checking the current signed directory and restoring administrator state…'));
   }
 
   function backup(fields) {
@@ -273,10 +342,12 @@ export function startSetup({ request, download, finish }) {
     state = next;
     wizard.dataset.stage = state.stage;
     const [title, intro] = headings[state.stage];
-    const current = steps.findIndex(([stage]) => stage === (state.stage === 'publish' ? 'enroll' : state.stage));
-    const progress = element('ol', '', { className: 'setup-progress' });
+    const recovering = restoreSteps.some(([stage]) => stage === state.stage);
+    const flow = recovering ? restoreSteps : steps;
+    const current = flow.findIndex(([stage]) => stage === (state.stage === 'publish' ? 'enroll' : state.stage));
+    const progress = element('ol', '', { className: recovering ? 'setup-progress restore-progress' : 'setup-progress' });
     progress.setAttribute('aria-label', 'Setup progress');
-    for (const [index, [, label]] of steps.entries()) {
+    for (const [index, [, label]] of flow.entries()) {
       const item = element('li', label);
       if (index === current) item.setAttribute('aria-current', 'step');
       if (index < current) item.className = 'complete';
@@ -289,6 +360,18 @@ export function startSetup({ request, download, finish }) {
     const fields = element('fieldset', '');
     switch (state.stage) {
       case 'new': panel.append(organization(fields)); break;
+      case 'restore-upload': panel.append(restoreUpload(fields)); break;
+      case 'restore': panel.append(restoreReview(fields)); break;
+      case 'restored':
+        fields.append(facts([
+          ['Relay address', state.relay],
+          ['Organization fingerprint', state.masterHash, 'setup-master-hash'],
+          ['Directory revision', state.revision],
+          ['Administrator state', state.workspace],
+        ]), element('p', 'Create a fresh encrypted backup from Security after opening administration.',
+          { className: 'setup-note' }), button('setup-finish', 'Open administration', 'finish'));
+        panel.append(fields);
+        break;
       case 'backup': panel.append(backup(fields)); break;
       case 'deploy': deployment(fields); panel.append(fields); break;
       case 'enroll': panel.append(enrollment(fields)); break;

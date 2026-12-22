@@ -1,8 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { on } from 'node:events';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { directoryAdmin, directoryVersion, requireSignerSeed, verifyDirectory, type Directory } from '../src/directory.ts';
-import { decode, readRoomManifest } from '../src/local.ts';
+import { directoryAdmin, directoryDeadlines, directoryVersion, requireSignerSeed, verifyDirectory, type Directory } from '../src/directory.ts';
+import { verifyInviteSignature } from '../src/enrollment.ts';
+import { decode, fields, readRoomManifest } from '../src/local.ts';
+import { authenticatedHostedRequest } from './http.ts';
 import { backupRecords } from './hosted-admin.ts';
 import { nowSeconds } from './provision.ts';
 import { directoryKey, publicationKey } from './signer.ts';
@@ -13,6 +16,7 @@ const header = Buffer.from('Darkband-admin-v1\n');
 const nonceBytes = 12;
 const tagBytes = 16;
 const maxBytes = 32 * 1024 * 1024;
+export const backupBodyLimit = 4 * Math.ceil(maxBytes / 3) + 64;
 const backupId = (file: Buffer) => createHash('sha256').update(file).digest('hex').slice(0, 16);
 
 export class BackupDownload {
@@ -81,17 +85,17 @@ function readFile(path: string) {
   } finally { closeSync(fd); }
 }
 
-async function recoveryKey() {
+async function recoveryKey(signal?: AbortSignal) {
   const input = process.stdin;
   const interactive = input.isTTY;
   const invalid = new Error('Expected a 64-character hexadecimal recovery key.');
   let value = '';
-  if (interactive) {
-    input.setRawMode(true);
-    process.stderr.write('Recovery key (hidden): ');
-  }
+  if (interactive) input.setRawMode(true);
   try {
-    outer: for await (const chunk of input.iterator({ destroyOnReturn: false })) {
+    if (interactive) process.stderr.write('Recovery key (hidden): ');
+    const chunks = on(input, 'data', { signal, close: ['end', 'close'] });
+    input.resume();
+    outer: for await (const [chunk] of chunks) {
       for (const char of chunk.toString('utf8')) {
         if (char === '\r' || char === '\n') break outer;
         if (interactive && (char === '\x7f' || char === '\b')) value = value.slice(0, -1);
@@ -110,9 +114,7 @@ async function recoveryKey() {
   }
 }
 
-export async function verifyBackupFile(path: string) {
-  const file = readFile(path);
-  const key = await recoveryKey();
+async function decryptBackup(file: Buffer, key: Buffer) {
   let plaintext: Buffer | undefined;
   try {
     const start = header.length + nonceBytes;
@@ -135,13 +137,75 @@ export async function verifyBackupFile(path: string) {
       const bytes = decode(seed, 32);
       try { requireSignerSeed(bytes, decode(cert)); } finally { bytes.fill(0); }
     }
-    console.log('Verified backup ' + backupId(file) + ' at revision ' + revision + ' (' + new Date(createdAt * 1000).toISOString() + ').');
-    console.log('Organization fingerprint: ' + admin.masterHash);
-    console.log('Offline check only. Confirm the latest revision before recovery.');
+    return { id: backupId(file), createdAt, revision, masterHash: admin.masterHash, relay: admin.relay, records };
   } catch {
     throw new Error('Backup verification failed. Check the file and matching recovery key.');
   } finally {
     key.fill(0);
     plaintext?.fill(0);
+  }
+}
+
+export async function verifyBackupFile(path: string) {
+  const file = readFile(path);
+  const { id, revision, createdAt, masterHash } = await decryptBackup(file, await recoveryKey());
+  console.log('Verified backup ' + id + ' at revision ' + revision + ' (' + new Date(createdAt * 1000).toISOString() + ').');
+  console.log('Organization fingerprint: ' + masterHash);
+  console.log('Offline check only. Confirm the latest revision before recovery.');
+}
+
+export async function reviewBackup(encoded: string, signal: AbortSignal) {
+  const file = Buffer.from(encoded, 'base64');
+  if (file.length > maxBytes || file.length <= header.length + nonceBytes + tagBytes
+    || !file.subarray(0, header.length).equals(header) || file.toString('base64') !== encoded) {
+    throw new WebClientError('Choose an encrypted Darkband administrator backup.');
+  }
+  if (!process.stdin.isTTY || !process.stderr.isTTY || process.stdin.isRaw) {
+    throw new WebClientError('Start setup in an interactive terminal to enter the recovery key.', 409);
+  }
+  const timeout = AbortSignal.timeout(120_000);
+  try {
+    process.stderr.write('Restore Darkband backup ' + backupId(file) + '. Check the file ID before continuing.\n');
+    const key = await recoveryKey(AbortSignal.any([signal, timeout]));
+    const backup = await decryptBackup(file, key);
+    const { records, masterHash, relay } = backup;
+    const admin = records['hosted:admin'];
+    const directory = records[directoryKey];
+    const { data } = readRoomManifest(directory.manifest);
+    if (admin.invites.length !== data.members.length || admin.allowCoHosted !== data.allowCoHosted
+      || admin.allowHumans !== data.allowHumans || admin.retention !== data.retention
+      || (admin.fallbackDays ?? 0) !== (data.fallbackDays ?? 0)
+      || (admin.eventDriven ?? false) !== directoryDeadlines(directory).eventDriven) throw new Error();
+    for (const [index, invite] of admin.invites.entries()) {
+      const grant = await verifyInviteSignature(invite, masterHash);
+      if (JSON.stringify(grant) !== JSON.stringify(data.members[index].grant)) throw new Error();
+    }
+    for (const entry of records['hosted:sibling-invites']) {
+      fields(entry, 'invite', ...(entry.denied === true ? ['denied'] : []));
+      if ((await verifyInviteSignature(entry.invite, masterHash)).relay !== relay) throw new Error();
+    }
+    return backup;
+  } catch {
+    throw new WebClientError(timeout.aborted ? 'Recovery key entry timed out. Select the file again.'
+      : 'Could not verify the backup. Check the file and matching recovery key.', 409);
+  }
+}
+
+export async function recoveryDirectory(backup: Awaited<ReturnType<typeof reviewBackup>>, minimum: number) {
+  const { records, masterHash, relay } = backup;
+  const { adminCert, adminSeed } = records['hosted:admin'];
+  try {
+    const result = await authenticatedHostedRequest(relay, 'recovery', { adminCert }, adminSeed, nowSeconds());
+    const current = fields(result, 'directory').directory as Directory;
+    const now = nowSeconds();
+    const room = await verifyDirectory(current, masterHash, now, records[directoryKey]);
+    const deadlines = directoryDeadlines(current);
+    if (room.relay !== relay || directoryAdmin(current) !== adminCert || deadlines.admin <= now || deadlines.signer <= now
+      || (!deadlines.eventDriven && deadlines.list <= now)) throw new Error();
+    if (directoryVersion(current) < minimum) throw new WebClientError('The relay is behind the minimum expected revision. Recovery stopped.', 409);
+    return current;
+  } catch (error) {
+    if (error instanceof WebClientError) throw error;
+    throw new WebClientError('Could not verify the current signed directory. Check the relay, signing credentials and pending rotations.', 409);
   }
 }

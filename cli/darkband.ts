@@ -132,6 +132,7 @@ function help(command?: string) {
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n       darkband --version [--json]\n\n${Object.values(usage).join('\n')}`);
   if (command === 'setup') {
     console.log('Create or resume a human-first organization on Cloudflare or a standalone relay.');
+    console.log('To restore an encrypted administrator backup, choose an empty private directory and use an interactive terminal.');
     console.log('Default private directory: ~/.darkband-admin. Open the entire one-time link on this computer.');
     console.log('For Cloudflare creation set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN before launching.');
   }

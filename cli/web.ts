@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { getAsset, isSea } from 'node:sea';
 import type { DatabaseSync } from 'node:sqlite';
-import { BackupDownload } from './backup.ts';
+import { BackupDownload, backupBodyLimit } from './backup.ts';
 import { dashboardClient } from './admin-dashboard.ts';
 import { approveEnrollment, hostedDeployment, pendingEnrollments } from './hosted-admin.ts';
 import { RelayResponseError } from './http.ts';
@@ -32,7 +32,7 @@ const adminAssets = new Map([
 ]);
 const adminActions = new Set(['backup', 'open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
   'quarantine', 'release', 'revoke', 'revoke-agent']);
-const setupActions = new Set([...adminActions, 'setup', 'initialize', 'deploy', 'verify',
+const setupActions = new Set([...adminActions, 'restore-review', 'restore-cancel', 'restore', 'setup', 'initialize', 'deploy', 'verify',
   'owner-invite', 'replace', 'approve-owner', 'publish']);
 const setupAssets = new Map(adminAssets);
 setupAssets.set('/setup.js', { file: 'setup.js', type: 'text/javascript; charset=utf-8' });
@@ -144,6 +144,7 @@ function approvalClient(db: DatabaseSync, organization: ReturnType<typeof hosted
 }
 
 export async function startWeb(path?: string, approvals: boolean | 'admin' | 'setup' = false) {
+  const lifetimeSignal = new AbortController();
   const setup = approvals === 'setup';
   const dashboard = approvals === 'admin' || setup;
   const lockedMessage = dashboard ? 'The administration dashboard is locked.' : 'The web inbox is locked.';
@@ -181,6 +182,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
   }
 
   function lock() {
+    lifetimeSignal.abort();
     launchToken = undefined;
     sessionToken = undefined;
     previewed = false;
@@ -251,7 +253,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
       return failure(response, 415, 'Expected an application/json request.');
     }
     const length = Number(headers['content-length']);
-    if (!Number.isSafeInteger(length) || length < 2 || length > (action === 'send' ? bodyLimit : 4096)) {
+    if (!Number.isSafeInteger(length) || length < 2 || length > (action === 'send' ? bodyLimit : action === 'restore-review' ? backupBodyLimit : 4096)) {
       return failure(response, 413, 'Invalid request length.');
     }
 
@@ -277,7 +279,7 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
             lock();
             return failure(response, 409, 'Setup directory changed. Start a new session.');
           }
-          client = setupClient(db, workspace, () => !!sessionToken && active());
+          client = setupClient(db, workspace, () => !!sessionToken && active(), lifetimeSignal.signal);
         } catch (error) {
           lock();
           throw error;
