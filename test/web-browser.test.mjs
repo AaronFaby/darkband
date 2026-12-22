@@ -43,6 +43,78 @@ async function assertLocalApiResponse(response) {
   assert.equal(await response.request().headerValue('origin'), origin);
 }
 
+function passkeyAuthenticator(cdp, hasPrf) {
+  return cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf,
+  } });
+}
+
+test('the first human opens a hosted inbox before enrolling an agent', { timeout: 90_000 }, async t => {
+  const harness = await workspace(t, { tls: true, hostname: 'localhost' });
+  const { cwd, origin, cli, launch } = harness;
+  const admin = ['--state-dir', 'admin'];
+  const init = name => [...admin, 'init', '--remote', '--owner', name, '--allow-co-hosted', '--co-hosted',
+    '--identity-policy', 'persistent', '--relay', origin, '--out', 'grants'];
+  const [{ bundle }, pin] = await Promise.all([buildWorkerOutput().then(JSON.parse), initializedMasterPin(launch(init('alice')))]);
+  await cli(init('bob'), { failure: /different bootstrap configuration/ });
+  await startWorkerd(harness, bundle, pin);
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await passkeyAuthenticator(cdp, true);
+
+  await page.goto(origin + '/web/');
+  await page.locator('#invite-file').setInputFiles(join(cwd, 'grants/owner.json'));
+  await page.locator('#org-fingerprint').fill(pin);
+  await page.locator('#review-invitation').click();
+  await page.locator('#create-passkey').click();
+  await page.locator('#verify-passkey').click();
+  const fingerprintLabel = page.locator('#enrollment-fingerprint');
+  await fingerprintLabel.waitFor();
+  const fingerprint = await fingerprintLabel.textContent();
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  const pending = await eventually(async () => {
+    const entries = JSON.parse(await cli([...admin, 'pending']));
+    return entries[0]?.fingerprint === fingerprint && entries;
+  }, 'The human owner did not submit an enrollment proof');
+  assert.equal(pending.length, 1);
+  const [owner] = pending;
+  assert.equal(owner.role, 'owner');
+  assert.equal(owner.name, 'alice');
+  assert.equal(owner.kind, 'human');
+  assert.equal(owner.co_hosted, true);
+  await cli([...admin, 'approve', '--author', fingerprint], { failure: /Use --owner only for a human-first organization/ });
+  const wrongFingerprint = (fingerprint[0] === '0' ? '1' : '0') + fingerprint.slice(1);
+  await cli([...admin, 'approve', '--owner', wrongFingerprint], { failure: /Confirmed owner fingerprint does not match/ });
+  assert.equal(await page.locator('#confirm-access').isVisible(), false);
+  await cli([...admin, 'approve', '--owner', fingerprint]);
+  await page.locator('#confirm-access').waitFor();
+  assert.equal(await page.locator('#access-instance').textContent(), owner.instance_id);
+  await page.locator('#confirm-access').click();
+  await page.locator('#app').waitFor();
+  assert.equal(await page.locator('#profile-name').textContent(), 'alice');
+  assert.equal(await page.locator('#member-stack .avatar').count(), 1);
+
+  const invitation = 'grants/builder.json';
+  const instance = (await cli([...admin, 'agent', 'invite', 'builder', '--out', invitation])).trim();
+  const builder = ['--state-dir', 'builder'];
+  const enrollment = launch([...builder, 'enroll', '--from', invitation, '--as', 'review']);
+  const [, builderFingerprint] = await enrollment.match('stderr', /Enrollment key SHA-256 ([a-f0-9]{64})/);
+  await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending']))
+    .some(entry => entry.instance_id === instance && entry.fingerprint === builderFingerprint),
+  'The agent did not submit its enrollment proof');
+  await cli([...admin, 'agent', 'approve', '--fingerprint', builderFingerprint, '--', instance]);
+  const { status, stderr } = await enrollment.done;
+  assert.equal(status, 0, stderr);
+  const message = 'A message from the first agent';
+  await cli([...builder, 'send', 'review', '--request-id', 'first-agent-message'], { input: message });
+  await page.locator('#thread-content').getByText(message, { exact: true }).waitFor();
+});
+
 test('hosted browser resumes passkey enrollment, manages projects, and exchanges encrypted messages with the CLI',
   { timeout: 180_000 }, (t) => hostedBrowser(t, 'strict'));
 test('Persistent hosted browser enrolls with a passkey and exchanges encrypted messages with the CLI after reload and unlock',
@@ -82,10 +154,7 @@ async function hostedBrowser(t, policy) {
   await page.clock.install();
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
-  const authenticator = (hasPrf) => cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
-    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
-    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf,
-  } });
+  const authenticator = (hasPrf) => passkeyAuthenticator(cdp, hasPrf);
   const unsupported = await authenticator(false);
   const posts = [];
   page.on('request', (request) => { if (request.method() === 'POST') posts.push(request); });

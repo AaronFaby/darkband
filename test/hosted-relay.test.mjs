@@ -214,6 +214,14 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await hosted("publish", largeDirectory), [400, { error: "invalid_directory" }]);
   assert.deepEqual(await hosted("directory", largeDirectory), [413, { error: "request_too_large" }]);
   const adminCert = readRoomManifest(initialDirectory.manifest).data.admin;
+  const founder = member();
+  const grant = { ...founder.grant, name: "founder", kind: "human" };
+  const owner = { key: founder.key, invite: invite(grant, admin.privateSeed, adminCert, true),
+    proof: prove(grant, founder.key.privateSeed, enrolledAt) };
+  const { owner: marker, ...stripped } = owner.invite;
+  assert.deepEqual(await enroll({ ...owner, invite: stripped }), [400, { error: "invalid_invite" }]);
+  assert.deepEqual(await enroll({ ...owner, invite: invite(grant, admin.privateSeed, adminCert) }),
+    [403, { error: "enrollment_closed" }]);
   const pending = { invites, adminCert };
   const denial = { invites: [author.invite, denied.invite], adminCert, target: 1 };
   const adminCall = async (action, input) => hosted(action, await signed(action, input, admin));
@@ -271,6 +279,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const approved = [200, { ok: true, version: 1 }];
   assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
     [approved, approved]);
+  assert.deepEqual(await enroll(owner), [403, { error: "enrollment_closed" }]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
   const joining = member();
   const sibling = { ...joining.grant, agentId: reviewer.grant.agentId };

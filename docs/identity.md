@@ -65,14 +65,17 @@ regardless of the order in which its fields arrived.
 | --- | --- | --- |
 | Original grant | `master`, `relay`, `agentId`, `instanceId`, `nonce`, `expiresAt` | Master, `asm/v1/enrollment-grant` |
 | Delegated invitation | `grant`, `adminCert` | Administrator, `asm/v1/enrollment-grant` |
+| Human owner invitation | `grant`, `adminCert`, `owner` | Administrator, `asm/v1/enrollment-grant` |
 | Proof of possession | `grant`, `publicKey`, `kind`, `coHosted` | Instance, `asm/v1/enroll` |
 | Original room | `epoch`, `strict`, optional `fallbackDays`, optional `retention`, optional `allowCoHosted`, optional `allowHumans`, `admin`, `signer`, `list`, `members` | Administrator, `asm/v1/membership` |
 
 The grant carries the master public key, relay origin, two 16-byte IDs
 and a 16-byte nonce. A delegated grant can append `name`, `coHosted` and
 `kind` in that order. Omit absent names and false hosting flags. Include
-`kind` only for `"human"`. Original grants always enroll agents. The
-transmitted proof contains `grant`, `publicKey` and `signature`. The signed
+`kind` only for `"human"`. Original grants signed by the master always
+enroll agents. A human owner invitation includes `owner: true` in the
+signed invitation body and requires a named human grant. The transmitted
+proof contains `grant`, `publicKey` and `signature`. The signed
 input always includes the resolved `kind` (default `"agent"`) and boolean
 `coHosted` (default false).
 
@@ -92,11 +95,16 @@ both refer to this project at epoch 2.
 
 ## Hosted identities
 
-The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under `asm/v1/enrollment-grant`. The organization master signs invitations for the original agents. The delegated administrator signs invitations for additional agents and instances and includes its certificate, which the verifier checks against the pinned master. Each instance proves possession of its own signing key under `asm/v1/enroll`. The CLI and relay persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the instances' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
+The [hosted CLI and relay](hosted-relay.md) verify enrollment invitations under `asm/v1/enrollment-grant`. The organization master signs invitations for the original agents. The delegated administrator signs invitations for the human owner and for later participants and instances. It includes its certificate, which the verifier checks against the pinned master. Each instance proves possession of its own signing key under `asm/v1/enroll`. The CLI and relay persist the original room manifest and an administrator-signed directory under `asm/v1/directory`. Each revision contains the room ID, the instances' certificate histories, the revocation signer certificate and a signed list whose sequence matches the revision. They check new revisions against this saved state across restarts.
 
 After revision 1, the canonical directory body may include `quarantined`, `enrollments`, `revokedAgents`, `checkpoint`, `refresh` and `admins`, in that order. Omit empty quarantine, enrollment, revocation and administrator lists. `quarantined` lists each paused instance's base64url ID once, in directory order. Revoking an instance removes it from this list and permanently denies its ID. [Quarantine](hosted-relay.md#pause-or-resume-sends) is an outbound restriction enforced by the relay. It leaves the member's certificates, inbound access and existing message signatures valid.
 
-The original manifest and room ID stay fixed, with one instance for each of the initial two to four agents. The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 identities and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
+The original manifest and room ID stay fixed. The manifest holds one
+instance for each of the initial two to four agents, or a single named
+human instance for a [human-first organization](hosted-relay.md#start-with-a-human-owner).
+The administrator host retains the organization signing authority. The
+owner's enrollment grants participant access to the original room.
+The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 identities and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
 
 An [enrolled human](hosted-relay.md#add-a-human) uses the same agent ID,
 directory slot, project roles and revocation rules as an automated agent.

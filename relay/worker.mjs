@@ -603,9 +603,11 @@ export class Room extends DurableObject {
   }
 
   #checkDelegatedInvite(invite, grant, directory) {
+    if (invite.owner === true && !directory) return null;
     require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
     require(grant.relay === directory.origin, 403, "invalid_origin");
     const snapshot = json(directory.snapshot);
+    if (invite.owner === true) require(readRoomManifest(snapshot.manifest).data.members[0].grant.nonce === grant.nonce, 403, "enrollment_closed");
     require(invite.adminCert === directoryAdmin(snapshot), 403, "invalid_invite");
     return snapshot;
   }
@@ -679,7 +681,7 @@ export class Room extends DurableObject {
     const priorCount = previous ? directoryMembers(previous).length : 0;
     require(saved || members.length === readRoomManifest(directory.manifest).data.members.length, 400, "invalid_directory");
     let activeSerial, genesisSerial;
-    if (saved && members.length > priorCount) {
+    if ((saved && members.length > priorCount) || (!saved && members.length === 1)) {
       activeSerial = encode(certificateMetadata(decode(directoryAdmin(directory))).serial);
       genesisSerial = encode(certificateMetadata(decode(readRoomManifest(directory.manifest).data.admin)).serial);
     }
@@ -718,6 +720,9 @@ export class Room extends DurableObject {
         require(row?.proof && (!saved || row.sibling) && json(row.proof).publicKey === publicKey, 409, "missing_enrollment_proof");
         // Delegated proofs saved before issuer tracking could only have used the genesis administrator.
         require(!saved || (row.admin_serial ?? genesisSerial) === activeSerial, 403, "invalid_invite");
+        if (!saved && members.length === 1) {
+          require(row.admin_serial === activeSerial, 403, "invalid_invite");
+        }
         this.#directory.approve(grant.nonce);
       }
       for (const join of projectJoins) {
@@ -761,7 +766,7 @@ export class Room extends DurableObject {
           const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
           const { validFrom, expiresAt, serial } = certificateMetadata(decode(invite.adminCert));
           require(now >= validFrom && now < expiresAt, 403, "invalid_invite");
-          this.#checkEnrollmentAgent(grant, snapshot, operation);
+          if (snapshot) this.#checkEnrollmentAgent(grant, snapshot, operation);
           adminSerial = encode(serial);
         }
         this.#directory.recordEnrollment(grant, proof, adminSerial, row);
@@ -798,7 +803,7 @@ export class Room extends DurableObject {
       if (grants.length === 1) {
         const snapshot = this.#checkDelegatedInvite(invites[0], grants[0], directory);
         require(invites[0].adminCert === adminCert, 401, "invalid_auth");
-        if (denying || !this.#directory.enrollment(grants[0])?.approved) {
+        if (snapshot && (denying || !this.#directory.enrollment(grants[0])?.approved)) {
           this.#checkEnrollmentAgent(grants[0], snapshot, operation);
         }
       } else {

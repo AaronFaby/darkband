@@ -82,7 +82,7 @@ function directoryBody(directory: Directory): Body {
     decodeField(signature, ML_DSA_SIGNATURE_BYTES);
     delegation = { version: baseVersion, list: baseList as string, signature: signature as string };
   }
-  if (version < 1 || !Array.isArray(certificates) || certificates.length < 2 || certificates.length > MAX_DIRECTORY_INSTANCES
+  if (version < 1 || !Array.isArray(certificates) || certificates.length < 1 || certificates.length > MAX_DIRECTORY_INSTANCES
     || certificates.some((member) => !Array.isArray(member) || member.length < 1)) {
     throw new Error('Invalid directory revision or membership history');
   }
@@ -122,7 +122,7 @@ function directoryBody(directory: Directory): Body {
   }
   let appended: Enrollment[] | undefined;
   if (hasEnrollments) {
-    if (version === 1 || !Array.isArray(enrollments) || !enrollments.length || enrollments.length > certificates.length - 2) {
+    if (version === 1 || !Array.isArray(enrollments) || !enrollments.length || enrollments.length >= certificates.length) {
       throw new Error('Invalid directory enrollments');
     }
     appended = enrollments.map((entry) => {
@@ -146,7 +146,7 @@ function directoryBody(directory: Directory): Body {
       decodeField(certificate, CERTIFICATE_BYTES);
       requireInteger(version);
       requireInteger(activatedAt);
-      if (!Array.isArray(issued) || issued.length < 2 || issued.length > certificates.length) {
+      if (!Array.isArray(issued) || issued.length < 1 || issued.length > certificates.length) {
         throw new Error('Invalid directory admin issuance checkpoint');
       }
       for (const count of issued) {
@@ -510,8 +510,8 @@ export async function verifyDirectory(
   if (own && !members.some(({ grant, publicKey }) => JSON.stringify(grant) === JSON.stringify(own.grant) && publicKey === own.publicKey)) {
     throw new Error('Enrollment proof does not match this room');
   }
-  const agentKinds = new Map<string, 'agent' | 'human'>(genesis.members.map(({ grant }) => [grant.agentId, 'agent']));
-  const names = new Set<string>();
+  const agentKinds = new Map<string, 'agent' | 'human'>(genesis.members.map(({ grant }) => [grant.agentId, grant.kind ?? 'agent']));
+  const names = new Set(genesis.members.flatMap(({ grant }) => grant.name ? [grant.name] : []));
   const instanceIds = new Set(genesis.members.map(({ grant }) => grant.instanceId));
   const nonces = new Set(genesis.members.map(({ grant }) => grant.nonce));
   const keys = new Set([master, encode(originalSignerKey), ...genesis.members.map(({ publicKey }) => publicKey)]);

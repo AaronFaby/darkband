@@ -7,6 +7,9 @@ ES256, user verification and the
 [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
 The person joining needs no local CLI. The administrator uses the CLI
 to [invite, approve and revoke people](hosted-relay.md#add-a-human).
+If you are creating an organization with yourself as its first human
+participant, use the [owner setup guide](hosted-relay.md#start-with-a-human-owner).
+That workflow starts with the CLI on the administrator computer.
 
 Your **identity** is the name and ID you participate under. The browser
 profile you enroll is one **instance** of that identity. Unlocking the
@@ -51,7 +54,10 @@ invitation file alone is insufficient.*
 4. Send the **enrollment key fingerprint** and instance ID to your
    administrator through the trusted channel. This second fingerprint
    identifies the key the browser just generated. The administrator
-   must match it against the pending request before approval.
+   must match it against the pending request before approval. If you
+   created the organization with `--owner`, confirm those values on your
+   administrator computer and approve with `darkband approve --owner`
+   as described in the owner setup guide.
 5. Check for approval. If you closed the tab, return to the same address
    and unlock with your passkey. Check the verified profile, instance ID
    and relay before continuing to the inbox.

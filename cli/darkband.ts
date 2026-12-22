@@ -25,13 +25,13 @@ import { startWeb } from './web.ts';
 import { webhookCommand } from './webhook.ts';
 
 const usage: Record<string, string> = {
-  init: 'init [--remote [--identity-policy {strict|persistent}] [--daily-refresh] [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
+  init: 'init [--remote [--owner NAME [--co-hosted]] [--identity-policy {strict|persistent}] [--daily-refresh] [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   deploy: 'deploy [--upgrade|--rollback] [--apply]',
   update: 'update [--check|--rollback]',
   enroll: 'enroll --from INVITE [--as ALIAS | --out LOCAL_PROOF_FILE]',
   pending: 'pending',
-  approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
-  deny: 'deny {author|reviewer|tester|operator}',
+  approve: 'approve {--owner SHA256 | --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]}',
+  deny: 'deny {owner|author|reviewer|tester|operator}',
   admin: 'admin {--state-dir PATH | prepare --state-dir PATH --out REQUEST | sign --from REQUEST --master MASTER_JSON --fingerprint SHA256 --out CERT | install --state-dir PATH --from CERT}',
   agent: 'agent {invite|pending|approve|deny|list|revoke} ...',
   instance: 'instance {invite|pending|approve|deny|list} ...',
@@ -57,9 +57,9 @@ const usage: Record<string, string> = {
 };
 
 const allowed: Record<string, string[]> = {
-  init: ['remote', 'identity-policy', 'daily-refresh', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
+  init: ['owner', 'co-hosted', 'remote', 'identity-policy', 'daily-refresh', 'allow-co-hosted', 'allow-humans', 'members', 'fallback-days', 'retention', 'relay', 'out'],
   deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
-  enroll: ['from', 'out', 'as'], approve: [...roles, 'out'],
+  enroll: ['from', 'out', 'as'], approve: [...roles, 'out', 'owner'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
@@ -86,7 +86,7 @@ const optionDefinitions = {
   auth: { type: 'string' }, 'secret-file': { type: 'string' },
   relay: { type: 'string' }, out: { type: 'string' }, from: { type: 'string' },
   'master-sha256': { type: 'string' }, master: { type: 'string' },
-  author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
+  owner: { type: 'string' }, author: { type: 'string' }, reviewer: { type: 'string' }, tester: { type: 'string' }, operator: { type: 'string' },
   as: { type: 'string' }, members: { type: 'string' }, 'fallback-days': { type: 'string' },
   retention: { type: 'string' }, ttl: { type: 'string' },
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
@@ -137,6 +137,7 @@ function help(command?: string) {
     console.log('Local fallback coverage ends at the revocation-list cutoff, less than 24 hours after approval.');
     console.log('Compromise of a retained fallback key can expose recorded sessions opened with that key.');
     console.log('Ephemeral rooms delete relay ciphertext after all recipients acknowledge it or it expires. Persistent rooms keep it until expiry.');
+    console.log('Use --remote --owner NAME to invite one human first. Import owner.json at /web/ and approve --owner SHA256.');
     console.log('Hosted identities default to strict (expiring certificates, event-driven revocation).');
     console.log('--identity-policy persistent removes scheduled expiry. A stolen key can remain usable indefinitely.');
     console.log('A dishonest relay can hide a revocation and keep a revoked recipient on new messages indefinitely in persistent mode.');
@@ -345,6 +346,13 @@ async function main() {
     || (command === 'cert' && operand === 'auto' && values.enable === values.disable)) {
     throw new Error(`Usage: darkband ${usage[command]}`);
   }
+  if (command === 'init') {
+    if (values.owner !== undefined && (!values.remote || values.members !== undefined)) throw new Error('--owner requires --remote without --members');
+    if (values['co-hosted'] && (!values.owner || !values['allow-co-hosted'])) throw new Error('--co-hosted requires --owner and --allow-co-hosted');
+  }
+  if (command === 'approve' && values.owner !== undefined && (values.out !== undefined || roles.some(role => values[role] !== undefined))) {
+    throw new Error('Use --owner alone for human-first approval');
+  }
   const identityPolicy = values['identity-policy'];
   if (identityPolicy !== undefined && (!values.remote || (identityPolicy !== 'persistent' && identityPolicy !== 'strict'))) {
     throw new Error('--identity-policy requires init --remote and either strict or persistent');
@@ -393,7 +401,7 @@ async function main() {
         throw new Error('--retention requires ephemeral or persistent');
       }
       if (values.remote) await initializeHosted(db, workspace, origin, output, members, fallbackDays, retention,
-        values['allow-co-hosted'] === true, values['allow-humans'] === true, values['daily-refresh'] === true, identityPolicy);
+        values['allow-co-hosted'] === true, values['allow-humans'] === true, values['daily-refresh'] === true, identityPolicy, values.owner, !!values['co-hosted']);
       else initialize(db, origin, output, members, fallbackDays, retention);
     } else if (command === 'enroll') {
       const source = required(values.from, 'from');
@@ -408,11 +416,11 @@ async function main() {
     } else if (command === 'approve') {
       const inputs = roles.map((role) => values[role]);
       if (values.out !== undefined) await approve(db, inputs, required(values.out, 'out'));
-      else await approveHosted(db, inputs);
+      else await approveHosted(db, inputs, values.owner);
     } else if (command === 'pending') {
       await pending(db);
     } else if (command === 'deny') {
-      await deny(db, roleIndex(operand));
+      await deny(db, operand === 'owner' ? 'owner' : roleIndex(operand));
     } else if (command === 'instance' || command === 'agent') {
       const newAgent = command === 'agent';
       if (operand === 'invite') inviteEnrollment(db, extra[0], required(values.out, 'out'), newAgent,

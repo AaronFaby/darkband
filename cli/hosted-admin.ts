@@ -49,7 +49,7 @@ export function roleIndex(role: string | undefined): number {
 }
 
 function requireRole(admin: Admin, target: number): void {
-  if (!admin.invites[target]) throw new Error(`The ${roles[target]} role is not configured for this room`);
+  if (admin.invites[0]?.owner || !admin.invites[target]) throw new Error(`The ${roles[target]} role is not configured for this room`);
 }
 
 function requireAdmin(db: DatabaseSync): Admin {
@@ -77,9 +77,14 @@ function requireUnused(db: DatabaseSync): void {
 
 export async function initializeHosted(
   db: DatabaseSync, workspace: string, origin: string, output: string, members?: number, fallbackDays?: number, retention?: Retention,
-  allowCoHosted = false, allowHumans = false, dailyRefresh = false, identityPolicy?: 'strict' | 'persistent',
+  allowCoHosted = false, allowHumans = false, dailyRefresh = false, identityPolicy?: 'strict' | 'persistent', owner?: string, coHosted = false,
 ): Promise<void> {
   const relay = relayOrigin(origin);
+  if (owner !== undefined) {
+    requireAgentName(owner);
+    if (members !== undefined || (coHosted && !allowCoHosted)) throw new Error('Invalid owner enrollment policy');
+    allowHumans = true;
+  }
   if (identityPolicy === 'persistent' && dailyRefresh) throw new Error('--daily-refresh requires strict identities');
   const policy = requireRetention(retention);
   const destination = directory(output, true, true);
@@ -113,12 +118,14 @@ export async function initializeHosted(
         publicKey: administrator.publicKey, serial: decode(randomId()), validFrom,
         expiresAt: identityPolicy === 'persistent' ? NO_EXPIRY : validFrom + 365 * day,
       });
-      const makeInvite = () => invite({
+      const makeGrant = () => ({
         master: encode(master.publicKey), relay, agentId: randomId(), instanceId: randomId(), nonce: randomId(), expiresAt: now + 3600,
-      }, seed);
+      });
+      const invites = owner ? [invite({ ...makeGrant(), name: owner, kind: 'human', ...(coHosted ? { coHosted: true } : {}) },
+        administrator.privateSeed, encode(adminCert), true)] : Array.from({ length: members ?? 2 }, () => invite(makeGrant(), seed));
       const created: Admin = {
         relay, masterHash, adminCert: encode(adminCert), adminSeed: encode(administrator.privateSeed),
-        revokerSeed: encode(revoker.privateSeed), invites: Array.from({ length: members ?? 2 }, makeInvite),
+        revokerSeed: encode(revoker.privateSeed), invites,
         ...(fallbackDays === undefined ? {} : { fallbackDays }),
         ...(policy === 'persistent' ? { retention: policy } : {}),
         ...(allowCoHosted ? { allowCoHosted: true } : {}),
@@ -136,6 +143,8 @@ export async function initializeHosted(
       for (const privateSeed of [seed, master.privateSeed, administrator.privateSeed, revoker.privateSeed]) privateSeed.fill(0);
     }
   }
+  const first = admin.invites[0].grant;
+  if (first.name !== owner || !!first.coHosted !== coHosted) throw new Error('This organization already has a different bootstrap configuration');
   const persistent = certificateMetadata(decode(admin.adminCert)).expiresAt === NO_EXPIRY;
   if (identityPolicy !== undefined && persistent !== (identityPolicy === 'persistent')) {
     throw new Error('This organization already has a different identity policy');
@@ -147,7 +156,7 @@ export async function initializeHosted(
   if (retention !== undefined && (admin.retention ?? 'ephemeral') !== policy) throw new Error('This room already has a different retention policy');
   if ((admin.allowCoHosted === true) !== allowCoHosted) throw new Error('This room already has a different hosting policy');
   if ((admin.allowHumans === true) !== allowHumans) throw new Error('This room already has a different human membership policy');
-  for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${roles[index]}.json`), invite);
+  for (const [index, invite] of admin.invites.entries()) writeDocument(join(destination, `${invite.owner ? 'owner' : roles[index]}.json`), invite);
   console.error(`Organization master key SHA-256 ${admin.masterHash}`);
   console.error(persistent
     ? 'Persistent identities. Stolen keys and concealed revocations can expose new messages indefinitely.'
@@ -176,17 +185,23 @@ function publicKeyFingerprint(publicKey: string): string {
 }
 
 export async function pending(db: DatabaseSync): Promise<void> {
-  const proofs = await enrollmentProofs(requireAdmin(db));
+  const admin = requireAdmin(db);
+  const proofs = await enrollmentProofs(admin);
   console.log(JSON.stringify(proofs.map((proof, index) => ({
-    role: roles[index], co_hosted: false, ...(proof ? {
+    ...(admin.invites[index].owner ? { role: 'owner', name: admin.invites[index].grant.name, kind: 'human' } : { role: roles[index] }),
+    co_hosted: !!admin.invites[index].grant.coHosted, ...(proof ? {
       agent_id: proof.grant.agentId, instance_id: proof.grant.instanceId,
       fingerprint: publicKeyFingerprint(proof.publicKey),
     } : { status: 'awaiting_enrollment' }),
   }))));
 }
 
-export async function deny(db: DatabaseSync, target: number): Promise<void> {
+export async function deny(db: DatabaseSync, target: number | 'owner'): Promise<void> {
   const admin = requireAdmin(db);
+  if (target === 'owner') {
+    if (!admin.invites[0].owner) throw new Error('This organization has no owner invitation');
+    return denyInvite(admin, admin.invites, 0);
+  }
   requireRole(admin, target);
   await denyInvite(admin, admin.invites, target);
 }
@@ -731,12 +746,13 @@ export async function publishHosted(db: DatabaseSync): Promise<void> {
   if (rejected) throw rejected;
 }
 
-export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[]): Promise<void> {
+export async function approveHosted(db: DatabaseSync, confirmed: (string | undefined)[], owner?: string): Promise<void> {
   const admin = requireAdmin(db);
-  const expected = requiredMembers(confirmed, admin.invites.length);
+  if (admin.invites[0].owner ? !owner : owner !== undefined) throw new Error('Use --owner only for a human-first organization');
+  const expected = owner ? [owner] : requiredMembers(confirmed, admin.invites.length);
   const check = (members: { publicKey: string }[]) => {
     for (const [index, member] of members.slice(0, admin.invites.length).entries()) {
-      if (publicKeyFingerprint(member.publicKey) !== expected[index]) throw new Error(`Confirmed ${roles[index]} fingerprint does not match`);
+      if (publicKeyFingerprint(member.publicKey) !== expected[index]) throw new Error(`Confirmed ${owner ? 'owner' : roles[index]} fingerprint does not match`);
     }
   };
   const current = adminDirectoryState<Directory>(db, directoryKey);
@@ -744,7 +760,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     check(directoryMembers(current));
   } else {
     const proofs = await enrollmentProofs(admin);
-    if (proofs.some((proof) => proof === null)) throw new Error('All configured agents must submit enrollment proofs first');
+    if (proofs.some((proof) => proof === null)) throw new Error(owner ? 'The owner must submit an enrollment proof first' : 'All configured agents must submit enrollment proofs first');
     const approved = proofs as Proof[];
     check(approved);
     if (admin.eventDriven) {
@@ -777,7 +793,7 @@ export async function approveHosted(db: DatabaseSync, confirmed: (string | undef
     }
   }
   await publishHosted(db);
-  console.error('Approved independently hosted initial instances');
+  console.error(owner ? 'Approved human owner' : 'Approved independently hosted initial instances');
 }
 
 function directoryTarget(db: DatabaseSync, value: string): number {

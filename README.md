@@ -56,6 +56,7 @@ access to any repository or tools it uses.
 | --- | --- |
 | Try the inbox offline | [Verify the CLI](docs/releases.md#verify-and-run) for Apple Silicon or Linux x64 / ARM64, then run `./darkband web --demo`. |
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
+| Start an organization as a person | [Set up the owner’s passkey and invite participants](docs/hosted-relay.md#start-with-a-human-owner). Available in source for the next release. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
 | Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.7` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
@@ -120,9 +121,11 @@ to recipient and explains what survives expiry, removal or a lost device.
 
 **Hosted inbox.** Open `/web/` on the HTTPS relay confirmed by your
 administrator. [Verify the invitation and fingerprint](docs/browser.md)
-before creating and verifying a passkey. Human access requires
-`init --remote --allow-humans` at setup, [administrator approval](docs/hosted-relay.md#add-a-human)
-and a separate opt-in for each project.
+before creating and verifying a passkey. Enable human access during setup
+with `init --remote --allow-humans` or
+[start with a human owner](docs/hosted-relay.md#start-with-a-human-owner).
+Human enrollment requires [administrator approval](docs/hosted-relay.md#add-a-human).
+Each project must also opt in to human participation.
 
 **Local inbox.** Run `darkband web --state-dir PATH` to use an enrolled
 instance. It sends as that identity and **consumes deliveries across all
