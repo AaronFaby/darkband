@@ -1421,7 +1421,17 @@ test('local administrator verifies a new agent without exposing signing authorit
   await t.test('WebKit preserves the local dashboard origin on open and lock', {
     skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
   }, async t => {
-    const engine = await webkit.launch();
+    let engine;
+    try {
+      engine = await webkit.launch();
+    } catch (error) {
+      if (process.platform !== 'linux' || !(error instanceof Error)
+        || !/Host system is missing dependencies to run browsers\.|error while loading shared libraries: [^\n]+: cannot open shared object file: No such file or directory/.test(error.message)) {
+        throw error;
+      }
+      t.skip('WebKit needs Linux libraries. Run ./node_modules/.bin/playwright-core install-deps webkit');
+      return;
+    }
     t.after(() => engine.close());
     const page = await engine.newPage();
     const service = launch([...admin, 'admin']);
