@@ -1444,4 +1444,56 @@ test('local administrator verifies a new agent without exposing signing authorit
   assert.equal(await page.locator('#pin').textContent(), '');
   await page.goto(url);
   await page.locator('#status', { hasText: 'Locked' }).waitFor();
+
+  const dashboard = launch([...admin, 'admin']);
+  const [link] = await dashboard.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.goto(link);
+  await page.locator('#admin-shell').waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('#pin').textContent(), pin);
+  assert.equal(await page.locator('#identity-count').textContent(), '3');
+  await page.setViewportSize({ width: 375, height: 760 });
+  for (const section of ['overview', 'security', 'members', 'invitations']) {
+    await page.click('#navigation [data-page="' + section + '"]');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375, section);
+  }
+  await page.fill('#invite-name', 'publisher');
+  await page.click('#create-invitation');
+  const card = page.locator('#invitation-list article', { hasText: 'publisher' });
+  await card.getByRole('button', { name: 'Download' }).click();
+  const download = page.waitForEvent('download');
+  await page.click('#confirm-action');
+  const file = await download;
+  const contents = await readFile(await file.path());
+  const grant = JSON.parse(contents).grant;
+  assert.equal(grant.name, 'publisher');
+  assert.equal(file.suggestedFilename(), 'darkband-' + grant.instanceId + '.json');
+  await writeFile(join(harness.cwd, 'grants/publisher.json'), contents, { mode: 0o600, flag: 'wx' });
+  const publisher = enroll('publisher');
+  const [, key] = await publisher.match('stderr', fingerprint);
+  await eventually(async () => JSON.parse(await cli([...admin, 'agent', 'pending'])).some(entry => entry.fingerprint === key),
+    'Missing dashboard proof');
+  await page.click('#refresh');
+  await page.click('#navigation [data-page="approvals"]');
+  await page.fill('#approval-list input', key);
+  await page.click('#approval-list button[type=submit]');
+  await page.locator('#confirmation').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+  await page.click('#confirm-action');
+  await page.locator('#status', { hasText: 'Enrollment approved' }).waitFor();
+  assert.equal((await publisher.done).status, 0);
+  await page.click('#navigation [data-page="members"]');
+  await page.fill('#member-search', 'publisher');
+  await page.click('#member-list summary');
+  await page.getByRole('button', { name: 'Revoke instance' }).click();
+  assert.equal(await page.isDisabled('#confirm-action'), true);
+  await page.fill('#confirm-input', grant.instanceId);
+  assert.equal(await page.isEnabled('#confirm-action'), true);
+  await page.keyboard.press('Escape');
+  await page.click('#lock');
+  assert.equal(await page.locator('#pin').textContent(), '');
+  assert.equal(await page.locator('#member-list').textContent(), '');
+  await page.goto(link);
+  await page.locator('#locked').waitFor();
 });

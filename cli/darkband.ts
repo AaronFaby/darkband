@@ -32,7 +32,7 @@ const usage: Record<string, string> = {
   pending: 'pending',
   approve: 'approve --author AUTHOR --reviewer REVIEWER [--tester TESTER] [--operator OPERATOR] [--out LOCAL_ROOM_FILE]',
   deny: 'deny {author|reviewer|tester|operator}',
-  admin: 'admin {prepare --state-dir PATH --out REQUEST | sign --from REQUEST --master MASTER_JSON --fingerprint SHA256 --out CERT | install --state-dir PATH --from CERT}',
+  admin: 'admin {--state-dir PATH | prepare --state-dir PATH --out REQUEST | sign --from REQUEST --master MASTER_JSON --fingerprint SHA256 --out CERT | install --state-dir PATH --from CERT}',
   agent: 'agent {invite|pending|approve|deny|list|revoke} ...',
   instance: 'instance {invite|pending|approve|deny|list} ...',
   renew: 'renew {NAME|INSTANCE_ID} --out RENEWAL_FILE | renew --due [--follow]',
@@ -206,7 +206,8 @@ function help(command?: string) {
     console.log('Run signer refresh using the signer state directory. --follow publishes every 12 hours.');
   }
   if (command === 'admin' || !command) {
-    console.log('\nRun admin prepare on the administrator host. Confirm the reported rotation request fingerprint on the offline signing host.');
+    console.log('\nRun admin --state-dir PATH after bootstrap for the private local administration dashboard.');
+    console.log('Run admin prepare on the administrator host. Confirm the reported rotation request fingerprint on the offline signing host.');
     console.log('Run admin sign with the offline master file and that request fingerprint, then return the signed certificate to admin install.');
     console.log('Rerun admin install to retry a staged rotation. Agents with automatic certificate renewal can update on their next hosted operation.');
   }
@@ -293,7 +294,8 @@ async function main() {
     : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions
     : command === 'admin' ? adminOptions : command === 'signer' ? signerOptions
     : command === 'webhook' ? webhookOptions : undefined;
-  const commandOptions = subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
+  const dashboard = command === 'admin' && operand === undefined;
+  const commandOptions = dashboard ? [] : subcommands ? (operand && Object.hasOwn(subcommands, operand) ? subcommands[operand] : undefined) : allowed[command];
   if (!commandOptions) throw new Error(`Usage: darkband ${usage[command]}`);
   const options = new Set<string>();
   for (const token of tokens) {
@@ -326,13 +328,13 @@ async function main() {
     if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
     return update(values.rollback ? 'rollback' : values.check ? 'check' : 'install');
   }
-  if (command === 'web') {
+  if (command === 'web' || dashboard) {
     if (values.demo ? values.approvals || values['state-dir'] !== undefined : !values['state-dir']) {
       throw new Error(`Usage: darkband ${usage[command]}`);
     }
-    const { url } = await startWeb(values['state-dir'], values.approvals);
+    const { url } = await startWeb(values['state-dir'], dashboard ? 'admin' : values.approvals);
     console.log(url);
-    if (values.approvals) {
+    if (values.approvals || dashboard) {
       console.error('Private administrator link. Open within five minutes on this computer. Press Ctrl+C to stop.');
     } else if (!values.demo) {
       console.error('Open the private, one-time URL within five minutes. The web inbox consumes messages for this state directory. Press Ctrl+C to stop.');

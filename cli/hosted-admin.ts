@@ -31,7 +31,7 @@ interface Admin extends Authority {
 }
 
 type Revision = { directory: Directory; certificate?: string; target?: number };
-type EnrollmentInvite = { invite: Invite; output: string; denied?: true };
+type EnrollmentInvite = { invite: Invite; output?: string; denied?: true };
 type RotationRequest = { master: string; room: string; previousAdmin: string; publicKey: string };
 type PendingRotation = { request: RotationRequest; seed: string };
 
@@ -58,10 +58,11 @@ function requireAdmin(db: DatabaseSync): Admin {
   return admin;
 }
 
-export function hostedDeployment(workspace: string): Pick<Admin, 'relay' | 'masterHash'> {
+export function hostedDeployment(workspace: string, dashboard = false): Pick<Admin, 'relay' | 'masterHash'> {
   const db = openExistingState(workspace);
   try {
     const { relay, masterHash } = requireAdmin(db);
+    if (dashboard) wantedDirectory(db);
     return { relay, masterHash };
   } finally {
     db.close();
@@ -217,12 +218,21 @@ function activeInvitations(saved: EnrollmentInvite[], members: ReturnType<typeof
 }
 
 export function inviteEnrollment(db: DatabaseSync, value: string, output: string, newAgent: boolean, coHosted = false, human = false): void {
-  const name = newAgent ? requireAgentName(value) : value;
-  const role = roles.findIndex((role) => role === name);
+  if (newAgent) requireAgentName(value);
   const file = resolve(output);
   directory(dirname(file));
+  const signed = createInvitation(db, value, newAgent, coHosted, human, file);
+  writeDocument(file, signed);
+  if (signed.grant.kind === 'human') console.error('Invited human identity');
+  console.log(signed.grant.instanceId);
+}
+
+export function createInvitation(db: DatabaseSync, value: string, newAgent: boolean, coHosted: boolean, human: boolean, file?: string, guard?: () => void): Invite {
+  const name = newAgent ? requireAgentName(value) : value;
+  const role = roles.findIndex((role) => role === name);
   connectBoundSigner(db);
   const record = transaction(db, () => {
+    guard?.();
     requireNoRotationClaim(db);
     const admin = requireAdmin(db);
     if (coHosted && !admin.allowCoHosted) throw new Error('This organization does not allow co-hosted instances');
@@ -239,7 +249,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
       throw new Error(`The agent ${name} has been revoked`);
     }
     const saved = enrollmentInvites(db);
-    const existing = saved.find((entry) => entry.output === file);
+    const existing = file && saved.find((entry) => entry.output === file);
     const now = nowSeconds();
     if (existing) {
       const grant = existing.invite.grant;
@@ -268,7 +278,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
     if (members.length + pendingInvites.length >= MAX_DIRECTORY_INSTANCES) {
       throw new Error(`The directory already contains ${MAX_DIRECTORY_INSTANCES} instances including pending invitations`);
     }
-    if (existsSync(file)) throw new Error('Choose a new path for the enrollment invitation');
+    if (file && existsSync(file)) throw new Error('Choose a new path for the enrollment invitation');
     const { master, relay } = admin.invites[0].grant;
     const seed = decode(admin.adminSeed, ML_DSA_SEED_BYTES);
     try {
@@ -282,9 +292,7 @@ export function inviteEnrollment(db: DatabaseSync, value: string, output: string
       seed.fill(0);
     }
   });
-  writeDocument(file, record.invite);
-  if (record.invite.grant.kind === 'human') console.error('Invited human identity');
-  console.log(record.invite.grant.instanceId);
+  return record.invite;
 }
 
 export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, agentsOnly = false) {
@@ -565,7 +573,7 @@ async function organizationRoster(db: DatabaseSync, directory = publishableDirec
       quarantined: room.quarantined?.includes(grant.instanceId) ?? false,
     };
   });
-  return { directory, agents, instances, due, now };
+  return { directory, agents, instances, due, now, room };
 }
 
 async function warnMaintenance(db: DatabaseSync) {
@@ -608,8 +616,9 @@ async function publishDirectory(admin: Admin, directory: Directory): Promise<voi
   await postDirectory(admin.relay, directory);
 }
 
-async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayResponseError | undefined> {
+async function publishEnrollment(db: DatabaseSync, admin: Admin, expected?: Directory): Promise<RelayResponseError | undefined> {
   const draft = adminDirectoryState<Directory>(db, enrollmentPublicationKey);
+  if (expected && !sameDirectory(draft, expected)) throw new Error('Staged enrollment changed');
   if (!draft) return;
   let rejected: RelayResponseError | undefined;
   try {
@@ -634,18 +643,19 @@ async function publishEnrollment(db: DatabaseSync, admin: Admin): Promise<RelayR
   return rejected;
 }
 
-export async function approveEnrollment(db: DatabaseSync, instance: string, confirmed: string, newAgent: boolean, active?: () => boolean): Promise<void> {
+export async function approveEnrollment(db: DatabaseSync, instance: string, confirmed: string, newAgent: boolean, active?: () => boolean, scope: 'agents' | 'dashboard' = 'agents'): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(confirmed)) throw new Error('Expected the reported lowercase SHA-256 fingerprint');
   const invite = requireEnrollmentInvite(db, instance, newAgent);
   function checkSession() {
     if (!active) return;
     const record = enrollmentInvites(db).find(({ invite }) => invite.grant.instanceId === instance);
-    if (!active() || !record || record.denied || invite.grant.expiresAt <= nowSeconds() || invite.grant.kind === 'human') {
+    if (!active() || !record || record.denied || invite.grant.expiresAt <= nowSeconds() || (scope === 'agents' && invite.grant.kind === 'human')) {
       throw new Error('Approval session or pending agent enrollment is no longer active');
     }
   }
   for (;;) {
-    await publishHosted(db);
+    if (scope === 'dashboard') checkSession();
+    else await publishHosted(db);
     const { admin, previous } = transaction(db, () => {
       requireNoRotationClaim(db);
       return { admin: requireAdmin(db), previous: wantedDirectory(db) };
@@ -661,6 +671,7 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
     if (invite.adminCert !== admin.adminCert) throw new Error('This enrollment invitation belongs to a retired administrator');
     checkSession();
     const [proof] = await enrollmentProofs(admin, [invite]);
+    checkSession();
     if (!proof) throw new Error('This instance has no pending enrollment proof');
     if (publicKeyFingerprint(proof.publicKey) !== confirmed) throw new Error('Confirmed instance fingerprint does not match');
     const draft = await reviseDirectory(previous, admin, 'enroll', undefined, nowSeconds(), proof);
@@ -674,8 +685,13 @@ export async function approveEnrollment(db: DatabaseSync, instance: string, conf
       return true;
     });
     if (!staged) continue;
-    const rejected = await publishEnrollment(db, admin);
+    const rejected = await publishEnrollment(db, admin, scope === 'dashboard' ? draft : undefined);
     if (rejected) throw rejected;
+    if (scope === 'dashboard') {
+      const approved = directoryMembers(publishableDirectory(db)).find(({ grant }) => grant.instanceId === instance);
+      if (!approved || publicKeyFingerprint(approved.publicKey) !== confirmed) throw new Error('Approval not confirmed');
+      return;
+    }
   }
 }
 
@@ -772,7 +788,7 @@ function directoryTarget(db: DatabaseSync, value: string): number {
 }
 
 async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof reviseDirectory>[2], 'enroll' | 'rotate-admin'>,
-  target?: number, output?: string): Promise<Revision> {
+  target?: number, output?: string, guard?: () => void): Promise<Revision> {
   const id = output ? `hosted:renewal:${output}` : action === 'revoke' ? `hosted:revoked:${target}`
     : action === 'revoke-agent' ? `hosted:revoked-agent:${target}` : undefined;
   const readRevision = () => {
@@ -786,8 +802,10 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
     return saved;
   };
   for (;;) {
-    await publishEnrollment(db, requireAdmin(db));
+    if (guard) guard();
+    else await publishEnrollment(db, requireAdmin(db));
     const { saved, admin, previous } = transaction(db, () => {
+      guard?.();
       requireNoRotationClaim(db);
       return { saved: readRevision(), admin: requireAdmin(db), previous: wantedDirectory(db) };
     });
@@ -813,6 +831,7 @@ async function revise(db: DatabaseSync, action: Exclude<Parameters<typeof revise
     const revision: Revision = action === 'renew' && target !== undefined
       ? { directory, target, certificate: directoryCertificate(directory, target) } : { directory };
     const committed = transaction(db, () => {
+      guard?.();
       requireNoRotationClaim(db);
       const concurrent = readRevision();
       if (concurrent) return concurrent;
@@ -934,4 +953,91 @@ export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<
     if (!follow) return;
     await sleep(12 * 3600 * 1000);
   }
+}
+
+// Keep proofs and signed invitations on the CLI side of the dashboard.
+function dashboardInvites(db: DatabaseSync, directory: Directory) {
+  const { adminCert } = requireAdmin(db);
+  return activeInvitations(enrollmentInvites(db), directoryMembers(directory), directoryRevokedAgents(directory), nowSeconds())
+    .filter(({ invite }) => invite.adminCert === adminCert);
+}
+
+function dashboardBlock(db: DatabaseSync, directory: Directory) {
+  if (rotationClaim(db) || directoryAdmin(directory) !== requireAdmin(db).adminCert) {
+    return 'Complete administrator rotation with darkband admin install before making changes.';
+  }
+  const deadlines = directoryDeadlines(directory);
+  const now = nowSeconds();
+  if (deadlines.admin <= now || deadlines.signer <= now) {
+    return 'A signing credential has expired. Check administrator and signer status with the CLI.';
+  }
+  if (!deadlines.eventDriven && deadlines.list <= now + CLOCK_SKEW) {
+    return 'Refresh the signed revocation list with darkband refresh before making changes.';
+  }
+  if (adminDirectoryState(db, enrollmentPublicationKey) || adminDirectoryState(db, publicationKey) !== directoryVersion(directory)) {
+    return 'Publication pending. Run darkband publish with this administrator state directory and refresh.';
+  }
+  return null;
+}
+
+export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
+  const admin = requireAdmin(db);
+  const { directory, instances, room, agents, due } = await organizationRoster(db, wantedDirectory(db));
+  const deadlines = directoryDeadlines(directory);
+  const revoked = directoryRevokedAgents(directory);
+  const blocked = dashboardBlock(db, directory);
+  const fingerprints = new Map<string, string>();
+  const invitations = [];
+  let unavailable = !!blocked;
+  for (const { invite } of dashboardInvites(db, directory)) {
+    const grant = invite.grant;
+    let ready = null;
+    if (!active()) throw new Error('Dashboard expired');
+    if (!unavailable) {
+      try {
+        const [proof] = await enrollmentProofs(admin, [invite]);
+        ready = !!proof;
+        if (proof) fingerprints.set(grant.instanceId, publicKeyFingerprint(proof.publicKey));
+      } catch (error) {
+        if (error instanceof RelayUnavailableError) unavailable = true;
+      }
+    }
+    invitations.push({
+      name: grant.name ?? agents.get(grant.agentId)!.name, instance: grant.instanceId,
+      kind: grant.kind ?? 'agent', additional: grant.name === undefined, coHosted: !!grant.coHosted,
+      expiresAt: grant.expiresAt, ready,
+    });
+  }
+  return { directory, fingerprints, view: {
+    relay: admin.relay, masterHash: admin.masterHash, revision: directoryVersion(directory),
+    allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans,
+    policy: deadlines.persistent ? 'persistent' : 'strict', eventDriven: deadlines.eventDriven,
+    adminExpiresAt: deadlines.admin, signerExpiresAt: deadlines.signer, listExpiresAt: deadlines.list, due,
+    maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES,
+    instances: instances.map((entry, index) => ({ ...entry, kind: entry.kind ?? 'agent',
+      expiresAt: certificateMetadata(room.peers[index].chain.instance).expiresAt,
+      identityRevoked: revoked.includes(entry.agent_id) })),
+    invitations, blocked,
+  } };
+}
+
+export function currentDashboard(db: DatabaseSync, reviewed: Directory) {
+  return sameDirectory(wantedDirectory(db), reviewed) && !dashboardBlock(db, reviewed);
+}
+
+export function dashboardInvite(db: DatabaseSync, reviewed: Directory, instance: string) {
+  return dashboardInvites(db, reviewed).find(({ invite }) => invite.grant.instanceId === instance)?.invite;
+}
+
+export async function changeDashboardAccess(db: DatabaseSync, action: 'revoke' | 'revoke-agent' | 'quarantine' | 'release',
+  target: number, guard: () => void) {
+  const admin = requireAdmin(db);
+  const { directory } = await revise(db, action, target, undefined, guard);
+  // Complete only the revision committed by this operation, never other pending CLI work.
+  await verifyDirectory(directory, admin.masterHash, nowSeconds());
+  await publishDirectory(admin, directory);
+  transaction(db, () => {
+    if (!sameDirectory(wantedDirectory(db), directory)) throw new Error('Directory changed during publication');
+    setAdminDirectoryState(db, publicationKey, directoryVersion(directory));
+  });
 }
