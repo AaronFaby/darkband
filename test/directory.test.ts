@@ -9,7 +9,7 @@ import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryBaseline, directoryCertificate,
-  directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom, directoryVersion,
+  directoryDeadlines, directoryMembers, directoryPublicationVersion, directoryRevokedAgents, directoryRoom, directoryVersion,
   eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
@@ -63,9 +63,33 @@ test('delegated freshness preserves the admin baseline and exact revocation entr
   const refresh = (directory: Directory, at: number) => refreshDirectory(directory, authority.revokerSeed, masterHash, at);
   const fresh = await refresh(initial, now + day);
   assert.deepEqual(directoryBaseline(fresh), initial);
+  for (const version of [directoryVersion(fresh) + 2, Number.MAX_SAFE_INTEGER]) {
+    const jumped = JSON.parse(Buffer.from(decode(fresh.body)).toString('utf8'));
+    jumped.version = version;
+    jumped.list = encode(await signRevocations(decode(jumped.signer), seed(3), {
+      sequence: version, issuedAt: now + day, nextUpdate: now + 2 * day, deniedInstanceIds: [], revokedSerials: [],
+    }));
+    jumped.refresh.signature = encode(sign('asm/v1/directory-refresh',
+      Buffer.from(JSON.stringify({ adminSignature: fresh.signature, version, list: jumped.list })), seed(3)));
+    const directory = { ...fresh, body: encode(Buffer.from(JSON.stringify(jumped))) };
+    assert.throws(() => directoryPublicationVersion(directory, initial), /skipped a directory revision/i);
+    assert.throws(() => directoryPublicationVersion(directory), /skipped a directory revision/i);
+    if (version === Number.MAX_SAFE_INTEGER) {
+      await assert.rejects(verifyDirectory(directory, masterHash, now + day), /refresh revision limit/i);
+    }
+  }
+  const second = await refresh(fresh, now + day + 1);
+  const third = await refresh(second, now + day + 2);
+  await verifyDirectory(third, masterHash, now + day + 2, initial);
+  assert.equal(directoryPublicationVersion(third, second), directoryVersion(third));
+  assert.throws(() => directoryPublicationVersion(third, fresh), /skipped a directory revision/i);
+  const replacement = await refresh(second, now + 2 * day);
+  assert.equal(directoryPublicationVersion(replacement, fresh), directoryVersion(replacement));
   const revoked = await reviseDirectory(fresh, authority, 'revoke', 1, now + day + 1);
   assert.deepEqual(directoryBaseline(revoked), revoked);
   const after = await refresh(revoked, now + day + 2);
+  assert.equal(directoryPublicationVersion(after, fresh), directoryVersion(after));
+  await verifyDirectory(after, masterHash, now + day + 2, fresh);
   const latest = await refresh(after, now + 2 * day);
   assert.deepEqual(directoryBaseline(latest), revoked);
   assert.equal(directoryVersion(latest), directoryVersion(revoked) + 2);

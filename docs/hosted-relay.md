@@ -1220,6 +1220,13 @@ The signer can publish a staged directory or refresh the signed list
 every 12 hours. It cannot issue certificates, approve enrollments, change
 quarantine or change which instances and serials are revoked. A pending
 enrollment needs the administrator to finish it with `darkband publish`.
+
+The relay bounds delegated revision increases when it accepts a publication
+and allows the signer to replace an unpublished refresh nearing its freshness
+cutoff. Offline clients can still catch up across missed publications.
+Clients also enforce a maximum delegated increase of 2²⁴ revisions from the
+signed administrator baseline, including on their first directory read.
+
 Run [automatic renewal](#automatic-renewal) on the administrator side
 to extend the signer's delegation before its 90-day limit. After it expires,
 run `darkband refresh --state-dir "$admin"` to renew the delegation before

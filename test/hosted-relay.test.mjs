@@ -14,7 +14,7 @@ import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, directoryMembers, directoryVersion, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, deliveryRoom, directoryMembers, directoryVersion, refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, issueWithAdmin, prove, readRoomManifest } from "../src/local.ts";
 import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
@@ -882,6 +882,21 @@ test("hosted project membership rejects expired targets while the signer remains
   const renewed = await reviseDirectory(directory, authority, "renew", 0, expiry);
   assert.deepEqual(await publish(renewed), { status: 200, result: { ok: true, version: 2 } });
   for (const log of [add, promote]) assert.deepEqual(await submit(log), [403, { error: "invalid_member" }]);
+});
+
+test("the relay rejects skipped delegated revisions without preventing offline catch-up", async (t) => {
+  const { authority, directory, pin, publish, advance } = await hostedAlarmRoom(t);
+  const first = await refreshDirectory(directory, authority.revokerSeed, pin, now());
+  const second = await refreshDirectory(first, authority.revokerSeed, pin, now());
+  assert.deepEqual(await publish(second), { status: 400, result: { error: "invalid_directory" } });
+  assert.deepEqual(await publish(first), { status: 200, result: { ok: true, version: 2 } });
+  assert.deepEqual(await publish(second), { status: 200, result: { ok: true, version: 3 } });
+  await verifyDirectory(second, pin, now(), directory);
+
+  const pending = await refreshDirectory(second, authority.revokerSeed, pin, now());
+  advance(now() + 86400);
+  const replacement = await refreshDirectory(pending, authority.revokerSeed, pin, now());
+  assert.deepEqual(await publish(replacement), { status: 200, result: { ok: true, version: 5 } });
 });
 
 test("an abandoned one-time claim survives restart and leaves a fingerprint until retirement", async (t) => {

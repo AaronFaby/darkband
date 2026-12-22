@@ -8,7 +8,7 @@ import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
-  directoryRotation, directoryVersion, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
+  directoryPublicationVersion, directoryRotation, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireAgentName, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
@@ -641,9 +641,9 @@ export class Room extends DurableObject {
       require(!claim, 400, "invalid_rotation");
       return { ok: true, version: saved.version };
     }
-    const version = await verified(() => directoryVersion(directory), 400, "invalid_directory");
-    if (claim) require(!saved || version > saved.version, 409, "directory_rollback");
     const previous = saved && json(saved.snapshot);
+    const version = await verified(() => directoryPublicationVersion(directory, previous), 400, "invalid_directory");
+    if (claim) require(!saved || version > saved.version, 409, "directory_rollback");
     const successor = this.#directory.rotationClaim();
     const rotation = previous && (claim || successor)
       ? await verified(() => directoryRotation(directory, previous), 400, "invalid_directory")
