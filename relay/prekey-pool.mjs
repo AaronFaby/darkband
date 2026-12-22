@@ -3,6 +3,8 @@ import { require } from "./http.mjs";
 import { first } from "./sql.mjs";
 
 export const MAX_PREKEYS = 100;
+export const MAX_OUTSTANDING_CLAIMS = 10;
+const REFILL_PREKEYS = 20;
 const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
   owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
   valid_from INTEGER NOT NULL, expires INTEGER NOT NULL, claimant INTEGER, message_id TEXT,
@@ -25,6 +27,7 @@ export class PrekeyPool {
         key_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sender, message_id, owner),
         FOREIGN KEY (owner, key_id) REFERENCES prekeys(owner, key_id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS prekey_refill_notices (owner INTEGER PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS fallback_claim_key ON fallback_claims (owner,key_id);
       CREATE INDEX IF NOT EXISTS fallback_claim_expiry ON fallback_claims (expires);
       CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
@@ -81,6 +84,9 @@ export class PrekeyPool {
       require(ending.expires <= now + CLOCK_SKEW && later.every(({ valid_from }) => valid_from >= ending.expires),
         409, "fallback_pool_full");
     }
+    if (pool.available >= REFILL_PREKEYS) {
+      this.#sql.exec("DELETE FROM prekey_refill_notices WHERE owner = ?", caller);
+    }
     return { ok: true, available: pool.available };
   }
 
@@ -101,6 +107,8 @@ export class PrekeyPool {
   }
 
   recordClaim(caller, id, recipient, key, now) {
+    require(!first(this.#sql, "SELECT 1 FROM messages WHERE sender = ? AND msg_id = ?", caller, id),
+      409, "message_conflict");
     const window = Math.floor(now / 600);
     const { count } = this.#sql.exec(
       "INSERT INTO claim_rates VALUES (?,?,?,1) ON CONFLICT (sender,recipient) DO UPDATE SET " +
@@ -110,10 +118,21 @@ export class PrekeyPool {
     require(count <= 120, 429, "claim_rate_limited");
     if (key.fallback) {
       this.#sql.exec("INSERT INTO fallback_claims VALUES (?,?,?,?,?)", caller, id, recipient, key.key_id, key.expires);
-    } else {
-      this.#sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
-        caller, id, recipient, key.key_id);
+      return false;
     }
+    const { count: outstanding } = first(this.#sql, `SELECT COUNT(*) AS count FROM prekeys
+      WHERE claimant = ? AND owner = ? AND fallback = 0 AND record <> '' AND expires > ?
+      AND NOT EXISTS (SELECT 1 FROM messages
+        WHERE messages.sender = prekeys.claimant AND messages.msg_id = prekeys.message_id)`, caller, recipient, now);
+    require(outstanding < MAX_OUTSTANDING_CLAIMS, 429, "claim_rate_limited");
+    this.#sql.exec("UPDATE prekeys SET claimant = ?, message_id = ? WHERE owner = ? AND key_id = ?",
+      caller, id, recipient, key.key_id);
+    const { available } = first(this.#sql, `SELECT COUNT(*) AS available FROM prekeys WHERE owner = ?
+      AND claimant IS NULL AND valid_from <= ? AND expires > ? AND withdrawn = 0 AND record <> '' AND fallback = 0`,
+    recipient, now, now);
+    if (available >= REFILL_PREKEYS) return false;
+    return Boolean(first(this.#sql, `INSERT INTO prekey_refill_notices VALUES (?)
+      ON CONFLICT (owner) DO NOTHING RETURNING owner`, recipient));
   }
 
   invalidateClaims(receipts) {
@@ -123,6 +142,7 @@ export class PrekeyPool {
       AND NOT EXISTS (SELECT 1 FROM (${receipts}) AS saved WHERE saved.sender = prekeys.claimant AND saved.msg_id = prekeys.message_id)`);
     this.#sql.exec(`DELETE FROM fallback_claims
       WHERE NOT EXISTS (SELECT 1 FROM (${receipts}) AS saved WHERE saved.sender = fallback_claims.sender AND saved.msg_id = fallback_claims.message_id)`);
+    this.#sql.exec("DELETE FROM prekey_refill_notices");
   }
 
   static hasLiveClaim(sender, messageId) {
@@ -142,5 +162,6 @@ export class PrekeyPool {
     this.#sql.exec(`DELETE FROM prekeys WHERE owner = ? AND (expires <= ? OR
       (claimant IS NULL AND NOT EXISTS (SELECT 1 FROM fallback_claims
         WHERE owner = prekeys.owner AND key_id = prekeys.key_id)))`, index, now);
+    this.#sql.exec("DELETE FROM prekey_refill_notices WHERE owner = ?", index);
   }
 }
