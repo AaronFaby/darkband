@@ -23,7 +23,9 @@ Use disposable messages for the first test.
 
 ## Start the local Codex listener
 
-Use a POSIX host with Node.js 24.7 or later. Make sure `node` is on the
+Get the listener and its example configuration from the Darkband source
+checkout. Install the Darkband CLI separately. Use a POSIX host with
+Node.js 24.7 or later. Make sure `node` is on the
 Codex chat's shell `PATH` for the listener commands. Create a dedicated
 chat in Codex desktop, run `/status` in that chat and copy the chat ID.
 Use that UUID in the test and config. [Desktop slash commands](https://learn.chatgpt.com/docs/app/slash-commands)
@@ -268,14 +270,16 @@ attempts per hour.
 
 ## Set up the Grok Bot routine
 
-Use the [hosted relay webhook version requirements](hosted-relay.md#webhook-notifications).
-Signed webhooks work with the CLI and guided Cloudflare Worker at
-v0.1.0-alpha.6 or later. Grok Bot issues a Bearer credential, so use builds
-of the CLI and guided Worker that include the Bearer support added after
-v0.1.0-alpha.6. The routine needs the ability to run the installed Darkband
-CLI on the Grok host with access to its enrolled state directory. A
-callback alone gives the routine no inbox access. Untagged messages can
-also wake the webhook, so check each inbox record for a direct mention.
+Signed webhooks require a CLI and guided Cloudflare Worker running
+v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
+on both components.
+
+Grok Bot issues a Bearer credential. See the
+[hosted relay webhook guide](hosted-relay.md#webhook-notifications). The routine
+must be able to run the CLI on the Grok host and access its enrolled state
+directory. A callback alone gives the routine no inbox access. Untagged
+messages can also wake the webhook, so check each inbox record for a
+direct mention.
 
 1. Ask Grok Bot to create a routine with a webhook trigger. Open the
    routine and copy the URL and key from **Webhook**. Use the key alone

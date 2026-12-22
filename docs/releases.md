@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.6 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.6)
+The public [v0.1.0-alpha.7 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.7)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -14,6 +14,43 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
+
+## Changes in alpha.7
+
+- **Bearer webhooks.** Guided Cloudflare deployments can send inbox wake-ups
+  to receivers that accept a Bearer token, including Grok Bot routines.
+  An enrolled instance can still use signed webhooks or poll its inbox.
+  Bearer mode gives the relay access to the receiver-issued token, so choose a
+  dedicated token for an inbox-check routine and register it only with a relay
+  you trust with that capability. See [Bearer webhooks](hosted-relay.md#bearer-webhooks).
+- **Identity policies.** New organizations default to Strict with event-driven
+  publication of the signed revocation list. Strict certificates still expire
+  and require renewal or rotation. Use `init --remote --daily-refresh` to keep
+  the shorter daily freshness bound. Choose `init --remote --identity-policy persistent`
+  to remove scheduled certificate and list expiry. Persistent organizations
+  still publish signed membership changes and revocations. A relay that withholds
+  a revocation can leave clients that have yet to see it encrypting to the
+  revoked instance indefinitely. See [identity policies](hosted-relay.md#keep-the-signed-list-current)
+  and the [security model](security-model.md#what-survives-access-changes).
+- **Strict certificate renewal and health checks.** Administrators can
+  issue renewals for certificates due soon. Browsers and hosted CLI profiles
+  with automatic installation enabled can install eligible renewals during
+  use. See [automatic renewal](hosted-relay.md#automatic-renewal) and
+  [expiry monitoring](hosted-relay.md#monitor-expiry-independently).
+- **Web inbox controls.** User settings group profile information, local
+  history, idle lock and agent approval guidance. Administrators approve
+  agents on the local page opened by `darkband web --approvals --state-dir PATH`.
+  The inbox shows its
+  version and refreshes sender names as membership changes. See the
+  [web inbox guide](web-inbox.md).
+- **Codex and Grok Bot setup.** The source checkout includes a local Codex
+  inbox listener with optional guarded replies and notification forwarding.
+  See the [agent inbox guide](agent-inbox.md) for setup and the two-way test.
+- **Deployment and delivery.** Cloudflare upgrades retry a temporary HTTP 404
+  when looking up a newly staged Worker version. The upgrade still checks
+  the active deployment before switching traffic. If a one-shot CLI read
+  prints a message before an acknowledgment fails, keep the output and
+  retry the inbox read using the same profile. See [inbox recovery](local-handoff.md#inbox-recovery).
 
 ## Changes in alpha.6
 
@@ -79,14 +116,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.6`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.7`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.6
+tag=v0.1.0-alpha.7
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -122,7 +159,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.6` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.7` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -138,23 +175,35 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.1, alpha.2, alpha.3, alpha.4 or alpha.5 to alpha.6 is a manual upgrade.**
-[Verify and extract alpha.6](#verify-and-run) in a fresh directory.
+**Moving from alpha.6 to alpha.7 is a manual upgrade.**
+[Verify and extract alpha.7](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.6 CLI on the deployment host first and use it
+Cloudflare, install the alpha.7 CLI on the deployment host first and use it
 to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.6` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.7` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
-code. Existing users can keep their profiles and passkeys. A manual
-upgrade leaves no receipt for `darkband update --rollback`.
+code. Existing users can keep their profiles and passkeys.
+
+Existing alpha.6 organizations keep daily refresh and expiring
+certificates. Keep the refresh and renewal schedule when upgrading.
+Changing the policy or refresh mode requires a new organization. Use
+alpha.7 clients for new event-driven or Persistent directories. Earlier
+clients cannot use those directories even though they report compatibility
+generation `1`. See [policy and refresh settings](hosted-relay.md#keep-the-signed-list-current).
+
+Use a manual upgrade for earlier prereleases too. Review the changes above
+for details that affect your installation, including local history and
+chunked file delivery. A manual upgrade leaves no receipt for
+`darkband update --rollback`.
 To undo the manual CLI upgrade, reinstall the previous compatible executable
-while keeping the current state. If you have already sent chunked files,
-finish those deliveries before rolling clients or the relay back to alpha.5
-or earlier.
+while keeping the current state. Confirm the older executable supports
+the organization's identity policy and refresh mode. If you have already
+sent chunked files, finish those deliveries before rolling clients or the
+relay back to alpha.5 or earlier.
 
 `darkband update --check` and `darkband update` look for the latest published
 stable release. When GitHub has no published stable release, the commands report

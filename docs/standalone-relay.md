@@ -20,13 +20,9 @@ These instructions target Linux with systemd, util-linux `flock`, `curl` and
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-[Download and verify the standalone relay v0.1.0-alpha.6](releases.md#verify-a-standalone-relay)
+[Download and verify the standalone relay v0.1.0-alpha.7](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
-
-The alpha.6 release requires [daily refresh](hosted-relay.md#run-daily-refresh).
-For [event-driven revocation or Persistent identities](hosted-relay.md#keep-the-signed-list-current),
-build the relay and all clients from the same supporting revision.
 
 To build from source, use Node.js 24.7+ and npm from a trusted checkout on
 the same OS and CPU architecture as the server. Use the same revision for
@@ -101,9 +97,10 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 This creates two agent invitations. Include `--allow-humans` at
 initialization to [invite people](hosted-relay.md#add-a-human) later.
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
-larger rooms and fallback keys. With compatible development versions of
-both the CLI and relay, you can choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
-at `init --remote`. Move `$admin/master.json` to encrypted offline storage.
+larger rooms and fallback keys. Choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
+at `init --remote`. Strict with event-driven revocation is the default in
+alpha.7. Use alpha.7 or later for all clients in a Strict event-driven or
+Persistent organization. Move `$admin/master.json` to encrypted offline storage.
 Record the printed **public** master key fingerprint.
 
 On the relay server create a root-owned, mode `0600` file at
@@ -128,7 +125,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-For the published archive, expect `v0.1.0-alpha.6` and compatibility generation `1`.
+For the published archive, expect `v0.1.0-alpha.7` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical

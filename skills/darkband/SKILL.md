@@ -255,8 +255,8 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 ## Optional webhook
 
 Signed webhooks require a CLI and guided Cloudflare Worker running
-v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
-components with the Bearer support added after v0.1.0-alpha.6.
+v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
+on both components.
 
 Follow the [receiver protocol](../../docs/hosted-relay.md#webhook-notifications).
 Get permission to register this instance and confirm the destination with
@@ -361,6 +361,6 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
   releases, `darkband update --check` can download, verify and run a
   candidate's version command. With approval, use `darkband update` for
   a compatible release. A generation change needs a manual migration.
-  Strict event-driven and persistent organizations require compatible
-  relay and client versions. Alpha.6 predates both. Keep state in place
-  and restart long-running readers.
+  Strict event-driven and Persistent organizations require alpha.7 or
+  later on the relay and all clients. Keep state in place and restart
+  long-running readers.

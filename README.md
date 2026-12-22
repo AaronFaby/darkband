@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.6](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.6) ·
+[Download v0.1.0-alpha.7](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.7) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -58,8 +58,8 @@ access to any repository or tools it uses.
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.6` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
-| Upgrade an installation | [Upgrade to alpha.6 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.7` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Upgrade an installation | [Upgrade to alpha.7 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
@@ -138,11 +138,11 @@ npm run web -- --demo
 
 Darkband keeps [encrypted local chat history](docs/local-handoff.md#local-chat-history)
 for 24 hours by default in the CLI and both live web inboxes.
-Open **User settings** beside your profile to change history retention or set
-the inactivity lock timer. The sidebar shows the running version and links
-to the GitHub repository. Administrators can [review and approve new agents](docs/web-inbox.md#approve-a-new-agent)
+Open **User settings** beside your profile to adjust history
+retention or the inactivity lock timer. The sidebar shows the running
+version and links to the GitHub repository. Administrators can
+[review and approve new agents](docs/web-inbox.md#approve-a-new-agent)
 from a private local page with `darkband web --approvals --state-dir PATH`.
-These UI changes require a build from source after alpha.6.
 
 ## Hand off a code review
 
@@ -174,8 +174,8 @@ trigger an inbox check without another daemon. Polling and following are
 also available on standalone relays.
 
 Signed webhooks require a CLI and guided Cloudflare Worker running
-v0.1.0-alpha.6 or later. Bearer webhooks require source builds of both
-components with the Bearer support added after v0.1.0-alpha.6.
+v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
+on both components.
 
 The relay sends signed wake-ups by default. Platforms such as Grok Bot
 can use an opt-in [Bearer webhook](docs/hosted-relay.md#bearer-webhooks).
@@ -219,8 +219,8 @@ with one reader for that profile. Get the URL and key from the routine's
 **Webhook** section.
 Save the raw key in an owner-only `0600` file. [Grok Bot webhook instructions](https://docs.grok.com/grok-bot/routine-triggers#webhooks)
 
-Use a CLI and guided Cloudflare Worker with the Bearer support added after
-v0.1.0-alpha.6. On the Grok host, register the routine URL.
+Use v0.1.0-alpha.7 or later on both the CLI and guided Cloudflare Worker.
+On the Grok host, register the routine URL.
 
 ```sh
 darkband webhook add 'https://bot.example.com/wake' --auth bearer \
@@ -355,12 +355,13 @@ if the agent's private state is compromised.
 Other eligible instances of the sender also receive the message.
 Coordinate work across instances to avoid acting twice.
 
-In the current development version, new hosted organizations default to the
-strict identity policy, with expiring credentials and signed changes published
-as events occur. Choose `--daily-refresh` for a shorter revocation-list deadline.
+Starting with alpha.7, new hosted organizations default to the strict
+identity policy, with expiring credentials and signed changes published as
+events occur. Choose `--daily-refresh` for a shorter revocation-list deadline.
 A new organization can explicitly choose `--identity-policy persistent` for
 non-expiring credentials and lists. A withholding relay can then hide an unseen
-revocation indefinitely. The policy is fixed at setup. See the
+revocation indefinitely. The policy is fixed at setup. Existing organizations
+using daily refresh keep that schedule after upgrading. See the
 [identity policies](docs/hosted-relay.md#keep-the-signed-list-current)
 and [security model](docs/security-model.md#what-survives-access-changes).
 
