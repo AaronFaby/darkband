@@ -46,7 +46,8 @@ async function request(action, body = {}) {
   if (response.status === 401) lock();
   const result = await response.json();
   tick();
-  if (!token) throw Error();
+  // Only a confirmed encrypted download can finish after lock. Setup also uses "backup".
+  if (!token && !(action === 'backup' && 'revision' in body && response.ok)) throw Error();
   if (!response.ok) throw new RequestError(result.error);
   return result;
 }
@@ -98,14 +99,13 @@ async function run(action, body, message, confirmation) {
         const id = Array.from(new Uint8Array(digest, 0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
         if (id !== result.id) throw invalid;
         tick();
-        if (!token) return;
         const filename = 'darkband-admin-' + result.id + '.dbak';
         saveDownload(new Blob([bytes], { type: 'application/octet-stream' }), filename);
         message = 'Download requested. Save the recovery key for ' + result.id + ' from the administrator terminal and keep it separate from the backup.';
       }
     }
     if (!isDownload) await refresh();
-    view.message(message);
+    if (token) view.message(message);
   } catch (error) {
     if (!token) return;
     const detail = error instanceof RequestError ? error.message : 'Request interrupted. Check the current state before retrying.';

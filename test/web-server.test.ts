@@ -699,6 +699,22 @@ test('local administrator dashboard manages enrollment and membership without ex
     now -= 5 * 60 * 1000;
     assert.equal(expired.status, 401);
     assert.equal(lines.length, 2);
+
+    // Once the server commits the 200, expiry must not strand the encrypted file.
+    const delivered = await startWeb(path, 'admin');
+    close(t, delivered.server);
+    const url = new URL(delivered.url);
+    const credential = JSON.parse((await post(url.origin, 'open', url.hash.slice(1))).body).token;
+    assert.equal((await post(url.origin, 'snapshot', credential)).status, 200);
+    delivered.server.once('request', (_, response) => {
+      response.once('finish', () => { now += 5 * 60 * 1000; });
+    });
+    const saved = await post(url.origin, 'backup', credential, JSON.stringify({ revision: published }));
+    assert.equal(saved.status, 200);
+    assert.equal((await post(url.origin, 'snapshot', credential)).status, 401);
+    now -= 5 * 60 * 1000;
+    assert.equal(lines.length, 3);
+    assert.ok(lines[2].startsWith('Darkband backup ' + JSON.parse(saved.body).id + ' recovery key: '));
   } finally {
     capture.mock.restore();
     if (tty) Object.defineProperty(process.stderr, 'isTTY', tty);

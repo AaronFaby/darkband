@@ -2,7 +2,6 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { getAsset, isSea } from 'node:sea';
-import { finished } from 'node:stream/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { BackupDownload } from './backup.ts';
 import { dashboardClient } from './admin-dashboard.ts';
@@ -335,10 +334,8 @@ export async function startWeb(path?: string, approvals: boolean | 'admin' | 'se
       if (!authorized(authorization)) return failure(response, 401, lockedMessage);
       if (action === 'rooms') previewed = true;
       reply(response, 200, result);
-      if (backup) {
-        await finished(response, { cleanup: true, signal: AbortSignal.timeout(10_000) });
-        if (authorized(authorization)) await backup.disclose();
-      }
+      // Expiry after committing the encrypted response must not strand it without its key.
+      if (backup) await backup.disclose();
     } catch (error) {
       if (response.headersSent || response.destroyed) throw error;
       if (!authorized(authorization)) return failure(response, 401, lockedMessage);
