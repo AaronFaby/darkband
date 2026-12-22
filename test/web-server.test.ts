@@ -669,12 +669,36 @@ test('local administrator dashboard manages enrollment and membership without ex
       assert.equal(result.status, 0, result.stderr);
       assert.ok(result.stdout.includes(id) && result.stdout.includes(admin.masterHash));
       assert.ok(!(result.stdout + result.stderr).includes(key));
+      if (process.platform !== 'win32') {
+        const interactive = spawnSync(process.env.PYTHON || 'python3',
+          ['test/fixtures/backup-terminal.py', process.execPath, from, id], { input: key, encoding: 'utf8', timeout: 30000 });
+        assert.equal(interactive.status, 0, interactive.stderr);
+      }
       assert.equal(verify('0'.repeat(64)).status, 1);
       file[offset] ^= 1;
       writeFileSync(from, file);
       assert.equal(verify(key).status, 1);
     }
     assert.equal(keys.size, 2);
+
+    // Expire a separate session between preparing the ciphertext and the final HTTP authorization check.
+    const other = await startWeb(path, 'admin');
+    close(t, other.server);
+    const target = new URL(other.url);
+    const session = JSON.parse((await post(target.origin, 'open', target.hash.slice(1))).body).token;
+    assert.equal((await post(target.origin, 'snapshot', session)).status, 200);
+    const encodeBuffer = Buffer.prototype.toString;
+    const encoding = t.mock.method(Buffer.prototype, 'toString', function (this: Buffer, ...args: Parameters<typeof encodeBuffer>) {
+      if (args[0] === 'base64' && this.indexOf('Darkband-admin-v1\n') === 0) {
+        queueMicrotask(() => { now += 5 * 60 * 1000; });
+      }
+      return encodeBuffer.apply(this, args);
+    });
+    const expired = await post(target.origin, 'backup', session, JSON.stringify({ revision: published }));
+    encoding.mock.restore();
+    now -= 5 * 60 * 1000;
+    assert.equal(expired.status, 401);
+    assert.equal(lines.length, 2);
   } finally {
     capture.mock.restore();
     if (tty) Object.defineProperty(process.stderr, 'isTTY', tty);

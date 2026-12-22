@@ -1702,6 +1702,36 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.fill('#confirm-input', grant.instanceId);
   assert.equal(await page.isEnabled('#confirm-action'), true);
   await page.keyboard.press('Escape');
+
+  await page.click('#navigation [data-page="security"]');
+  const backupBytes = Buffer.from([0x44, 0x42, 0x00, 0x80, 0xff]);
+  const backupId = createHash('sha256').update(backupBytes).digest('hex').slice(0, 16);
+  const validBackup = { id: backupId, file: backupBytes.toString('base64') };
+  let backupResponse = validBackup;
+  await page.route('**/api/backup', route => route.fulfill({ json: backupResponse }));
+  const backupDownloads = [];
+  page.on('download', download => backupDownloads.push(download));
+  for (const invalid of [
+    { ...validBackup, id: 'invalid' },
+    { ...validBackup, file: 123 },
+    { ...validBackup, file: '?' },
+    { ...validBackup, file: Buffer.from([0]).toString('base64') },
+  ]) {
+    backupResponse = invalid;
+    await page.click('#create-backup');
+    await page.click('#confirm-action');
+    await page.locator('#status', { hasText: 'Invalid backup response' }).waitFor();
+    assert.equal(backupDownloads.length, 0);
+  }
+  backupResponse = validBackup;
+  await page.click('#create-backup');
+  const backup = page.waitForEvent('download');
+  await page.click('#confirm-action');
+  const backupFile = await backup;
+  assert.equal(backupFile.suggestedFilename(), 'darkband-admin-' + backupId + '.dbak');
+  assert.deepEqual(await readFile(await backupFile.path()), backupBytes);
+  assert.equal(backupDownloads.length, 1);
+
   const [dashboardLocked] = await Promise.all([page.waitForResponse('**/api/lock'), page.click('#lock')]);
   await assertLocalApiResponse(dashboardLocked);
   assert.equal(await page.locator('#pin').textContent(), '');

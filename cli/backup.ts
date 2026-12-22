@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { directoryAdmin, directoryVersion, requireSignerSeed, verifyDirectory, type Directory } from '../src/directory.ts';
@@ -13,9 +13,32 @@ const header = Buffer.from('Darkband-admin-v1\n');
 const nonceBytes = 12;
 const tagBytes = 16;
 const maxBytes = 32 * 1024 * 1024;
-const backupId = (file: Buffer) => hash('sha256', file).slice(0, 16);
+const backupId = (file: Buffer) => createHash('sha256').update(file).digest('hex').slice(0, 16);
 
-export async function downloadBackup(db: DatabaseSync, directory: Directory, guard: () => void) {
+export class BackupDownload {
+  readonly id: string;
+  readonly file: string;
+  #key: Buffer;
+
+  constructor(file: Buffer, key: Buffer) {
+    this.id = backupId(file);
+    this.file = file.toString('base64');
+    this.#key = key;
+  }
+
+  disclose() {
+    return new Promise<void>((resolve, reject) => {
+      process.stderr.write('Darkband backup ' + this.id + ' recovery key: ' + this.#key.toString('hex') + '\n',
+        error => error ? reject(error) : resolve());
+    });
+  }
+
+  [Symbol.dispose]() {
+    this.#key.fill(0);
+  }
+}
+
+export function downloadBackup(db: DatabaseSync, directory: Directory, guard: () => void) {
   if (!process.stderr.isTTY || !process.stderr.writable) {
     throw new WebClientError('Run the dashboard with an interactive terminal for the recovery key.', 409);
   }
@@ -31,16 +54,13 @@ export async function downloadBackup(db: DatabaseSync, directory: Directory, gua
     const cipher = createCipheriv('aes-256-gcm', key, nonce);
     cipher.setAAD(header);
     const file = Buffer.concat([header, nonce, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
-    const id = backupId(file);
     guard();
-    await new Promise<void>((resolve, reject) => {
-      process.stderr.write('Darkband backup ' + id + ' recovery key: ' + key.toString('hex') + '\n',
-        error => error ? reject(error) : resolve());
-    });
-    return { id, file: file.toString('base64') };
+    return new BackupDownload(file, key);
+  } catch (error) {
+    key.fill(0);
+    throw error;
   } finally {
     plaintext.fill(0);
-    key.fill(0);
   }
 }
 

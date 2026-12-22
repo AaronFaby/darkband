@@ -1093,7 +1093,7 @@ export function backupRecords(db: DatabaseSync, directory: Directory, guard: () 
       [adminKey]: { relay, masterHash, adminSeed, revokerSeed, adminCert, invites, fallbackDays, retention,
         allowCoHosted, allowHumans, eventDriven },
       [directoryKey]: directory,
-      [publicationKey]: directoryVersion(directory),
+      [publicationKey]: adminDirectoryState<number>(db, publicationKey),
       [enrollmentInvitesKey]: enrollmentInvites(db).map(({ invite, denied }) => ({ invite, denied })),
       'setup:organization': setup && { label: setup.label, provider: setup.provider, backedUp: setup.backedUp, verified: setup.verified },
     };

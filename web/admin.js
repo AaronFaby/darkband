@@ -88,10 +88,17 @@ async function run(action, body, message, confirmation) {
       const result = await request(action, { ...body, revision: data.revision });
       if (action === 'download') download(result.invite);
       if (action === 'backup') {
-        if (typeof result.id !== 'string' || !/^[a-f0-9]{16}$/.test(result.id) || typeof result.file !== 'string' || !result.file) {
-          throw new RequestError('Invalid backup response. Create a new backup.');
-        }
-        const bytes = Uint8Array.from(atob(result.file), char => char.charCodeAt(0));
+        const invalid = new RequestError('Invalid backup response. Create a new backup.');
+        if (typeof result?.id !== 'string' || !/^[a-f0-9]{16}$/.test(result.id) || typeof result.file !== 'string') throw invalid;
+        let bytes;
+        try { bytes = Uint8Array.from(atob(result.file), char => char.charCodeAt(0)); }
+        catch { throw invalid; }
+        if (!bytes.length) throw invalid;
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        const id = Array.from(new Uint8Array(digest, 0, 8), byte => byte.toString(16).padStart(2, '0')).join('');
+        if (id !== result.id) throw invalid;
+        tick();
+        if (!token) return;
         const filename = 'darkband-admin-' + result.id + '.dbak';
         saveDownload(new Blob([bytes], { type: 'application/octet-stream' }), filename);
         message = 'Download requested. Save the recovery key for ' + result.id + ' from the administrator terminal and keep it separate from the backup.';
