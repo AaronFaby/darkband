@@ -91,6 +91,72 @@ test("pre-auth budgets ignore untrusted proxy headers and unknown room IDs acros
   }
 });
 
+test("hosted pre-auth budgets isolate sources and bound shared coordinator work", async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const { Room, default: worker } = await loadWorker(t);
+  const origin = "https://relay.example";
+  const pin = "ab".repeat(32);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const env = { DARKBAND_MASTER_SHA256: pin };
+  const room = new Room(sqliteRoomContext(db), env);
+  env.ROOMS = { getByName: () => room };
+  const sources = [];
+  for (let i = 1; sources.length < 3; i++) {
+    const source = `192.0.2.${i}`;
+    const bucket = createHash("sha256").update(source).digest("base64url").slice(0, 2);
+    if (!sources.some((entry) => entry.bucket === bucket)) sources.push({ source, bucket });
+  }
+  const attempt = async ({ source }) => {
+    const response = await worker.fetch(new Request(`${origin}/v1/hosted/directory`, {
+      method: "POST", headers: { "CF-Connecting-IP": source }, body: "{}",
+    }), env);
+    return [response.status, await response.json()];
+  };
+  const globalScope = "preauth:hosted:member:global";
+  const count = db.prepare("SELECT count FROM request_rates WHERE scope = ?");
+  assert.deepEqual(await attempt(sources[0]), [401, { error: "invalid_auth" }]);
+  const sourceScope = `preauth:hosted:member:${sources[0].bucket}`;
+  assert.equal(count.get(sourceScope).count, 1);
+  assert.equal(count.get(globalScope).count, 1);
+  db.prepare("UPDATE request_rates SET count = 240 WHERE scope = ?").run(sourceScope);
+  for (const operation of ["enroll", "directory"]) {
+    assert.deepEqual(await room.directoryRequest(operation, origin, {}, sources[0].source),
+      { status: 429, result: { error: "request_rate_limited" } }, operation);
+  }
+  assert.equal(count.get(globalScope).count, 1);
+  assert.deepEqual(await attempt(sources[1]), [401, { error: "invalid_auth" }]);
+  assert.equal(count.get(globalScope).count, 2);
+  db.prepare("UPDATE request_rates SET count = 600 WHERE scope = ?").run(globalScope);
+  assert.deepEqual(await attempt(sources[2]), [429, { error: "request_rate_limited" }]);
+  const admin = (op) => room.directoryRequest(op, origin, {}, sources[0].source);
+  assert.equal((await admin("pending")).status, 401);
+  db.prepare("UPDATE request_rates SET count = 60 WHERE scope = ?").run(`preauth:hosted:admin:${sources[0].bucket}`);
+  for (const op of ["pending", "publish", "claim-rotation", "rotation-base", "deny"]) {
+    assert.equal((await admin(op)).status, 429, op);
+  }
+  assert.equal(count.get("preauth:hosted:admin:global").count, 1);
+  db.prepare("UPDATE request_rates SET count = 120 WHERE scope = ?").run("preauth:hosted:admin:global");
+  assert.equal((await room.directoryRequest("publish", origin, {}, sources[1].source)).status, 429);
+  assert.equal((await admin("monitor")).status, 404);
+  db.prepare("UPDATE request_rates SET count = 60 WHERE scope = ?").run("preauth:hosted:monitor:global");
+  assert.equal((await admin("monitor")).status, 429);
+
+  clock += 60000;
+  globalThis.DARKBAND_STANDALONE_RELAY = true;
+  try {
+    env.DARKBAND_RELAY_ORIGIN = origin;
+    assert.equal((await attempt(sources[0]))[0], 401);
+    db.prepare("UPDATE request_rates SET count = 599 WHERE scope = ?").run(globalScope);
+    assert.equal((await attempt(sources[1]))[0], 401);
+    assert.equal((await attempt(sources[2]))[0], 429);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_rates").get().n, 1);
+  } finally {
+    delete globalThis.DARKBAND_STANDALONE_RELAY;
+  }
+});
+
 test("hosted enrollment is pinned, single-use and published atomically with directory state", { timeout: 60000 }, async (t) => {
   const [master, outsider, admin, revoker] = Array.from({ length: 4 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
@@ -474,7 +540,7 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const socketAuth = await authenticate(events, "", author.grant.instanceId, author.key.privateSeed, clock);
   const limited = await room.fetch(handshake(socketAuth));
   assert.deepEqual([limited.status, await limited.json()], [429, { error: "instance_rate_limited" }]);
-  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope LIKE 'preauth:%'").run();
+  db.prepare("UPDATE request_rates SET count = 1440 WHERE scope LIKE 'preauth:root:%'").run();
   const attemptLimited = await room.fetch(handshake(socketAuth));
   assert.deepEqual([attemptLimited.status, await attemptLimited.json()], [429, { error: "request_rate_limited" }]);
   rate.run(author.grant.instanceId, window, 239);
