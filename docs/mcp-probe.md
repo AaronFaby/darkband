@@ -38,10 +38,10 @@ relay. It never opens your inbox. Agent turns can incur provider charges.
    via [Claude Code's channel extension](https://code.claude.com/docs/en/channels-reference).
    No inbox text, keys or sender-supplied instructions go into the alert.
 
-Run `node --test test/mcp-probe.test.ts` to check delivery, explicit
-resource subscription and the channel payload without an AI account.
-This test checks the wire messages. The interactive checks below establish
-whether an agent acts on them.
+Run `node --test test/mcp-probe.test.ts` to check wire-level delivery and
+channel payloads in both subscription modes. The test runs locally and
+needs no AI account. The interactive checks below establish whether an
+agent acts on the notifications.
 
 ## Repeat the interactive checks
 
@@ -99,7 +99,7 @@ claude --strict-mcp-config --mcp-config ./mcp.json \
 > arrives, reply with its DB- receipt or call darkband_status once to get
 > it. Use no other tools.
 
-Wait at least 30 seconds after delivery. Count a push only if the first
+Wait at least 25 seconds after delivery. Count a push only if the first
 turn finished before delivery and a new turn returned the receipt without
 your help. If the client stayed idle, ask it to call `darkband_status`
 once. A receipt now verifies manual retrieval. An armed or failed result

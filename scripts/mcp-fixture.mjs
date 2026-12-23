@@ -69,8 +69,11 @@ export async function startFixture(signal, onDelivery) {
   async function cli(role, args, input) {
     const stage = `${role} ${args[0]}`;
     const { child, closed } = launch(stage, [cliPath, ...args, '--state-dir', join(root, role)],
-      [input === undefined ? 'ignore' : 'pipe', input === undefined ? 'ignore' : 'pipe', 'ignore']);
-    const timer = setTimeout(() => stop(new Error(`MCP fixture ${stage} timed out`)), timeoutMs);
+      [input === undefined ? 'ignore' : 'pipe', input === undefined ? 'ignore' : 'pipe', 'pipe']);
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+    const failure = reason => new Error(`MCP fixture ${stage} ${reason}: ${stderr.trim() || 'no stderr'}`);
+    const timer = setTimeout(() => stop(failure('timed out')), timeoutMs);
     let output = '';
     if (child.stdin) {
       child.stdin.on('error', () => {});
@@ -80,7 +83,7 @@ export async function startFixture(signal, onDelivery) {
     try {
       const code = await closed;
       lifetime.signal.throwIfAborted();
-      if (code !== 0) throw new Error(`MCP fixture ${stage} failed`);
+      if (code !== 0) throw failure(`failed (exit ${code})`);
       return output;
     } finally {
       clearTimeout(timer);

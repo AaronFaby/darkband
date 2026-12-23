@@ -59,7 +59,9 @@ function arm() {
     try {
       const send = await startFixture(fixture.signal, () => finish(true));
       if (!fixture.signal.aborted) await send();
-    } catch {
+    } catch (error) {
+      if (fixture.signal.aborted) return;
+      console.error(error.message);
       finish(false);
     }
   }, 15_000);

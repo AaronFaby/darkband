@@ -31,7 +31,24 @@ async function probe(t: TestContext, ...args: string[]) {
   assert.equal(init.result.capabilities.resources.subscribe, true);
   send('notifications/initialized', {});
   const uri = (await request('resources/list')).result.resources[0].uri;
-  return { request, read, uri, capabilities: init.result.capabilities };
+  async function readNotification(timeoutMs: number) {
+    const diagnosticId = -1;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      send('resources/read', { uri }, diagnosticId);
+    }, timeoutMs);
+    try {
+      let message = await read();
+      if (!timedOut) return message;
+      while (message.id !== diagnosticId) message = await read();
+      const status = message.result?.contents?.[0]?.text ?? JSON.stringify(message);
+      assert.fail(`Timed out waiting for an MCP notification (probe status: ${status})`);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return { request, readNotification, uri, capabilities: init.result.capabilities };
 }
 
 test('MCP probe defaults to standard subscriptions and accepts no profile parameters', async t => {
@@ -44,19 +61,28 @@ test('MCP probe defaults to standard subscriptions and accepts no profile parame
   assert.equal((await request('resources/read', { uri })).result.contents[0].text, 'idle');
 });
 
-test('a real loopback delivery pushes one receipt without polling or disclosing the body', { timeout: 90_000 }, async t => {
-  const { request, read, uri, capabilities } = await probe(t, '--claude-channel');
-  assert.deepEqual(capabilities.experimental['claude/channel'], {});
-  await request('resources/subscribe', { uri });
-  for (let i = 0; i < 2; i++) {
-    assert.equal((await request('tools/call', { name: 'darkband_arm' })).result.content[0].text, 'armed');
-  }
-  assert.deepEqual(await read(), { jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri } });
-  assert.equal((await read()).method, 'notifications/tools/list_changed');
-  const event = await read();
-  assert.equal(event.method, 'notifications/claude/channel');
-  const receipt = (await request('resources/read', { uri })).result.contents[0].text;
-  assert.match(receipt, /^DB-[0-9a-f]{12}$/);
-  assert.deepEqual(event.params, { content: 'Darkband synthetic receipt ' + receipt });
-  assert.equal((await request('tools/call', { name: 'darkband_receipt' })).result.content[0].text, receipt);
-});
+for (const subscribed of [false, true]) {
+  test(`a real loopback delivery pushes one receipt ${subscribed ? 'with' : 'without'} a resource subscription`, { timeout: 90_000 }, async t => {
+    const { request, readNotification, uri, capabilities } = await probe(t, '--claude-channel');
+    assert.deepEqual(capabilities.experimental['claude/channel'], {});
+    if (subscribed) {
+      assert.deepEqual((await request('resources/subscribe', { uri })).result, {});
+    }
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await request('tools/call', { name: 'darkband_arm' })).result.content[0].text, 'armed');
+    }
+    // Give the probe's 15-second delay and 60-second fixture deadline time to elapse.
+    const first = await readNotification(78_000);
+    if (subscribed) {
+      assert.deepEqual(first, { jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri } });
+    }
+    const changed = subscribed ? await readNotification(3_000) : first;
+    assert.equal(changed.method, 'notifications/tools/list_changed');
+    const event = await readNotification(3_000);
+    assert.equal(event.method, 'notifications/claude/channel');
+    const receipt = (await request('resources/read', { uri })).result.contents[0].text;
+    assert.match(receipt, /^DB-[0-9a-f]{12}$/);
+    assert.deepEqual(event.params, { content: 'Darkband synthetic receipt ' + receipt });
+    assert.equal((await request('tools/call', { name: 'darkband_receipt' })).result.content[0].text, receipt);
+  });
+}
