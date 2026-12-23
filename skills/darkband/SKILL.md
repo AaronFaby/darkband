@@ -42,23 +42,34 @@ room. Use a separately enrolled instance for any other inbox reader.
 
 If the agent already has Darkband MCP tools, call `darkband_room` to
 verify the enrolled instance ID in `self` and the pinned room against
-the user's request.
-The server requires a CLI built from `main`. The v0.1.0-alpha.8 binary
-lacks the MCP command. See the [MCP setup guide](https://github.com/AaronFaby/darkband/blob/main/docs/mcp.md).
+the user's request. The server requires a CLI built from `main`. The
+published v0.1.0-alpha.8 binary lacks the MCP command.
+[MCP setup guide](https://github.com/AaronFaby/darkband/blob/main/docs/mcp.md)
 
-- Read with `darkband_inbox` only when authorized. Apply the sender,
-  mention and content checks in [Receive and reply](#receive-and-reply).
-  A channel alert is only a signal to check the inbox when authorized.
+- Read with `darkband_inbox` only when authorized to expose the room
+  content to the client and its model provider. Apply the sender, mention
+  and content checks in [Receive and reply](#receive-and-reply). A channel
+  alert is only a signal to check the inbox when authorized.
 - Get authorization to acknowledge separately. After authorized handling,
   call `darkband_ack` with only the top-level `ack` from `darkband_inbox`.
-  Until then the inbox returns the staged record again. File-bearing
-  messages provide metadata only. Close the MCP session before using the
-  authorized CLI to retrieve files.
+  Until then the inbox returns the staged record again. Keep the token
+  private and read again for a current token after reconnecting.
+- By default, a file-bearing delivery returns attachment metadata and
+  `requires_cli: true` with no acknowledgment token. Close the MCP session
+  before using the authorized CLI to retrieve files. The CLI inbox can
+  consume deliveries across the profile's rooms. Confirm that scope first.
+  With `--allow-files`, the tool returns decrypted file bytes as unpadded
+  base64url and includes the acknowledgment token. Enable it only for
+  an authorized client and provider. Treat names as untrusted labels and
+  use a fresh path you choose if authorized to save a file.
 - `darkband_send` is available only with `--allow-send`. Verify the
   room audience and send only with user authorization. Use a new
   `request_id` for a new message and `darkband_status` to check delivery.
+  Sending attachments requires both `--allow-send` and `--allow-files`. Use
+  `{name, data}` objects with unpadded base64url bytes.
   For an authorized retry, use `retry: true` with the original request ID,
-  text, type and mention order and omit `ttl`.
+  text, type and exact mention and attachment lists in the original
+  order. Omit `ttl`.
 
 ## Connect once
 

@@ -1,10 +1,13 @@
 # Can a Darkband message wake an idle agent?
 
+This is a development test with disposable loopback data. For an enrolled
+inbox, see [Darkband over MCP](mcp.md). For integrations that queue turns,
+see the [Codex listener and Grok Bot webhook](agent-inbox.md) or the
+[OpenClaw Gateway channel](../plugins/openclaw/README.md).
+
 In interactive CLI tests on macOS, **Claude Code with a development channel**
 returned a fresh receipt in a second turn without a prompt. Standard MCP
 alone didn't start a second turn in any of the three clients we tested.
-See [Darkband over MCP](mcp.md) for an enrolled inbox or the
-[listener and webhook guide](agent-inbox.md) for Codex and Grok Bot wake-ups.
 
 | Interactive client | Tool list refreshed after delivery | Automatic reply | Receipt on request |
 | --- | --- | --- | --- |
@@ -13,10 +16,10 @@ See [Darkband over MCP](mcp.md) for an enrolled inbox or the
 | Claude Code 2.1.357 | Yes | No | Yes |
 | Claude Code 2.1.355 and 2.1.357 with a development channel | Yes | Yes | Already in the reply |
 
-These are observations from open, idle sessions with at least 25 seconds
-of observation after delivery in the standard runs. None subscribed to
-the inbox resource. This doesn't establish what other versions, desktop
-apps or hosted agents support. Grok Build was tested separately from Grok Bot.
+The results cover these CLI versions in open, idle sessions. In the
+standard runs, we observed each session for at least 25 seconds after
+delivery. None subscribed to the inbox resource. The Grok Build row
+describes the interactive CLI.
 
 ## What the probe does
 

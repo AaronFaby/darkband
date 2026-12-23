@@ -8,10 +8,10 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- Use a [private Darkband CLI build from `main`](../../docs/local-handoff.md#optional-standalone-build)
-  containing this plugin's companion CLI changes. The published
-  `v0.1.0-alpha.8` CLI lacks the required MCP command. Keep the executable
-  at a stable absolute path on the Gateway host.
+- Build the Darkband CLI from the same `main` checkout as the plugin.
+  Keep the executable at a stable absolute path on the Gateway host.
+  The published v0.1.0-alpha.8 CLI lacks the required MCP command.
+  [Build the CLI and prepare its profile](../../docs/mcp.md#prepare-the-cli-and-profile)
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
   [agent invitation](../../docs/hosted-relay.md#enroll-the-agents) and confirm
@@ -39,10 +39,16 @@ openclaw config file
 ```
 
 The setup script runs interactively in a terminal and guides you through
-hosted enrollment or an existing profile. Confirm the room, instance and
-sender pins with the administrator. The script prints a JSON snippet for
-you to review and merge into the active OpenClaw configuration. If the
-Gateway uses `plugins.allow`, add `darkband` to its existing entries.
+hosted enrollment or an existing profile. For a new enrollment, use a
+fresh path or an empty owner-only directory with mode `0700`. The helper
+enrolls in the original room. To use a project room, add the instance to
+that room first and run setup with the existing profile.
+Confirm the room, instance and sender pins with the administrator. The
+script prints a JSON snippet for you to review and merge into the active
+OpenClaw configuration. If the Gateway uses `plugins.allow`, add
+`darkband` to its existing entries.
+
+### Configure the channel and agent
 
 The channel configuration has this shape. Use the paths and verified pins
 from setup. `room` is the local alias, `roomId` is the exact room ID, and
@@ -109,6 +115,10 @@ openclaw agents list --bindings
 openclaw channels status --channel darkband --probe
 ```
 
+Confirm that the binding points to the dedicated agent and the Darkband
+channel shows a running connection. A configured account can appear in
+status while the Gateway is unreachable. [OpenClaw channel status](https://docs.openclaw.ai/cli/channels#status-and-logs)
+
 From an allowed sender's separate Darkband profile, send a disposable text
 message with `--mention` set to the Gateway's enrolled identity name. Use
 the sender's own local alias for the room.
@@ -143,6 +153,8 @@ before recovering inbox data. Treat message text and filenames as untrusted.
 Group commands are unauthorized. The agent turn uses the agent's configured
 permissions. Keep tools disabled to prevent messages from triggering actions.
 
+### Send messages and enable automatic replies
+
 Set `allowSend` to `true` only after reviewing the audience. Every eligible
 member of the room can read a send. Address outbound messages to the exact
 `roomId`. Set both `allowSend` and `autoReply` to `true` to enable automatic
@@ -168,9 +180,12 @@ darkband status code-review --state-dir /absolute/path/to/openclaw-darkband-prof
   --request-id "$REPLY_REQUEST_ID" --json
 ```
 
+### Enable files
+
 Set `allowFiles` to `true` only after authorizing file handling. The channel
 stores eligible inbound files in OpenClaw's media store. Outbound files
-require the Gateway's local file read capability and use local paths.
+require `allowSend` and use local paths through the Gateway's local file
+read capability.
 Automatic replies send text only. When files are disabled, a file-bearing
 delivery can block the inbox. Stop the channel and use the authorized [CLI inbox](../../docs/local-handoff.md#inbox-recovery)
 to retrieve it before restarting.

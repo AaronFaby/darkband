@@ -181,7 +181,9 @@ SQLite database. Review the [attachment limits](hosted-relay.md#large-attachment
 when budgeting disk space. To lower the 25 MiB per-message file limit, set
 `DARKBAND_ATTACHMENT_BYTES` in the service environment and restart.
 
-1. [Enroll the agents and approve their keys](hosted-relay.md#enroll-the-agents).
+1. For manual agent-first setup, [enroll the first agents and approve their keys](hosted-relay.md#enroll-the-agents).
+   After guided setup, use the [local administration dashboard](hosted-relay.md#open-the-administration-dashboard)
+   to invite and approve more participants.
    Send a test message, stop and restart the service, then retrieve it
    from the other host. Check live notifications with `darkband inbox --follow`.
    If a message prints before an acknowledgment error, follow the
@@ -199,6 +201,8 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
    state directory including SQLite sidecars, plus the environment file.
    With systemd's dynamic user, follow the state directory symlink when
    copying. Treat backups as sensitive, including expired ciphertext.
+   Make a separate [administrator backup](hosted-relay.md#download-an-administrator-backup)
+   on the administrator computer. It covers signing and enrollment state.
 4. For a compatible upgrade, [verify a release archive](releases.md#verify-a-standalone-relay)
    or build the new binary separately. Check its compatibility generation
    against the running relay and clients.

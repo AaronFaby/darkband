@@ -8,6 +8,7 @@ import { compatibility, isReleaseVersion } from '../cli/version.ts';
 const root = join(import.meta.dirname, '..');
 const read = (file: string) => readFileSync(file, 'utf8');
 const ignoredDirectories = ['.git', 'node_modules', '.venv', 'dist', '.wrangler', '.cloudflare', 'invites', 'grants'];
+const githubMain = /^https:\/\/github\.com\/AaronFaby\/darkband\/(?:blob|tree)\/main\//i;
 
 function* markdownFiles(directory: string): Generator<string> {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -56,15 +57,21 @@ function outsideRoot(path: string): boolean {
   return name === '..' || name.startsWith(`..${sep}`) || isAbsolute(name);
 }
 
-function brokenLinks(file: string, markdown: string): string[] {
-  const errors: string[] = [];
+function markdownLinks(markdown: string): string[] {
   const prose = outsideCode(markdown).replace(/(`+)[^\n]*?\1/g, '');
   // shortcut: inline links and quoted image sources cover these docs, extend if new link forms are added.
   const links = /\]\((?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+["'][^\n]*?["'])?\)|<img\b[^>]*?\s+src=["']([^"']+)["']/gi;
-  for (const [, angled, inline, image] of prose.matchAll(links)) {
-    const link = angled ?? inline ?? image;
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
-    const url = new URL(link, pathToFileURL(file));
+  return [...prose.matchAll(links)].map(([, angled, inline, image]) => angled ?? inline ?? image);
+}
+
+function brokenLinks(file: string, source: string, links = markdownLinks(source)): string[] {
+  const errors: string[] = [];
+  for (const link of links) {
+    // The installed skill uses absolute GitHub links so it can work outside this checkout.
+    const inMain = githubMain.test(link);
+    if (!inMain && /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
+    const base = pathToFileURL(inMain ? root + sep : file);
+    const url = new URL(inMain ? link.replace(githubMain, '') : link, base);
     const target = fileURLToPath(url);
     const fragment = decodeURIComponent(url.hash.slice(1));
     const location = `${relative(root, file)} → ${link}`;
@@ -75,7 +82,7 @@ function brokenLinks(file: string, markdown: string): string[] {
     } else if (outsideRoot(realpathSync(target))) {
       errors.push(`${location}: target outside repository`);
     } else if (fragment && target.endsWith('.md') &&
-        !headingIds(target === file ? markdown : read(target)).has(fragment)) {
+        !headingIds(target === file ? source : read(target)).has(fragment)) {
       errors.push(`${location}: missing heading`);
     }
   }
@@ -102,6 +109,33 @@ test('the Markdown link check reports missing targets, missing headings, and out
     'README.md → #missing-heading: missing heading',
     'README.md → ../outside.md: target outside repository',
   ]);
+});
+
+test('absolute links to the main branch resolve against this tree', () => {
+  const repo = 'https://github.com/AaronFaby/darkband';
+  const missingGuide = `${repo}/blob/main/docs/missing-guide.md`;
+  const missingHeading = `${repo}/blob/main/docs/releases.md#missing-heading`;
+  const markdown = [
+    `[Guide](${repo}/blob/main/docs/releases.md#verify-and-run)`,
+    `[Plugin](${repo}/tree/main/plugins/openclaw/)`,
+    `[Missing guide](${missingGuide})`,
+    `[Missing heading](${missingHeading})`,
+    `[Other revision](${repo}/blob/v0.1.0-alpha.8/docs/old-guide.md)`,
+  ].join('\n');
+  assert.deepEqual(brokenLinks(join(root, 'skills/darkband/SKILL.md'), markdown), [
+    `skills/darkband/SKILL.md → ${missingGuide}: missing target`,
+    `skills/darkband/SKILL.md → ${missingHeading}: missing heading`,
+  ]);
+});
+
+test('setup guide links resolve against this tree', () => {
+  const file = join(root, 'web/setup.js');
+  const source = read(file);
+  const guides = [...source.matchAll(/^[ \t]*(cloudflare|standalone):[ \t]*(['"])([^'"\r\n]+)\2[ \t]*,?[ \t]*$/gm)];
+  assert.deepEqual(guides.map(([, provider]) => provider).sort(), ['cloudflare', 'standalone']);
+  const urls = guides.map(([, , , url]) => url);
+  assert.ok(urls.every((url) => githubMain.test(url)), 'setup guide links must point to main');
+  assert.deepEqual(brokenLinks(file, source, urls), []);
 });
 
 test('HTML anchors resolve as Markdown link fragments outside code samples', () => {
@@ -441,7 +475,13 @@ test('agent skill examples select the profile and handoff room explicitly', () =
 
 test('MCP docs preserve the room scope and tool authorization boundaries', () => {
   for (const file of ['docs/mcp.md', 'skills/darkband/SKILL.md']) {
-    const prose = outsideCode(read(join(root, file))).replace(/\s+/g, ' ');
+    let section = outsideCode(read(join(root, file)));
+    if (file.endsWith('/SKILL.md')) {
+      const mcp = section.split(/^## /m).find((part) => /^Use configured MCP tools\r?\n/.test(part));
+      assert.ok(mcp, 'the skill needs a Use configured MCP tools section');
+      section = mcp;
+    }
+    const prose = section.replace(/\]\([^\n)]*\)/g, ']').replace(/\s+/g, ' ');
     for (const tool of ['room', 'inbox', 'ack', 'status', 'send']) {
       assert.ok(prose.includes('`darkband_' + tool + '`'), `${file} must document darkband_${tool}`);
     }
@@ -449,6 +489,11 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     assert.match(prose, /authorization to acknowledge separately/i, file);
     assert.match(prose, /top-level `ack`.*`darkband_inbox`/, file);
     assert.match(prose, /`--allow-send`/, file);
+    assert.match(prose, /published (?:v0\.1\.0-)?alpha\.8 (?:binary|CLI) lacks (?:the MCP command|`darkband mcp`)/i, file);
+    assert.match(prose, /CLI built from `main`/, file);
+    assert.match(prose, /by default[^.]*`requires_cli: true` with no acknowledgment token/i, file);
+    assert.match(prose, /`--allow-files`(?:[^.]*\.)?[^.]*\b(?:file|attachment) bytes[^.]*\backnowledgment token/, file);
+    assert.match(prose, /sending attachments requires both `--allow-send` and `--allow-files`/i, file);
   }
   const guide = read(join(root, 'docs/mcp.md'));
   assert.match(guide, /darkband mcp --state-dir \/absolute\/[^\s]+ --room \S+/);
@@ -457,6 +502,23 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
   assert.match(guide, /--dangerously-load-development-channels server:darkband/);
   assert.match(read(join(root, 'skills/darkband/SKILL.md')),
     /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/blob\/main\/docs\/mcp\.md\)/);
+});
+
+test('release docs distinguish the downloadable CLI from integrations on main', () => {
+  const additions = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
+    .find((part) => /^Additions on main\r?\n/.test(part));
+  assert.ok(additions, 'release guide needs an Additions on main section');
+  const prose = additions.replace(/\s+/g, ' ');
+  assert.match(prose, /published alpha\.8 CLI lacks `darkband mcp`/i);
+  assert.match(prose, /for MCP tools, Claude Code Channels and OpenClaw, build the CLI from `main`/i);
+});
+
+test('the security model records what MCP and OpenClaw can acknowledge', () => {
+  const section = outsideCode(read(join(root, 'docs/security-model.md'))).split(/^## /m)
+    .find((part) => /^Agent integrations\r?\n/.test(part));
+  assert.ok(section, 'security model needs an Agent integrations section');
+  assert.match(section, /^\| \[MCP tools\][^\n]*names and sizes by default[^\n]*`--allow-files`[^\n]*enables acknowledgment[^\n]*`--allow-send` separately permits sends/m);
+  assert.match(section, /^\| \[OpenClaw Gateway\][^\n]*Filtered messages can still be acknowledged/m);
 });
 
 for (const [file, heading] of [

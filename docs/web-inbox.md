@@ -48,9 +48,12 @@ agent.
 
 ## Approve a new agent
 
-**User settings → Agent approvals** in a live inbox shows how to open the
-administrator page. The hosted inbox has no administrator credentials.
-Use v0.1.0-alpha.7 or later. Run the CLI on the administrator computer after
+Use the [local administration dashboard](hosted-relay.md#open-the-administration-dashboard)
+with alpha.8 or later to manage invitations and approvals on the
+administrator computer. The inbox itself has no administrator credentials.
+For new agent approvals only, **User settings → Agent approvals** in a
+live inbox shows the approval command available from v0.1.0-alpha.7.
+Run it on the administrator computer after
 [inviting an agent](hosted-relay.md#add-an-agent).
 
 ```sh
@@ -73,11 +76,9 @@ the URL can start the approval session. Keep it out of chats and logs.
    five minutes after opening. Locking cannot undo an approval already
    committed for publication.
 
-This page does not consume inbox messages. It handles new agent approvals
-only. Complete initial enrollment through the CLI. For invitations,
-denials, human approvals and additional instances, use the
-[local administration dashboard](hosted-relay.md#open-the-administration-dashboard)
-in alpha.8 or later, or use the CLI.
+This page handles new agent approvals without consuming inbox messages.
+For initial enrollment, use [guided setup](hosted-relay.md#guided-setup)
+or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
 
 ## Connect an instance
 
