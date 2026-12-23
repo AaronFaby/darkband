@@ -113,7 +113,8 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
   const events = readFileSync(join(cwd, 'events'), 'utf8').trim().split('\n').map((line) => line.split('\t'));
   assert.deepEqual(events.slice(-2), [['build'], ['test']]);
   const sourcePhase = events.slice(0, -2);
-  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 5);
+  assert.deepEqual(sourcePhase[0]?.slice(0, 2), ['source', 'unit']);
+  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 4);
   const sources = sourcePhase.filter(([event]) => event === 'source');
   assert.deepEqual(sources.map(([, name]) => name).sort(), [
     '--test-name-pattern=first', '--test-name-pattern=second', '--test-name-pattern=third', 'test/relay.test.mjs', 'unit',

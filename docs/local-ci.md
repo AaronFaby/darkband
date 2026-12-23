@@ -41,7 +41,8 @@ The full suite includes TypeScript checks, Node and Python tests, headless
 Chromium, the demo, SDK interoperability, local and hosted relay tests,
 a Worker build, dry run and startup check, the standalone CLI build,
 isolated self-test and packaged CLI tests. Allow several minutes per
-branch. Each parallel source test group gets its own home and temporary
+branch. The unit and browser checks finish before the CLI groups run in
+parallel to reduce timeouts under load. Each group gets its own home and temporary
 directory. Packaging starts after all source groups finish. The Worker
 runs locally. No Cloudflare deployment is needed.
 

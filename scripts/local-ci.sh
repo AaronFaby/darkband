@@ -121,10 +121,10 @@ for file in test/hosted-*.test.mjs; do
   if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
 done
 
-run_source_check 0 unit unit_checks &
-workers=("$!")
+# The unit suite already runs eight files concurrently. Keep it off the CLI deadlines.
+run_source_check 0 unit unit_checks
 run_source_check 1 local test_shard local "${local_files[@]}" &
-workers+=("$!")
+workers=("$!")
 for i in "${!patterns[@]}"; do
   run_source_check "$((i + 2))" "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
