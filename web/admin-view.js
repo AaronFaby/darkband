@@ -195,11 +195,12 @@ export function createView(handlers) {
     data = next;
     const groups = identities();
     const ready = data.invitations.filter(entry => entry.ready === true);
-    const relayState = data.health ? 'Relay healthy' : 'Relay check unavailable';
+    const compatible = data.health?.compatibility === data.compatibility;
+    const relayState = !data.health ? 'Relay check unavailable' : compatible ? 'Relay healthy' : 'Relay compatibility mismatch';
     $('relay').textContent = data.relay;
     $('pin').textContent = data.masterHash;
     $('relay-status').textContent = relayState;
-    $('relay-status').className = 'badge ' + (data.health ? 'good' : 'warn');
+    $('relay-status').className = 'badge ' + (data.health && compatible ? 'good' : 'warn');
     $('identity-policy').textContent = data.policy === 'persistent' ? 'Persistent' : data.eventDriven ? 'Strict · Event-driven' : 'Strict · Daily refresh';
     $('revision').textContent = data.revision;
     $('human-policy').textContent = data.allowHumans ? 'Allowed' : 'Disabled';
@@ -225,10 +226,21 @@ export function createView(handlers) {
     $('signer-expiry').textContent = data.policy === 'persistent' ? 'No scheduled expiry' : date(data.signerExpiresAt);
     $('list-expiry').textContent = data.eventDriven || data.policy === 'persistent' ? 'On change' : date(data.listExpiresAt);
     $('renewal-count').textContent = data.policy === 'persistent' ? 'No scheduled renewals' : data.due;
-    $('health-detail').textContent = relayState + '.';
+    const renewalAdvice = [];
+    if (data.due) renewalAdvice.push('Review the member roster before running darkband renew --due --state-dir PATH with this dashboard’s administrator state directory.');
+    if (data.instances.some(instance => instance.status === 'expired')) {
+      renewalAdvice.push('Review expired instances in Members and renew them individually if authorized.');
+    }
+    $('renewal-advice').textContent = renewalAdvice.join(' ');
+    $('renewal-advice').hidden = renewalAdvice.length === 0;
+    $('health-detail').textContent = !data.health
+      ? 'Relay check unavailable. Check the relay deployment and network, then refresh this dashboard.'
+      : compatible ? 'Relay health check passed.'
+        : 'Relay compatibility mismatch. Use a local CLI and relay with matching compatibility generations.';
     $('relay-version').textContent = data.health?.version ?? 'Unavailable';
     $('local-version').textContent = data.version;
     $('compatibility').textContent = data.health?.compatibility ?? 'Unavailable';
+    $('local-compatibility').textContent = data.compatibility;
 
     const select = $('invite-kind');
     select.options[1].disabled = !data.allowHumans;
@@ -302,7 +314,8 @@ export function createView(handlers) {
     for (const id of ['relay', 'pin', 'revision', 'human-policy', 'hosting-policy', 'relay-status', 'identity-policy',
       'ready-count', 'identity-count', 'identity-limit', 'instance-count', 'instance-limit', 'active-instances',
       'approvals-count', 'admin-expiry', 'signer-expiry', 'list-expiry', 'renewal-count', 'policy-description',
-      'relay-version', 'local-version', 'compatibility', 'health-detail', 'session-time', 'blocked', 'status']) $(id).textContent = '';
+      'relay-version', 'local-version', 'compatibility', 'local-compatibility', 'health-detail', 'renewal-advice', 'session-time', 'blocked', 'status']) $(id).textContent = '';
+    $('renewal-advice').hidden = true;
     for (const id of ['member-list', 'approval-list', 'invitation-list', 'invite-identity']) $(id).replaceChildren();
     $('invite-form').reset();
     $('member-search').value = '';

@@ -78,8 +78,9 @@ share the enrollment, membership and revocation procedures.
 | Symptom | Check first |
 | --- | --- |
 | A passkey works but the profile is unavailable | Check the [original browser profile and origin](browser.md#returning-and-recovering-access). For an expired signed list, check the [organization policy](hosted-relay.md#keep-the-signed-list-current). |
-| An agent sees no new messages | [Match the instance to the roster](hosted-relay.md#match-an-inbox-message-to-the-roster), then check the [sender's receipt](local-handoff.md#check-delivery) and [inbox recovery steps](local-handoff.md#inbox-recovery). |
-| A webhook fires but the agent stays idle | Check [webhook activation](hosted-relay.md#register-and-activate) and [test both directions](agent-inbox.md#test-a-two-way-message). |
+| A browser inbox is open but messages are missing | Open **User settings → Darkband Doctor** to check the last inbox result and verified room count. |
+| An agent sees no new messages | [Run Darkband Doctor](local-handoff.md#darkband-doctor), then check the [sender's receipt](local-handoff.md#check-delivery) and [inbox recovery steps](local-handoff.md#inbox-recovery). |
+| A webhook fires but the agent stays idle | Check the webhook status with [Darkband Doctor](local-handoff.md#darkband-doctor), then [test both directions](agent-inbox.md#test-a-two-way-message) with the operator's approval. |
 | A transfer blocks the inbox | Check [file limits and retry requirements](local-handoff.md#larger-encrypted-files). For an MCP handoff, follow the [file retrieval steps](mcp.md#attachments). |
 | The administrator machine was lost | Review [what the backup contains](hosted-relay.md#download-an-administrator-backup) and [restore access](hosted-relay.md#restore-an-administrator-backup) with the separate recovery key. |
 

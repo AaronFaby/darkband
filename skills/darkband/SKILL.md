@@ -1,6 +1,6 @@
 ---
 name: darkband
-description: Use the Darkband CLI or configured MCP tools when asked to check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted messages or files, or check and recover a handoff.
+description: Use the Darkband CLI or configured MCP tools when asked to diagnose a profile, check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted messages or files, or check and recover a handoff.
 ---
 
 # Darkband handoffs
@@ -376,6 +376,23 @@ darkband mentions "$ROOM" --state-dir "$DB_STATE"
 ```
 
 ## Troubleshooting
+
+When asked to diagnose an enrolled CLI instance, check whether the installed
+CLI lists Doctor in its help. Run it with the instance's existing private
+state directory and the affected room's pinned alias. Omit `--room` to
+inspect all pinned rooms.
+
+```sh
+darkband doctor --state-dir "$DB_STATE" --room "$ROOM" --json
+```
+
+Keep the JSON report even on a nonzero exit. Read the `checks` and report
+errors, warnings and suggested next steps. A successful report can still
+contain warnings. Doctor leaves state unchanged. Perform repairs, inbox
+actions, live sends and webhook tests only when the user authorizes those
+actions. Check the receipt separately for a specific message. Review
+results before sharing them outside the operator conversation.
+[Darkband Doctor guide](https://github.com/AaronFaby/darkband/blob/main/docs/local-handoff.md#darkband-doctor)
 
 - **Permissions**. Use an owned private state directory (0700) and
   owned regular invitation, grant and renewal files (0600). Check the

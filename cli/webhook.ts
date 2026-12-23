@@ -23,25 +23,32 @@ export async function webhookCommand(db: DatabaseSync, enrollment: Enrollment, a
       input = { action, url, secret };
     }
   }
-  const result = await post(root, 'webhook', input);
-  if (!result || typeof result.configured !== 'boolean') throw new Error('Invalid webhook response');
-  const bearer = result.auth === 'bearer';
-  if ((result.auth !== undefined && !bearer) || (action === 'add' && (!result.configured || bearer !== Boolean(secretFile)))) {
+  const result = webhookStatus(await post(root, 'webhook', input), root.room.relay);
+  if (action === 'add' && (!result.configured || (result.auth === 'bearer') !== Boolean(secretFile))) {
     throw new Error('Invalid webhook authentication mode');
   }
   if (!result.configured) {
     console.log(json ? '{"configured":false}' : 'No webhook configured.');
     return;
   }
-  const origin = webhookURL(result.origin, root.room.relay).origin;
+  const { origin, active, test, delivery, auth } = result;
+  const bearer = auth === 'bearer';
+  console.log(json ? JSON.stringify(result)
+    : `${origin}${bearer ? ' · bearer' : ''} (${active ? 'active' : 'inactive'}) · test ${test} · delivery ${delivery}`);
+  if (!json && action === 'add') console.log(bearer
+    ? 'Run webhook test to activate. This may start the routine. Any 2xx response activates it.'
+    : 'Configure the receiver with the saved key, then run webhook test to activate.');
+}
+
+export function webhookStatus(result: Record<string, unknown> | undefined, relay: string) {
+  if (!result || typeof result.configured !== 'boolean') throw new Error('Invalid webhook response');
+  if (result.auth !== undefined && result.auth !== 'bearer') throw new Error('Invalid webhook authentication mode');
+  if (!result.configured) return { configured: false } as const;
+  const origin = webhookURL(result.origin, relay).origin;
   const { active, test, delivery } = result;
   if (typeof active !== 'boolean' || ![test, delivery].every(value =>
     typeof value === 'string' && ['none', 'queued', 'delivered', 'failed'].includes(value))) {
     throw new Error('Invalid webhook status');
   }
-  console.log(json ? JSON.stringify({ configured: true, origin, active, test, delivery, auth: result.auth })
-    : `${origin}${bearer ? ' · bearer' : ''} (${active ? 'active' : 'inactive'}) · test ${test} · delivery ${delivery}`);
-  if (!json && action === 'add') console.log(bearer
-    ? 'Run webhook test to activate. This may start the routine. Any 2xx response activates it.'
-    : 'Configure the receiver with the saved key, then run webhook test to activate.');
+  return { configured: true, origin, active, test, delivery, auth: result.auth } as const;
 }

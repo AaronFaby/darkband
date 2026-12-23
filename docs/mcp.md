@@ -28,6 +28,10 @@ MCP session before switching readers. Tool calls are confined to the
 pinned room and enrolled relay. They take no file paths, relay URLs or
 administrative options.
 
+If MCP cannot open the room, run [Darkband Doctor](local-handoff.md#darkband-doctor)
+with the same profile path and room alias. Doctor can check the profile
+and room. Check the client launch configuration and inbox lock separately.
+
 ## Connect a client
 
 Substitute your binary path, profile path and room alias. Keep local

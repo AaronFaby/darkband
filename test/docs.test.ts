@@ -471,6 +471,18 @@ test('agent skill examples select the profile and handoff room explicitly', () =
       assert.match(command, /^darkband (?:send|status) "\$ROOM"(?:\s|$)/, command);
     }
   }
+  assert.ok(commands.some((command) => command.startsWith('darkband doctor ')
+    && /\s--room "\$ROOM"(?:\s|$)/.test(command) && /\s--json(?:\s|$)/.test(command)),
+  'Missing room-scoped Doctor JSON example');
+});
+
+test('agent skill preserves diagnostic reports and authorizes follow-up separately', () => {
+  const skill = read(join(root, 'skills/darkband/SKILL.md'));
+  const section = outsideCode(skill).split(/^## /m).find((part) => /^Troubleshooting\r?\n/.test(part));
+  assert.ok(section, 'the skill needs Troubleshooting guidance');
+  const prose = section.replace(/\s+/g, ' ');
+  assert.match(prose, /Keep the JSON report even on a nonzero exit/i);
+  assert.match(prose, /Perform repairs, inbox actions, live sends and webhook tests only when the user authorizes those actions/i);
 });
 
 test('MCP docs preserve the room scope and tool authorization boundaries', () => {

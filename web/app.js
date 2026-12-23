@@ -37,6 +37,7 @@ let idleTimer;
 let toastTimer;
 let pollFailures = 0;
 let polling = false;
+let inboxCheck = 'checking';
 let queue = Promise.resolve();
 let apiAbort = new AbortController();
 let lastActivity = 0;
@@ -217,6 +218,9 @@ function lock(message, revoke = true) {
   for (const id of ['settings-profile-name', 'settings-instance', 'settings-relay']) $(id).replaceChildren();
   settingsOpen = false;
   $('settings-page').hidden = true;
+  $('inbox-doctor').hidden = true;
+  inboxCheck = 'checking';
+  for (const id of ['inbox-doctor-status', 'inbox-doctor-rooms', 'inbox-doctor-sends']) $(id).textContent = '';
   $('open-settings').removeAttribute('aria-current');
   $('message-search').hidden = true;
   $('message-search-toggle').setAttribute('aria-expanded', 'false');
@@ -334,7 +338,28 @@ function openSettings(open) {
   roomsOpen = false;
   if (open) $('open-settings').setAttribute('aria-current', 'page');
   else $('open-settings').removeAttribute('aria-current');
+  renderDoctor();
   showLayout(open ? 'settings-title' : phone.matches ? 'show-rooms' : 'open-settings');
+}
+
+function renderDoctor() {
+  if (mode !== 'live' || !settingsOpen) return;
+  const messages = {
+    checking: 'Waiting for the first inbox check.',
+    ready: 'The latest inbox check succeeded.',
+    projects: 'Some project rooms are unavailable. Refresh the room list and ask a project administrator to check your access if the issue persists.',
+    files: 'A delivery is blocked on file verification. Return to the inbox to review the file warning.',
+    busy: 'The inbox is busy and will retry. Close other readers using this profile if the issue persists.',
+    reconnecting: native
+      ? 'The inbox is retrying. Check your network and ask your administrator to verify the relay if the issue persists.'
+      : 'The inbox is retrying. Check the terminal running darkband web if the issue persists.',
+  };
+  const status = $('inbox-doctor-status');
+  const message = messages[inboxCheck];
+  if (status.textContent !== message) status.textContent = message;
+  $('inbox-doctor-rooms').textContent = workspace.rooms.length;
+  const sends = entries.filter(record => record.outgoing && record.error && !record.receipt).length;
+  $('inbox-doctor-sends').textContent = sends ? `${sends}. Review the affected messages in their rooms.` : '0';
 }
 
 function toggleDetails(open, focus) {
@@ -1368,7 +1393,10 @@ async function sendRecord(record, retry = false) {
     }
   } finally {
     record.sending = false;
-    if (!signal.aborted && active() && record.room_id === selected) renderThread();
+    if (!signal.aborted && active()) {
+      if (record.room_id === selected) renderThread();
+      renderDoctor();
+    }
   }
 }
 
@@ -1495,6 +1523,7 @@ function applyRooms(data, initial = false) {
     $(roomsOpen && phone.matches ? 'room-query' : 'room-title').focus();
   }
   checkProjectControls();
+  renderDoctor();
   if (!initial && mode === 'live' && changed) void updateHistory();
 }
 
@@ -1991,6 +2020,7 @@ async function poll() {
     if (record?.files_declined) declinedFile = undefined;
     $('file-blocked').hidden = !blockedFile;
     if (blockedFile) {
+      inboxCheck = 'files';
       const room = workspace.rooms.find(room => room.id === blockedFile.room);
       $('file-problem').textContent = 'Could not verify files in ' + (room?.alias || 'a room') + ' at sequence ' +
         blockedFile.seq + '. Retrying automatically. Declining permanently skips these files on this device.';
@@ -2038,16 +2068,19 @@ async function poll() {
     ack = next;
     if (next) delay = 180;
     pollFailures = 0;
+    inboxCheck = partial ? 'projects' : 'ready';
     connection(partial ? 'Relay connected · project rooms unavailable'
       : native ? 'Relay connected' : 'Local Darkband connected', partial ? 'offline' : 'online');
   } catch (error) {
     if (!signal.aborted && mode === 'live') {
+      inboxCheck = error.status === 409 ? 'busy' : 'reconnecting';
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
       delay = Math.min(60000, 10000 * ++pollFailures);
     }
   } finally {
     if (!signal.aborted) {
       polling = false;
+      renderDoctor();
       schedulePoll(delay);
     }
   }
@@ -2120,6 +2153,7 @@ function startApp(data) {
   $('history-settings').hidden = mode !== 'live';
   $('settings-approvals').hidden = mode !== 'live';
   $('settings-profile-details').hidden = mode !== 'live';
+  $('inbox-doctor').hidden = mode !== 'live';
   $('settings-demo-note').hidden = mode !== 'demo';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'

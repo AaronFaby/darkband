@@ -48,6 +48,12 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   const hook = ['--state-dir', 'reviewer', 'webhook'];
   const list = async () => JSON.parse(await cli([...hook, 'list', '--json']));
   await cli([...hook, 'list'], { failure: /HTTP 404, webhooks_unavailable/ });
+  const doctor = async () => {
+    const output = await cli(['--state-dir', 'reviewer', 'doctor', '--json']);
+    assert.doesNotMatch(output, /bot.example.com|\/wake/);
+    return JSON.parse(output).checks.find(c => c.name === 'webhook');
+  };
+  assert.equal((await doctor()).status, 'info');
   await restricted.stop();
   const relay = await start();
   const add = [...hook, 'add', 'https://bot.example.com/wake'];
@@ -59,11 +65,13 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.equal(Buffer.from(JSON.parse(readFileSync(path)).secret, 'base64url').length, 32);
   assert.deepEqual(saved, { configured: true, origin: 'https://bot.example.com', active: false, test: 'none', delivery: 'none' });
+  assert.equal((await doctor()).status, 'warning');
   assert.deepEqual(await list(), saved);
   await cli([...add, '--out', 'reviewer/key.json'], { failure: /already exists/ });
   assert.deepEqual(JSON.parse(await cli(['--state-dir', 'author', 'webhook', 'list', '--json'])), { configured: false });
   await cli([...hook, 'test']);
   await eventually(async () => (await list()).active, 'Webhook did not activate');
+  assert.equal((await doctor()).status, 'ok');
   await relay.stop();
   await start();
   assert.equal((await list()).test, 'delivered');
