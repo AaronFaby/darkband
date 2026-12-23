@@ -54,7 +54,9 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   git('config', `url.${rewrittenBase}.insteadOf`, 'https://github.com/');
   assert.equal(git('remote', 'get-url', '--push', 'origin'), url);
   writeFileSync(join(cwd, 'snapshot'), 'first\n');
-  git('add', 'snapshot');
+  mkdirSync(join(cwd, 'test'));
+  writeFileSync(join(cwd, 'test/docs.test.ts'), "import test from 'node:test';\ntest('fixture docs check', () => {});\n");
+  git('add', 'snapshot', 'test/docs.test.ts');
   git('commit', '-qm', 'First');
   const first = git('rev-parse', 'HEAD');
   writeFileSync(join(cwd, 'snapshot'), 'second\n');
@@ -182,13 +184,16 @@ fi
   }
   git('restore', 'snapshot');
   git('update-ref', 'refs/remotes/origin/main', second);
+  const beforeEmptyDiff = log('suite-log');
+  pushCandidate(second, 'empty-diff');
+  assert.deepEqual(log('suite-log'), [...beforeEmptyDiff, 'full second']);
+
   const docs = commitFiles({
     'README.md': '# Darkband\n',
     'CONTRIBUTING.md': '# Contributing\n',
     'docs/README.md': '# Docs\n',
     'plugins/openclaw/README.md': '# OpenClaw\n',
     'skills/darkband/SKILL.md': '# Skill\n',
-    'test/docs.test.ts': '// Docs tests\n',
   });
   mock('tip', docs);
   git('update-ref', '-d', 'refs/remotes/origin/main');
@@ -216,6 +221,11 @@ fi
   const beforeWhitespace = log('suite-log');
   assert.match(pushCandidate(whitespace, 'bad-whitespace', false).stderr, /trailing whitespace/i);
   assert.deepEqual(log('suite-log'), beforeWhitespace);
+
+  git('switch', '--detach', docs);
+  const changedDocsTest = commitFiles({ 'test/docs.test.ts': '// No docs tests\n' });
+  pushCandidate(changedDocsTest, 'changed-docs-test');
+  assert.equal(log('suite-log').at(-1), 'full second');
 
   git('switch', '--detach', docs);
   commitFiles({ 'snapshot': 'changed code\n' });

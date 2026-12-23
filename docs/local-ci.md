@@ -23,17 +23,17 @@ diff, so a docs commit on top of a code change still gets full CI.
 The required GitHub status stays `ci/local-macos`. Its description
 identifies the suite that passed, including on a reporting retry.
 
-**Docs** runs `git diff --check` and
-`node --test test/docs.test.ts test/wire-freeze.test.ts` without installing
-dependencies. Every changed path must be a regular, non-executable file
+**Docs** runs `git diff --check`, then executes `test/docs.test.ts` and
+`test/wire-freeze.test.ts` separately with Node 24 without installing
+dependencies. Each file must report at least one test.
+Every changed path must be a regular, non-executable file
 in this list, including both sides of a rename.
 
 - `README.md`, `CONTRIBUTING.md` or `SECURITY.md` at the repository root
 - Markdown files ending in `.md` under `docs/`
 - `plugins/openclaw/README.md` or `skills/darkband/SKILL.md`
-- `test/docs.test.ts`
 
-**Full** runs for all other changes, including CI scripts, dependencies,
+**Full** runs for all other changes, including test files, CI scripts, dependencies,
 images and mixed branches. Missing or ambiguous merge bases and empty
 diffs also select full CI. A failed docs check blocks the push.
 

@@ -41,7 +41,7 @@ docs_only() {
       *) return 1 ;;
     esac
     case $path in
-      README.md|CONTRIBUTING.md|SECURITY.md|docs/*.md|plugins/openclaw/README.md|skills/darkband/SKILL.md|test/docs.test.ts) ;;
+      README.md|CONTRIBUTING.md|SECURITY.md|docs/*.md|plugins/openclaw/README.md|skills/darkband/SKILL.md) ;;
       *) return 1 ;;
     esac
   done < "$changes"

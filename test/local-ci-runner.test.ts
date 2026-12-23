@@ -13,20 +13,26 @@ test('documentation CI runs only the docs and reference tests and propagates fai
   writeFileSync(node24, `#!/bin/bash
 set -eu
 if [[ $1 == -p ]]; then echo 24; exit; fi
-[[ $# == 3 && $1 == --test && $2 == test/docs.test.ts && $3 == test/wire-freeze.test.ts ]]
+[[ $# == 2 && $1 == --test-reporter=tap ]]
+echo "$2" >> calls
+if [[ $2 == "$EMPTY_FILE" ]]; then echo '# tests 0'; else echo '# tests 1'; fi
 exit "$DOCS_TEST_STATUS"
 `, { mode: 0o755 });
 
   const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
-  for (const status of [0, 19]) {
+  const files = ['test/docs.test.ts', 'test/wire-freeze.test.ts'];
+  for (const [status, empty] of [[0, ''], [19, ''], [0, files[0]], [0, files[1]]] as const) {
+    writeFileSync(join(cwd, 'calls'), '');
     const result = spawnSync('/bin/bash', [runner, 'docs'], {
       cwd, encoding: 'utf8', timeout: 10_000,
       // Only Node 24 exists in this fixture, so entering the full suite fails.
-      env: { PATH: '/usr/bin:/bin', HOME: cwd, DARKBAND_CI_HOME: cwd, DOCS_TEST_STATUS: String(status) },
+      env: { PATH: '/usr/bin:/bin', HOME: cwd, DARKBAND_CI_HOME: cwd, DOCS_TEST_STATUS: String(status), EMPTY_FILE: empty },
     });
     assert.ifError(result.error);
-    assert.equal(result.status, status, result.stdout + result.stderr);
-    assert.equal(result.stdout.includes('documentation checks passed'), status === 0);
+    assert.equal(result.status, empty ? 1 : status, result.stdout + result.stderr);
+    assert.deepEqual(readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n'),
+      status || empty === files[0] ? files.slice(0, 1) : files);
+    assert.equal(result.stdout.includes('documentation checks passed'), !empty && status === 0);
   }
 });
 
