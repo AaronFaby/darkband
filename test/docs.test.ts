@@ -512,8 +512,14 @@ test('alpha.9 bundles MCP and installs OpenClaw separately from the matching rel
   assert.match(prose, /`--claude-channel` and opt in on the Claude Code side/);
   assert.match(prose, /Install the plugin separately from the tagged source that matches the CLI release/);
   const plugin = read(join(root, 'plugins/openclaw/README.md'));
-  assert.match(plugin, /git clone --branch v0\.1\.0-alpha\.9 https:\/\/github\.com\/AaronFaby\/darkband\.git\ncd darkband\ngit rev-parse HEAD/);
-  assert.match(plugin, /openclaw plugins install --link \.\/plugins\/openclaw/);
+  assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
+  assert.ok(plugin.includes([
+    'test -n "${commit:-}" &&',
+    'git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&',
+    'cd darkband-alpha.9-source &&',
+    'test "$(git rev-parse HEAD)" = "$commit" &&',
+    'openclaw plugins install --link ./plugins/openclaw &&',
+  ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');
 });
 
 test('the security model records what MCP and OpenClaw can acknowledge', () => {

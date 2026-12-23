@@ -16,7 +16,7 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
   the relay, organization and enrollment fingerprint with them. An existing
   enrolled profile works if it is dedicated to this Gateway and already has
   the room pinned. Keep the profile outside the checkout and accessible
-  only to the Gateway's OS account.
+  only to the Gateway's OS account. See [MCP profile preparation](../../docs/mcp.md#prepare-the-cli-and-profile).
 
 The Gateway's child process holds the profile's exclusive inbox lock. Stop
 any other CLI reader, web inbox, MCP client or bridge using that profile
@@ -26,21 +26,20 @@ before starting the channel. Use a separate enrollment for another reader.
 
 Install the plugin separately from the Darkband checkout at
 `v0.1.0-alpha.9`. Run the following commands on the Gateway host with
-its OpenClaw profile. Keep the checkout at a stable path. Before installing,
-check that `git rev-parse HEAD` matches the source commit verified in the
-CLI archive's attestation.
+its OpenClaw profile. Keep the checkout at a stable path. After the
+[CLI verification commands](../../docs/releases.md#verify-and-run) succeed,
+keep the same shell so `$commit` contains the source commit from the
+verified attestation. The checkout must match that commit before installation.
 Review the local-source and capability prompts. OpenClaw lists `darkband`
 as a channel and asks to allow it to supply turn input. [OpenClaw local plugin installation](https://docs.openclaw.ai/cli/plugins/install)
 
 ```sh
-git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git
-cd darkband
-git rev-parse HEAD
-```
-
-```sh
-openclaw plugins install --link ./plugins/openclaw
-node plugins/openclaw/setup.mjs
+test -n "${commit:-}" &&
+git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&
+cd darkband-alpha.9-source &&
+test "$(git rev-parse HEAD)" = "$commit" &&
+openclaw plugins install --link ./plugins/openclaw &&
+node plugins/openclaw/setup.mjs &&
 openclaw config file
 ```
 

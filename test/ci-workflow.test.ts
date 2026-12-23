@@ -27,8 +27,8 @@ function localJob(): string {
   return workflow.slice(start, end);
 }
 
-function topLevelHostedCliNames(): string[] {
-  const source = readFileSync(join(root, 'test/hosted-cli.test.mjs'), 'utf8');
+function topLevelNames(file: string): string[] {
+  const source = readFileSync(join(root, file), 'utf8');
   return [...source.matchAll(/^test\(\s*(['"])([^'"]+)\1(?:\s*\+\s*transport)?/gm)].map((match) => match[2]);
 }
 
@@ -51,6 +51,11 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
   assert.match(release, /^ +ARCHIVE_SUFFIX: \$\{\{ github.ref_name \}\}-\$\{\{ matrix.platform \}\}\.tar\.gz$/m);
   assert.match(release, /^ +subject-path: dist\/release\/\*\.tar\.gz$/m);
   assert.match(release, /^ +path: dist\/release\/\*\.tar\.gz$/m);
+  const integrations = topLevelNames('test/send.test.mjs').filter(name => /^(MCP |OpenClaw )/.test(name));
+  const tap = integrations.map((name, i) => `ok ${i + 1} - ${name}`);
+  const missing = integrations.find(name => name.startsWith('OpenClaw '));
+  assert.ok(missing);
+  const substituted = tap.join('\n').replace(missing, 'MCP unrelated test');
   // Run the workflow's real tar commands with stand-ins for the toolchain and executables.
   const setup = `
     mkdir -p dist relay scripts test-vectors bin
@@ -68,7 +73,7 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
           [[ "$DARKBAND_BIN" == "$extracted/darkband" && -x "$DARKBAND_BIN" ]] || return 1
           [[ "$3" == '--test-name-pattern=^(MCP |OpenClaw )' && "$4" == test/send.test.mjs ]] || return 1
           touch integrations-ran
-          echo "# pass $INTEGRATION_PASSES" ;;
+          printf '%s\\n' "$INTEGRATION_TAP" ;;
         test/hosted-standalone.test.mjs) test -x "$DARKBAND_RELAY_RELEASE/dist/darkband-relay" && test -x "$DARKBAND_BIN" ;;
         *) return 1 ;;
       esac
@@ -82,7 +87,7 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const linux = platform.startsWith('linux-');
     const suffix = `v1.2.3-${platform}.tar.gz`;
     const env = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
-      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_PASSES: '5', ARCHIVE_SUFFIX: suffix };
+      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_TAP: tap.join('\n'), ARCHIVE_SUFFIX: suffix };
     const args = ['-eo', 'pipefail', '-c', setup + script];
     execFileSync('bash', args, { cwd, env });
     assert.ok(readdirSync(cwd).includes('integrations-ran'), platform);
@@ -90,13 +95,13 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const cli = `darkband-${suffix}`;
     const relay = `darkband-relay-${suffix}`;
     assert.deepEqual(readdirSync(dir).sort(), linux ? [relay, cli] : [cli]);
-    if (!linux) {
-      const incomplete = mkdtempSync(join(cwd, 'incomplete-'));
-      const result = spawnSync('bash', args, { cwd: incomplete, env: { ...env, INTEGRATION_PASSES: '4' } });
-      assert.ok(readdirSync(incomplete).includes('integrations-ran'));
-      assert.equal(result.status, 1, 'An incomplete packaged integration run must block release');
-      continue;
-    }
+    // Keep the pass count unchanged while replacing the OpenClaw case.
+    const incomplete = mkdtempSync(join(cwd, 'incomplete-'));
+    const result = spawnSync('bash', args, { cwd: incomplete, encoding: 'utf8',
+      env: { ...env, INTEGRATION_TAP: substituted } });
+    assert.equal(result.status, 1, platform);
+    assert.ok(result.stdout.includes('Missing packaged test: ' + missing), platform);
+    if (!linux) continue;
     const members = execFileSync('tar', ['-tzf', join(dir, relay)], { encoding: 'utf8' }).trim().split('\n');
     assert.deepEqual(members.sort(), [
       'dist/darkband-relay', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt', 'licenses/',
@@ -164,7 +169,7 @@ test('CI local matrix covers every npm run test:local file', () => {
 test('hosted-cli name-pattern shards partition every top-level case', () => {
   const patterns = [...localJob().matchAll(/^\s+pattern:\s*(.+)\s*$/gm)].map((match) => match[1].trim());
   assert.equal(patterns.length, 3);
-  const names = topLevelHostedCliNames();
+  const names = topLevelNames('test/hosted-cli.test.mjs');
   assert.ok(names.length >= 3, 'hosted-cli tests');
   const hits = names.map((name) => patterns.filter((pattern) => new RegExp(pattern).test(name)));
   for (const [index, matched] of hits.entries()) {
