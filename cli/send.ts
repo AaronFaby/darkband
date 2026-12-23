@@ -121,11 +121,15 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
   return { payload, digest, mentions, size };
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[]): Promise<SendInput> {
+function validateMentions(type: Payload['type'], mentions: readonly string[]) {
   if (mentions.length && type !== 'text/plain') throw new Error('--mention requires text/plain');
   if (mentions.some(name => !/^[a-z][a-z0-9-]{0,20}$/.test(name)) || new Set(mentions).size !== mentions.length) {
     throw new Error('--mention requires distinct member names without @');
   }
+}
+
+async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[]): Promise<SendInput> {
+  validateMentions(type, mentions);
   const chunks: Buffer[] = [];
   let length = 0;
   try {
@@ -150,7 +154,7 @@ function savedSend(db: DatabaseSync, room: string, id: string): SendRecord | und
   return db.prepare('SELECT * FROM sends WHERE room_id = ? AND request_id = ?').get(room, id) as unknown as SendRecord | undefined;
 }
 
-function pinnedRoom(db: DatabaseSync, alias: string): PinnedRoom {
+export function pinnedRoom(db: DatabaseSync, alias: string): PinnedRoom {
   const row = db.prepare('SELECT * FROM rooms WHERE alias = ?').get(alias) as unknown as PinnedRoom | undefined;
   if (!row) throw new Error('No room is pinned under that alias');
   return row;
@@ -314,12 +318,14 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
 }
 
 export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string,
-  retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number) {
+  retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number,
+  mentions: readonly string[] = []) {
+  validateMentions(type, mentions);
   const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
     if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
     const buffer = Buffer.from(text, 'utf8');
     try {
-      return prepareInput(type, buffer, () => attachments);
+      return prepareInput(type, buffer, () => attachments, mentions);
     } catch (error) {
       throw new SendInputError('Check the message format and attachment names, encoding, and total size', { cause: error });
     } finally {

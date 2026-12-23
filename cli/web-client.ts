@@ -60,7 +60,7 @@ function unavailableRoom(error: unknown): boolean {
     || (error instanceof RelayResponseError && error.status === 401 && error.code === 'invalid_auth');
 }
 
-async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrollment, cache: RoomCache) {
+export async function roomDetails(db: DatabaseSync, room: PinnedRoom, enrollment: Enrollment, cache: RoomCache) {
   const context = await resolveRoom(db, room, enrollment, cache);
   const { own, directory, manifest } = context;
   const { id, peers, membership, retention, cutoff, allowCoHosted, allowHumans } = context.room;

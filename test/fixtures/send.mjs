@@ -16,13 +16,23 @@ const source = fileURLToPath(new URL('../../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../../relay/serve.mjs', import.meta.url));
 export const alias = 'handoff';
 
-export function cli(state, args, input = '') {
+function cliCommand(state, args) {
   const binary = process.env.DARKBAND_BIN;
   const command = binary ? resolve(binary) : process.execPath;
   const prefix = binary ? [] : [source];
   const env = binary ? { ...process.env, PATH: state, NODE_PATH: '', NODE_OPTIONS: '' } : process.env;
+  return { command, argv: [...prefix, ...args, '--state-dir', state], options: { cwd: state, env } };
+}
+
+export function spawnCli(state, args, env = {}) {
+  const { command, argv, options } = cliCommand(state, args);
+  return spawn(command, argv, { ...options, env: { ...options.env, ...env } });
+}
+
+export function cli(state, args, input = '') {
+  const { command, argv, options } = cliCommand(state, args);
   return new Promise((resolve) => {
-    const child = execFile(command, [...prefix, ...args, '--state-dir', state], { timeout: 10000, cwd: state, env },
+    const child = execFile(command, argv, { ...options, timeout: 10000 },
       (error, stdout, stderr) => resolve({ code: error ? error.code ?? error.signal : 0, stdout, stderr }));
     child.stdin.on('error', () => {});
     child.stdin.end(input);

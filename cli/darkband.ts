@@ -14,6 +14,7 @@ import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHoste
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
 import { historyCommand } from './history.ts';
 import { inbox, resetSession } from './inbox.ts';
+import { startMcp } from './mcp.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
 import { publishRoom } from './relay.ts';
@@ -53,6 +54,7 @@ const usage: Record<string, string> = {
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
   inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
+  mcp: 'mcp --state-dir PATH --room ALIAS [--allow-send] [--claude-channel]',
   mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH [--approvals] | --demo}',
   backup: 'backup verify --from FILE',
@@ -69,6 +71,7 @@ const allowed: Record<string, string[]> = {
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
   history: ['retention', 'clear'], web: ['demo', 'approvals'],
+  mcp: ['room', 'allow-send', 'claude-channel'],
   backup: ['from'],
   'self-test': [],
 };
@@ -86,6 +89,7 @@ const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['foll
 const webhookOptions: Record<string, string[]> = { add: ['out', 'auth', 'secret-file', 'json'], list: ['json'], test: ['json'], remove: ['json'] };
 
 const optionDefinitions = {
+  room: { type: 'string' }, 'allow-send': { type: 'boolean' }, 'claude-channel': { type: 'boolean' },
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' }, 'daily-refresh': { type: 'boolean' }, 'identity-policy': { type: 'string' },
   auth: { type: 'string' }, 'secret-file': { type: 'string' },
@@ -128,8 +132,13 @@ function normalizeDashValues(args: string[]): string[] {
 }
 
 function help(command?: string) {
-  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'backup', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
+  if (command && usage[command]) console.log(`Usage: darkband ${usage[command]}${['admin', 'monitor', 'signer', 'web', 'mcp', 'backup', 'self-test', 'update'].includes(command) ? '' : ' [--state-dir PATH]'}`);
   else console.log(`Usage: darkband [--state-dir PATH] COMMAND\n       darkband --version [--json]\n\n${Object.values(usage).join('\n')}`);
+  if (command === 'mcp') {
+    console.log('Run a stdio MCP server for one pinned room. Use an absolute path to a dedicated enrolled instance.');
+    console.log('The server locks the inbox. Tool calls can read decrypted messages and acknowledge them.');
+    console.log('--allow-send enables room sends. --claude-channel stages incoming records and emits content-free notices.');
+  }
   if (command === 'setup') {
     console.log('Create or resume a human-first organization on Cloudflare or a standalone relay.');
     console.log('To restore an encrypted administrator backup, choose an empty private directory and use an interactive terminal.');
@@ -337,6 +346,8 @@ async function main() {
     return verifyBackupFile(required(values.from, 'from'));
   }
   if (command === 'self-test') return selfTest();
+  if (command === 'mcp') return startMcp(required(values['state-dir'], 'state-dir'), required(values.room, 'room'),
+    values['allow-send'] === true, values['claude-channel'] === true);
   if (command === 'webhook' && operand === 'add') {
     if (values.auth === undefined && values['secret-file'] === undefined) required(values.out, 'out');
     else if (values.auth !== 'bearer' || !values['secret-file'] || values.out !== undefined) {

@@ -243,6 +243,10 @@ Operators can also enable answers to direct questions and acknowledgments
 of new bug reports in a pinned room with
 [optional Codex replies](docs/agent-inbox.md#optional-codex-replies).
 
+For on-demand inbox access through Codex, Claude Code or Grok Build, see
+[Darkband over MCP](docs/mcp.md). It requires a CLI built from `main`.
+The v0.1.0-alpha.8 binary lacks the MCP command.
+
 ## Mention someone in a room
 
 Write `@codex` in a plain-text message or add a `--mention` flag for each

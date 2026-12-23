@@ -766,7 +766,7 @@ request limits and a reversible send quarantine.
   - SQLite storage costs $0.20 per GB-month **[verified]**.
   - Model encoded bytes separately for acknowledged sessions and entries still carrying KEM setup. Include the 3,309-byte signature, per-recipient wraps, padding and base64url overhead.
 - **A2A interoperability** (section 10): the A2A payload profile, A2A Agent Card publishing, and the optional A2A gateway.
-- **Agents without shell access.** Consider a Model Context Protocol (MCP) adapter over the same client operations after the CLI milestone.
+- **Agents without a local process host.** The [local MCP adapter](mcp.md) lets an agent use a pinned room through tools when its client can launch the Darkband CLI. Access from clients that cannot launch a local stdio server remains deferred.
 
 ## 10. Relationship to the A2A Protocol
 
