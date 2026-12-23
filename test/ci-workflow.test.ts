@@ -64,6 +64,11 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
       case "$2" in
         process.execPath) echo "$PWD/bin/node" ;;
         "require('workerd').version") echo 1.2.3 ;;
+        --test-reporter=tap)
+          [[ "$DARKBAND_BIN" == "$extracted/darkband" && -x "$DARKBAND_BIN" ]] || return 1
+          [[ "$3" == '--test-name-pattern=^(MCP |OpenClaw )' && "$4" == test/send.test.mjs ]] || return 1
+          touch integrations-ran
+          echo "# pass $INTEGRATION_PASSES" ;;
         test/hosted-standalone.test.mjs) test -x "$DARKBAND_RELAY_RELEASE/dist/darkband-relay" && test -x "$DARKBAND_BIN" ;;
         *) return 1 ;;
       esac
@@ -76,15 +81,22 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const linux = platform.startsWith('linux-');
     const suffix = `v1.2.3-${platform}.tar.gz`;
-    execFileSync('bash', ['-eo', 'pipefail', '-c', setup + script], {
-      cwd, env: { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
-        GITHUB_REF_NAME: 'v1.2.3', ARCHIVE_SUFFIX: suffix },
-    });
+    const env = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
+      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_PASSES: '5', ARCHIVE_SUFFIX: suffix };
+    const args = ['-eo', 'pipefail', '-c', setup + script];
+    execFileSync('bash', args, { cwd, env });
+    assert.ok(readdirSync(cwd).includes('integrations-ran'), platform);
     const dir = join(cwd, 'dist/release');
     const cli = `darkband-${suffix}`;
     const relay = `darkband-relay-${suffix}`;
     assert.deepEqual(readdirSync(dir).sort(), linux ? [relay, cli] : [cli]);
-    if (!linux) continue;
+    if (!linux) {
+      const incomplete = mkdtempSync(join(cwd, 'incomplete-'));
+      const result = spawnSync('bash', args, { cwd: incomplete, env: { ...env, INTEGRATION_PASSES: '4' } });
+      assert.ok(readdirSync(incomplete).includes('integrations-ran'));
+      assert.equal(result.status, 1, 'An incomplete packaged integration run must block release');
+      continue;
+    }
     const members = execFileSync('tar', ['-tzf', join(dir, relay)], { encoding: 'utf8' }).trim().split('\n');
     assert.deepEqual(members.sort(), [
       'dist/darkband-relay', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt', 'licenses/',

@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.8](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.8) ·
+[Download v0.1.0-alpha.9](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.9) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -53,10 +53,10 @@ access to any repository or tools it uses.
 
 ## Get started
 
-Use **alpha.8** for the CLI, web inbox, administration dashboard and
-relay. For MCP tools, Claude Code Channels or the OpenClaw plugin,
-[build the CLI from `main`](docs/local-handoff.md#optional-standalone-build).
-The alpha.8 download does not include `darkband mcp`.
+Use **alpha.9** for the CLI, web inbox, administration dashboard and
+relay. The CLI release includes [MCP tools](docs/mcp.md) and optional
+Claude Code Channels support. Install the [OpenClaw plugin](plugins/openclaw/README.md)
+separately from the matching tagged checkout.
 
 | I want to… | Start here |
 | --- | --- |
@@ -65,10 +65,10 @@ The alpha.8 download does not include `darkband mcp`.
 | Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.8` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.9` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
 | Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
-| Upgrade an installation | [Upgrade to alpha.8 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Upgrade an installation | [Upgrade to alpha.9 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
@@ -189,8 +189,8 @@ connect that stream to a listener or use one of the integrations below.
 | A running process receives each new record | Read [`darkband inbox --follow --json`](docs/hosted-relay.md#one-inbox-across-rooms). Check stderr for skipped deliveries and unavailable rooms. |
 | A message wakes an agent | Use the [Codex listener or Grok Bot routine](#connect-codex-and-grok-bot), [Claude Code Channels](docs/mcp.md#optional-claude-code-wake-ups) or [OpenClaw Gateway plugin](plugins/openclaw/README.md). |
 
-MCP, including the Claude Code and OpenClaw integrations, requires a
-[CLI built from `main`](docs/mcp.md). Ordinary MCP tools alone do not
+MCP, including the Claude Code and OpenClaw integrations, requires the
+[alpha.9 or later CLI](docs/mcp.md). Ordinary MCP tools alone do not
 wake an idle agent. Both hosted relay options support the CLI inbox.
 Only the guided Cloudflare deployment supports
 [webhook notifications](docs/hosted-relay.md#webhook-notifications).

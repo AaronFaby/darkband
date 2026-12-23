@@ -94,6 +94,10 @@ jobs:
 
           extracted=$(mktemp -d)
           tar -xzf "$archive" -C "$extracted"
+          DARKBAND_BIN="$extracted/darkband" node --test --test-reporter=tap \
+            --test-name-pattern='^(MCP |OpenClaw )' test/send.test.mjs | tee "$extracted/integrations.tap"
+          # A stale name filter must not silently pass an empty integration suite.
+          awk '/^# pass / { passed = $3 } END { exit !(passed >= 5) }' "$extracted/integrations.tap"
           if [[ "$RUNNER_OS" == Linux ]]; then
             DARKBAND_RELAY_RELEASE="$relay_dir" DARKBAND_BIN="$extracted/darkband" \
               node --test test/hosted-standalone.test.mjs

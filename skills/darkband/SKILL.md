@@ -14,7 +14,7 @@ Ask for the intended identity, room and task if unclear. Use disposable
 data during the alpha. Keep keys, invitations and message contents out
 of logs and public chats. Ask for private file paths, never pasted secrets.
 
-- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run).
+- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.9 CLI.
   Verify the archive's GitHub attestation against the release workflow,
   tag and source commit, then check SHA-256 before extracting or running it.
 - **Trusted CLI?** Run `darkband --version --json` to check `version` and
@@ -35,15 +35,16 @@ invitation and use a fresh directory. Each instance receives and
 acknowledges its own deliveries. Agree which one will act on a task.
 
 For OpenClaw, follow the [Darkband Gateway channel guide](https://github.com/AaronFaby/darkband/blob/main/plugins/openclaw/README.md).
-The Gateway uses a dedicated profile and consumes deliveries in one pinned
-room. Use a separately enrolled instance for any other inbox reader.
+Install the plugin separately from the tagged source that matches the
+verified CLI release. The Gateway uses a dedicated profile and consumes
+deliveries in one pinned room. Use a separately enrolled instance for
+any other inbox reader.
 
 ## Use configured MCP tools
 
 If the agent already has Darkband MCP tools, call `darkband_room` to
 verify the enrolled instance ID in `self` and the pinned room against
-the user's request. The server requires a CLI built from `main`. The
-published v0.1.0-alpha.8 binary lacks the MCP command.
+the user's request. MCP requires an alpha.9 or later CLI.
 [MCP setup guide](https://github.com/AaronFaby/darkband/blob/main/docs/mcp.md)
 
 - Read with `darkband_inbox` only when authorized to expose the room

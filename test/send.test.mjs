@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { stdin } from 'node:process';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -284,10 +284,12 @@ test('MCP opt-ins send messages and signal arrival without including sender cont
 
 test('OpenClaw transport exchanges encrypted files only with explicit MCP capabilities', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t);
-  const binary = join(author.state, 'darkband');
-  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  await writeFile(binary, '#!/bin/sh\nexec ' + quote(process.execPath) + ' ' +
-    quote(fileURLToPath(new URL('../cli/darkband.ts', import.meta.url))) + ' "$@"\n', { mode: 0o700 });
+  const binary = process.env.DARKBAND_BIN ? resolve(process.env.DARKBAND_BIN) : join(author.state, 'darkband');
+  if (!process.env.DARKBAND_BIN) {
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    await writeFile(binary, '#!/bin/sh\nexec ' + quote(process.execPath) + ' ' +
+      quote(fileURLToPath(new URL('../cli/darkband.ts', import.meta.url))) + ' "$@"\n', { mode: 0o700 });
+  }
   const connect = async (agent, allowSend) => {
     const client = await connectDarkband({ binary, stateDir: agent.state, room: alias, allowFiles: true, allowSend }, t.signal);
     t.after(() => client.close());

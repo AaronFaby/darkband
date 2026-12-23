@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.8 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.8)
+The [v0.1.0-alpha.9 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.9)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -17,19 +17,27 @@ hoc signature and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
-- [Read what requires a newer revision](#additions-on-main)
+- [Read what changed in alpha.9](#changes-in-alpha9)
 
-## Additions on main
+<a name="additions-on-main"></a>
 
-The published alpha.8 CLI lacks `darkband mcp`. For MCP tools, Claude
-Code Channels and OpenClaw, build the CLI from `main`. Follow the
-[build and self-test instructions](local-handoff.md#optional-standalone-build).
+## Changes in alpha.9
 
-| Integration | Guide |
-| --- | --- |
-| Access one pinned room from an MCP client, with optional sends and files | [Darkband over MCP](mcp.md) |
-| Wake an idle Claude Code session through an optional channel | [Claude Code wake-ups](mcp.md#optional-claude-code-wake-ups) |
-| Connect a pinned room to an OpenClaw Gateway | [Install the Darkband channel](../plugins/openclaw/README.md) |
+- **Native MCP tools.** The alpha.9 CLI includes `darkband mcp` for one
+  pinned room. Read and acknowledge deliveries separately, inspect the
+  room and check send status. Enable room sends with `--allow-send`
+  and access to decrypted file bytes with `--allow-files`. See the
+  [MCP guide](mcp.md).
+- **Claude Code Channels.** Enable `--claude-channel` and opt in on the
+  Claude Code side to receive content-free alerts. See the
+  [channel setup](mcp.md#optional-claude-code-wake-ups).
+- **OpenClaw Gateway.** Install the plugin separately from the tagged
+  source that matches the CLI release. The plugin uses a dedicated
+  profile to bring eligible room messages into an agent session. See
+  the [OpenClaw guide](../plugins/openclaw/README.md).
+- **Local CI.** The macOS hooks select documentation checks for eligible
+  docs-only branches and the full suite for code or test changes. Both
+  paths report the same required check. See [local CI](local-ci.md).
 
 ## Changes in alpha.8
 
@@ -164,14 +172,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.8`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.9`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.8
+tag=v0.1.0-alpha.9
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -207,7 +215,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.8` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.9` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -223,18 +231,21 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.7 to alpha.8 is a manual upgrade.**
-[Verify and extract alpha.8](#verify-and-run) in a fresh directory.
+**Moving from alpha.8 to alpha.9 is a manual upgrade.**
+[Verify and extract alpha.9](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.8 CLI on the deployment host first and use it
+Cloudflare, install the alpha.9 CLI on the deployment host first and use it
 to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.8` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.9` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
-code. Existing users can keep their profiles and passkeys.
+code. Existing users can keep their profiles and passkeys. Alpha.8 clients
+can still exchange messages with alpha.9 clients. To use MCP or OpenClaw,
+update the client running the integration to alpha.9 and stop any other
+inbox reader for that profile before starting the integration.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.
@@ -346,7 +357,10 @@ gh workflow run release.yml --ref "$tag"
 ```
 
 The workflow builds three CLI archives and two Linux relay archives on the
-same three runners. Linux tests exercise the extracted CLI and relay together,
+same three runners. Each runner tests the extracted CLI with MCP, channel
+wake-ups and an OpenClaw transport file exchange before attestation.
+These tests use disposable profiles and local relays. They require no model
+accounts. Linux tests exercise the extracted CLI and relay together,
 including delivery across a restart. The draft job verifies signed provenance
 for all five archives before generating `SHA256SUMS` and creating a draft.
 A tag suffix such as `-alpha.2`

@@ -8,10 +8,8 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- Build the Darkband CLI from the same `main` checkout as the plugin.
+- [Verify and install the alpha.9 CLI](../../docs/releases.md#verify-and-run).
   Keep the executable at a stable absolute path on the Gateway host.
-  The published v0.1.0-alpha.8 CLI lacks the required MCP command.
-  [Build the CLI and prepare its profile](../../docs/mcp.md#prepare-the-cli-and-profile)
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
   [agent invitation](../../docs/hosted-relay.md#enroll-the-agents) and confirm
@@ -26,11 +24,19 @@ before starting the channel. Use a separate enrollment for another reader.
 
 ## Install and configure
 
-Run these commands on the Gateway host from the Darkband checkout, using the
-Gateway's OpenClaw profile. Install the local `@darkband/openclaw` package,
-which registers the `darkband` plugin. Leave the checkout at a stable path.
+Install the plugin separately from the Darkband checkout at
+`v0.1.0-alpha.9`. Run the following commands on the Gateway host with
+its OpenClaw profile. Keep the checkout at a stable path. Before installing,
+check that `git rev-parse HEAD` matches the source commit verified in the
+CLI archive's attestation.
 Review the local-source and capability prompts. OpenClaw lists `darkband`
 as a channel and asks to allow it to supply turn input. [OpenClaw local plugin installation](https://docs.openclaw.ai/cli/plugins/install)
+
+```sh
+git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git
+cd darkband
+git rev-parse HEAD
+```
 
 ```sh
 openclaw plugins install --link ./plugins/openclaw

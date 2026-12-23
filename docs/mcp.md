@@ -7,8 +7,8 @@ are separate opt-ins. The server has no automatic replies.
 
 ## Prepare the CLI and profile
 
-The published v0.1.0-alpha.8 binary lacks the MCP command. Use a
-[Darkband CLI built from `main`](local-handoff.md#optional-standalone-build).
+MCP requires an alpha.9 or later CLI. Use the
+[verified release archive](releases.md#verify-and-run) for your platform.
 Check that `darkband mcp --help` lists the options you plan to use.
 
 Start with a disposable room and a dedicated
