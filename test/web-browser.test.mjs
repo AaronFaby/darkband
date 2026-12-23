@@ -5,6 +5,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
+import { refill } from '../cli/relay.ts';
 import { lockInbox } from '../cli/state.ts';
 import { createWebClient } from '../cli/web-client.ts';
 import { startWeb } from '../cli/web.ts';
@@ -1121,12 +1122,19 @@ async function hostedBrowser(t, policy) {
   assert.equal(hash(Buffer.from(opened.attachments[0].data, 'base64url')), hash(largeFile));
   assert.equal(await transfer.isVisible(), false);
 
+  await page.locator('#open-settings').click();
+  await page.locator('#review-files').check();
+  await page.locator('#close-settings').click();
+  await writeFile(join(cwd, 'skip-me.bin'), 'skip this attachment', { mode: 0o600 });
   await writeFile(join(cwd, 'cli-large.bin'), largeFile, { mode: 0o600 });
-  await cli([...role('author'), 'send', 'review', '--request-id', 'large-from-cli', '--attach', 'cli-large.bin'], {
+  await cli([...role('author'), 'send', 'review', '--request-id', 'large-from-cli', '--attach', 'cli-large.bin', '--attach', 'skip-me.bin'], {
     input: 'A large file from the CLI',
   });
+  await page.locator('#file-choices').getByRole('checkbox', { name: 'skip-me.bin' }).uncheck();
+  await page.locator('#decline-one').click();
   const downloadLarge = page.locator('#thread-content').getByRole('button', { name: 'Download cli-large.bin' });
   const [largeDownload] = await Promise.all([page.waitForEvent('download'), downloadLarge.click()]);
+  assert.equal(await page.getByRole('button', { name: 'Download skip-me.bin' }).count(), 0);
   assert.equal(largeDownload.suggestedFilename(), 'cli-large.bin');
   assert.equal(hash(await readFile(await largeDownload.path())), hash(largeFile));
   assert.equal(await transfer.isVisible(), false);
@@ -1382,6 +1390,48 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   assert.deepEqual(apiRequests, []);
 });
 
+test('demo preserves a quoted reply across room switches and toggles a reaction', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const thread = page.locator('#thread-content');
+  const originalBody = page.locator('.message-body').filter({ hasText: 'I’ve pulled the first pass into the handoff.' });
+  const original = thread.locator('.message').filter({ has: originalBody });
+  await original.getByRole('button', { name: 'Reply', exact: true }).click();
+  const replyDraft = page.locator('#reply-draft .reply-quote');
+  await replyDraft.getByText('Jules Park', { exact: true }).waitFor();
+  assert.match(await replyDraft.textContent(), /I’ve pulled the first pass into the handoff\./);
+  const body = 'Thanks. I’ll review the handoff before the next pass.';
+  const draft = page.locator('#message-input');
+  await draft.fill(body);
+
+  const rooms = page.getByRole('navigation', { name: 'Available rooms' });
+  await rooms.getByRole('button', { name: /^signal-lab/ }).click();
+  assert.equal(await replyDraft.isVisible(), false);
+  assert.equal(await draft.inputValue(), '');
+  await rooms.getByRole('button', { name: /^nightshift/ }).click();
+  assert.equal(await replyDraft.isVisible(), true);
+  assert.equal(await draft.inputValue(), body);
+  await page.getByRole('button', { name: 'Send message' }).click();
+  const reply = thread.locator('.message').filter({ hasText: body });
+  const quote = reply.locator('.reply-quote');
+  await quote.getByText('Jules Park', { exact: true }).waitFor();
+  assert.match(await quote.textContent(), /I’ve pulled the first pass into the handoff\./);
+  assert.equal(await reply.locator('.message-body').textContent(), body);
+  assert.equal(await replyDraft.isVisible(), false);
+
+  const messageCount = await thread.locator('.message').count();
+  await original.getByRole('button', { name: 'React', exact: true }).click();
+  await original.locator('.reaction-option').filter({ hasText: '👍' }).click();
+  const chip = original.locator('.reaction-chip[aria-pressed="true"]').filter({ hasText: '👍' });
+  await chip.waitFor();
+  assert.match(await chip.textContent(), /1/);
+  assert.equal(await thread.locator('.message').count(), messageCount);
+  await chip.click();
+  await original.locator('.reaction-chip').waitFor({ state: 'hidden' });
+  assert.equal(await thread.locator('.message').count(), messageCount);
+});
+
 test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   await page.goto(await web(t));
@@ -1421,12 +1471,106 @@ test('a draft stays blocked until rejected attachments are dismissed', { timeout
   assert.equal(await sent.locator('.attachment-list .file-card').count(), 2);
 });
 
+test('live inbox retrieves only the selected attachments from a chunked message', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const page = await tab(t);
+  await page.clock.install();
+  await page.goto(await web(t, reviewer.state));
+  await Promise.all([
+    page.waitForResponse('**/api/inbox'),
+    page.getByRole('button', { name: 'Continue to inbox' }).click(),
+  ]);
+  await page.locator('#open-settings').click();
+  await page.locator('#review-files').check();
+  await page.locator('#close-settings').click();
+
+  const body = 'Choose one file from this delivery';
+  const bytes = Buffer.alloc(512 * 1024, 0xb5);
+  const send = createWebClient(author.db, author.context.enrollment);
+  const receipt = await send('send', {
+    alias, requestId: 'individual-browser-files', type: 'text/plain', text: body,
+    attachments: [
+      { name: 'kept.bin', data: bytes.toString('base64url') },
+      { name: 'skipped.bin', data: Buffer.alloc(bytes.length, 0xa6).toString('base64url') },
+    ],
+  });
+  assert.equal(receipt.status, 'accepted');
+  await page.clock.fastForward('00:11');
+
+  const choices = page.locator('#file-choices');
+  await choices.getByRole('checkbox', { name: /kept\.bin/ }).check();
+  await choices.getByRole('checkbox', { name: /skipped\.bin/ }).uncheck();
+  const message = page.locator('#thread-content .message').filter({ hasText: body });
+  assert.equal(await message.count(), 0);
+  await page.getByRole('button', { name: 'Retrieve selected files', exact: true }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    message.getByRole('button', { name: 'Download kept.bin', exact: true }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), 'kept.bin');
+  assert.deepEqual(await readFile(await download.path()), bytes);
+  assert.equal(await message.locator('.file-card').count(), 1);
+  assert.equal(await choices.isVisible(), false);
+});
+
+test('live inbox resolves encrypted replies and tracks reactions by authenticated sender', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  await refill(author.db, author.context);
+  const send = createWebClient(author.db, author.context.enrollment);
+  async function submit(requestId, type, text) {
+    const receipt = await send('send', { alias, requestId, type, text });
+    assert.equal(receipt.status, 'accepted');
+    return receipt;
+  }
+  const originalText = 'Verified original message';
+  const { msg_id, seq } = await submit('conversation-original', 'text/plain', originalText);
+  const target = [author.context.enrollment.proof.grant.instanceId, msg_id, seq].join(':');
+  const replyText = 'Reply to the original';
+  await submit('conversation-reply', 'text/plain', `[reply:${target}]\n${replyText}`);
+  const reaction = { darkband: 'reaction/v1', target, emoji: '👍', active: true };
+  await submit('conversation-add', 'application/json', JSON.stringify(reaction));
+  const claimedActor = { ...reaction, active: false, sender_instance: reviewer.context.enrollment.proof.grant.instanceId };
+  await submit('conversation-claimed-actor', 'application/json', JSON.stringify(claimedActor));
+
+  const page = await tab(t);
+  await page.clock.install();
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  const thread = page.locator('#thread-content');
+  const message = (body) => thread.locator('.message').filter({
+    has: page.locator('.message-body').getByText(body, { exact: true }),
+  });
+  const original = message(originalText);
+  const quote = message(replyText).locator('.reply-quote');
+  await quote.getByText(originalText, { exact: true }).waitFor();
+  assert.equal(await quote.locator('strong').textContent(), 'author');
+  const raw = thread.locator('pre');
+  await raw.waitFor();
+  assert.deepEqual(JSON.parse(await raw.textContent()), claimedActor);
+
+  const chip = (count, pressed) => original.locator(`.reaction-chip[aria-pressed="${pressed}"]`)
+    .filter({ hasText: `👍 ${count}` });
+  await chip(1, false).click();
+  await chip(2, true).waitFor();
+  await submit('conversation-remove', 'application/json', JSON.stringify({ ...reaction, active: false }));
+  await page.clock.fastForward('00:11');
+  await chip(1, true).click();
+  await original.locator('.reaction-chip').waitFor({ state: 'hidden' });
+  assert.equal(await thread.locator('.message').count(), 3);
+});
+
 test('live inbox renders literal messages, downloads exact bytes, and revokes its bearer on idle lock', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const body = '@reviewer <mark data-untrusted>Verbatim incoming message</mark>' + ' @reviewer'.repeat(100);
   // These unpadded base64url encodings have lengths congruent to 0, 2 and 3 modulo 4.
-  const files = [Buffer.from([0, 251, 255]), Buffer.from([251]), Buffer.from([255, 238])];
-  const attachments = files.map((bytes, index) => ({ name: `sample-${index}.bin`, data: bytes.toString('base64url') }));
+  const files = [
+    Buffer.from([0, 251, 255]), Buffer.from([251]), Buffer.from([255, 238]),
+    // One opaque red pixel provides a deterministic canvas assertion.
+    Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64'),
+    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'),
+  ];
+  const names = ['sample-0.bin', 'sample-1.bin', 'sample-2.bin', 'red.png', 'disguised.png'];
+  const attachments = files.map((bytes, index) => ({ name: names[index], data: bytes.toString('base64url') }));
   const send = createWebClient(author.db, author.context.enrollment);
   assert.equal((await send('send', { alias, requestId: 'browser-fixture', type: 'text/plain', text: body, attachments })).status, 'accepted');
 
@@ -1499,6 +1643,24 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
     assert.equal(download.suggestedFilename(), name);
     assert.deepEqual(await readFile(await download.path()), files[index]);
   }
+  assert.equal(await thread.getByRole('button', { name: 'Preview disguised.png', exact: true }).count(), 0);
+  const openPreview = thread.getByRole('button', { name: 'Preview red.png', exact: true });
+  const preview = page.locator('#preview-dialog');
+  const canvas = preview.locator('#preview-canvas');
+  await openPreview.click();
+  await preview.waitFor();
+  assert.match(await preview.locator('#preview-title').textContent(), /red\.png/);
+  assert.deepEqual(await canvas.evaluate(node => [
+    node.width, node.height, ...node.getContext('2d').getImageData(0, 0, 1, 1).data,
+  ]), [1, 1, 255, 0, 0, 255]);
+  const [imageDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    preview.getByRole('button', { name: 'Download file', exact: true }).click(),
+  ]);
+  assert.equal(imageDownload.suggestedFilename(), 'red.png');
+  assert.deepEqual(await readFile(await imageDownload.path()), files[3]);
+  await page.keyboard.press('Escape');
+  await preview.waitFor({ state: 'hidden' });
 
   await page.locator('#open-help').click();
   await page.getByRole('dialog', { name: 'Inbox help' }).waitFor();
@@ -1538,17 +1700,25 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.bringToFront();
 
   const draft = page.getByRole('textbox', { name: 'Message', exact: true });
+  await thread.locator('.message').filter({ hasText: 'Verbatim incoming message' })
+    .getByRole('button', { name: 'Reply', exact: true }).click();
+  await page.locator('#reply-draft .reply-quote').waitFor();
   await draft.fill('private draft');
   await page.locator('#file-input').setInputFiles({ name: 'draft.bin', mimeType: 'application/octet-stream', buffer: files[0] });
   await page.getByRole('button', { name: 'Remove draft.bin' }).waitFor();
+  await openPreview.click();
+  await preview.waitFor();
   const [locked] = await Promise.all([page.waitForResponse('**/api/lock'), page.clock.fastForward('01:00')]);
   await assertLocalApiResponse(locked);
   await page.getByText(/Inbox locked after 1 minute of inactivity/).waitFor();
   assert.equal(await page.locator('#app').isVisible(), false);
   assert.equal(await page.locator('#message-input').inputValue(), '');
-  for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms', 'mention-suggestions', 'mentions-content']) {
+  for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms', 'mention-suggestions', 'mentions-content',
+    'reply-draft', 'preview-title']) {
     assert.equal(await page.locator(`#${id}`).textContent(), '');
   }
+  assert.equal(await preview.isVisible(), false);
+  assert.deepEqual(await canvas.evaluate(node => [node.width, node.height]), [0, 0]);
   assert.equal(await page.locator('#inbox-doctor').isVisible(), false);
   for (const id of ['inbox-doctor-status', 'inbox-doctor-rooms', 'inbox-doctor-sends']) {
     assert.equal(await page.locator(`#${id}`).textContent(), '');

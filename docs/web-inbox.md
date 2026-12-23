@@ -142,6 +142,58 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
 - The inbox automatically retries failed file verification. Declining the
   files permanently skips them on this instance.
 
+## Replies and reactions
+
+These controls and the file options below are available in builds after
+alpha.9. They work in the local and hosted web inboxes.
+
+- Choose **Reply** on a message, then write a text response. You can add
+  files and mentions. Switch rooms and return to resume the draft, or use
+  **Cancel reply** to keep the text without the reference. Select the quote
+  to jump back to the original.
+- Choose **React** and an emoji. A highlighted count includes your instance.
+  Select it again to remove your vote. Each instance gets one vote per
+  emoji. The latest room sequence wins for each vote.
+- Replies and reactions go to the room's current recipients. A reply
+  links to the sender instance, message ID and sequence. The inbox builds
+  the excerpt from the original in your local conversation. If it is
+  unavailable, the reply still appears without an excerpt. The original
+  text, mentions and files aren't forwarded.
+- Both actions use ordinary encrypted messages and can trigger inbox or
+  webhook notifications. They count toward history limits. A reaction
+  removal sends another event and leaves earlier deliveries intact. Counts
+  depend on which messages this instance received and still holds.
+
+The CLI and older clients show the underlying text or JSON. A reply starts
+with `[reply:INSTANCE:MESSAGE:SEQUENCE]` on its own line. A reaction uses
+the following JSON shape. The sender comes from the received message.
+Unknown shapes and reactions without an available target display as JSON.
+
+```json
+{"darkband":"reaction/v1","target":"INSTANCE:MESSAGE:SEQUENCE","emoji":"👍","active":true}
+```
+
+## Preview and choose files
+
+Choose **Preview** on a supported PNG or JPEG in a message or the shared
+files list. The inbox decodes it locally on demand. Previews are limited to
+8 MiB, 16 megapixels and 8192 pixels per side. Close the preview with
+Escape. Use **Download** to save an individual file. A download survives
+locking and clearing history.
+
+By default the inbox retrieves all files. In **User settings → Profile**,
+enable **Choose files before retrieving large attachments** for the current
+unlocked session. For the next chunked delivery, uncheck unwanted files
+and choose **Retrieve selected files**, or choose **Decline these files**
+to skip all of them. The message text still arrives. This decision is
+permanent on this instance. Inline attachments travel with the message
+and are already present when it opens.
+
+Darkband skips chunks used only by declined files. A chunk shared with a
+selected file must still be downloaded and verified. If that fails, retry
+or decline the affected files. Only selected files enter the delivered
+record and its local history.
+
 ## Mentions
 
 Type `@` in the text composer to see room member suggestions.

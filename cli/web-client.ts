@@ -1,4 +1,4 @@
-import { FileDeliveryError } from '../src/room-inbox.ts';
+import { FileDeliveryError, validFileChoice } from '../src/room-inbox.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../src/crypto/identity.ts';
 import type { Attachment } from '../src/crypto/pairwise-wire.ts';
@@ -89,8 +89,8 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
   let handed: { room: string; ack: string; receipt: StagedReceipt } | undefined;
   let nextRoom = '';
 
-  const poll = async ({ ack, decline }: Record<string, unknown>) => {
-    if (decline !== undefined && (typeof decline !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(decline))) invalidInput();
+  const poll = async ({ ack, decline, fileRoom }: Record<string, unknown>) => {
+    if (decline !== undefined && !validFileChoice(decline)) invalidInput();
     if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) invalidInput();
     pruneSecrets(db, nowSeconds());
     const pins = rooms();
@@ -122,6 +122,12 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
     }
     handed = undefined;
 
+    // A file decision belongs to the room that displayed it, regardless of the polling cursor.
+    if (fileRoom !== undefined) {
+      const pin = pins.find(room => room.id === fileRoom);
+      if (!pin || !decline || decline === 'review') invalidInput();
+      return await read(pin) ?? { record: null };
+    }
     // shortcut: rotate through up to four pins per scan, revisit if larger deployments need faster polling.
     const start = Math.max(0, pins.findIndex(({ id }) => id > nextRoom));
     let available = false;
@@ -168,7 +174,7 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
         const { instanceId, relay } = enrollment.proof.grant;
         return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }
-      if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline']));
+      if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline', 'fileRoom']));
       if (action === 'status') {
         const { alias, requestId } = sendTarget(requestFields(input, ['alias', 'requestId']));
         return await messageStatus(db, enrollment, alias, requestId);

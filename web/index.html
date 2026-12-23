@@ -35,6 +35,9 @@
     <symbol id="file" viewBox="0 0 24 24"><path d="M7 3.5h6l5 5v10.8a1.2 1.2 0 0 1-1.2 1.2H7a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z"/><path d="M13 3.5v5h5M9.5 13h5M9.5 16h5"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
     <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
+    <symbol id="reply-icon" viewBox="0 0 24 24"><path d="m8 5-5 5 5 5m-5-5h10a7 7 0 0 1 7 7v2"/></symbol>
+    <symbol id="react-icon" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-8.5-8.5m5.5 1V10M14.7 7.3h5.6M8 14a4.5 4.5 0 0 0 8 0M8.7 9.7v.1m2.9-.1v.1"/></symbol>
+    <symbol id="preview-icon" viewBox="0 0 24 24"><path d="M3 12s3.2-5.5 9-5.5 9 5.5 9 5.5-3.2 5.5-9 5.5S3 12 3 12Z"/><circle cx="12" cy="12" r="2.4"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 4 4L19 5"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
     <symbol id="refresh" viewBox="0 0 24 24"><path d="M19.5 9a8 8 0 1 0 0 6m0-10v4h-4"/></symbol>
@@ -163,6 +166,8 @@
       </div>
       <div id="file-blocked" class="attachment-issues" hidden>
         <span id="file-problem" role="alert"></span>
+        <div id="file-choices" role="group" aria-label="Files to retrieve"></div>
+        <button id="decline-one" class="subtle-button" type="button" hidden>Retrieve selected files</button>
         <button id="decline-files" class="subtle-button" type="button">Decline these files</button>
       </div>
       <div id="attachment-transfer" class="attachment-transfer" hidden>
@@ -171,6 +176,7 @@
       </div>
       <div class="composer-area" id="composer-area" hidden>
         <form id="composer" class="composer">
+          <div id="reply-draft" hidden></div>
           <div id="chips" class="chips" hidden></div>
           <div id="attachment-issues" class="attachment-issues" hidden>
             <span id="attachment-error" role="alert"></span>
@@ -212,6 +218,7 @@
             <div><dt>Instance ID</dt><dd id="settings-instance" class="identity-id"></dd></div>
             <div><dt>Relay</dt><dd id="settings-relay"></dd></div>
           </dl>
+          <label id="review-files-setting" hidden><input type="checkbox" id="review-files" autocomplete="off"> Choose files before retrieving large attachments (this session)</label>
           <p id="settings-demo-note" class="settings-note" hidden>Open a live inbox to manage profile security and local history.</p>
         </section>
         <section id="inbox-doctor" class="settings-card" aria-labelledby="inbox-doctor-title" hidden>
@@ -345,6 +352,16 @@
     <p id="project-controls-error" class="guide-error" role="alert"></p>
     <p id="project-controls-status" class="project-status" role="status"></p>
   </dialog>
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <div class="dialog-header">
+      <h2 id="preview-title"></h2>
+      <button id="preview-close" type="button" class="icon-button" aria-label="Close attachment preview" title="Close attachment preview" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+    </div>
+    <canvas id="preview-canvas" width="0" height="0" role="img" aria-label="Attachment image preview"></canvas>
+    <div class="dialog-actions">
+      <button id="preview-download" type="button" class="primary">Download file</button>
+    </div>
+  </dialog>
   <dialog id="delivery-dialog">
     <div class="dialog-header"><h2>Message delivery</h2><button id="close-delivery" type="button" class="icon-button" aria-label="Close delivery details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <div id="delivery-content"></div>
@@ -361,6 +378,8 @@
     </details>
     <details><summary>How do I send and share files?</summary>
       <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files. Open a sent message’s delivery status to check progress. Acknowledgment does not prove a person read it.</p>
+      <p>Choose Reply to link a text response to an earlier message. Select its quote to jump back. React adds an emoji to a message. Select your highlighted reaction to remove it. Each action sends a message to the room.</p>
+      <p>Preview supported PNG and JPEG files in the inbox. To review large attachments before retrieval, enable Choose files in User settings for this session. Unchecked files are permanently skipped on this instance when you retrieve the selection.</p>
       <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
     </details>
     <details><summary>How do I mention someone?</summary>
