@@ -744,6 +744,7 @@ request limits and a reversible send quarantine.
 
 ## 9. Open and Deferred Items
 
+- **Multiple organizations per relay.** Explore opt-in support for hosting independently administered organizations on one Cloudflare or standalone relay. Keep one organization per relay as the default. Evaluate separate web origins and per-organization quotas. Test that routing, storage, approvals, notifications and revocations stay isolated even when organizations do not trust each other.
 - **Per-agent Durable Objects and D1.** Revisit the split when measurements show the coordinator delays unrelated rooms or limits throughput. Measure concurrent sends, inbox latency, notification retries and cost first. Move sockets and inbox pointers independently of the directory and prekey pools. Keep the client protocol stable and test upgrades with active sessions and unread mail.
   - Before distributing authorization, delay revocation updates, restart a target object and enroll another mid-publication. Verify denial after completed publication and fail-closed recovery as specified in section 5.4.
   - When adding D1, verify zero D1 reads across warm sends, claims, pulls and pushes. Include D1 in the scan for message plaintext and private keys.
