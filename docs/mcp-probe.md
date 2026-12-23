@@ -3,7 +3,8 @@
 In interactive CLI tests on macOS, **Claude Code with a development channel**
 returned a fresh receipt in a second turn without a prompt. Standard MCP
 alone didn't start a second turn in any of the three clients we tested.
-Keep using the [listener or webhook](agent-inbox.md) for real inboxes.
+See [Darkband over MCP](mcp.md) for an enrolled inbox or the
+[listener and webhook guide](agent-inbox.md) for Codex and Grok Bot wake-ups.
 
 | Interactive client | Tool list refreshed after delivery | Automatic reply | Receipt on request |
 | --- | --- | --- | --- |

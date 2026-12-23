@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { stdin } from 'node:process';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -26,11 +28,216 @@ import { decode, encode, issue, prove } from '../src/local.ts';
 import { makeControl, MAX_SESSION_OFFERS, verifyControl } from '../src/session-control.ts';
 import { post as hostedPost, start as startHosted } from './fixtures/hosted-relay.mjs';
 import { recordedOpening, recordedWrapKey, unwrapRecorded } from './fixtures/recorded.mjs';
-import { alias, cli, fixture, successful } from './fixtures/send.mjs';
+import { alias, cli, fixture, spawnCli, successful } from './fixtures/send.mjs';
 
 function send(agent, flag, id, body) {
   return cli(agent.state, ['send', alias, flag, id, '--json'], body);
 }
+
+async function connectMcp(t, agent, ...options) {
+  const child = spawnCli(agent.state, ['mcp', '--room', alias, ...options]);
+  const closed = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stdin.on('error', () => {});
+  const stop = async () => {
+    child.stdin.end();
+    const deadline = globalThis.setTimeout(() => child.kill('SIGKILL'), 5000);
+    try { assert.deepEqual(await closed, [0, null], stderr); }
+    finally { clearTimeout(deadline); }
+  };
+  t.after(stop);
+
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function read() {
+    const timer = new AbortController();
+    try {
+      const output = await Promise.race([
+        lines.next(),
+        setTimeout(10000, undefined, { signal: timer.signal }).then(() => assert.fail('MCP response timed out')),
+      ]);
+      assert.equal(output.done, false, stderr);
+      const message = JSON.parse(output.value);
+      assert.equal(message.jsonrpc, '2.0');
+      return message;
+    } finally {
+      timer.abort();
+    }
+  }
+
+  const notifications = [];
+  const write = (method, params, id) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  let id = 0;
+  async function request(method, params = {}) {
+    const nextId = ++id;
+    write(method, params, nextId);
+    while (true) {
+      const message = await read();
+      if (message.id !== undefined) {
+        assert.equal(message.id, nextId);
+        return message;
+      }
+      notifications.push(message);
+    }
+  }
+
+  const init = await request('initialize', {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+  });
+  assert.equal(init.result?.protocolVersion, '2025-11-25', JSON.stringify(init));
+  write('notifications/initialized', {});
+  const invoke = (name, args) => request('tools/call', { name, arguments: args });
+  return {
+    capabilities: init.result.capabilities, notifications, stop,
+    nextNotification: async () => notifications.shift() ?? await read(),
+    async tools() {
+      const response = await request('tools/list');
+      return response.result.tools.map(({ name }) => name).sort();
+    },
+    async call(name, args = {}) {
+      const response = await invoke(name, args);
+      assert.ok(response.result && !response.result.isError, JSON.stringify(response));
+      assert.equal(response.result.content.length, 1);
+      assert.equal(response.result.content[0].type, 'text');
+      return JSON.parse(response.result.content[0].text);
+    },
+    async refused(name, args) {
+      const response = await invoke(name, args);
+      assert.ok(response.error || response.result?.isError === true, JSON.stringify(response));
+    },
+  };
+}
+
+test('MCP pins room access and acknowledges a staged delivery only with a current token', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const [unpinned, relativeState] = await Promise.all([
+    cli(reviewer.state, ['mcp', '--room', 'other-room']),
+    cli('.', ['mcp', '--room', alias]),
+  ]);
+  for (const [result, error] of [[unpinned, /no room is pinned/i], [relativeState, /requires an absolute --state-dir/i]]) {
+    assert.notEqual(result.code, 0);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, error);
+  }
+
+  const mcp = await connectMcp(t, reviewer);
+  assert.equal(mcp.capabilities.experimental?.['claude/channel'], undefined);
+  assert.deepEqual(await mcp.tools(), ['darkband_ack', 'darkband_inbox', 'darkband_room', 'darkband_status']);
+  const { self, room } = await mcp.call('darkband_room');
+  assert.equal(self, reviewer.context.enrollment.proof.grant.instanceId);
+  assert.equal(room.id, reviewer.context.room.id);
+  assert.equal(room.alias, alias);
+  assert.equal(room.members.length, 2);
+
+  const blocked = await cli(reviewer.state, ['inbox']);
+  assert.notEqual(blocked.code, 0);
+  assert.match(blocked.stderr, /inbox is already running/i);
+  assert.equal(blocked.stdout, '');
+  await mcp.refused('darkband_room', { room: 'other-room' });
+  await mcp.refused('darkband_status', { request_id: 'bad request' });
+  await mcp.refused('darkband_send', { request_id: 'read-only', text: 'Not authorized' });
+  assert.equal(reviewer.db.prepare('SELECT 1 FROM sends').get(), undefined);
+  assert.deepEqual(await mcp.call('darkband_inbox'), { record: null });
+
+  const body = 'Review from the MCP fixture';
+  const receipt = JSON.parse(successful(await send(author, '--request-id', 'mcp-inbox', body)));
+  const staged = await mcp.call('darkband_inbox');
+  assert.equal(staged.record.msg_id, receipt.msg_id);
+  assert.equal(staged.record.body, body);
+  assert.ok(typeof staged.ack === 'string' && staged.ack.length > 0);
+  await mcp.refused('darkband_ack', { ack: 'A'.repeat(staged.ack.length) });
+  assert.deepEqual(await mcp.call('darkband_inbox'), staged);
+  assert.equal((await post(reviewer.context, 'pull', { after: 0 })).seq, receipt.seq);
+  assert.deepEqual(mcp.notifications, []);
+  await mcp.stop();
+
+  const restarted = await connectMcp(t, reviewer);
+  const replayed = await restarted.call('darkband_inbox');
+  assert.deepEqual(replayed.record, staged.record);
+  assert.notEqual(replayed.ack, staged.ack);
+  await restarted.refused('darkband_ack', { ack: staged.ack });
+  assert.deepEqual(await restarted.call('darkband_inbox'), replayed);
+  assert.deepEqual(await restarted.call('darkband_ack', { ack: replayed.ack }), { acknowledged: true });
+  assert.deepEqual(await restarted.call('darkband_inbox'), { record: null });
+  assert.deepEqual(await post(reviewer.context, 'pull', { after: 0 }), {});
+});
+
+test('MCP opt-ins send messages and signal arrival without including sender content', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const receiver = await connectMcp(t, reviewer, '--claude-channel');
+  const sender = await connectMcp(t, author, '--allow-send');
+  assert.deepEqual(receiver.capabilities.experimental['claude/channel'], {});
+  assert.ok((await sender.tools()).includes('darkband_send'));
+
+  const file = join(author.state, 'sample.txt');
+  const fileBody = 'private MCP attachment content';
+  await writeFile(file, fileBody);
+  const body = { review: 'private MCP fixture content' };
+  const input = { request_id: 'mcp-send', type: 'application/json', text: JSON.stringify(body) };
+  const mention = { request_id: 'mcp-mention', text: 'Please review', mentions: ['reviewer'] };
+  await sender.refused('darkband_send', { ...input, request_id: 'bad request' });
+  await sender.refused('darkband_send', { ...input, text: '{invalid' });
+  await sender.refused('darkband_send', { ...input, room: 'other-room' });
+  await sender.refused('darkband_send', { ...input, retry: true, ttl: 600 });
+  await sender.refused('darkband_send', { ...input, mentions: mention.mentions });
+  await sender.refused('darkband_send', { ...mention, mentions: ['reviewer', 'reviewer'] });
+  await sender.refused('darkband_send', { ...mention, path: file });
+  await sender.refused('darkband_send', { ...mention, attachments: [file] });
+  assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
+
+  const receipt = await sender.call('darkband_send', { ...input, ttl: 600 });
+  assert.equal(receipt.status, 'accepted');
+  assert.equal(receipt.request_id, input.request_id);
+  assert.deepEqual(await sender.call('darkband_send', { ...input, retry: true }), receipt);
+  await sender.refused('darkband_send', { ...input, retry: true, text: '{}' });
+
+  const signal = await receiver.nextNotification();
+  assert.equal(signal.method, 'notifications/claude/channel');
+  assert.deepEqual(Object.keys(signal.params), ['content']);
+  assert.equal(typeof signal.params.content, 'string');
+  assert.ok(!signal.params.content.includes(body.review));
+  assert.ok(!signal.params.content.includes(receipt.msg_id));
+  const { record, ack } = await receiver.call('darkband_inbox');
+  assert.equal(record.msg_id, receipt.msg_id);
+  assert.equal(record.type, input.type);
+  assert.deepEqual(record.body, body);
+  // Let the local channel watcher scan again while the record is still staged.
+  await setTimeout(1100);
+  assert.deepEqual(await receiver.call('darkband_ack', { ack }), { acknowledged: true });
+  assert.deepEqual(receiver.notifications, []);
+  const status = await sender.call('darkband_status', { request_id: input.request_id });
+  assert.equal(status.msg_id, receipt.msg_id);
+  assert.equal(status.seq, receipt.seq);
+  assert.deepEqual(status.recipients, [{
+    instance_id: reviewer.context.enrollment.proof.grant.instanceId, status: 'acknowledged',
+  }]);
+
+  const mentioned = await sender.call('darkband_send', mention);
+  assert.equal(mentioned.status, 'accepted');
+  assert.deepEqual(await receiver.nextNotification(), signal);
+  const addressed = await receiver.call('darkband_inbox');
+  assert.equal(addressed.record.msg_id, mentioned.msg_id);
+  assert.equal(addressed.record.type, 'text/plain');
+  assert.equal(addressed.record.body, '@reviewer ' + mention.text);
+  assert.equal(addressed.record.mentioned_me, true);
+  assert.deepEqual(addressed.record.mentions, mention.mentions);
+  assert.deepEqual(await receiver.call('darkband_ack', { ack: addressed.ack }), { acknowledged: true });
+
+  const attached = JSON.parse(successful(await cli(author.state,
+    ['send', alias, '--request-id', 'mcp-file', '--attach', file, '--json'], 'See attached')));
+  const notice = await receiver.nextNotification();
+  assert.deepEqual(notice, signal);
+  const projected = await receiver.call('darkband_inbox');
+  assert.equal(projected.record.msg_id, attached.msg_id);
+  assert.deepEqual(projected.record.attachments, [{ name: 'sample.txt', bytes: Buffer.byteLength(fileBody) }]);
+  assert.equal(projected.requires_cli, true);
+  assert.equal(projected.ack, undefined);
+  assert.equal((await post(reviewer.context, 'pull', { after: mentioned.seq, files: true })).seq, attached.seq);
+  await receiver.stop();
+  const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
+  assert.equal(delivered.msg_id, attached.msg_id);
+  assert.deepEqual(delivered.attachments, [{ name: 'sample.txt', data: Buffer.from(fileBody).toString('base64url') }]);
+});
 
 function savedEntries(agent, request) {
   return parseEnvelopes(agent.db.prepare('SELECT wire FROM sends WHERE request_id = ?').get(request).wire);

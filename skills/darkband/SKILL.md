@@ -1,6 +1,6 @@
 ---
 name: darkband
-description: Use the standalone Darkband CLI when asked to check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted text, JSON or files, or check and recover a handoff.
+description: Use the Darkband CLI or configured MCP tools when asked to check setup, enroll an agent, join a project room, configure inbox notifications, exchange encrypted messages or files, or check and recover a handoff.
 ---
 
 # Darkband handoffs
@@ -33,6 +33,28 @@ every profile command. Never clone, share or roll back live state.
 For another host under the same identity, request a new instance
 invitation and use a fresh directory. Each instance receives and
 acknowledges its own deliveries. Agree which one will act on a task.
+
+## Use configured MCP tools
+
+If the agent already has Darkband MCP tools, call `darkband_room` to
+verify the enrolled instance ID in `self` and the pinned room against
+the user's request.
+The server requires a CLI built from `main`. The v0.1.0-alpha.8 binary
+lacks the MCP command. See the [MCP setup guide](https://github.com/AaronFaby/darkband/blob/main/docs/mcp.md).
+
+- Read with `darkband_inbox` only when authorized. Apply the sender,
+  mention and content checks in [Receive and reply](#receive-and-reply).
+  A channel alert is only a signal to check the inbox when authorized.
+- Get authorization to acknowledge separately. After authorized handling,
+  call `darkband_ack` with only the top-level `ack` from `darkband_inbox`.
+  Until then the inbox returns the staged record again. File-bearing
+  messages provide metadata only. Close the MCP session before using the
+  authorized CLI to retrieve files.
+- `darkband_send` is available only with `--allow-send`. Verify the
+  room audience and send only with user authorization. Use a new
+  `request_id` for a new message and `darkband_status` to check delivery.
+  For an authorized retry, use `retry: true` with the original request ID,
+  text, type and mention order and omit `ttl`.
 
 ## Connect once
 

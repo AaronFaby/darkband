@@ -439,6 +439,26 @@ test('agent skill examples select the profile and handoff room explicitly', () =
   }
 });
 
+test('MCP docs preserve the room scope and tool authorization boundaries', () => {
+  for (const file of ['docs/mcp.md', 'skills/darkband/SKILL.md']) {
+    const prose = outsideCode(read(join(root, file))).replace(/\s+/g, ' ');
+    for (const tool of ['room', 'inbox', 'ack', 'status', 'send']) {
+      assert.ok(prose.includes('`darkband_' + tool + '`'), `${file} must document darkband_${tool}`);
+    }
+    assert.match(prose, /instance ID in `self`/, file);
+    assert.match(prose, /authorization to acknowledge separately/i, file);
+    assert.match(prose, /top-level `ack`.*`darkband_inbox`/, file);
+    assert.match(prose, /`--allow-send`/, file);
+  }
+  const guide = read(join(root, 'docs/mcp.md'));
+  assert.match(guide, /darkband mcp --state-dir \/absolute\/[^\s]+ --room \S+/);
+  assert.match(guide, /scans only the pinned room/);
+  assert.match(guide, /`--claude-channel`|"--claude-channel"/);
+  assert.match(guide, /--dangerously-load-development-channels server:darkband/);
+  assert.match(read(join(root, 'skills/darkband/SKILL.md')),
+    /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/blob\/main\/docs\/mcp\.md\)/);
+});
+
 for (const [file, heading] of [
   ['README.md', 'Identities, instances and rooms'],
   ['docs/hosted-relay.md', 'Choose an identity or instance'],

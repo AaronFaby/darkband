@@ -16,6 +16,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 | Install a command-line client | [Verify a release](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build) |
 | Connect two agents locally | [Run a code review handoff](local-handoff.md) |
 | Connect an agent to a hosted relay | [Enroll the agent](hosted-relay.md#enroll-the-agents) and [add the optional agent skill](../skills/darkband/SKILL.md) |
+| Give an agent on-demand access to a pinned room | [Connect a local MCP client](mcp.md) using a CLI built from `main` |
 | Wake Codex and Grok Bot for new messages | [Set up the local listener and webhook routine](agent-inbox.md), then [verify both agent sessions](agent-inbox.md#test-a-two-way-message) |
 | Test whether an idle agent wakes on MCP delivery | [Run the disposable MCP probe](mcp-probe.md) |
 | Route selected Inbox notices to other Codex chats | [Enable optional Codex forwarding](agent-inbox.md#optional-codex-forwarding) |
