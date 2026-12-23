@@ -66,6 +66,7 @@ jobs:
               test/relay.test.mjs
               test/cli.test.mjs
               test/send.test.mjs
+              test/hosted-connect.test.mjs
               test/hosted-lifecycle.test.mjs
               test/hosted-monitor.test.mjs
               test/hosted-projects.test.mjs
@@ -154,7 +155,7 @@ jobs:
           chmod +x "$DARKBAND_BIN"
           out="$RUNNER_TEMP/tap.txt"
           node --test --test-reporter=tap --test-shard=${{ matrix.shard }} \
-            test/cli.test.mjs test/hosted-cli.test.mjs test/cli-interop.test.mjs | tee "$out"
+            test/cli.test.mjs test/hosted-cli.test.mjs test/hosted-connect.test.mjs test/cli-interop.test.mjs | tee "$out"
           test "$(grep -E '^# tests ' "$out" | tail -1 | awk '{print $3}')" -gt 0
 
   # Summarize the manually dispatched matrix.

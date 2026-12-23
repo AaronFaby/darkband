@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { clients, connectionGuide } from '../cli/connect-output.ts';
 import { compatibility, isReleaseVersion } from '../cli/version.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -135,6 +136,15 @@ test('setup guide links resolve against this tree', () => {
   assert.deepEqual(guides.map(([, provider]) => provider).sort(), ['cloudflare', 'standalone']);
   const urls = guides.map(([, , , url]) => url);
   assert.ok(urls.every((url) => githubMain.test(url)), 'setup guide links must point to main');
+  assert.deepEqual(brokenLinks(file, source, urls), []);
+});
+
+test('connect guide links resolve against this tree', () => {
+  const file = join(root, 'cli/connect-output.ts');
+  const source = read(file);
+  const output = clients.map((client) => connectionGuide(client, '/bin/darkband', '/private/profile', 'code-review', false)).join('\n');
+  const urls = (output.match(/https:\/\/[^\s]+/g) ?? []).filter((url) => githubMain.test(url));
+  assert.ok(urls.length > 0, 'the wizard should print guide links');
   assert.deepEqual(brokenLinks(file, source, urls), []);
 });
 
@@ -455,6 +465,22 @@ for (const [file, heading] of [
     assert.match(prose, /`@everyone` alone sets `mentioned_me`/);
   });
 }
+
+test('the onboarding wizard documents operator verification and manual setup', () => {
+  const guide = read(join(root, 'docs/hosted-relay.md')).split(/^## /m)
+    .find((part) => /^Agent onboarding wizard\r?\n/.test(part));
+  assert.ok(guide);
+  const prose = guide.replace(/\s+/g, ' ');
+  assert.match(prose, /interactive terminal on the agent host/);
+  assert.match(prose, /independently confirmed organization SHA-256 fingerprint/);
+  assert.match(prose, /same profile path, invitation and alias/);
+  assert.match(prose, /runs Doctor, then prints setup instructions/);
+  assert.match(prose, /alpha\.9 or unattended use.*\]\(#enroll-the-agents\)/);
+  const skill = read(join(root, 'skills/darkband/SKILL.md'));
+  assert.match(skill, /operator at the agent host's terminal/);
+  assert.match(skill, /docs\/hosted-relay\.md#agent-onboarding-wizard/);
+  assert.match(skill.replace(/\s+/g, ' '), /alpha\.9 or headless setup, use the manual steps below/);
+});
 
 test('agent skill examples select the profile and handoff room explicitly', () => {
   const skill = read(join(root, 'skills/darkband/SKILL.md'));

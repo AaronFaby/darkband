@@ -21,6 +21,8 @@ export interface HostedEnrollment {
   autoRenew?: true;
 }
 
+export const defaultHostedAlias = 'code-review';
+
 const enrollmentKey = 'hosted:enrollment';
 const expiredMessage = 'Instance certificate expired. Ask the administrator to review and renew this instance individually.';
 const directoryKey = 'hosted:accepted-directory';
@@ -162,9 +164,8 @@ async function fetchDirectory(enrollment: HostedEnrollment) {
   return directory;
 }
 
-export async function enrollHosted(db: DatabaseSync, source: string, alias: string) {
+export async function enrollHosted(db: DatabaseSync, submitted: Invite, alias: string) {
   requireAlias(alias);
-  const submitted = readDocument<Invite>(source);
   const grant = requireGrant(submitted?.grant);
   const masterHash = fingerprint(decode(grant.master, ML_DSA_PUBLIC_KEY_BYTES));
   const saved = hostedEnrollment(db);
