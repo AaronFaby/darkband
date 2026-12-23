@@ -1014,10 +1014,14 @@ export async function refreshHosted(db: DatabaseSync, follow: boolean): Promise<
 }
 
 // Keep proofs and signed invitations on the CLI side of the dashboard.
-function dashboardInvites(db: DatabaseSync, directory: Directory) {
-  const { adminCert } = requireAdmin(db);
-  return activeInvitations(enrollmentInvites(db), directoryMembers(directory), directoryRevokedAgents(directory), nowSeconds())
+export function pendingInvitesForDirectory(saved: EnrollmentInvite[], directory: Directory) {
+  const adminCert = directoryAdmin(directory);
+  return activeInvitations(saved, directoryMembers(directory), directoryRevokedAgents(directory), nowSeconds())
     .filter(({ invite }) => invite.adminCert === adminCert);
+}
+
+function dashboardInvites(db: DatabaseSync, directory: Directory) {
+  return pendingInvitesForDirectory(enrollmentInvites(db), directory);
 }
 
 function dashboardBlock(db: DatabaseSync, directory: Directory) {
@@ -1070,7 +1074,7 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
   }
   return { directory, fingerprints, view: {
     relay: admin.relay, masterHash: admin.masterHash, revision: directoryVersion(directory),
-    allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans,
+    allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans, humanFirst: admin.invites.length === 1,
     policy: deadlines.persistent ? 'persistent' : 'strict', eventDriven: deadlines.eventDriven,
     adminExpiresAt: deadlines.admin, signerExpiresAt: deadlines.signer, listExpiresAt: deadlines.list, due,
     maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES,
@@ -1094,7 +1098,7 @@ export function backupRecords(db: DatabaseSync, directory: Directory, guard: () 
         allowCoHosted, allowHumans, eventDriven },
       [directoryKey]: directory,
       [publicationKey]: adminDirectoryState<number>(db, publicationKey),
-      [enrollmentInvitesKey]: enrollmentInvites(db).map(({ invite, denied }) => ({ invite, denied })),
+      [enrollmentInvitesKey]: dashboardInvites(db, directory).map(({ invite, denied }) => ({ invite, denied })),
       'setup:organization': setup && { label: setup.label, provider: setup.provider, backedUp: setup.backedUp, verified: setup.verified },
     };
   });

@@ -214,7 +214,10 @@ receives the encrypted file, and the administrator's terminal displays
 its fresh recovery key. Offline verification checks the file using that
 key. [Guided recovery](hosted-relay.md#restore-an-administrator-backup)
 checks the live signed directory against the snapshot and the minimum
-revision supplied by the operator. A dishonest relay can withhold
+revision supplied by the operator. Pending invitation denials are separate
+relay records. Recovery relies on the relay to report them accurately.
+Restoring a pending invitation grants no membership without administrator
+approval. A dishonest relay can withhold
 changes the operator has yet to verify. The operator must independently
 confirm the organization fingerprint and retire the old administrator
 and any separate refresh signer before activation. Two live copies can

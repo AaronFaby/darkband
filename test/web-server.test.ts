@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { approveHosted, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
+import { approveHosted, backupRecords, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
 import { fingerprint, initialize, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
 import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/signer.ts';
 import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
@@ -825,6 +825,12 @@ test('local administrator dashboard manages enrollment and membership without ex
   view = await snapshot();
   assert.ok(denied.has(cancel));
   assert.deepEqual(view.invitations, []);
+  const history = metadata<{ invite: Invite; denied?: true }[]>(db, 'hosted:sibling-invites')!;
+  const expired = { ...history[0].invite, grant: { ...history[0].invite.grant, instanceId: randomId(), expiresAt: nowSeconds() - 1 } };
+  setMetadata(db, 'hosted:sibling-invites', [...history, ...Array(100).fill({ invite: expired })]);
+  const compact = backupRecords(db, metadata<Directory>(db, directoryKey)!, () => {});
+  assert.deepEqual(compact?.['hosted:sibling-invites'], [], 'omit approved, denied and expired invitations');
+  setMetadata(db, 'hosted:sibling-invites', history);
   assert.equal((await action('download', { revision: view.revision, instance: cancel })).status, 409);
 
   const change = async (name: string, data: object) => {
