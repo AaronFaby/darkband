@@ -48,11 +48,12 @@ docs_only() {
 }
 
 run_suite() (
-  local sha=$1 scratch base suite=full
+  local sha=$1 base suite=full
   export GIT_NO_REPLACE_OBJECTS=1
   [[ $(git cat-file -t "$sha") == commit ]] || fail "Expected a commit at $sha."
   [[ -f "$ci_home/local-ci.sh" ]] || fail "The trusted runner is missing at $ci_home/local-ci.sh."
   # macOS per-user temp paths can exhaust the Unix socket path limit in tests.
+  # Keep scratch in this subshell. Bash 3.2 unwinds locals before EXIT on failure.
   scratch=$(mktemp -d /tmp/darkband-ci.XXXXXXXX) || fail 'Could not create an isolated checkout.'
   trap 'rm -rf "$scratch"' EXIT
   mkdir "$scratch/source" "$scratch/home" "$scratch/tmp" || fail 'Could not prepare the isolated checkout.'

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -73,6 +73,7 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
 [[ ! -d .git && -z \${GH_TOKEN:-} && -z \${GIT_CONFIG_GLOBAL:-} ]] || exit 1
 [[ $HOME != "$DARKBAND_CI_HOME" && -d $HOME && -d $TMPDIR ]]
 if read -r unexpected; then exit 1; fi
+printf '%s\n' "$TMPDIR" > "$DARKBAND_CI_HOME/suite-temp"
 file=snapshot
 [[ ! -f docs/moved.md ]] || file=docs/moved.md
 printf '%s %s\n' "$1" "$(cat "$file")" >> "$DARKBAND_CI_HOME/suite-log"
@@ -197,6 +198,7 @@ fi
   mock('fail-suite', '');
   assert.match(pushCandidate(docs, 'docs-only', false).stderr, /Checks failed/);
   assert.equal(log('suite-log').at(-1), 'docs second');
+  assert.equal(existsSync(dirname(log('suite-temp')[0])), false, 'failed suite must clean up the isolated checkout');
   run(helper, ['report', 'origin', 'docs-only', docs], '', false);
   rmSync(join(env.MOCK_CI, 'fail-suite'));
   pushCandidate(docs, 'docs-only');
