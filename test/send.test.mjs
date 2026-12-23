@@ -1489,3 +1489,97 @@ test('resume rejects malformed, duplicated and out-of-range chunk indices before
       async () => ({ present })), /Invalid upload response/);
   }
 });
+
+test('Doctor checks local state without consuming output, exposing contents or creating a missing profile', async t => {
+  const [, { db, state, context }] = await fixture(t);
+  const { room, enrollment } = context;
+  const secret = 'private-retry-body';
+  db.prepare('INSERT INTO pending_output VALUES (?,1,?)').run(room.id, secret);
+  db.prepare(`INSERT INTO sends (room_id,request_id,digest,message_id,expires_at,wire,receipt)
+    VALUES (?,?,?,?,?,?,?)`).run(room.id, secret, '', '', nowSeconds() + 600, secret, null);
+  db.prepare('INSERT INTO session_acks VALUES (?,?,?,?,?,0)').run(room.id, 'sender', 'session', secret, nowSeconds() + 600);
+  db.prepare(`INSERT INTO sends (room_id,request_id,digest,message_id,expires_at,receipt)
+    VALUES (?,?,?,?,?,?)`).run(room.id, 'partial', '', '', nowSeconds() + 600, JSON.stringify({ recipients: [{ status: 'skipped' }] }));
+  const snapshot = () => readFile(join(state, 'state.sqlite'));
+  const before = await snapshot();
+  const report = successful(await cli(state, ['doctor', '--room', alias, '--json']));
+  const { ok, checks } = JSON.parse(report);
+  assert.equal(ok, true, report);
+  assert.ok(checks.some(c => c.name === 'prekeys' && c.status === 'info'));
+  const delivery = checks.find(c => c.name === 'delivery');
+  assert.equal(delivery.status, 'warning');
+  assert.deepEqual(delivery.counts, { pending_output: 1, unconfirmed_sends: 1, skipped_recipients: 1 });
+  assert.ok(checks.some(c => c.name === 'sessions' && c.status === 'warning'));
+  assert.ok(checks.some(c => c.name === 'room' && c.room === alias && c.status === 'ok'));
+  assert.ok(!report.includes(secret) && !report.includes(enrollment.seed) && !report.includes(room.id));
+  assert.match(successful(await cli(state, ['doctor'])), /Darkband Doctor/);
+  const missing = await cli(state, ['doctor', '--room', 'absent', '--json']);
+  assert.equal(missing.code, 1);
+  assert.equal(JSON.parse(missing.stdout).ok, false);
+  assert.deepEqual(await snapshot(), before);
+  db.prepare('UPDATE metadata SET value=? WHERE name=?').run(JSON.stringify({ ...enrollment, seed: encode(randomBytes(32)) }), 'enrollment');
+  const bad = await cli(state, ['doctor', '--json']);
+  assert.equal(bad.code, 1);
+  assert.equal(JSON.parse(bad.stdout).checks[0].name, 'enrollment');
+  const empty = await mkdtemp(join(state, 'missing-'));
+  const absent = await cli(empty, ['doctor', '--json']);
+  assert.equal(absent.code, 1);
+  assert.equal(JSON.parse(absent.stdout).checks[0].name, 'profile');
+  assert.deepEqual(await readdir(empty), []);
+});
+
+test('Doctor verifies live hosted access without installing directory changes', async t => {
+  const { agents: [author, reviewer], initial, authority, now, publish } = await hostedSendFixture(t, 2);
+  const inspect = agent => cli(agent.state, ['doctor', '--json']);
+  const before = await readFile(join(reviewer.state, 'state.sqlite'));
+  const result = JSON.parse(successful(await inspect(reviewer)));
+  assert.equal(result.ok, true);
+  assert.ok(result.checks.some(c => c.name === 'credentials' && c.status === 'ok'));
+  assert.ok(result.checks.some(c => c.name === 'prekeys' && c.status === 'warning'));
+  assert.ok(result.checks.some(c => c.name === 'webhook' && c.status === 'info'));
+  const quarantine = await reviseDirectory(initial, authority, 'quarantine', 1, now);
+  assert.equal((await publish(quarantine))[0], 200);
+  const limited = await inspect(reviewer);
+  assert.equal(limited.code, 1);
+  const roomCheck = JSON.parse(limited.stdout).checks.find(c => c.name === 'room');
+  assert.equal(roomCheck.status, 'error');
+  assert.match(roomCheck.message, /^Sending is quarantined for this member\./);
+  assert.equal((await publish(await reviseDirectory(quarantine, authority, 'revoke', 1, now)))[0], 200);
+  const denied = await inspect(reviewer);
+  assert.equal(denied.code, 1);
+  assert.equal(JSON.parse(denied.stdout).ok, false);
+  assert.deepEqual(await readFile(join(reviewer.state, 'state.sqlite')), before);
+  assert.equal(JSON.parse(successful(await inspect(author))).ok, true);
+});
+
+test('Doctor distinguishes manual and automatic renewal without installing either certificate', async t => {
+  const { agents: [, { state }], initial, authority, now, publish } = await hostedSendFixture(t, 2);
+  assert.equal((await publish(await reviseDirectory(initial, authority, 'renew', 1, now)))[0], 200);
+  for (const automatic of [true, false]) {
+    successful(await cli(state, ['cert', 'auto', automatic ? '--enable' : '--disable']));
+    const file = join(state, 'state.sqlite');
+    const before = await readFile(file);
+    const result = await cli(state, ['doctor', '--json']);
+    assert.deepEqual(await readFile(file), before);
+    assert.equal(result.code, automatic ? 0 : 1, result.stderr);
+    const { ok, checks } = JSON.parse(result.stdout);
+    assert.equal(ok, automatic);
+    const credentials = checks.find(c => c.name === 'credentials');
+    assert.equal(credentials.status, automatic ? 'warning' : 'error');
+    assert.match(credentials.message, automatic ? /Resume normal inbox/ : /darkband cert install/);
+  }
+});
+
+test('Doctor isolates malformed receipts without disclosing their contents or dropping access checks', async t => {
+  const [, { state, db, context }] = await fixture(t);
+  db.prepare(`INSERT INTO sends (room_id,request_id,digest,message_id,expires_at,receipt)
+    VALUES (?,?,?,?,?,?)`).run(context.room.id, 'partial', '', '', nowSeconds() + 600, 'private-broken-receipt');
+  const result = await cli(state, ['doctor', '--json']);
+  assert.equal(result.code, 1);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-broken-receipt/);
+  const { ok, checks } = JSON.parse(result.stdout);
+  assert.equal(ok, false);
+  assert.ok(!checks.some(c => c.name === 'profile'));
+  assert.ok(checks.some(c => c.name === 'room' && c.room === alias && c.status === 'ok'));
+  assert.ok(checks.some(c => c.name === 'delivery' && c.room === alias && c.status === 'error' && /receipt/i.test(c.message)));
+});

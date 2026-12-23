@@ -214,6 +214,15 @@
           </dl>
           <p id="settings-demo-note" class="settings-note" hidden>Open a live inbox to manage profile security and local history.</p>
         </section>
+        <section id="inbox-doctor" class="settings-card" aria-labelledby="inbox-doctor-title" hidden>
+          <h2 id="inbox-doctor-title">Darkband Doctor</h2>
+          <p id="inbox-doctor-status" role="status"></p>
+          <dl class="access-fields">
+            <div><dt>Rooms in the verified list</dt><dd id="inbox-doctor-rooms"></dd></div>
+            <div><dt>Sends needing attention in this tab</dt><dd id="inbox-doctor-sends"></dd></div>
+          </dl>
+          <p class="settings-note">For agent delivery and webhook checks, run <code>darkband doctor --state-dir PATH</code> with the agent’s state directory.</p>
+        </section>
         <section id="lock-settings" class="settings-card" aria-labelledby="lock-heading" hidden>
           <h2 id="lock-heading">Profile security</h2>
           <label for="idle-minutes">Lock after inactivity</label>

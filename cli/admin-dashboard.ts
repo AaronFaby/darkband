@@ -4,7 +4,7 @@ import { downloadBackup } from './backup.ts';
 import { approveEnrollment, changeDashboardAccess, createInvitation, currentDashboard, dashboardInvite,
   dashboardRoster, denyEnrollment } from './hosted-admin.ts';
 import { responseJSON } from './http.ts';
-import { isReleaseVersion, version } from './version.ts';
+import { compatibility, isReleaseVersion, version } from './version.ts';
 import { WebClientError } from './web-client.ts';
 
 export async function relayHealth(relay: string) {
@@ -35,7 +35,7 @@ export function dashboardClient(db: DatabaseSync, organization: { relay: string;
       if (view.masterHash !== organization.masterHash || view.relay !== organization.relay) throw stale;
       if (!view.blocked && currentDashboard(db, snapshot.directory)) reviewed = snapshot;
       else if (!view.blocked) throw stale;
-      return { ...view, version, health };
+      return { ...view, version, compatibility, health };
     }
 
     const { revision, kind, name, coHosted, instance, agent, fingerprint } = fields;

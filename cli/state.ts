@@ -146,7 +146,27 @@ export function attachSignerDatabase(db: DatabaseSync, workspace: string) {
 }
 
 export function openState(workspace: string, role: 'agent-or-admin' | 'monitor' | 'signer' = 'agent-or-admin'): DatabaseSync {
-  const db = openDatabase(join(workspace, 'state.sqlite'));
+  return initializeState(openDatabase(join(workspace, 'state.sqlite')), role);
+}
+
+// Run normal directory and membership verification without persisting observed
+// changes or copying history, pending deliveries, session keys or admin state.
+export function diagnosticState(source: DatabaseSync): DatabaseSync {
+  const db = initializeState(new DatabaseSync(':memory:'), 'agent-or-admin');
+  try {
+    const insert = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
+    for (const { name, value } of source.prepare(`SELECT name, value FROM metadata
+      WHERE name IN ('hosted:enrollment', 'hosted:accepted-directory') OR name GLOB 'hosted:room-log:*'`).iterate()) {
+      insert.run(name, value);
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initializeState(db: DatabaseSync, role: 'agent-or-admin' | 'monitor' | 'signer'): DatabaseSync {
   const createSends = `CREATE TABLE IF NOT EXISTS sends (
     request_id TEXT NOT NULL, room_id TEXT NOT NULL, digest TEXT NOT NULL, message_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL, wire TEXT, receipt TEXT, recipients TEXT, PRIMARY KEY (room_id, request_id)

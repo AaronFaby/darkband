@@ -6,6 +6,7 @@ import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
+import { doctor } from './doctor.ts';
 import { deploy } from './deploy.ts';
 import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
@@ -45,6 +46,7 @@ const usage: Record<string, string> = {
   release: 'release {NAME|INSTANCE_ID}',
   refresh: 'refresh [--follow]',
   signer: 'signer {init --out SIGNER_STATE | refresh [--follow]} --state-dir PATH',
+  doctor: 'doctor [--room ALIAS] [--json]',
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
@@ -67,6 +69,7 @@ const allowed: Record<string, string[]> = {
   deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out', 'owner'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
+  doctor: ['room', 'json'],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
@@ -217,6 +220,10 @@ function help(command?: string) {
   if (!command || command === 'quarantine' || command === 'release') {
     console.log('\nHosted administrators can pause new sends with quarantine and resume them with release.');
     console.log('Quarantined members can receive messages and recover accepted sends. Use publish to retry a staged revision.');
+  }
+  if (command === 'doctor' || !command) {
+    console.log('Check an enrolled instance and its pinned rooms without changing the profile or consuming messages.');
+    console.log('Use --room to check one alias. Errors return exit code 1. Warnings alone return 0.');
   }
   if (command === 'monitor' || !command) {
     console.log('\nMonitor reads DARKBAND_MONITOR_TOKEN and requires a dedicated --state-dir.');
@@ -408,6 +415,10 @@ async function main() {
   if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
 
   const statePath = values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband');
+  if (command === 'doctor') {
+    if (!await doctor(statePath, values.room, values.json === true)) process.exitCode = 1;
+    return;
+  }
   if (command === 'deploy') {
     if (values.upgrade && values.rollback) throw new Error(`Usage: darkband ${usage.deploy}`);
     return deploy(statePath, values.apply === true, values.upgrade === true, values.rollback === true);

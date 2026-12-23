@@ -1162,6 +1162,7 @@ async function hostedBrowser(t, policy) {
   assert.equal(await page.locator('#details #idle-minutes').count(), 0);
   await page.locator('#open-settings').click();
   await page.locator('#settings-page').waitFor();
+  await page.locator('#inbox-doctor').waitFor();
   await page.locator('#history-retention').selectOption('off');
   await page.locator('#confirm-clear-history').click();
   await page.getByText('Local history turned off.').waitFor();
@@ -1330,6 +1331,7 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   await draft.fill(JSON.stringify(body));
   await page.locator('#open-settings').click();
   await page.locator('#settings-page').waitFor();
+  assert.equal(await page.locator('#inbox-doctor').isVisible(), false);
   assert.equal(await page.locator('#history-retention').isVisible(), false);
   assert.equal(await page.locator('#idle-minutes').isVisible(), false);
   await page.keyboard.press('Escape');
@@ -1502,6 +1504,26 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.getByRole('dialog', { name: 'Inbox help' }).waitFor();
   await page.getByRole('button', { name: 'Close help' }).click();
   await page.locator('#open-settings').click();
+  const doctor = page.getByRole('region', { name: 'Darkband Doctor' });
+  await doctor.getByText('The latest inbox check succeeded.').waitFor();
+  assert.equal(await doctor.locator('#inbox-doctor-rooms').textContent(), '1');
+  assert.equal(await doctor.locator('#inbox-doctor-sends').textContent(), '0');
+  await page.route('**/api/inbox', route => route.fulfill({ status: 409, json: { error: 'Private server detail' } }));
+  await page.clock.fastForward('00:15');
+  await doctor.getByText('The inbox is busy and will retry.', { exact: false }).waitFor();
+  assert.doesNotMatch(await doctor.textContent(), /Private server detail|Verbatim incoming message/);
+  await page.unroute('**/api/inbox');
+  await page.clock.fastForward('00:15');
+  await doctor.getByText('The latest inbox check succeeded.').waitFor();
+  await page.locator('#close-settings').click();
+  await page.route('**/api/send', route => route.fulfill({ status: 500, json: { error: 'Send interrupted' } }));
+  await input.fill('Unsent message');
+  await page.locator('#send').click();
+  await thread.getByText('Send interrupted').waitFor();
+  await page.unroute('**/api/send');
+  await page.locator('#open-settings').click();
+  assert.match(await doctor.locator('#inbox-doctor-sends').textContent(), /^1\./);
+  assert.doesNotMatch(await doctor.textContent(), /Send interrupted|Unsent message/);
   assert.equal(await page.locator('#idle-minutes').inputValue(), '10');
   await page.locator('#idle-minutes').selectOption('1');
   await page.getByText('Lock timer saved.').waitFor();
@@ -1525,6 +1547,10 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   assert.equal(await page.locator('#app').isVisible(), false);
   assert.equal(await page.locator('#message-input').inputValue(), '');
   for (const id of ['thread-content', 'room-details-content', 'chips', 'rooms', 'mention-suggestions', 'mentions-content']) {
+    assert.equal(await page.locator(`#${id}`).textContent(), '');
+  }
+  assert.equal(await page.locator('#inbox-doctor').isVisible(), false);
+  for (const id of ['inbox-doctor-status', 'inbox-doctor-rooms', 'inbox-doctor-sends']) {
     assert.equal(await page.locator(`#${id}`).textContent(), '');
   }
   const status = await page.evaluate(async (bearer) => (await fetch('/api/rooms', {
@@ -1749,6 +1775,29 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.keyboard.press('Escape');
 
   await page.click('#navigation [data-page="security"]');
+  await page.getByRole('heading', { name: 'Darkband Doctor' }).waitFor();
+  assert.equal(await page.locator('#health-detail').textContent(), 'Relay health check passed.');
+  assert.equal(await page.locator('#renewal-advice').isVisible(), false);
+  const [snapshotResponse] = await Promise.all([page.waitForResponse('**/api/snapshot'), page.click('#refresh')]);
+  const snapshot = await snapshotResponse.json();
+  await page.route('**/api/snapshot', route => route.fulfill({ json: {
+    ...snapshot, health: { ...snapshot.health, compatibility: snapshot.compatibility + 1 },
+  } }));
+  await page.click('#refresh');
+  await page.locator('#health-detail', { hasText: 'Relay compatibility mismatch' }).waitFor();
+  assert.equal(await page.locator('#relay-status').textContent(), 'Relay compatibility mismatch');
+  assert.equal(await page.locator('#relay-status').getAttribute('class'), 'badge warn');
+  assert.equal(await page.locator('#local-compatibility').textContent(), String(snapshot.compatibility));
+  await page.unroute('**/api/snapshot');
+  await page.route('**/api/snapshot', route => route.fulfill({ json: { ...snapshot, health: null, due: 1 } }));
+  await page.click('#refresh');
+  await page.locator('#health-detail', { hasText: 'Check the relay deployment and network' }).waitFor();
+  assert.equal(await page.locator('#relay-version').textContent(), 'Unavailable');
+  await page.locator('#renewal-advice', { hasText: 'darkband renew --due' }).waitFor();
+  await page.unroute('**/api/snapshot');
+  await page.click('#refresh');
+  await page.locator('#health-detail', { hasText: 'Relay health check passed.' }).waitFor();
+  assert.equal(await page.locator('#renewal-advice').isVisible(), false);
   const backupBytes = Buffer.from([0x44, 0x42, 0x00, 0x80, 0xff]);
   const backupId = createHash('sha256').update(backupBytes).digest('hex').slice(0, 16);
   const validBackup = { id: backupId, file: backupBytes.toString('base64') };
@@ -1800,6 +1849,7 @@ test('local administrator verifies a new agent without exposing signing authorit
   assert.equal(backupDownloads.length, 2);
   assert.equal(await page.locator('#status').textContent(), '');
   assert.equal(await page.locator('#pin').textContent(), '');
+  assert.equal(await page.locator('#health-detail').textContent(), '');
   assert.equal(await page.locator('#member-list').textContent(), '');
   // A fragment-only navigation would leave the existing locked document in place.
   await page.goto('about:blank');
