@@ -5,6 +5,31 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
+test('documentation CI runs only the docs and reference tests and propagates failure', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'db-docs-ci-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const node24 = join(cwd, 'node24/bin/node');
+  mkdirSync(dirname(node24), { recursive: true });
+  writeFileSync(node24, `#!/bin/bash
+set -eu
+if [[ $1 == -p ]]; then echo 24; exit; fi
+[[ $# == 3 && $1 == --test && $2 == test/docs.test.ts && $3 == test/wire-freeze.test.ts ]]
+exit "$DOCS_TEST_STATUS"
+`, { mode: 0o755 });
+
+  const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
+  for (const status of [0, 19]) {
+    const result = spawnSync('/bin/bash', [runner, 'docs'], {
+      cwd, encoding: 'utf8', timeout: 10_000,
+      // Only Node 24 exists in this fixture, so entering the full suite fails.
+      env: { PATH: '/usr/bin:/bin', HOME: cwd, DARKBAND_CI_HOME: cwd, DOCS_TEST_STATUS: String(status) },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.equal(result.stdout.includes('documentation checks passed'), status === 0);
+  }
+});
+
 test('local CI isolates source workers and waits for them before packaging', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'db-ci-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));

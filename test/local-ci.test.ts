@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 
 test('Git ignores local credentials and documented invitation names but keeps project JSON visible', (t) => {
@@ -67,11 +67,15 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   const log = (name: string) => readFileSync(join(env.MOCK_CI, name), 'utf8').trim().split('\n').filter(Boolean);
   mock('suite-log', '');
   mock('gh-log', '');
+  mock('status-log', '');
   mock('local-ci.sh', `set -eu
+[[ $# == 1 && ( $1 == docs || $1 == full ) ]]
 [[ ! -d .git && -z \${GH_TOKEN:-} && -z \${GIT_CONFIG_GLOBAL:-} ]] || exit 1
 [[ $HOME != "$DARKBAND_CI_HOME" && -d $HOME && -d $TMPDIR ]]
 if read -r unexpected; then exit 1; fi
-cat snapshot >> "$DARKBAND_CI_HOME/suite-log"
+file=snapshot
+[[ ! -f docs/moved.md ]] || file=docs/moved.md
+printf '%s %s\n' "$1" "$(cat "$file")" >> "$DARKBAND_CI_HOME/suite-log"
 [[ ! -f $DARKBAND_CI_HOME/fail-suite ]]
 `);
   writeFileSync(join(bin, 'gh'), `#!/bin/bash
@@ -86,6 +90,7 @@ else
   [[ $* == *'state=success'* && $* == *'context=ci/local-macos'* ]]
   [[ ! -f $MOCK_CI/fail-gh ]] || exit 1
   printf '%s\n' "$6" >> "$MOCK_CI/gh-log"
+  printf '%s\n' "\${@: -1}" >> "$MOCK_CI/status-log"
 fi
 `, { mode: 0o755 });
   for (const name of ['pre-push', 'reference-transaction', 'darkband-ci']) {
@@ -101,7 +106,7 @@ fi
   const checkedPush = run(prePush, ['origin', url], feature + secondBranch + feature.replace('feature', 'duplicate') +
     `(delete) ${zero} refs/heads/delete ${first}\nrefs/tags/test ${second} refs/tags/test ${zero}\n`);
   assert.ok(!(checkedPush.stdout + checkedPush.stderr).includes(credentials));
-  assert.deepEqual(log('suite-log'), ['first', 'second']);
+  assert.deepEqual(log('suite-log'), ['full first', 'full second']);
   assert.deepEqual(log('gh-log'), []);
   assert.equal(readFileSync(join(cwd, 'snapshot'), 'utf8'), 'uncommitted\n');
 
@@ -118,13 +123,14 @@ fi
   rmSync(join(env.MOCK_CI, 'fail-gh'));
   run(helper, ['report', 'origin', 'feature', first]);
   assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${first}`);
+  assert.equal(log('status-log').at(-1), 'description=Passed local macOS CI (full)');
   mock('tip', second);
   git('update-ref', 'refs/remotes/origin/second', second);
   assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${second}`);
   run(helper, ['report', 'origin', 'second', second], '', false);
   git('remote', 'set-url', 'origin', url);
   run(helper, ['verify', 'origin', 'second', second]);
-  assert.deepEqual(log('suite-log'), ['first', 'second', 'second']);
+  assert.deepEqual(log('suite-log'), ['full first', 'full second', 'full second']);
 
   const ghLog = log('gh-log');
   const wrongHost = 'https://github.com@elsewhere.invalid/AaronFaby/darkband.git';
@@ -160,4 +166,70 @@ fi
   rmSync(join(env.MOCK_CI, 'fail-suite'));
   git('push', 'upstream', 'HEAD:refs/heads/feature');
   assert.equal(git('ls-remote', 'upstream'), `${second}\trefs/heads/feature`);
+
+  function commitFiles(files: Record<string, string>) {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(cwd, path)), { recursive: true });
+      writeFileSync(join(cwd, path), content);
+      git('add', '--', path);
+    }
+    git('commit', '-qm', 'Change fixture files');
+    return git('rev-parse', 'HEAD');
+  }
+  function pushCandidate(sha: string, branch: string, succeeds = true) {
+    return run(prePush, ['origin', url], `HEAD ${sha} refs/heads/${branch} ${zero}\n`, succeeds);
+  }
+  git('restore', 'snapshot');
+  git('update-ref', 'refs/remotes/origin/main', second);
+  const docs = commitFiles({
+    'README.md': '# Darkband\n',
+    'CONTRIBUTING.md': '# Contributing\n',
+    'docs/README.md': '# Docs\n',
+    'plugins/openclaw/README.md': '# OpenClaw\n',
+    'skills/darkband/SKILL.md': '# Skill\n',
+    'test/docs.test.ts': '// Docs tests\n',
+  });
+  mock('tip', docs);
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  pushCandidate(docs, 'unknown-base');
+  assert.equal(log('suite-log').at(-1), 'full second');
+  git('update-ref', 'refs/remotes/origin/main', second);
+  mock('fail-suite', '');
+  assert.match(pushCandidate(docs, 'docs-only', false).stderr, /Checks failed/);
+  assert.equal(log('suite-log').at(-1), 'docs second');
+  run(helper, ['report', 'origin', 'docs-only', docs], '', false);
+  rmSync(join(env.MOCK_CI, 'fail-suite'));
+  pushCandidate(docs, 'docs-only');
+  mock('fail-gh', '');
+  git('update-ref', 'refs/remotes/origin/docs-only', docs);
+  rmSync(join(env.MOCK_CI, 'fail-gh'));
+  run(helper, ['report', 'origin', 'docs-only', docs]);
+  assert.equal(log('gh-log').at(-1), `repos/AaronFaby/darkband/statuses/${docs}`);
+  assert.equal(log('status-log').at(-1), 'description=Passed local macOS CI (docs)');
+  run(helper, ['verify', 'origin', 'docs-only', docs]);
+  assert.equal(log('suite-log').at(-1), 'docs second');
+  assert.equal(log('status-log').at(-1), 'description=Passed local macOS CI (docs)');
+
+  const whitespace = commitFiles({ 'docs/README.md': '# Docs \n' });
+  const beforeWhitespace = log('suite-log');
+  assert.match(pushCandidate(whitespace, 'bad-whitespace', false).stderr, /trailing whitespace/i);
+  assert.deepEqual(log('suite-log'), beforeWhitespace);
+
+  git('switch', '--detach', docs);
+  commitFiles({ 'snapshot': 'changed code\n' });
+  const mixed = commitFiles({ 'docs/README.md': '# More docs\n' });
+  pushCandidate(mixed, 'mixed');
+  assert.equal(log('suite-log').at(-1), 'full changed code');
+
+  git('switch', '--detach', docs);
+  git('mv', 'snapshot', 'docs/moved.md');
+  git('commit', '-qm', 'Move tracked content to docs');
+  pushCandidate(git('rev-parse', 'HEAD'), 'rename');
+  assert.equal(log('suite-log').at(-1), 'full second');
+
+  git('switch', '--detach', docs);
+  git('update-index', '--chmod=+x', 'README.md');
+  git('commit', '-qm', 'Make a docs path executable');
+  pushCandidate(git('rev-parse', 'HEAD'), 'executable');
+  assert.equal(log('suite-log').at(-1), 'full second');
 });

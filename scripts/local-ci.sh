@@ -18,6 +18,11 @@ export PYTHON="$DARKBAND_CI_HOME/python/bin/python"
 export PATH="$node24:$node26:$PATH" CI=true
 unset DARKBAND_BIN DARKBAND_WORKER_BUNDLE
 [[ $("$node24/node" -p 'process.versions.node.split(".")[0]') == 24 ]] || fail 'Node.js 24 is required'
+if [[ ${1:-full} == docs ]]; then
+  "$node24/node" --test test/docs.test.ts test/wire-freeze.test.ts
+  printf 'Darkband CI: documentation checks passed\n'
+  exit 0
+fi
 [[ $("$node26/node" -p 'process.versions.node.split(".")[0]') == 26 ]] || fail 'Node.js 26 is required'
 "$PYTHON" -I - <<'PY'
 import sys
