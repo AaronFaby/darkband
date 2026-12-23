@@ -83,6 +83,7 @@ echo '# tests 1'
   script('tools/node26/bin/node', `
 if [[ $1 == -p ]]; then echo 26; exit; fi
 [[ -x "$DARKBAND_BIN" && -f "$DARKBAND_WORKER_BUNDLE" ]]
+[[ " $* " == *" test/hosted-connect.test.mjs "* ]]
 echo test >> "$CI_TEST_ROOT/events"
 echo '# tests 1'
 `);

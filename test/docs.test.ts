@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { clients, connectionGuide } from '../cli/connect-output.ts';
 import { compatibility, isReleaseVersion } from '../cli/version.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -135,6 +136,15 @@ test('setup guide links resolve against this tree', () => {
   assert.deepEqual(guides.map(([, provider]) => provider).sort(), ['cloudflare', 'standalone']);
   const urls = guides.map(([, , , url]) => url);
   assert.ok(urls.every((url) => githubMain.test(url)), 'setup guide links must point to main');
+  assert.deepEqual(brokenLinks(file, source, urls), []);
+});
+
+test('connect guide links resolve against this tree', () => {
+  const file = join(root, 'cli/connect-output.ts');
+  const source = read(file);
+  const output = clients.map((client) => connectionGuide(client, '/bin/darkband', '/private/profile', 'code-review', false)).join('\n');
+  const urls = (output.match(/https:\/\/[^\s]+/g) ?? []).filter((url) => githubMain.test(url));
+  assert.ok(urls.length > 0, 'the wizard should print guide links');
   assert.deepEqual(brokenLinks(file, source, urls), []);
 });
 

@@ -142,7 +142,7 @@ export PATH="$node26:$PATH" CF_SEND_TELEMETRY=false
 if run_check packaged-build packaged_build; then
   export DARKBAND_BIN="$PWD/dist/darkband"
   export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
-  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/cli-interop.test.mjs || status=1
+  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/hosted-connect.test.mjs test/cli-interop.test.mjs || status=1
 else
   status=1
 fi

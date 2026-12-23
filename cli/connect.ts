@@ -2,21 +2,14 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { isSea } from 'node:sea';
-import type { DatabaseSync } from 'node:sqlite';
 import { verifyInvite, verifyInviteSignature, type Invite } from '../src/enrollment.ts';
 import { requireProof } from '../src/local.ts';
 import { clients, connectionGuide } from './connect-output.ts';
 import { doctor } from './doctor.ts';
-import { enrollHosted, finishHostedEnrollment, hostedEnrollment } from './hosted-agent.ts';
+import { defaultHostedAlias, hostedEnrollment } from './hosted-agent.ts';
 import { nowSeconds, requireAlias, requireEnrollment } from './provision.ts';
-import { publishRoom } from './relay.ts';
+import { joinHosted } from './relay.ts';
 import { directory, openExistingState, openState, readDocument } from './state.ts';
-
-export async function joinHosted(db: DatabaseSync, invitation: Invite, alias: string) {
-  const completed = await enrollHosted(db, invitation, alias);
-  await publishRoom(db, completed.room, completed.directory.manifest, completed.enrollment, completed);
-  finishHostedEnrollment(db, completed.enrollment, completed.assertCurrent);
-}
 
 function absolute(value: string) {
   if (!isAbsolute(value) || !value.isWellFormed() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
@@ -91,7 +84,7 @@ export async function connect(state?: string, from?: string, room?: string) {
     if (!/^[a-f0-9]{64}$/.test(pin)) throw new Error('Expected a 64-character SHA-256 fingerprint.');
     const grant = pending ? await verifyInviteSignature(invitation, pin) : await verifyInvite(invitation, pin, nowSeconds());
     if (grant.kind === 'human') throw new Error('Use an agent invitation. Human invitations belong in the web inbox.');
-    alias = room ?? pending?.alias ?? ((await ask('Local alias for the original room [main]: ')).trim() || 'main');
+    alias = room ?? pending?.alias ?? ((await ask(`Local alias for the original room [${defaultHostedAlias}]: `)).trim() || defaultHostedAlias);
     requireAlias(alias);
     if (pending && alias !== pending.alias) throw new Error('Resume with the original room alias.');
     console.error(`Relay  ${grant.relay}\nAgent  ${grant.name ?? grant.agentId} · ${grant.coHosted ? 'co-hosted' : 'independent'}\nInstance ID  ${grant.instanceId}\nRoom alias  ${alias}`);

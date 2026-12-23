@@ -5,12 +5,13 @@ import type { Pair } from '../src/crypto/pairwise.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
+import type { Invite } from '../src/enrollment.ts';
 import type { Directory } from '../src/directory.ts';
 import { authenticate, decode, encode, fields, relayOrigin, roomPair, type Manifest, type Room } from '../src/local.ts';
 import { memberSince, membershipId, verifyMembership, verifyNewSigners, type RoomLog } from '../src/membership.ts';
 import { loadRoom, nowSeconds, pinRoom, type Enrollment, type PinnedRoom } from './provision.ts';
 import { metadata, pruneSecrets, SESSION_AGE, setMetadata, transaction } from './state.ts';
-import { currentHostedRoom } from './hosted-agent.ts';
+import { currentHostedRoom, enrollHosted, finishHostedEnrollment } from './hosted-agent.ts';
 import { RelayResponseError, RelayUnavailableError, request } from './http.ts';
 
 export { RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -443,6 +444,12 @@ export async function refill(db: DatabaseSync, context: PreparedRoom): Promise<v
   requireOperational(context);
   await refillOneTime(db, context, now);
   await refillFallback(db, context);
+}
+
+export async function joinHosted(db: DatabaseSync, invitation: Invite, alias: string) {
+  const completed = await enrollHosted(db, invitation, alias);
+  await publishRoom(db, completed.room, completed.directory.manifest, completed.enrollment, completed);
+  finishHostedEnrollment(db, completed.enrollment, completed.assertCurrent);
 }
 
 export async function publishRoom(db: DatabaseSync, room: Room, manifest: Manifest, enrollment: Enrollment,

@@ -6,10 +6,9 @@ import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
-import { connect, joinHosted } from './connect.ts';
 import { doctor } from './doctor.ts';
 import { deploy } from './deploy.ts';
-import { installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
+import { defaultHostedAlias, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
   renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine, signAdminRotation } from './hosted-admin.ts';
@@ -19,7 +18,7 @@ import { inbox, resetSession } from './inbox.ts';
 import { startMcp } from './mcp.ts';
 import { monitor } from './monitor.ts';
 import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
-import { publishRoom } from './relay.ts';
+import { joinHosted, publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState, readDocument } from './state.ts';
@@ -226,7 +225,7 @@ function help(command?: string) {
   }
   if (command === 'connect' || !command) {
     console.log('Connect guides an agent through hosted enrollment or an existing CLI profile in an interactive terminal.');
-    console.log('Use absolute paths. Choose a pinned room or name the original room with --room. Review client setup after Doctor runs.');
+    console.log(`Use absolute paths. Choose a pinned room or name the original room with --room (default: ${defaultHostedAlias}). Review client setup after Doctor runs.`);
   }
   if (command === 'doctor' || !command) {
     console.log('Check an enrolled instance and its pinned rooms without changing the profile or consuming messages.');
@@ -360,7 +359,10 @@ async function main() {
     if (operand !== 'verify') throw new Error('Usage: darkband ' + usage.backup);
     return verifyBackupFile(required(values.from, 'from'));
   }
-  if (command === 'connect') return connect(values['state-dir'], values.from, values.room);
+  if (command === 'connect') {
+    const { connect } = await import('./connect.ts');
+    return connect(values['state-dir'], values.from, values.room);
+  }
   if (command === 'self-test') return selfTest();
   if (command === 'mcp') return startMcp(required(values['state-dir'], 'state-dir'), required(values.room, 'room'),
     values['allow-send'] === true, values['claude-channel'] === true, values['allow-files'] === true);
@@ -463,7 +465,7 @@ async function main() {
         if (values.as !== undefined) throw new Error('--as requires hosted enrollment');
         enroll(db, source, required(values.out, 'out'));
       } else {
-        await joinHosted(db, readDocument(source), values.as ?? 'code-review');
+        await joinHosted(db, readDocument(source), values.as ?? defaultHostedAlias);
       }
     } else if (command === 'approve') {
       const inputs = roles.map((role) => values[role]);

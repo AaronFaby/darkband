@@ -21,6 +21,8 @@ export interface HostedEnrollment {
   autoRenew?: true;
 }
 
+export const defaultHostedAlias = 'code-review';
+
 const enrollmentKey = 'hosted:enrollment';
 const expiredMessage = 'Instance certificate expired. Ask the administrator to review and renew this instance individually.';
 const directoryKey = 'hosted:accepted-directory';

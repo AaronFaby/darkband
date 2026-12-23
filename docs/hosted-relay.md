@@ -598,7 +598,7 @@ darkband connect --state-dir "$DB_STATE" --from "$INVITE" --room code-review
 
 The flags prefill the wizard. Omit `--from` for an existing profile.
 For a new enrollment, `--room` sets the local alias for the original
-room. Join a [project room](#project-rooms) separately before selecting it
+room. Both `connect` and `enroll` default to `code-review`. Join a [project room](#project-rooms) separately before selecting it
 in the wizard.
 
 Choose Codex, Claude Code, Grok Build, OpenClaw or CLI and webhook
