@@ -3,14 +3,9 @@ import { once } from 'node:events';
 import { accessSync, constants, lstatSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { validId } from './config.mjs';
 
 const protocolVersion = '2025-11-25';
-
-function validId(value, bytes) {
-  if (typeof value !== 'string' || value.length !== Math.ceil(bytes * 4 / 3)) return false;
-  const decoded = Buffer.from(value, 'base64url');
-  return decoded.length === bytes && decoded.toString('base64url') === value;
-}
 
 function absolutePath(value, label) {
   if (!isAbsolute(value) || /[\u0000-\u001f\u007f]/.test(value)) {
@@ -38,8 +33,8 @@ function verifyRoom(binary, stateDir, alias) {
     if (!Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text'
       || typeof content[0].text !== 'string') throw new Error();
     const { self, room } = JSON.parse(content[0].text);
-    if (!validId(self, 16) || !validId(room?.id, 32) || room.alias !== alias
-      || !Array.isArray(room.members) || !room.members.every(member => validId(member?.id, 16) && validId(member.agent, 16))) {
+    if (!validId(self) || !validId(room?.id, 32) || room.alias !== alias
+      || !Array.isArray(room.members) || !room.members.every(member => validId(member?.id) && validId(member.agent))) {
       throw new Error();
     }
     const own = room.members.find(member => member.id === self);

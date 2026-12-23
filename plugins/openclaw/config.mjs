@@ -10,7 +10,7 @@ const defaults = {
 };
 
 export function validId(value, size = 16) {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || value.length !== Math.ceil(size * 4 / 3)) return false;
   const bytes = Buffer.from(value, 'base64url');
   return bytes.length === size && bytes.toString('base64url') === value;
 }

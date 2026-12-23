@@ -199,3 +199,36 @@ test('host ingress refusal leaves the message staged and suppresses the turn', a
   assert.equal(f.turns.length, 0);
   assert.equal(f.acks.length, 0);
 });
+
+test('rejects invalid wire names before saving any part of a delivery', async t => {
+  const f = await fixture(t, { allowFiles: true });
+  for (const name of ['', '.', '..', 'a/b', 'a\\b', 'a\0b', 'a\x1fb', 'a\x7fb', '\ud800', 'duplicate']) {
+    const attachments = [{ name: 'duplicate', data: 'AQ' }, { name, data: 'Ag' }];
+    await assert.rejects(f.start([staged({ ...record, attachments })]), /Invalid Darkband media/);
+  }
+  assert.equal(f.files.length, 0);
+  assert.equal(f.turns.length, 0);
+  assert.equal(f.acks.length, 0);
+});
+
+test('a Gateway send can complete during a slow inbound turn without consuming that delivery', async t => {
+  const f = await fixture(t, { allowSend: true });
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  f.runtime.reply.dispatchReplyWithBufferedBlockDispatcher = async () => {
+    started.resolve();
+    return finish.promise;
+  };
+  const receiving = f.start([staged(record)]);
+  try {
+    await started.promise;
+    const sent = await channel.outbound.sendText({ cfg: f.cfg, to: roomId, text: 'independent' });
+    assert.equal(sent.messageId, id(7));
+    assert.equal(f.acks.length, 0);
+  } finally {
+    finish.resolve({});
+    await receiving;
+  }
+  assert.equal(f.acks.length, 1);
+  assert.equal(f.sends.length, 1);
+});

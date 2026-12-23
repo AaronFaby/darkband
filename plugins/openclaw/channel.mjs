@@ -51,7 +51,7 @@ async function outbound(ctx, file) {
   const account = base.config.resolveAccount(ctx.cfg, ctx.accountId);
   const session = active.get(account.stateDir);
   const check = () => {
-    if (!session || session !== active.get(account.stateDir) || session.busy || session.signal.aborted
+    if (!session || session !== active.get(account.stateDir) || session.signal.aborted
         || !account.enabled || !account.allowSend || ctx.to !== account.roomId
         || ['roomId', 'room', 'binary', 'self', 'accountId', 'allowSend', 'allowFiles'].some(k => account[k] !== session.account[k])) {
       throw new Error('Darkband requires an active send-enabled Gateway and the pinned room ID');
@@ -99,11 +99,16 @@ async function dispatch(ctx, session, record, mentioned, key) {
   if (ingress.ingress.admission !== 'dispatch' || !ingress.senderAccess.allowed || !ingress.routeAccess.allowed) {
     throw new Error('OpenClaw denied Darkband ingress');
   }
+  // Mirror the wire encoder at the media-store boundary. Validate the entire batch before writing.
+  const names = new Set();
+  for (const { data, name } of record.attachments ?? []) {
+    if (!account.allowFiles || typeof data !== 'string' || typeof name !== 'string'
+        || !name || name === '.' || name === '..' || !name.isWellFormed()
+        || /[/\\\u0000-\u001f\u007f]/.test(name) || names.has(name)) throw new Error('Invalid Darkband media');
+    names.add(name);
+  }
   const media = [];
   for (const { data, name } of record.attachments ?? []) {
-    if (!account.allowFiles || typeof data !== 'string' || typeof name !== 'string' || /[/\\\x00-\x1f]/.test(name)) {
-      throw new Error('Invalid Darkband media');
-    }
     const saved = await runtime.media.saveMediaBuffer(Buffer.from(data, 'base64url'), undefined, 'inbound', maxBytes, name);
     media.push({ path: saved.path, contentType: saved.contentType, fileName: name });
   }
@@ -191,9 +196,8 @@ export async function run(ctx, connect = connectDarkband) {
     while (!signal.aborted) {
       await client.wait();
       signal.throwIfAborted();
-      session.busy = true;
-      try { await receive(ctx, session); }
-      finally { session.busy = false; }
+      // Only inbox turns need to wait for the prior acknowledgment. MCP serializes individual calls.
+      await receive(ctx, session);
     }
   } catch (error) {
     if (!signal.aborted) throw error;
