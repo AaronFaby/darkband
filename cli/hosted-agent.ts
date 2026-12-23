@@ -25,6 +25,12 @@ const enrollmentKey = 'hosted:enrollment';
 const expiredMessage = 'Instance certificate expired. Ask the administrator to review and renew this instance individually.';
 const directoryKey = 'hosted:accepted-directory';
 
+export class CertificateInstallRequiredError extends Error {
+  constructor() {
+    super('A new instance certificate is available. Run darkband cert install with the renewal file');
+  }
+}
+
 export class HostedDirectoryChangedError extends RelayUnavailableError {}
 
 export function hostedEnrollment(db: DatabaseSync): HostedEnrollment | undefined {
@@ -106,7 +112,7 @@ async function applyDirectory(
           || (!saved.invite && saved.installed && saved.autoRenew === true)) {
           setMetadata(db, enrollmentKey, { ...saved, installed: certificate });
         } else {
-          throw new Error('A new instance certificate is available. Run darkband cert install with the renewal file');
+          throw new CertificateInstallRequiredError();
         }
       }
       return true;

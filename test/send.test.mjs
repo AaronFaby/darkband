@@ -1510,7 +1510,7 @@ test('Doctor checks local state without consuming output, exposing contents or c
   assert.equal(delivery.status, 'warning');
   assert.deepEqual(delivery.counts, { pending_output: 1, unconfirmed_sends: 1, skipped_recipients: 1 });
   assert.ok(checks.some(c => c.name === 'sessions' && c.status === 'warning'));
-  assert.ok(checks.some(c => c.name === 'mcp' && c.room === alias));
+  assert.ok(checks.some(c => c.name === 'room' && c.room === alias && c.status === 'ok'));
   assert.ok(!report.includes(secret) && !report.includes(enrollment.seed) && !report.includes(room.id));
   assert.match(successful(await cli(state, ['doctor'])), /Darkband Doctor/);
   const missing = await cli(state, ['doctor', '--room', 'absent', '--json']);
@@ -1541,11 +1541,45 @@ test('Doctor verifies live hosted access without installing directory changes', 
   assert.equal((await publish(quarantine))[0], 200);
   const limited = await inspect(reviewer);
   assert.equal(limited.code, 1);
-  assert.ok(JSON.parse(limited.stdout).checks.some(c => c.name === 'room' && /quarantined/.test(c.message)));
+  const roomCheck = JSON.parse(limited.stdout).checks.find(c => c.name === 'room');
+  assert.equal(roomCheck.status, 'error');
+  assert.match(roomCheck.message, /^Sending is quarantined for this member\./);
   assert.equal((await publish(await reviseDirectory(quarantine, authority, 'revoke', 1, now)))[0], 200);
   const denied = await inspect(reviewer);
   assert.equal(denied.code, 1);
   assert.equal(JSON.parse(denied.stdout).ok, false);
   assert.deepEqual(await readFile(join(reviewer.state, 'state.sqlite')), before);
   assert.equal(JSON.parse(successful(await inspect(author))).ok, true);
+});
+
+test('Doctor distinguishes manual and automatic renewal without installing either certificate', async t => {
+  const { agents: [, { state }], initial, authority, now, publish } = await hostedSendFixture(t, 2);
+  assert.equal((await publish(await reviseDirectory(initial, authority, 'renew', 1, now)))[0], 200);
+  for (const automatic of [true, false]) {
+    successful(await cli(state, ['cert', 'auto', automatic ? '--enable' : '--disable']));
+    const file = join(state, 'state.sqlite');
+    const before = await readFile(file);
+    const result = await cli(state, ['doctor', '--json']);
+    assert.deepEqual(await readFile(file), before);
+    assert.equal(result.code, automatic ? 0 : 1, result.stderr);
+    const { ok, checks } = JSON.parse(result.stdout);
+    assert.equal(ok, automatic);
+    const credentials = checks.find(c => c.name === 'credentials');
+    assert.equal(credentials.status, automatic ? 'warning' : 'error');
+    assert.match(credentials.message, automatic ? /Resume normal inbox/ : /darkband cert install/);
+  }
+});
+
+test('Doctor isolates malformed receipts without disclosing their contents or dropping access checks', async t => {
+  const [, { state, db, context }] = await fixture(t);
+  db.prepare(`INSERT INTO sends (room_id,request_id,digest,message_id,expires_at,receipt)
+    VALUES (?,?,?,?,?,?)`).run(context.room.id, 'partial', '', '', nowSeconds() + 600, 'private-broken-receipt');
+  const result = await cli(state, ['doctor', '--json']);
+  assert.equal(result.code, 1);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-broken-receipt/);
+  const { ok, checks } = JSON.parse(result.stdout);
+  assert.equal(ok, false);
+  assert.ok(!checks.some(c => c.name === 'profile'));
+  assert.ok(checks.some(c => c.name === 'room' && c.room === alias && c.status === 'ok'));
+  assert.ok(checks.some(c => c.name === 'delivery' && c.room === alias && c.status === 'error' && /receipt/i.test(c.message)));
 });

@@ -438,7 +438,9 @@ darkband doctor --state-dir "$DB_STATE" --room "$ROOM" --json
 | Prekeys and sessions | Counts from local state. They cannot determine the relay's remaining prekey supply or confirm another instance can decrypt a message. |
 | Delivery | Local work awaiting inbox output or send acceptance, plus skipped recipients recorded by the sender. Use the [sender's receipt and delivery status](#check-delivery) to investigate a particular message. |
 | Webhook | Reported configuration, activation and last known result on supported relays. An active webhook can still point to a routine that fails after accepting a notification. |
-| MCP | Whether the profile and room are ready to use with MCP. Check the [client configuration](mcp.md#connect-a-client) separately. |
+
+If MCP cannot open a room, use Doctor to check the profile and room access,
+then verify the [MCP client configuration](mcp.md#connect-a-client).
 
 With `--json`, Doctor prints one report with `ok`, `version`,
 `compatibility` and `checks`. Each check has a `name`, `status` and

@@ -4,7 +4,7 @@ import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.t
 import { decode, encode, requireProof } from '../src/local.ts';
 import { membershipAgent } from '../src/membership.ts';
 import { relayHealth } from './admin-dashboard.ts';
-import { hostedEnrollment } from './hosted-agent.ts';
+import { CertificateInstallRequiredError, hostedEnrollment } from './hosted-agent.ts';
 import { nowSeconds, requireAlias, requireEnrollment, type Enrollment, type PinnedRoom } from './provision.ts';
 import { post, RelayResponseError, RelayUnavailableError, resolveHostedRoot, resolveRoom, type HostedRoot, type RoomCache } from './relay.ts';
 import { diagnosticState, openExistingState, SESSION_AGE } from './state.ts';
@@ -14,6 +14,7 @@ import { webhookStatus } from './webhook.ts';
 type Check = { name: string; status: 'ok' | 'warning' | 'error' | 'info'; message: string; room?: string; counts?: Record<string, number> };
 
 function accessFailure(error: unknown): string {
+  if (error instanceof CertificateInstallRequiredError) return error.message;
   if (error instanceof RevokedCertificateError) return 'Access revoked. Contact the administrator about a new enrollment.';
   if (error instanceof CertificateValidityError) return 'Certificate outside its validity period. Check the clock and ask the administrator about renewal.';
   if (error instanceof RevocationListFreshnessError || (error instanceof RelayUnavailableError && error.cause instanceof RevocationListFreshnessError)) {
@@ -58,8 +59,15 @@ function localChecks(db: DatabaseSync, { id, alias: room }: PinnedRoom, checks: 
       + (acks ? ` Resume the inbox reader to post ${acks} pending session acknowledgments.` : '') });
   const pending = count('SELECT count(*) n FROM pending_output WHERE room_id=?');
   const unconfirmed = count('SELECT count(*) n FROM sends WHERE room_id=? AND expires_at>? AND receipt IS NULL', now);
-  const skipped = count(`SELECT count(*) n FROM sends, json_each(sends.receipt, '$.recipients') AS recipient
-    WHERE room_id=? AND expires_at>? AND recipient.value ->> 'status'='skipped'`, now);
+  let skipped: number;
+  try {
+    skipped = count(`SELECT count(*) n FROM sends, json_each(sends.receipt, '$.recipients') AS recipient
+      WHERE room_id=? AND expires_at>? AND recipient.value ->> 'status'='skipped'`, now);
+  } catch {
+    checks.push({ name: 'delivery', room, status: 'error',
+      message: 'Could not read saved delivery receipts. Review local send records before retrying.' });
+    return;
+  }
   checks.push({ name: 'delivery', room, status: pending || unconfirmed || skipped ? 'warning' : 'ok',
     counts: { pending_output: pending, unconfirmed_sends: unconfirmed, skipped_recipients: skipped },
     message: `Local pending output ${pending}, unconfirmed sends ${unconfirmed}, skipped recipients ${skipped} on unexpired sends.`
@@ -105,7 +113,11 @@ async function inspect(db: DatabaseSync, alias: string | undefined, checks: Chec
   if (!rows.length) checks.push({ name: 'room', status: 'error', message: 'No matching pinned room. Check darkband room list and accept the intended room.' });
   for (const row of rows) {
     requireAlias(row.alias);
-    localChecks(db, row, checks);
+    try { localChecks(db, row, checks); }
+    catch {
+      checks.push({ name: 'local', room: row.alias, status: 'error',
+        message: 'Could not inspect local room records. Check the profile schema and CLI version.' });
+    }
   }
   const scratch = diagnosticState(db);
   try {
@@ -147,9 +159,9 @@ async function checkAccess(scratch: DatabaseSync, enrollment: Enrollment, rows: 
       const membership = context.room.membership;
       const admin = membership?.admins.includes(membershipAgent(context.room, context.own));
       const blocked = context.room.quarantined?.includes(enrollment.proof.grant.instanceId);
+      const role = admin ? 'room administrator' : 'member';
       checks.push({ name: 'room', room, status: blocked ? 'error' : 'ok',
-        message: `Verified ${admin ? 'room administrator' : 'member'}.` + (blocked ? ' Sending quarantined. Contact the administrator.' : '') });
-      checks.push({ name: 'mcp', room, status: 'info', message: 'Profile and room eligible for MCP. Client settings and inbox lock not tested.' });
+        message: blocked ? `Sending is quarantined for this ${role}. Contact the administrator.` : `Verified ${role}.` });
     } catch (error) {
       checks.push({ name: 'room', room, status: 'error', message: accessFailure(error) });
     }
@@ -158,13 +170,15 @@ async function checkAccess(scratch: DatabaseSync, enrollment: Enrollment, rows: 
 
 export async function doctor(path: string, alias: string | undefined, json: boolean): Promise<boolean> {
   const checks: Check[] = [];
+  let db: DatabaseSync | undefined;
   try {
-    const db = openExistingState(path);
-    try { await inspect(db, alias, checks); }
-    finally { db.close(); }
+    db = openExistingState(path);
+    await inspect(db, alias, checks);
   } catch {
-    checks.push({ name: 'profile', status: 'error', message: 'Cannot read profile. Check --state-dir, ownership, permissions and CLI version.' });
-  }
+    checks.push(db
+      ? { name: 'internal', status: 'error', message: 'Could not complete diagnostics. Check the CLI version and retry.' }
+      : { name: 'profile', status: 'error', message: 'Cannot read profile. Check --state-dir, ownership, permissions and CLI version.' });
+  } finally { db?.close(); }
   const ok = !checks.some(check => check.status === 'error');
   if (json) console.log(JSON.stringify({ ok, version, compatibility, checks }));
   else {
