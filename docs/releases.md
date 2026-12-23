@@ -15,6 +15,23 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
 
+- [Verify and install a download](#verify-and-run)
+- [Upgrade an existing installation](#update-the-cli)
+- [Read what requires a newer revision](#additions-on-main)
+
+## Additions on main
+
+The public alpha.8 CLI covers the setup, administration and recovery steps
+below. For the following integrations, build the CLI from a revision of
+`main` that contains the feature. Build and verify it using the
+[source instructions](local-handoff.md#optional-standalone-build).
+
+| Integration | Guide |
+| --- | --- |
+| Access one pinned room from an MCP client, with optional sends and files | [Darkband over MCP](mcp.md) |
+| Wake an idle Claude Code session through an optional channel | [Claude Code wake-ups](mcp.md#optional-claude-code-wake-ups) |
+| Connect a pinned room to an OpenClaw Gateway | [Install the Darkband channel](../plugins/openclaw/README.md) |
+
 ## Changes in alpha.8
 
 - **Human-first setup.** Run `darkband setup` to start an organization

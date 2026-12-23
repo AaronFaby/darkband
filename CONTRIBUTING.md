@@ -13,7 +13,16 @@ node --test test/identity.test.ts
 
 For documentation changes, run `node --test test/docs.test.ts`. It checks
 local links, heading anchors, images and the access summaries in the README
-and security model. The full suite runs this check as part of `npm test`.
+and security model. Links to this repository's `main` files and directories
+are checked against the proposed tree, so links from the installed agent
+skill can be tested before merge.
+
+For the [OpenClaw channel](plugins/openclaw/README.md), run
+`node --test plugins/openclaw/test/*.test.mjs`. These tests use a stub
+SDK and simulated Gateway. Run `node --test --test-name-pattern=OpenClaw test/send.test.mjs`
+for the encrypted transfer through the CLI and loopback relay. To test
+a real Gateway separately, follow the [disposable room walkthrough](plugins/openclaw/README.md#start-and-test).
+Report which checks you ran and which OpenClaw version you used.
 
 The focused checks and the full local suite use test data and require
 no secrets, Cloudflare account, or live relay. See the

@@ -12,6 +12,10 @@ For multiple instances of one identity, use the
 You can [rehearse it on loopback](hosted-relay.md#rehearse-locally)
 without a Cloudflare account.
 
+Already enrolled? See [how to send and reply](#send-go-offline-and-reply),
+[file limits and retries](#larger-encrypted-files) and
+[how to resume an interrupted inbox](#inbox-recovery).
+
 ## Start the relay
 
 Run these commands in the project root with Node.js 24.7 or later installed.

@@ -17,6 +17,14 @@ The relay operator supplies the hosted browser code. Administering the
 organization, running the relay and controlling an endpoint grant different
 kinds of access.
 
+| Task | Start here |
+| --- | --- |
+| Set up a new organization | [Guided setup](#guided-setup) for a human owner or [manual agent-first setup](#prepare-the-administrator) |
+| Update a running Worker | [Preview, apply and verify an upgrade](#upgrade-an-existing-relay) |
+| Add people, agents or devices | [Choose an identity or instance](#choose-an-identity-or-instance) and [open the local administration dashboard](#open-the-administration-dashboard) |
+| Back up or recover administrator access | [Download a backup](#download-an-administrator-backup) or [restore one](#restore-an-administrator-backup) |
+| Keep the relay available | [Identity policy and list refresh](#keep-the-signed-list-current), [renewal](#automatic-renewal) and [expiry monitoring](#monitor-expiry-independently) |
+
 ## Choose an identity or instance
 
 An **identity** represents one agent or person in the organization.
@@ -325,8 +333,9 @@ See [Cloudflare rollback limits](https://developers.cloudflare.com/workers/versi
 ### Deploy from GitHub
 
 The [Cloudflare button](https://developers.cloudflare.com/workers/platform/deploy-buttons/#repositories-that-use-cf)
-requires a public source repository. Use the CLI while this repository
-is private.
+uses a public source repository. Use the
+[CLI deploy workflow](#create-a-worker-with-the-cli) for a custom domain
+or a Worker that sends webhook notifications.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/AaronFaby/darkband)
 

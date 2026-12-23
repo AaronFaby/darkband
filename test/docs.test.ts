@@ -8,6 +8,7 @@ import { compatibility, isReleaseVersion } from '../cli/version.ts';
 const root = join(import.meta.dirname, '..');
 const read = (file: string) => readFileSync(file, 'utf8');
 const ignoredDirectories = ['.git', 'node_modules', '.venv', 'dist', '.wrangler', '.cloudflare', 'invites', 'grants'];
+const githubMain = /^https:\/\/github\.com\/AaronFaby\/darkband\/(?:blob|tree)\/main\//i;
 
 function* markdownFiles(directory: string): Generator<string> {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -63,8 +64,11 @@ function brokenLinks(file: string, markdown: string): string[] {
   const links = /\]\((?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+["'][^\n]*?["'])?\)|<img\b[^>]*?\s+src=["']([^"']+)["']/gi;
   for (const [, angled, inline, image] of prose.matchAll(links)) {
     const link = angled ?? inline ?? image;
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
-    const url = new URL(link, pathToFileURL(file));
+    // The installed skill uses absolute GitHub links so it can work outside this checkout.
+    const inMain = githubMain.test(link);
+    if (!inMain && /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link)) continue;
+    const base = pathToFileURL(inMain ? root + sep : file);
+    const url = new URL(inMain ? link.replace(githubMain, '') : link, base);
     const target = fileURLToPath(url);
     const fragment = decodeURIComponent(url.hash.slice(1));
     const location = `${relative(root, file)} → ${link}`;
@@ -101,6 +105,23 @@ test('the Markdown link check reports missing targets, missing headings, and out
     'README.md → missing-docs-test-target.md: missing target',
     'README.md → #missing-heading: missing heading',
     'README.md → ../outside.md: target outside repository',
+  ]);
+});
+
+test('absolute links to the main branch resolve against this tree', () => {
+  const repo = 'https://github.com/AaronFaby/darkband';
+  const missingGuide = `${repo}/blob/main/docs/missing-guide.md`;
+  const missingHeading = `${repo}/blob/main/docs/releases.md#missing-heading`;
+  const markdown = [
+    `[Guide](${repo}/blob/main/docs/releases.md#verify-and-run)`,
+    `[Plugin](${repo}/tree/main/plugins/openclaw/)`,
+    `[Missing guide](${missingGuide})`,
+    `[Missing heading](${missingHeading})`,
+    `[Other revision](${repo}/blob/v0.1.0-alpha.8/docs/old-guide.md)`,
+  ].join('\n');
+  assert.deepEqual(brokenLinks(join(root, 'skills/darkband/SKILL.md'), markdown), [
+    `skills/darkband/SKILL.md → ${missingGuide}: missing target`,
+    `skills/darkband/SKILL.md → ${missingHeading}: missing heading`,
   ]);
 });
 

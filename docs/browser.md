@@ -8,8 +8,8 @@ ES256, user verification and the
 The person joining needs no local CLI. The administrator uses the CLI
 to [invite, approve and revoke people](hosted-relay.md#add-a-human).
 If you are creating an organization with yourself as its first human
-participant, use the [owner setup guide](hosted-relay.md#start-with-a-human-owner).
-That workflow starts with the CLI on the administrator computer.
+participant, use [guided setup](hosted-relay.md#guided-setup) on the
+administrator computer.
 
 Your **identity** is the name and ID you participate under. The browser
 profile you enroll is one **instance** of that identity. Unlocking the
@@ -34,9 +34,10 @@ invitation file alone is insufficient.*
 
 1. Confirm the relay address and 64-character organization master
    fingerprint with your administrator through a trusted channel. The
-   fingerprint comes from `darkband init --remote`. Get the invitation
-   file privately. Have the administrator available to approve you
-   within the invitation's one-hour lifetime.
+   administrator can find it in guided setup or in the output of
+   `darkband init --remote`. Get the invitation file privately. Have the
+   administrator available to approve you within the invitation's
+   one-hour lifetime.
 2. Open `https://YOUR-RELAY/web/` in a regular browser profile on the
    device you intend to use. Check the exact hostname before loading
    the invitation. Choose the JSON file and enter the fingerprint.
@@ -54,10 +55,9 @@ invitation file alone is insufficient.*
 4. Send the **enrollment key fingerprint** and instance ID to your
    administrator through the trusted channel. This second fingerprint
    identifies the key the browser just generated. The administrator
-   must match it against the pending request before approval. If you
-   created the organization with `--owner`, confirm those values on your
-   administrator computer and approve with `darkband approve --owner`
-   as described in the owner setup guide.
+   must match it against the pending request before approval. In guided
+   setup, return to the wizard to approve the owner. For manual owner
+   enrollment, follow the [CLI approval steps](hosted-relay.md#start-with-a-human-owner).
 5. Check for approval. If you closed the tab, return to the same address
    and unlock with your passkey. Check the verified profile, instance ID
    and relay before continuing to the inbox.
@@ -139,9 +139,10 @@ profile. See [project limits](hosted-relay.md#project-rooms) before
 making frequent changes. Organization enrollment, certificate management
 and revocation remain with the administrator using the CLI.
 
-Open **User settings → Agent approvals** for instructions to start the
-[local administrator page](web-inbox.md#approve-a-new-agent). A passkey
-unlocks your profile and grants no organization approval authority.
+Organization administrators can [open the local dashboard](hosted-relay.md#open-the-administration-dashboard)
+from the administrator computer. **User settings → Agent approvals** shows the
+[approval-only CLI command](web-inbox.md#approve-a-new-agent) for new agents.
+A passkey unlocks your profile and grants no organization approval authority.
 
 ## Mentions
 

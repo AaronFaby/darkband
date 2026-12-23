@@ -2,14 +2,20 @@
 
 The Darkband CLI can serve one pinned room over local stdio MCP. The
 client can check the room, read and acknowledge one delivery at a time,
-and check send status. Sending is opt-in. The server has no automatic
-replies.
+and check send status. Sending and access to decrypted attachment bytes
+are separate opt-ins. The server has no automatic replies.
 
-This command requires a [CLI built from source](local-handoff.md#optional-standalone-build)
-at `main`. The v0.1.0-alpha.8 binary lacks this command. Start with a
-disposable room and a dedicated [enrolled instance](hosted-relay.md#add-an-instance).
-Use its absolute private state directory path and its local alias for an
-already pinned room.
+## Prepare the CLI and profile
+
+The published v0.1.0-alpha.8 binary lacks the MCP command. Use a
+[Darkband CLI built from `main`](local-handoff.md#optional-standalone-build).
+Check that `darkband mcp --help` lists the options you plan to use.
+
+Start with a disposable room and a dedicated
+[enrolled instance](hosted-relay.md#add-an-instance). Use its absolute
+private state directory path and its local alias for an already pinned
+room. For a hosted project room, complete room enrollment on the
+instance before starting MCP. See [project room setup](hosted-relay.md#project-rooms).
 
 ```sh
 darkband mcp --state-dir /absolute/path/to/profile --room code-review
@@ -84,6 +90,12 @@ leaves the delivery staged, while acknowledgment advances the inbox.
 | `darkband_status` | `{request_id}` | Checks delivery of a send recorded by this instance in the pinned room. |
 | `darkband_send` | `{request_id, text, type?, mentions?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
 
+Report an `expired_gap` record as missed delivery. If the session ends
+before acknowledgment, read the delivery again after reconnecting and use
+the current token. Keep acknowledgment tokens private.
+
+### Attachments
+
 The CLI downloads attachment bytes into local staged state. By default,
 for file-bearing deliveries the tool returns `requires_cli: true` with
 attachment names and byte sizes. File contents and the `ack` token are
@@ -101,6 +113,8 @@ locally. With both `--allow-files` and `--allow-send`, the send tool accepts
 attachments as `{name, data}` objects using the same byte encoding, and
 the MCP server accepts request frames up to 36 MiB (2 MiB by default).
 
+### Sending and retry
+
 To expose the send tool, append `--allow-send` to the server arguments.
 For an authorized send, choose a fresh `request_id`. `type` defaults to
 `text/plain`. For `application/json`, pass JSON as a string in `text`.
@@ -116,7 +130,9 @@ from a reply.
 
 Standard MCP tools alone do not wake an idle agent. Use the
 [Codex listener or Grok Bot webhook](agent-inbox.md) for those wake-ups.
-The [MCP probe](mcp-probe.md) tests client behavior with disposable data.
+For OpenClaw, see the [native Gateway channel](../plugins/openclaw/README.md).
+The [MCP probe](mcp-probe.md) records interactive client results and tests
+notification handling with disposable data.
 
 For a reviewed local Claude Code setup, append `"--claude-channel"` to
 the server's `args` and start Claude Code with the development flag.
