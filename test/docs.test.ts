@@ -186,7 +186,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.8', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.9', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -489,8 +489,7 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     assert.match(prose, /authorization to acknowledge separately/i, file);
     assert.match(prose, /top-level `ack`.*`darkband_inbox`/, file);
     assert.match(prose, /`--allow-send`/, file);
-    assert.match(prose, /published (?:v0\.1\.0-)?alpha\.8 (?:binary|CLI) lacks (?:the MCP command|`darkband mcp`)/i, file);
-    assert.match(prose, /CLI built from `main`/, file);
+    assert.match(prose, /MCP requires an alpha\.9 or later CLI/, file);
     assert.match(prose, /by default[^.]*`requires_cli: true` with no acknowledgment token/i, file);
     assert.match(prose, /`--allow-files`(?:[^.]*\.)?[^.]*\b(?:file|attachment) bytes[^.]*\backnowledgment token/, file);
     assert.match(prose, /sending attachments requires both `--allow-send` and `--allow-files`/i, file);
@@ -504,13 +503,23 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/blob\/main\/docs\/mcp\.md\)/);
 });
 
-test('release docs distinguish the downloadable CLI from integrations on main', () => {
-  const additions = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
-    .find((part) => /^Additions on main\r?\n/.test(part));
-  assert.ok(additions, 'release guide needs an Additions on main section');
-  const prose = additions.replace(/\s+/g, ' ');
-  assert.match(prose, /published alpha\.8 CLI lacks `darkband mcp`/i);
-  assert.match(prose, /for MCP tools, Claude Code Channels and OpenClaw, build the CLI from `main`/i);
+test('alpha.9 bundles MCP and installs OpenClaw separately from the matching release tag', () => {
+  const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
+    .find((part) => /^Changes in alpha\.9\r?\n/.test(part));
+  assert.ok(changes, 'release guide needs alpha.9 change notes');
+  const prose = changes.replace(/\s+/g, ' ');
+  assert.match(prose, /alpha\.9 CLI includes `darkband mcp`/);
+  assert.match(prose, /`--claude-channel` and opt in on the Claude Code side/);
+  assert.match(prose, /Install the plugin separately from the tagged source that matches the CLI release/);
+  const plugin = read(join(root, 'plugins/openclaw/README.md'));
+  assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
+  assert.ok(plugin.includes([
+    'test -n "${commit:-}" &&',
+    'git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&',
+    'cd darkband-alpha.9-source &&',
+    'test "$(git rev-parse HEAD)" = "$commit" &&',
+    'openclaw plugins install --link ./plugins/openclaw &&',
+  ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');
 });
 
 test('the security model records what MCP and OpenClaw can acknowledge', () => {

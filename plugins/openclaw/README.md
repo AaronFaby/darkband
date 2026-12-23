@@ -8,17 +8,15 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- Build the Darkband CLI from the same `main` checkout as the plugin.
+- [Verify and install the alpha.9 CLI](../../docs/releases.md#verify-and-run).
   Keep the executable at a stable absolute path on the Gateway host.
-  The published v0.1.0-alpha.8 CLI lacks the required MCP command.
-  [Build the CLI and prepare its profile](../../docs/mcp.md#prepare-the-cli-and-profile)
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
   [agent invitation](../../docs/hosted-relay.md#enroll-the-agents) and confirm
   the relay, organization and enrollment fingerprint with them. An existing
   enrolled profile works if it is dedicated to this Gateway and already has
   the room pinned. Keep the profile outside the checkout and accessible
-  only to the Gateway's OS account.
+  only to the Gateway's OS account. See [MCP profile preparation](../../docs/mcp.md#prepare-the-cli-and-profile).
 
 The Gateway's child process holds the profile's exclusive inbox lock. Stop
 any other CLI reader, web inbox, MCP client or bridge using that profile
@@ -26,15 +24,22 @@ before starting the channel. Use a separate enrollment for another reader.
 
 ## Install and configure
 
-Run these commands on the Gateway host from the Darkband checkout, using the
-Gateway's OpenClaw profile. Install the local `@darkband/openclaw` package,
-which registers the `darkband` plugin. Leave the checkout at a stable path.
+Install the plugin separately from the Darkband checkout at
+`v0.1.0-alpha.9`. Run the following commands on the Gateway host with
+its OpenClaw profile. Keep the checkout at a stable path. After the
+[CLI verification commands](../../docs/releases.md#verify-and-run) succeed,
+keep the same shell so `$commit` contains the source commit from the
+verified attestation. The checkout must match that commit before installation.
 Review the local-source and capability prompts. OpenClaw lists `darkband`
 as a channel and asks to allow it to supply turn input. [OpenClaw local plugin installation](https://docs.openclaw.ai/cli/plugins/install)
 
 ```sh
-openclaw plugins install --link ./plugins/openclaw
-node plugins/openclaw/setup.mjs
+test -n "${commit:-}" &&
+git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&
+cd darkband-alpha.9-source &&
+test "$(git rev-parse HEAD)" = "$commit" &&
+openclaw plugins install --link ./plugins/openclaw &&
+node plugins/openclaw/setup.mjs &&
 openclaw config file
 ```
 

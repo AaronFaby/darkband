@@ -94,6 +94,18 @@ jobs:
 
           extracted=$(mktemp -d)
           tar -xzf "$archive" -C "$extracted"
+          DARKBAND_BIN="$extracted/darkband" node --test --test-reporter=tap \
+            --test-name-pattern='^(MCP |OpenClaw )' test/send.test.mjs | tee "$extracted/integrations.tap"
+          # Require each named pass. Skips and unrelated new tests cannot substitute for it.
+          sed -En 's/^ok [0-9]+ - //p' "$extracted/integrations.tap" > "$extracted/passed"
+          for required in \
+            'MCP refuses missing, administrator and incomplete state without changing the profile' \
+            'MCP pins room access and acknowledges a staged delivery only with a current token' \
+            'MCP opt-ins send messages and signal arrival without including sender content' \
+            'OpenClaw transport exchanges encrypted files only with explicit MCP capabilities' \
+            'MCP hosted channel wakes again after confirming a delivery'; do
+            grep -Fxq -- "$required" "$extracted/passed" || { echo "::error::Missing packaged test: $required"; exit 1; }
+          done
           if [[ "$RUNNER_OS" == Linux ]]; then
             DARKBAND_RELAY_RELEASE="$relay_dir" DARKBAND_BIN="$extracted/darkband" \
               node --test test/hosted-standalone.test.mjs

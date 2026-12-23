@@ -20,7 +20,7 @@ These instructions target Linux with systemd, util-linux `flock`, `curl` and
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-[Download and verify the standalone relay v0.1.0-alpha.8](releases.md#verify-a-standalone-relay)
+[Download and verify the standalone relay v0.1.0-alpha.9](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
@@ -140,7 +140,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-For the published archive, expect `v0.1.0-alpha.8` and compatibility generation `1`.
+For the published archive, expect `v0.1.0-alpha.9` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical
