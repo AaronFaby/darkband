@@ -217,7 +217,7 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   await wizard.click('#create-invitation');
   await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
   const cancelled = wizard.locator('#invitation-list article', { hasText: 'builder' });
-  assert.match(await cancelled.innerText(), /alpha\.7 CLI cannot finish enrollment/);
+  assert.match(await cancelled.innerText(), /same release as the relay\. The public alpha\.7 CLI cannot finish enrollment/);
   await wizard.fill('#invite-name', 'keep-me');
   await wizard.click('#create-invitation');
   const pending = wizard.locator('#invitation-list article', { hasText: 'keep-me' });
