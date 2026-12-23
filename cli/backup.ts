@@ -194,15 +194,16 @@ export async function reviewBackup(encoded: string, signal: AbortSignal) {
 export async function recoveryDirectory(backup: Awaited<ReturnType<typeof reviewBackup>>, minimum: number) {
   const { records, masterHash, relay } = backup;
   const { adminCert, adminSeed } = records['hosted:admin'];
+  const pending = pendingInvitesForDirectory(records['hosted:sibling-invites'], records[directoryKey]);
+  const upgrade = 'Could not check invitation denials. Update the relay to the same build as the CLI and retry recovery.';
   try {
-    const pending = pendingInvitesForDirectory(records['hosted:sibling-invites'], records[directoryKey]);
     const instances = pending.map(({ invite }) => invite.grant.instanceId);
     const request = instances.length ? { adminCert, instances } : { adminCert };
     const result = await authenticatedHostedRequest(relay, 'recovery', request, adminSeed, nowSeconds());
-    const response = fields(result, 'directory', ...(instances.length ? ['denied'] : []));
-    const denied = instances.length ? response.denied : [];
-    if (!Array.isArray(denied) || denied.length > instances.length || denied.some(id => !instances.includes(id))) throw new Error();
-    const current = response.directory as Directory;
+    const denied = instances.length ? result.denied : [];
+    if (!Array.isArray(denied)) throw new WebClientError(upgrade, 409);
+    if (denied.length > instances.length || denied.some(id => !instances.includes(id))) throw new Error();
+    const current = fields(result, 'directory', ...(instances.length ? ['denied'] : [])).directory as Directory;
     const now = nowSeconds();
     const room = await verifyDirectory(current, masterHash, now, records[directoryKey]);
     const deadlines = directoryDeadlines(current);
@@ -213,6 +214,10 @@ export async function recoveryDirectory(backup: Awaited<ReturnType<typeof review
     return { current, invitations };
   } catch (error) {
     if (error instanceof WebClientError) throw error;
+    // Older relays reject the extra instances field before returning a directory.
+    if (pending.length && error instanceof RelayResponseError && error.status === 400 && error.code === 'invalid_request') {
+      throw new WebClientError(upgrade, 409);
+    }
     if (error instanceof RelayResponseError && error.status === 409 && error.code === 'rotation_pending') {
       throw new WebClientError('Administrator rotation is pending. Finish the rotation and create a new backup before restoring.', 409);
     }

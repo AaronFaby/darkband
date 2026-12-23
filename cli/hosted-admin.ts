@@ -1074,7 +1074,7 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
   }
   return { directory, fingerprints, view: {
     relay: admin.relay, masterHash: admin.masterHash, revision: directoryVersion(directory),
-    allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans, humanFirst: admin.invites.length === 1,
+    allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans, humanFirst: !!admin.invites[0]?.owner,
     policy: deadlines.persistent ? 'persistent' : 'strict', eventDriven: deadlines.eventDriven,
     adminExpiresAt: deadlines.admin, signerExpiresAt: deadlines.signer, listExpiresAt: deadlines.list, due,
     maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES,

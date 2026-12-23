@@ -835,10 +835,11 @@ detect another active copy of the signing keys. See the
 [security model](security-model.md#what-survives-access-changes).
 
 Recovery checks pending invitations from the backup against the current
-directory and asks the relay which were denied. Expired, denied and
-already accepted invitations are dropped. A pending invitation keeps its
-original expiry time. If the relay cannot report denials, update it to
-the same build as the CLI and retry recovery.
+directory and asks the relay which were denied. Recovery drops expired,
+denied and already accepted invitations, as well as invitations for
+revoked agents. A pending invitation keeps its original expiry time.
+If the relay cannot report denials, update it to the same build as the
+CLI and retry recovery.
 
 Recovery adds the administrator state to the new directory. It keeps
 the existing relay and participant installations. The backup omits

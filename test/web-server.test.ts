@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { approveHosted, backupRecords, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
+import { recoveryDirectory } from '../cli/backup.ts';
+import { approveHosted, backupRecords, createInvitation, initializeHosted, inviteEnrollment, publishHosted, setSenderQuarantine } from '../cli/hosted-admin.ts';
 import { fingerprint, initialize, nowSeconds, pinRoom, randomId } from '../cli/provision.ts';
 import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/signer.ts';
 import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
@@ -670,6 +671,28 @@ test('local administrator dashboard manages enrollment and membership without ex
       assert.deepEqual(metadata(copy, 'hosted:admin'), admin);
       assert.deepEqual(metadata(copy, directoryKey), metadata(db, directoryKey));
       assert.equal(metadata(copy, publicationKey), published);
+      await t.test('recovery requires a scoped denial list for pending invitations', async t => {
+        const directory = metadata<Directory>(copy, directoryKey)!;
+        const [keep, drop] = ['keep', 'drop'].map(name => createInvitation(copy, name, true, false, false));
+        const records = backupRecords(copy, directory, () => {})!;
+        const backup = { records, relay, masterHash: admin.masterHash, id, revision: published, createdAt: nowSeconds() };
+        let reply = Response.json({ directory });
+        t.mock.method(globalThis, 'fetch', async () => reply);
+        const recover = () => recoveryDirectory(backup, published);
+        const upgrade = { status: 409, message: /update the relay to the same build as the CLI and retry/i };
+        await assert.rejects(recover, upgrade);
+        reply = Response.json({ directory, denied: 'invalid' });
+        await assert.rejects(recover, upgrade);
+        reply = Response.json({ error: 'invalid_request' }, { status: 400 });
+        await assert.rejects(recover, upgrade);
+        const denied = drop.grant.instanceId;
+        for (const ids of [[randomId()], [denied, denied, denied]]) {
+          reply = Response.json({ directory, denied: ids });
+          await assert.rejects(recover, { status: 409 });
+        }
+        reply = Response.json({ directory, denied: [denied] });
+        assert.deepEqual((await recover()).invitations.map(entry => entry.invite), [keep]);
+      });
       const from = join(path, 'download.dbak');
       writeFileSync(from, file);
       const verify = (input: string) => spawnSync(process.execPath, ['cli/darkband.ts', 'backup', 'verify', '--from', from],
