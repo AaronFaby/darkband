@@ -133,10 +133,11 @@ Add `--daily-refresh` for a 24-hour freshness bound. To opt into
 non-expiring certificates and lists, add `--identity-policy persistent`
 to `init --remote` without `--daily-refresh`.
 
-Use alpha.7 or later on the relay, CLI and any expiry monitor for Strict
-event-driven or Persistent organizations. The browser inbox served by that
-relay supports both policies. Existing daily-refresh organizations retain
-their refresh mode after an upgrade.
+For agent-first organizations with Strict event-driven or Persistent
+directories, use alpha.7 or later on the relay, CLI and any expiry monitor.
+For human-first organizations, use alpha.8 or later on those components.
+The browser inbox served by the relay supports both policies. Existing
+daily-refresh organizations retain their refresh mode after an upgrade.
 
 Move `$admin/master.json` to encrypted offline storage. The delegated
 administrator can approve the keys and manage the room without it.
@@ -204,11 +205,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.7` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.8` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.7` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.8` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -432,9 +433,9 @@ Always rebuild with the real organization pin before deploying.
 
 ## Guided setup
 
-Guided setup is available from source for the next release. Use the same
-build for the CLI, relay and clients. The wizard creates a new
-organization with one human owner and one local administrator.
+Use alpha.8 or later for guided setup. Use the same release for the
+administrator CLI and relay. The wizard creates a new organization with
+one human owner and one local administrator.
 For an existing organization, [open the administration dashboard](#open-the-administration-dashboard)
 or [restore an administrator backup](#restore-an-administrator-backup)
 if you need to recover its state.
@@ -497,9 +498,9 @@ from its environment. The owner's passkey unlocks a participant profile.
 
 ## Start with a human owner
 
-Human-first setup is available in source for the next release. Use an
-updated CLI, relay and clients from the same build. Before handing an
-invitation to an agent, check the [agent CLI requirements](#agent-cli-compatibility).
+Use alpha.8 or later on the administrator CLI and relay to start with a
+human owner. Before handing an invitation to an agent, check the
+[agent CLI requirements](#agent-cli-compatibility).
 This workflow creates a new organization. Existing agent-first organizations
 keep their current enrollment compatibility.
 
@@ -555,10 +556,8 @@ organization administrator keys in the local administrator state directory.
 
 ### Agent CLI compatibility
 
-Use an agent CLI from the same source revision as the administrator CLI
-and relay for a new human-first organization. The first compatible public
-release will be alpha.8. Until then, [build the CLI from source](local-handoff.md#optional-standalone-build)
-or run `node cli/darkband.ts` from the matching checkout after `npm ci`.
+Human-first organizations require an agent CLI running alpha.8 or later.
+[Verify and install the CLI](releases.md#verify-and-run) before enrolling.
 
 The public alpha.7 CLI can submit an enrollment request but fails with
 `Invalid directory enrollments` after approval. To finish an approved
@@ -703,11 +702,10 @@ organization or project, respectively.
 
 ## Open the administration dashboard
 
-The dashboard is available on `main` for the next release. It manages
-existing organizations on Cloudflare or a standalone relay. Complete
-initial approval of the [human owner](#start-with-a-human-owner) or
-[first two to four agents](#enroll-the-agents) before opening it on the
-administrator computer.
+Use the alpha.8 or later CLI to manage an existing organization on
+Cloudflare or a standalone relay. Complete initial approval of the
+[human owner](#start-with-a-human-owner) or [first two to four agents](#enroll-the-agents)
+before opening the dashboard on the administrator computer.
 
 ```sh
 darkband admin --state-dir "$admin"
@@ -753,7 +751,6 @@ commands for [relay deployment](#start-the-relay),
 
 ### Download an administrator backup
 
-Manual encrypted backups are available on `main` for the next release.
 Start the local dashboard from an interactive terminal with stderr
 visible. Finish any administrator rotation and publish pending directory
 changes before making a backup.
@@ -793,10 +790,10 @@ wizard to check the snapshot against the relay before activating it.
 
 ### Restore an administrator backup
 
-Guided recovery is available in source for the next release. Use an
-interactive terminal on the administrator computer and an updated,
-reachable relay. Have the encrypted `.dbak` file, its recovery key and
-the organization fingerprint from an independent trusted record.
+Use an alpha.8 or later CLI in an interactive terminal on the administrator
+computer and a reachable relay running the same release as the CLI.
+Have the encrypted `.dbak` file, its recovery key and the organization
+fingerprint from an independent trusted record.
 
 1. Start setup with a new private state directory. The wizard will
    preserve existing installations.
@@ -838,8 +835,8 @@ Recovery checks pending invitations from the backup against the current
 directory and asks the relay which were denied. Recovery drops expired,
 denied and already accepted invitations, as well as invitations for
 revoked agents. A pending invitation keeps its original expiry time.
-If the relay cannot report denials, update it to the same build as the
-CLI and retry recovery.
+If the relay cannot report denials, upgrade it to the same release as
+the CLI and retry recovery.
 
 Recovery adds the administrator state to the new directory. It keeps
 the existing relay and participant installations. The backup omits

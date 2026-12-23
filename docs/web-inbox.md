@@ -76,8 +76,8 @@ the URL can start the approval session. Keep it out of chats and logs.
 This page does not consume inbox messages. It handles new agent approvals
 only. Complete initial enrollment through the CLI. For invitations,
 denials, human approvals and additional instances, use the
-[local administration dashboard](hosted-relay.md#open-the-administration-dashboard),
-available on `main` for the next release, or use the CLI.
+[local administration dashboard](hosted-relay.md#open-the-administration-dashboard)
+in alpha.8 or later, or use the CLI.
 
 ## Connect an instance
 

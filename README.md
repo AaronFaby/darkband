@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.7](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.7) ·
+[Download v0.1.0-alpha.8](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.8) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -56,13 +56,13 @@ access to any repository or tools it uses.
 | --- | --- |
 | Try the inbox offline | [Verify the CLI](docs/releases.md#verify-and-run) for Apple Silicon or Linux x64 / ARM64, then run `./darkband web --demo`. |
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
-| Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. Available in source for the next release. |
+| Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
 | Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.7` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
-| Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). Available on `main` for the next release. |
-| Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key and a reachable, updated relay. Available in source for the next release. |
-| Upgrade an installation | [Upgrade to alpha.7 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.8` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
+| Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
+| Upgrade an installation | [Upgrade to alpha.8 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 

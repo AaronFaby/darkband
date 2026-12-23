@@ -152,7 +152,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.7', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.8', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -186,8 +186,8 @@ test('public docs agree on the current release and compatibility generation', ()
   assert.ok(update, 'docs/releases.md needs an Update the CLI section');
   const upgradeProse = update.replace(/\s+/g, ' ');
   assert.ok(upgradeProse.includes(
-    'alpha.7 clients for new event-driven or Persistent directories. Earlier clients cannot use those directories ' +
-    'even though they report compatibility generation `1`.',
+    'Agent-first organizations with Strict event-driven or Persistent directories require alpha.7 or later clients. ' +
+    'Earlier clients cannot use those directories even though they report compatibility generation `1`.',
   ), 'docs/releases.md must explain the earlier generation-1 client restriction');
   const alpha = Number(shortTag.match(/^alpha\.(\d+)$/)?.[1]);
   if (alpha > 1) {
@@ -209,19 +209,32 @@ test('public docs agree on the current release and compatibility generation', ()
   }
 });
 
-test('human-first enrollment guidance explains the alpha.7 failure and how to resume', () => {
+test('human-first enrollment requires alpha.8 or later and can resume after an alpha.7 failure', () => {
   for (const [file, title] of [
     ['docs/hosted-relay.md', 'Agent CLI compatibility'],
     ['docs/releases.md', 'Update the CLI'],
+    ['skills/darkband/SKILL.md', 'Connect once'],
   ]) {
     const guide = outsideCode(read(join(root, file))).split(/^#{2,3} /m)
       .find(section => section.split(/\r?\n/, 1)[0] === title)?.replace(/\s+/g, ' ');
     assert.ok(guide, `${file} needs a ${title} section`);
-    assert.match(guide, /same source revision as the administrator CLI and relay/);
-    assert.match(guide, /first compatible public release will be alpha\.8/);
-    assert.match(guide, /alpha\.7 CLI[^.]+`Invalid directory enrollments` after approval/);
-    assert.match(guide, /same state directory, invitation file and alias/);
+    assert.match(guide, /Human-first organizations require an agent CLI running alpha\.8 or later/);
+    const failure = guide.match(/alpha\.7[^.]+`Invalid directory enrollments` after approval[^.]*(?:\. [^.]*)?/);
+    assert.ok(failure, `${file} must describe the alpha.7 enrollment failure`);
+    assert.match(failure[0], /rerun (?:`darkband enroll`|enrollment) with the same state directory, invitation file and alias/,
+      `${file} must explain how to rerun enrollment after the alpha.7 failure`);
   }
+});
+
+test('administrator recovery requires a matching relay and an independently trusted fingerprint', () => {
+  const hosted = outsideCode(read(join(root, 'docs/hosted-relay.md')));
+  const restore = hosted.split(/^#{2,3} /m).find(
+    (part) => part.split(/\r?\n/, 1)[0] === 'Restore an administrator backup',
+  )?.replace(/\s+/g, ' ');
+  assert.ok(restore, 'docs/hosted-relay.md needs a Restore an administrator backup section');
+  assert.match(restore, /alpha\.8 or later CLI.*reachable relay running the same release as the CLI/);
+  assert.match(restore, /organization fingerprint from an independent trusted record/);
+  assert.match(restore, /If the relay cannot report denials, upgrade it to the same release as the CLI and retry recovery/);
 });
 
 test('published client features no longer carry source-only caveats', () => {
@@ -234,9 +247,9 @@ test('published client features no longer carry source-only caveats', () => {
   const webhookVersions = 'Signed webhooks require a CLI and guided Cloudflare Worker running ' +
     'v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later on both components.';
 
-  for (const file of ['README.md', 'docs/agent-inbox.md', 'docs/browser.md', 'docs/browser-key-custody.md', 'docs/local-handoff.md',
-    'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/standalone-relay.md', 'docs/security-model.md',
-    'skills/darkband/SKILL.md']) {
+  for (const file of ['README.md', 'docs/README.md', 'docs/agent-inbox.md', 'docs/browser.md', 'docs/browser-key-custody.md',
+    'docs/local-handoff.md', 'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/releases.md', 'docs/standalone-relay.md',
+    'docs/security-model.md', 'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
     const relevant = file === 'docs/security-model.md'
       ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
@@ -255,6 +268,7 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\b(?:current|compatible) development versions?\b/i, file);
     assert.doesNotMatch(prose, /\bbuilds? from source after\b/i, file);
     assert.doesNotMatch(prose, /\b(?:added after `?v0\.1\.0-alpha\.\d+|Bearer support added after)\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:for the next release|first compatible public release will be)\b/i, file);
   }
 });
 

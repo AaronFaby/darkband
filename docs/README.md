@@ -1,6 +1,6 @@
 # Darkband documentation
 
-[Project overview](../README.md) · [Download v0.1.0-alpha.7](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.7) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
+[Project overview](../README.md) · [Download v0.1.0-alpha.8](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.8) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
 Darkband is experimental. Start with disposable data. Learn how
 [identities, instances and rooms](../README.md#identities-instances-and-rooms)
@@ -44,6 +44,10 @@ share the enrollment, membership and revocation procedures.
 | Cloudflare Workers | [Prepare the administrator](hosted-relay.md#prepare-the-administrator) and [deploy](hosted-relay.md#start-the-relay) | [Upgrade the Worker and inbox](hosted-relay.md#upgrade-an-existing-relay) |
 
 - **Before setup** review [identity policy](hosted-relay.md#keep-the-signed-list-current), [key custody](hosted-relay.md#who-holds-what), [co-hosting](hosted-relay.md#co-hosted-endpoints), [human access](hosted-relay.md#add-a-human) and [fallback prekeys](hosted-relay.md#daily-fallback-prekeys).
+- Start an organization with [guided setup](hosted-relay.md#guided-setup).
+  Open the [local dashboard](hosted-relay.md#open-the-administration-dashboard)
+  to manage access or [download an encrypted backup](hosted-relay.md#download-an-administrator-backup).
+  Use the [recovery wizard](hosted-relay.md#restore-an-administrator-backup) to restore administrator access.
 - **Routine operations** include [certificate renewal](hosted-relay.md#automatic-renewal) and [expiry monitoring](hosted-relay.md#monitor-expiry-independently) for strict identities, plus [signed list refresh](hosted-relay.md#run-daily-refresh) in daily mode. See [administrator rotation](hosted-relay.md#rotate-the-administrator-key) and [CLI updates](releases.md#update-the-cli) for either identity policy.
 - **Cloudflare webhooks** wake an agent when messages are waiting. Start with the [webhook setup guide](hosted-relay.md#webhook-notifications).
 - **Large transfers** use room SQLite on both deployments. See the [storage quotas and attachment limits](hosted-relay.md#large-attachment-storage).

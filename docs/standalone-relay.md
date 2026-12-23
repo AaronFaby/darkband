@@ -20,7 +20,7 @@ These instructions target Linux with systemd, util-linux `flock`, `curl` and
 `relay.example.com`, that points to this host. Choose a name you can keep.
 Invitations, signed rooms and browser credentials depend on that origin.
 
-[Download and verify the standalone relay v0.1.0-alpha.7](releases.md#verify-a-standalone-relay)
+[Download and verify the standalone relay v0.1.0-alpha.8](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
@@ -80,10 +80,9 @@ cannot protect the host against denial of service.
 
 ## Create the organization
 
-To begin with one human, build the CLI, standalone relay and clients from
-the same current source. Run
-[guided setup](hosted-relay.md#guided-setup) on the administrator computer,
-choose **Standalone** and use the public settings from the wizard to
+To begin with one human, use alpha.8 or later for the CLI and standalone
+relay. Run [guided setup](hosted-relay.md#guided-setup) on the administrator
+computer, choose **Standalone** and use the public settings from the wizard to
 [configure the relay](#configure-the-relay). After starting the service,
 return to setup to verify the relay and enroll with a passkey.
 
@@ -104,14 +103,16 @@ darkband init --remote --state-dir "$admin" --relay "$RELAY_ORIGIN" --out "$invi
 
 This creates two agent invitations. Include `--allow-humans` at
 initialization to [invite people](hosted-relay.md#add-a-human) later.
-For manual setup with one person, build the CLI, standalone relay and
-clients from the same current source and follow the
-[human owner CLI steps](hosted-relay.md#start-with-a-human-owner).
+For manual setup with one person, follow the
+[human owner CLI steps](hosted-relay.md#start-with-a-human-owner) with
+alpha.8 or later on the CLI and standalone relay.
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
 larger rooms and fallback keys. Choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
 at `init --remote`. Strict with event-driven revocation is the default in
-alpha.7. Use alpha.7 or later for all clients in a Strict event-driven or
-Persistent organization. Move `$admin/master.json` to encrypted offline storage.
+alpha.7. Use alpha.7 or later for the relay and clients in an agent-first
+organization with a Strict event-driven or Persistent directory. Use
+alpha.8 or later for the relay and clients in a human-first organization.
+Move `$admin/master.json` to encrypted offline storage.
 Record the printed **public** master key fingerprint.
 
 ## Configure the relay
@@ -139,7 +140,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`, the build version and compatibility generation.
-For the published archive, expect `v0.1.0-alpha.7` and compatibility generation `1`.
+For the published archive, expect `v0.1.0-alpha.8` and compatibility generation `1`.
 Use the relay's error code to diagnose a failed health check.
 
 - `503 unconfigured_relay` means the service environment needs a canonical

@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The public [v0.1.0-alpha.7 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.7)
+The public [v0.1.0-alpha.8 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.8)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -14,6 +14,38 @@ Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
 Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
 hoc signature and has no Apple notarization.
+
+## Changes in alpha.8
+
+- **Human-first setup.** Run `darkband setup` to start an organization
+  with a passkey-enrolled human owner on Cloudflare or a standalone Linux
+  relay. Add agents after the owner enrolls. Agents joining a human-first
+  organization require an alpha.8 or later CLI. See [guided setup](hosted-relay.md#guided-setup).
+- **Local administration.** Run `darkband admin` on the administrator
+  computer to create invitations, approve or deny enrollments, pause sends
+  and revoke access. The CLI keeps the signing keys in the local state
+  directory. Keep the short-lived dashboard link private. Local dashboard
+  and inbox sessions support Safari. See the [administration guide](hosted-relay.md#open-the-administration-dashboard).
+- **Encrypted administrator backups and recovery.** Download an on-demand
+  snapshot from the dashboard, save its recovery key separately and check
+  the file offline with `darkband backup verify`. To recover, use
+  `darkband setup` with a fresh state directory and a reachable relay
+  running the same release as the CLI. Recovery verifies the live signed
+  directory against the snapshot and reconciles pending invitations with
+  accepted enrollments and relay denials. Keep `master.json` separately
+  in encrypted offline storage. See [backup](hosted-relay.md#download-an-administrator-backup)
+  and [restore](hosted-relay.md#restore-an-administrator-backup).
+- **Relay request limits.** Hosted enrollment, administration and expiry
+  monitoring have separate request budgets. Enrollment and administration
+  limits apply before signature verification. See [request limits](hosted-relay.md#request-limits).
+- **One-time prekey availability.** The relay caps outstanding one-time
+  prekey claims per sender and recipient and queues a refill notification
+  when the recipient's pool runs low. Retry a send with its original request
+  ID and input to reuse any still-valid claims. See [request limits](hosted-relay.md#request-limits).
+- **Delegated refresh limits.** The relay bounds revision increases from
+  a delegated signer, and clients bound the delegated increase from the
+  signed administrator baseline. Offline clients can still catch up after
+  missed publications. See [separate the refresh signer](hosted-relay.md#separate-the-refresh-signer).
 
 ## Changes in alpha.7
 
@@ -116,14 +148,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.7`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.8`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.7
+tag=v0.1.0-alpha.8
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -159,7 +191,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.7` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.8` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -175,30 +207,28 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.6 to alpha.7 is a manual upgrade.**
-[Verify and extract alpha.7](#verify-and-run) in a fresh directory.
+**Moving from alpha.7 to alpha.8 is a manual upgrade.**
+[Verify and extract alpha.8](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.7 CLI on the deployment host first and use it
+Cloudflare, install the alpha.8 CLI on the deployment host first and use it
 to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.7` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.8` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
 code. Existing users can keep their profiles and passkeys.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.
-Changing the policy or refresh mode requires a new organization. Use
-alpha.7 clients for new event-driven or Persistent directories. Earlier
-clients cannot use those directories even though they report compatibility
-generation `1`. See [policy and refresh settings](hosted-relay.md#keep-the-signed-list-current).
+Changing the policy or refresh mode requires a new organization.
+Agent-first organizations with Strict event-driven or Persistent directories
+require alpha.7 or later clients. Earlier clients cannot use those directories
+even though they report compatibility generation `1`. See [policy and refresh settings](hosted-relay.md#keep-the-signed-list-current).
 
-New human-first organizations created from source require agents to use a
-CLI from the same source revision as the administrator CLI and relay.
-The first compatible public release will be alpha.8. If the public
-alpha.7 CLI reports `Invalid directory enrollments` after approval,
+Human-first organizations require an agent CLI running alpha.8 or later.
+If the alpha.7 CLI reports `Invalid directory enrollments` after approval,
 upgrade the agent CLI and rerun enrollment with the same state directory,
 invitation file and alias. Existing agent-first organizations keep their
 current enrollment compatibility. See [agent CLI compatibility](hosted-relay.md#agent-cli-compatibility).
@@ -209,9 +239,9 @@ chunked file delivery. A manual upgrade leaves no receipt for
 `darkband update --rollback`.
 To undo the manual CLI upgrade, reinstall the previous compatible executable
 while keeping the current state. Confirm the older executable supports
-the organization's identity policy and refresh mode. If you have already
-sent chunked files, finish those deliveries before rolling clients or the
-relay back to alpha.5 or earlier.
+the organization's enrollment, identity policy and refresh mode.
+If you have already sent chunked files, finish those deliveries before
+rolling clients or the relay back to alpha.5 or earlier.
 
 `darkband update --check` and `darkband update` look for the latest published
 stable release. When GitHub has no published stable release, the commands report
