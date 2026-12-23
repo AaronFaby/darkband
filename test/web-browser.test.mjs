@@ -1471,7 +1471,7 @@ test('a draft stays blocked until rejected attachments are dismissed', { timeout
   assert.equal(await sent.locator('.attachment-list .file-card').count(), 2);
 });
 
-test('live inbox retrieves only the selected attachments from a chunked message', { timeout: 45_000 }, async (t) => {
+test('live inbox retries the same attachment selection after a busy response', { timeout: 45_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const page = await tab(t);
   await page.clock.install();
@@ -1499,10 +1499,22 @@ test('live inbox retrieves only the selected attachments from a chunked message'
 
   const choices = page.locator('#file-choices');
   await choices.getByRole('checkbox', { name: /kept\.bin/ }).check();
-  await choices.getByRole('checkbox', { name: /skipped\.bin/ }).uncheck();
+  const skipped = choices.getByRole('checkbox', { name: /skipped\.bin/ });
+  await skipped.uncheck();
   const message = page.locator('#thread-content .message').filter({ hasText: body });
   assert.equal(await message.count(), 0);
+  await page.route('**/api/inbox', route => route.fulfill({ status: 409, json: { error: 'Busy' } }), { times: 1 });
+  const busy = page.waitForResponse('**/api/inbox');
   await page.getByRole('button', { name: 'Retrieve selected files', exact: true }).click();
+  const response = await busy;
+  assert.equal(response.status(), 409);
+  const selection = response.request().postDataJSON();
+  assert.match(selection.decline, /:01$/);
+  await page.getByText('Inbox busy · retrying', { exact: true }).waitFor();
+  assert.equal(await skipped.isChecked(), false);
+  const retry = page.waitForRequest('**/api/inbox');
+  await page.clock.fastForward('00:11');
+  assert.deepEqual((await retry).postDataJSON(), selection);
   const [download] = await Promise.all([
     page.waitForEvent('download'),
     message.getByRole('button', { name: 'Download kept.bin', exact: true }).click(),
@@ -1550,7 +1562,16 @@ test('live inbox resolves encrypted replies and tracks reactions by authenticate
 
   const chip = (count, pressed) => original.locator(`.reaction-chip[aria-pressed="${pressed}"]`)
     .filter({ hasText: `👍 ${count}` });
+  const pendingSend = Promise.withResolvers();
+  await page.route('**/api/send', route => pendingSend.resolve(route), { times: 1 });
   await chip(1, false).click();
+  const route = await pendingSend.promise;
+  try {
+    assert.equal(await thread.locator('.message').count(), 3);
+    assert.equal(await raw.count(), 1);
+  } finally {
+    await route.continue();
+  }
   await chip(2, true).waitFor();
   await submit('conversation-remove', 'application/json', JSON.stringify({ ...reaction, active: false }));
   await page.clock.fastForward('00:11');

@@ -544,6 +544,8 @@ function conversation() {
   for (const record of records) {
     const event = reactionOf(record);
     const original = event && targets.get(event.target);
+    // Wait for the receipt before counting a vote. Failed sends still need their Retry control.
+    if (original && record.outgoing && record.sending) continue;
     if (!original || !reference(record) || (mode !== 'demo' && original.seq >= record.seq)) {
       messages.push(record);
       continue;
@@ -2235,6 +2237,7 @@ const unavailableKey = (ids = []) => JSON.stringify(ids);
 
 function clearFileChoice() {
   $('file-blocked').hidden = true;
+  $('decline-one').hidden = true;
   $('file-problem').textContent = '';
   $('decline-files').onclick = $('decline-one').onclick = null;
   $('file-choices').onchange = null;
@@ -2247,9 +2250,13 @@ function offerFiles({ token, names, room, seq, review }) {
   const list = $('file-choices');
   const alias = workspace.rooms.find(item => item.id === room)?.alias || 'a room';
   $('file-blocked').hidden = false;
+  for (const control of $('file-blocked').querySelectorAll('input, button')) control.disabled = false;
   $('file-problem').textContent = (review ? 'Choose files from ' : 'Could not verify files in ') + alias +
     ' at sequence ' + seq + '. Unselected files will be permanently skipped on this device.';
-  if (list.dataset.token === token) return;
+  if (list.dataset.token === token) {
+    list.onchange();
+    return;
+  }
   list.dataset.token = token;
   list.dataset.room = room;
   const choices = names.map((name, index) => {
@@ -2275,7 +2282,10 @@ function offerFiles({ token, names, room, seq, review }) {
   updateSelection();
   $('decline-one').hidden = false;
   $('decline-one').onclick = () => submit(token + ':' + choices.map(label => label.firstChild.checked ? '0' : '1').join(''));
-  $('decline-files').onclick = () => submit(token + ':' + '1'.repeat(names.length));
+  $('decline-files').onclick = () => {
+    for (const label of choices) label.firstChild.checked = false;
+    submit(token + ':' + '1'.repeat(names.length));
+  };
 }
 
 async function poll() {
@@ -2285,8 +2295,8 @@ async function poll() {
   const signal = apiAbort.signal;
   polling = true;
   let delay = 10000;
+  const choice = declinedFile;
   try {
-    const choice = declinedFile;
     const review = $('review-files').checked;
     const { record, ack: next, joined, blockedFile, unavailableProjects = [] } =
       await api('inbox', { ...(ack && { ack }), ...(choice || (review && { decline: 'review' })) });
@@ -2307,7 +2317,7 @@ async function poll() {
       if (!declinedFile && (!review || !pendingRoom || blockedFile.room === pendingRoom)) offerFiles(blockedFile);
       return;
     }
-    if (pendingRoom && (choice || !review || record?.room_id === pendingRoom)) clearFileChoice();
+    if (!declinedFile && pendingRoom && (choice || !review || record?.room_id === pendingRoom)) clearFileChoice();
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
     const knownRoom = record && workspace.rooms.find(matches);
     const partial = unavailableProjects.length > 0;
@@ -2350,9 +2360,14 @@ async function poll() {
       : native ? 'Relay connected' : 'Local Darkband connected', partial ? 'offline' : 'online');
   } catch (error) {
     if (!signal.aborted && mode === 'live') {
-      if (declinedFile) {
+      if (choice && declinedFile === choice && error.status === 400) {
         declinedFile = undefined;
         clearFileChoice();
+      } else if (choice && declinedFile === choice) {
+        // A busy or disconnected inbox must retry this exact envelope and selection.
+        $('file-problem').textContent = 'Retrying your file selection…';
+        for (const control of $('file-blocked').querySelectorAll('input, button')) control.disabled = true;
+        $('file-blocked').hidden = false;
       }
       inboxCheck = error.status === 409 ? 'busy' : 'reconnecting';
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');

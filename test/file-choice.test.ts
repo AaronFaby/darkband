@@ -32,8 +32,9 @@ async function fixture(firstSize: number) {
     return { data: chunks.get(input.index) };
   };
   const token = await wireDigest(delivery.wire);
-  return { manifest, files, chunks, reads, token, receive: (payload: Payload, choice: string) =>
-    receiveFiles(payload, room, id, delivery, read, undefined, choice) };
+  return { manifest, files, chunks, reads, token,
+    receive: (payload: Payload, choice: string, progress?: Parameters<typeof receiveFiles>[5]) =>
+      receiveFiles(payload, room, id, delivery, read, progress, choice) };
 }
 
 test('file choices accept review, legacy refusal and binary selections', async () => {
@@ -70,6 +71,16 @@ test('declining an individual file skips chunks used only by that file', async (
   assert.equal(await receive(manifest, token + ':10'), true);
   assert.deepEqual(reads, [1]);
   assert.deepEqual(manifest.attachments, [files[1]]);
+});
+
+test('download progress completes once when a trailing chunk is skipped', async () => {
+  const { manifest, files, reads, token, receive } = await fixture(CHUNK_BYTES);
+  const progress: Array<[number, number]> = [];
+  assert.equal(await receive(manifest, token + ':01', (_, completed, total) => progress.push([completed, total])), true);
+  assert.deepEqual(reads, [0]);
+  assert.deepEqual(manifest.attachments, [files[0]]);
+  assert.equal(progress.filter(([completed, total]) => completed === total).length, 1);
+  assert.equal(progress.at(-1)?.[0], CHUNK_BYTES + 37);
 });
 
 test('declining all attachments preserves the message body and fetches no chunks', async () => {

@@ -134,8 +134,9 @@ export async function downloadFiles(payload: Payload, room: string, id: string, 
       const clear = new Uint8Array(await crypto.subtle.decrypt(params(chunk.subarray(0, 12), room, id, size, index), key, chunk.subarray(12)));
       bytes.set(clear, start);
       clear.fill(0);
-      progress?.('download', start + length, size);
+      if (start + length < size) progress?.('download', start + length, size);
     }
+    progress?.('download', size, size);
     let offset = 0;
     payload.attachments = files.flatMap(({ name }, i) => {
       const start = offset;

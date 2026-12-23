@@ -124,8 +124,9 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
 
     // A file decision belongs to the room that displayed it, regardless of the polling cursor.
     if (fileRoom !== undefined) {
+      if (typeof fileRoom !== 'string' || !decline || decline === 'review') invalidInput();
       const pin = pins.find(room => room.id === fileRoom);
-      if (!pin || !decline || decline === 'review') invalidInput();
+      if (!pin) invalidInput();
       return await read(pin) ?? { record: null };
     }
     // shortcut: rotate through up to four pins per scan, revisit if larger deployments need faster polling.
