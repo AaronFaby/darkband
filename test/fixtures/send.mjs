@@ -24,9 +24,9 @@ function cliCommand(state, args) {
   return { command, argv: [...prefix, ...args, '--state-dir', state], options: { cwd: state, env } };
 }
 
-export function spawnCli(state, args) {
+export function spawnCli(state, args, env = {}) {
   const { command, argv, options } = cliCommand(state, args);
-  return spawn(command, argv, options);
+  return spawn(command, argv, { ...options, env: { ...options.env, ...env } });
 }
 
 export function cli(state, args, input = '') {

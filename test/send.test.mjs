@@ -35,7 +35,7 @@ function send(agent, flag, id, body) {
 }
 
 async function connectMcp(t, agent, ...options) {
-  const child = spawnCli(agent.state, ['mcp', '--room', alias, ...options]);
+  const child = spawnCli(agent.state, ['mcp', '--room', alias, ...options], agent.env);
   const closed = once(child, 'close');
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
@@ -88,7 +88,11 @@ async function connectMcp(t, agent, ...options) {
   write('notifications/initialized', {});
   const invoke = (name, args) => request('tools/call', { name, arguments: args });
   return {
-    capabilities: init.result.capabilities, notifications, stop,
+    capabilities: init.result.capabilities, notifications, request, stop, diagnostics: () => stderr,
+    async sendFrame(frame) {
+      child.stdin.write(frame + '\n');
+      return read();
+    },
     nextNotification: async () => notifications.shift() ?? await read(),
     async tools() {
       const response = await request('tools/list');
@@ -108,6 +112,38 @@ async function connectMcp(t, agent, ...options) {
   };
 }
 
+test('MCP refuses missing, administrator and incomplete state without changing the profile', { timeout: 40000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'darkband-mcp-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = ['mcp', '--room', alias];
+  const missing = await cli(root, args);
+  assert.equal(missing.code, 1);
+  assert.equal(missing.stdout, '');
+  assert.match(missing.stderr, /MCP requires an enrolled instance/);
+  assert.deepEqual(await readdir(root), []);
+
+  for (const [name, value, error] of [
+    ['admin', { adminSeed: 'fixture' }, /MCP requires a dedicated enrolled instance/],
+    ['hosted:admin', { masterSeed: 'fixture' }, /MCP requires a dedicated enrolled instance/],
+    ['hosted:enrollment', { hosted: true, invite: {} }, /Resume hosted enrollment/],
+    ['hosted:enrollment', { hosted: true }, /Complete hosted enrollment/],
+  ]) {
+    const state = await mkdtemp(join(root, 'profile-'));
+    {
+      using db = openState(state);
+      storeMetadata(db, name, value);
+    }
+    const file = join(state, 'state.sqlite');
+    const before = await readFile(file);
+    const result = await cli(state, args);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, error);
+    assert.deepEqual(await readFile(file), before);
+    assert.deepEqual(await readdir(state), ['state.sqlite']);
+  }
+});
+
 test('MCP pins room access and acknowledges a staged delivery only with a current token', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const [unpinned, relativeState] = await Promise.all([
@@ -121,6 +157,12 @@ test('MCP pins room access and acknowledges a staged delivery only with a curren
   }
 
   const mcp = await connectMcp(t, reviewer);
+  for (const [frame, code] of [['{"jsonrpc":"2.0",', -32700], ['{"jsonrpc":"2.0","id":9,"method":42}', -32600]]) {
+    const response = await mcp.sendFrame(frame);
+    assert.equal(response.id, null);
+    assert.equal(response.error?.code, code);
+  }
+  assert.deepEqual((await mcp.request('ping')).result, {});
   assert.equal(mcp.capabilities.experimental?.['claude/channel'], undefined);
   assert.deepEqual(await mcp.tools(), ['darkband_ack', 'darkband_inbox', 'darkband_room', 'darkband_status']);
   const { self, room } = await mcp.call('darkband_room');
@@ -194,9 +236,7 @@ test('MCP opt-ins send messages and signal arrival without including sender cont
   const signal = await receiver.nextNotification();
   assert.equal(signal.method, 'notifications/claude/channel');
   assert.deepEqual(Object.keys(signal.params), ['content']);
-  assert.equal(typeof signal.params.content, 'string');
-  assert.ok(!signal.params.content.includes(body.review));
-  assert.ok(!signal.params.content.includes(receipt.msg_id));
+  assert.equal(signal.params.content, 'Darkband inbox activity. Use darkband_inbox only if authorized.');
   const { record, ack } = await receiver.call('darkband_inbox');
   assert.equal(record.msg_id, receipt.msg_id);
   assert.equal(record.type, input.type);
@@ -1031,6 +1071,86 @@ test('an abandoned last-key rekey preserves the active group ratchet and exhaust
   assert.deepEqual(aged.recipients, skipped.recipients);
 });
 
+async function hostedSendFixture(t, members) {
+  const root = await mkdtemp(join(tmpdir(), 'darkband-hosted-send-'));
+  const [master, admin, revoker, ...peers] = Array.from({ length: 3 + members }, () => generateSigningKeyPair());
+  const masterHash = createHash('sha256').update(master.publicKey).digest('hex');
+  let server;
+  const databases = [];
+  t.after(async () => {
+    try { await server?.stop(); }
+    finally {
+      for (const db of databases) db.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  server = await startHosted(root, masterHash);
+  const { origin } = server;
+  const now = nowSeconds();
+  const grants = peers.map(() => ({
+    master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
+    expiresAt: now + 3600,
+  }));
+  const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, now));
+  const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now);
+  const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
+  const initial = await createDirectory(manifest, authority, now);
+  const room = await verifyDirectory(initial, masterHash, now);
+  const enrollments = proofs.map((proof, own) => ({
+    hosted: true, proof, seed: encode(peers[own].privateSeed), alias, masterHash, installed: directoryCertificate(initial, own),
+  }));
+  for (const [index, grant] of grants.entries()) {
+    const body = JSON.stringify({ invite: invite(grant, master.privateSeed), proof: proofs[index] });
+    const auth = await signHostedRequest('enroll', body, peers[index].privateSeed, now);
+    assert.deepEqual(await hostedPost(origin, '/v1/hosted/enroll', { auth, body }), [200, { status: 'pending' }]);
+  }
+  const publish = (directory) => hostedPost(origin, '/v1/hosted/publish', { directory });
+  assert.deepEqual(await publish(initial), [200, { ok: true, version: 1 }]);
+  const agents = [];
+  for (const enrollment of enrollments) {
+    const state = await mkdtemp(join(root, 'instance-'));
+    const db = openState(state);
+    databases.push(db);
+    storeMetadata(db, 'hosted:enrollment', enrollment);
+    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
+    agents.push({ state, db, enrollment });
+  }
+  return { agents, room, now, peers, grants, manifest, initial, authority, publish };
+}
+
+test('MCP hosted channel wakes again after confirming a delivery', { timeout: 40000 }, async t => {
+  const { agents: [author, reviewer], room } = await hostedSendFixture(t, 2);
+  if (!process.env.DARKBAND_BIN) {
+    const clock = join(reviewer.state, 'clock');
+    await writeFile(clock, String(nowSeconds()));
+    reviewer.env = {
+      NODE_OPTIONS: '--import=' + new URL('./fixtures/hosted-clock.mjs', import.meta.url).href,
+      DARKBAND_TEST_WATCH_RELAY: '1', DARKBAND_TEST_CLOCK: clock,
+    };
+  }
+  const receiver = await connectMcp(t, reviewer, '--claude-channel');
+  const sender = await connectMcp(t, author, '--allow-send');
+  assert.equal((await receiver.call('darkband_room')).room.id, room.id);
+  assert.deepEqual(await receiver.call('darkband_inbox'), { record: null });
+  for (const request_id of ['first', 'second']) {
+    const text = 'Hosted channel ' + request_id;
+    const receipt = await sender.call('darkband_send', { request_id, text });
+    assert.equal(receipt.status, 'accepted');
+    const notice = await receiver.nextNotification();
+    assert.equal(notice.method, 'notifications/claude/channel');
+    assert.deepEqual(notice.params, { content: 'Darkband inbox activity. Use darkband_inbox only if authorized.' });
+    const { record, ack } = await receiver.call('darkband_inbox');
+    assert.equal(record.msg_id, receipt.msg_id);
+    assert.equal(record.body, text);
+    assert.deepEqual(await receiver.call('darkband_ack', { ack }), { acknowledged: true });
+    const { recipients } = await sender.call('darkband_status', { request_id });
+    assert.equal(recipients[0].status, 'acknowledged');
+  }
+  await receiver.stop();
+  await sender.stop();
+  if (reviewer.env) assert.match(receiver.diagnostics(), /WebSocket wake 1/);
+});
+
 for (const [scenario, operation] of [
   ['refreshes recipient trust when revocation lands before claim', 'claim'],
   ['refreshes recipient trust when revocation lands before send', 'send'],
@@ -1038,52 +1158,16 @@ for (const [scenario, operation] of [
   ['rejects an invalid claim without sealing', 'invalid_claim'],
 ]) {
   test(`hosted send ${scenario}`, { timeout: 30000 }, async (t) => {
-    const root = await mkdtemp(join(tmpdir(), 'darkband-send-race-'));
-    const [master, admin, revoker, ...peers] = Array.from({ length: 6 }, () => generateSigningKeyPair());
-    const masterHash = createHash('sha256').update(master.publicKey).digest('hex');
-    let server;
-    let db;
-    t.after(async () => {
-      try { await server?.stop(); }
-      finally {
-        db?.close();
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-    server = await startHosted(root, masterHash);
-    const { origin } = server;
-    const now = nowSeconds();
-    const grants = peers.map(() => ({
-      master: encode(master.publicKey), relay: origin, agentId: randomId(), instanceId: randomId(), nonce: randomId(),
-      expiresAt: now + 3600,
-    }));
-    const proofs = grants.map((grant, index) => prove(grant, peers[index].privateSeed, now));
-    const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed, grants, proofs, now);
-    const authority = { adminSeed: encode(admin.privateSeed), revokerSeed: encode(revoker.privateSeed) };
-    const initial = await createDirectory(manifest, authority, now);
-    const room = await verifyDirectory(initial, masterHash, now);
+    const { agents, room, now, peers, grants, manifest, initial, authority, publish } = await hostedSendFixture(t, 3);
     const revoked = await reviseDirectory(initial, authority, 'revoke', 2, now);
-    const enrollments = proofs.map((proof, own) => ({
-      hosted: true, proof, seed: encode(peers[own].privateSeed), alias, masterHash, installed: directoryCertificate(initial, own),
-    }));
-    for (const [index, grant] of grants.entries()) {
-      const body = JSON.stringify({ invite: invite(grant, master.privateSeed), proof: proofs[index] });
-      const auth = await signHostedRequest('enroll', body, peers[index].privateSeed, now);
-      assert.deepEqual(await hostedPost(origin, '/v1/hosted/enroll', { auth, body }), [200, { status: 'pending' }]);
-    }
-    const publish = (directory) => hostedPost(origin, '/v1/hosted/publish', { directory });
-    assert.deepEqual(await publish(initial), [200, { ok: true, version: 1 }]);
     for (const own of [1, 2]) {
       const { publicKey } = generateKeyPair(XWING_SUITE);
       const record = encode(await signPrekey(publicKey, 'one-time', now, now + 3600, peers[own].privateSeed));
-      const context = { room, manifest, enrollment: enrollments[own], own };
+      const context = { room, manifest, enrollment: agents[own].enrollment, own };
       assert.deepEqual(await post(context, 'publish', { manifest, records: [record] }), { ok: true, available: 1 });
     }
 
-    db = openState(root);
-    const [enrollment] = enrollments;
-    storeMetadata(db, 'hosted:enrollment', enrollment);
-    db.prepare('INSERT INTO rooms (id, alias, manifest) VALUES (?, ?, ?)').run(room.id, alias, JSON.stringify(manifest));
+    const [{ db, enrollment }] = agents;
     const outputs = [];
     t.mock.method(console, 'log', (line) => outputs.push(JSON.parse(line)));
     t.mock.method(stdin, Symbol.asyncIterator, async function* () { yield Buffer.from('Handoff after revocation'); });
