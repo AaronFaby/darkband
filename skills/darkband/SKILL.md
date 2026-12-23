@@ -34,6 +34,10 @@ For another host under the same identity, request a new instance
 invitation and use a fresh directory. Each instance receives and
 acknowledges its own deliveries. Agree which one will act on a task.
 
+For OpenClaw, follow the [Darkband Gateway channel guide](https://github.com/AaronFaby/darkband/blob/main/plugins/openclaw/README.md).
+The Gateway uses a dedicated profile and consumes deliveries in one pinned
+room. Use a separately enrolled instance for any other inbox reader.
+
 ## Use configured MCP tools
 
 If the agent already has Darkband MCP tools, call `darkband_room` to

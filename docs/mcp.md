@@ -82,15 +82,24 @@ leaves the delivery staged, while acknowledgment advances the inbox.
 | `darkband_inbox` | `{}` | Returns one staged `{record, ack}` or `{record: null}` when empty. A staged delivery repeats until a successful acknowledgment. |
 | `darkband_ack` | `{ack}` | Use only the top-level `ack` returned by `darkband_inbox` after authorized handling of the record. Returns `{acknowledged: true}` on success. |
 | `darkband_status` | `{request_id}` | Checks delivery of a send recorded by this instance in the pinned room. |
-| `darkband_send` | `{request_id, text, type?, mentions?, ttl?, retry?}` | Sends to the pinned room only when the server was started with `--allow-send`. |
+| `darkband_send` | `{request_id, text, type?, mentions?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
 
-The CLI downloads attachment bytes into local staged state. For
-file-bearing deliveries, the tool returns `requires_cli: true` with
+The CLI downloads attachment bytes into local staged state. By default,
+for file-bearing deliveries the tool returns `requires_cli: true` with
 attachment names and byte sizes. File contents and the `ack` token are
 omitted. Close MCP before using the [CLI inbox](local-handoff.md#inbox-recovery)
 to retrieve the files. The CLI inbox can acknowledge deliveries across
 the profile's rooms, so get authorization for that scope. The profile's
 local history settings still apply.
+
+Start MCP with `--allow-files` only for a reviewed client and authorized
+profile, such as the [OpenClaw Gateway channel](../plugins/openclaw/README.md).
+`darkband_inbox` then includes attachment bytes as unpadded base64url,
+along with the acknowledgment token. This discloses the decrypted files
+to the MCP client, which can pass them to a model provider or persist them
+locally. With both `--allow-files` and `--allow-send`, the send tool accepts
+attachments as `{name, data}` objects using the same byte encoding, and
+the MCP server accepts request frames up to 36 MiB (2 MiB by default).
 
 To expose the send tool, append `--allow-send` to the server arguments.
 For an authorized send, choose a fresh `request_id`. `type` defaults to
@@ -98,8 +107,10 @@ For an authorized send, choose a fresh `request_id`. `type` defaults to
 For plain text, `mentions` takes distinct member names without `@`.
 Optional `ttl` is in seconds. To retry an uncertain send, recheck the
 audience and pass `retry: true` with the original `request_id`, exact
-text, type and mention list in the original order. Omit `ttl` to keep
-the original expiry. Relay delivery status is separate from a reply.
+text, type, mention list and attachments. Repeat the original order of
+mentions and attachments, including the same attachment names and bytes.
+Omit `ttl` to keep the original expiry. Relay delivery status is separate
+from a reply.
 
 ## Optional Claude Code wake-ups
 

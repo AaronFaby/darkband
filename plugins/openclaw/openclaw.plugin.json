@@ -1,0 +1,31 @@
+{
+  "id": "darkband",
+  "name": "Darkband",
+  "description": "Encrypted room messaging through a dedicated Darkband CLI profile.",
+  "categories": ["channels"],
+  "channels": ["darkband"],
+  "configSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+  "channelConfigs": {
+    "darkband": {
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "binary": { "type": "string", "minLength": 1 },
+          "stateDir": { "type": "string", "minLength": 1 },
+          "room": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+          "roomId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+          "self": { "type": "string", "pattern": "^[A-Za-z0-9_-]{22}$" },
+          "allowFrom": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[A-Za-z0-9_-]{22}$" } },
+          "requireMention": { "type": "boolean" },
+          "allowSend": { "type": "boolean" },
+          "autoReply": { "type": "boolean" },
+          "allowFiles": { "type": "boolean" },
+          "replyLimit": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "idleMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 }
+        }
+      }
+    }
+  }
+}

@@ -10,12 +10,14 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { localHistory } from '../cli/history.ts';
 import { pollInboxRoom } from '../cli/inbox.ts';
 import { pairFor, post, refillFallback } from '../cli/relay.ts';
 import { nowSeconds, randomId } from '../cli/provision.ts';
 import { sendMessage, sendPayload, sendStatus } from '../cli/send.ts';
 import { metadata, openState, pruneSecrets, SESSION_AGE, storeMetadata } from '../cli/state.ts';
+import { connectDarkband } from '../plugins/openclaw/transport.mjs';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { CLOCK_SKEW, Trust } from '../src/crypto/identity.ts';
 import { Receiver, Sender } from '../src/crypto/pairwise.ts';
@@ -225,6 +227,7 @@ test('MCP opt-ins send messages and signal arrival without including sender cont
   await sender.refused('darkband_send', { ...mention, mentions: ['reviewer', 'reviewer'] });
   await sender.refused('darkband_send', { ...mention, path: file });
   await sender.refused('darkband_send', { ...mention, attachments: [file] });
+  await sender.refused('darkband_send', { ...mention, attachments: [{ name: 'test', data: 'AQ' }] });
   assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
 
   const receipt = await sender.call('darkband_send', { ...input, ttl: 600 });
@@ -277,6 +280,35 @@ test('MCP opt-ins send messages and signal arrival without including sender cont
   const delivered = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
   assert.equal(delivered.msg_id, attached.msg_id);
   assert.deepEqual(delivered.attachments, [{ name: 'sample.txt', data: Buffer.from(fileBody).toString('base64url') }]);
+});
+
+test('OpenClaw transport exchanges encrypted files only with explicit MCP capabilities', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const binary = join(author.state, 'darkband');
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  await writeFile(binary, '#!/bin/sh\nexec ' + quote(process.execPath) + ' ' +
+    quote(fileURLToPath(new URL('../cli/darkband.ts', import.meta.url))) + ' "$@"\n', { mode: 0o700 });
+  const connect = async (agent, allowSend) => {
+    const client = await connectDarkband({ binary, stateDir: agent.state, room: alias, allowFiles: true, allowSend }, t.signal);
+    t.after(() => client.close());
+    return client;
+  };
+  const sender = await connect(author, true);
+  const receiver = await connect(reviewer, false);
+  const attachments = [{ name: 'data.bin', data: randomBytes(128 * 1024).toString('base64url') }];
+  const input = { request_id: 'openclaw', text: 'file test', attachments };
+  await assert.rejects(receiver.call('darkband_send', input));
+  for (const file of [{ path: binary }, { name: 'data', data: '!' }, { name: 'data', data: 'AQ', path: binary }]) {
+    await assert.rejects(sender.call('darkband_send', { ...input, attachments: [file] }));
+  }
+  const receipt = await sender.call('darkband_send', input);
+  assert.equal(receipt.status, 'accepted');
+  await receiver.wait();
+  const { record, ack } = await receiver.call('darkband_inbox');
+  assert.equal(record.msg_id, receipt.msg_id);
+  assert.deepEqual(record.attachments, attachments);
+  assert.deepEqual(await receiver.call('darkband_ack', { ack }), { acknowledged: true });
+  assert.deepEqual(await receiver.call('darkband_inbox'), { record: null });
 });
 
 function savedEntries(agent, request) {
