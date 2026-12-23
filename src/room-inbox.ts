@@ -120,12 +120,16 @@ export function discardSessionAck(statement: SessionControl, { status, code }: {
   return invalidParties || expiredAtRelay;
 }
 
+export function validFileChoice(value: unknown): value is string {
+  return typeof value === 'string' && (value === 'review' || /^[A-Za-z0-9_-]{43}(?::[01]{1,4096})?$/.test(value));
+}
+
 export class FileDeliveryError extends Error {
-  readonly blocked: { token: string; room: string; seq: number };
-  constructor(token: string, room: string, seq: number, cause: unknown) {
+  readonly blocked: { token: string; room: string; seq: number; names: string[]; review: boolean };
+  constructor(token: string, room: string, seq: number, names: string[], review: boolean, cause?: unknown) {
     super('Could not retrieve or verify attachments at sequence ' + seq + ' in room ' + room +
       '. Retry inbox or explicitly discard these files with inbox --decline-files=' + token, { cause });
-    this.blocked = { token, room, seq };
+    this.blocked = { token, room, seq, names, review };
   }
 }
 
@@ -134,14 +138,19 @@ export async function receiveFiles(payload: Payload | undefined, room: string, i
   post: Parameters<typeof downloadFiles>[4], progress: Parameters<typeof downloadFiles>[5], decline?: string) {
   if (!payload?.attachments?.some(file => file.data.startsWith('!'))) return false;
   const token = await wireDigest(delivery.wire);
-  if (decline === token) {
+  const names = payload.attachments.map(file => file.name);
+  const mask = decline?.startsWith(token + ':') ? decline.slice(token.length + 1) : '';
+  if (decline === 'review' || (decline?.includes(':') && (!validFileChoice(decline) || mask.length !== names.length))) {
+    throw new FileDeliveryError(token, room, delivery.seq, names, true);
+  }
+  if (decline === token || /^1+$/.test(mask)) {
     delete payload.attachments;
     return true;
   }
   try {
-    await downloadFiles(payload, room, id, delivery.seq, post, progress);
-    return false;
+    await downloadFiles(payload, room, id, delivery.seq, post, progress, mask);
+    return mask.includes('1');
   } catch (error) {
-    throw new FileDeliveryError(token, room, delivery.seq, error);
+    throw new FileDeliveryError(token, room, delivery.seq, names, false, error);
   }
 }

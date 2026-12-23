@@ -168,13 +168,15 @@ function lock(message, revoke = true) {
   selected = undefined;
   ack = undefined;
   declinedFile = undefined;
-  $('file-blocked').hidden = true;
-  $('file-problem').textContent = '';
-  $('decline-files').onclick = null;
+  clearFileChoice();
+  clearPreview();
+  $('review-files').checked = false;
+  $('review-files-setting').hidden = true;
   pendingReceived = undefined;
   entries = [];
   messagesSeen.clear();
   drafts.clear();
+  renderReply();
   unread.clear();
   joinedEpochs.clear();
   clearTimeout(historyTimer);
@@ -348,7 +350,7 @@ function renderDoctor() {
     checking: 'Waiting for the first inbox check.',
     ready: 'The latest inbox check succeeded.',
     projects: 'Some project rooms are unavailable. Refresh the room list and ask a project administrator to check your access if the issue persists.',
-    files: 'A delivery is blocked on file verification. Return to the inbox to review the file warning.',
+    files: 'A delivery needs a file decision. Return to the inbox to choose attachments.',
     busy: 'The inbox is busy and will retry. Close other readers using this profile if the issue persists.',
     reconnecting: native
       ? 'The inbox is retrying. Check your network and ask your administrator to verify the relay if the issue persists.'
@@ -436,6 +438,7 @@ function selectRoom(id, jumpTo) {
   settingsOpen = false;
   $('open-settings').removeAttribute('aria-current');
   if (previous !== id) {
+    clearPreview();
     messageLimit = pageSize;
     sharedFileLimit = filesPerPage;
     openSearch(false, false);
@@ -508,7 +511,136 @@ function recordAuthor(record, room) {
     : member;
 }
 
+// References are local to one room membership. Never accept quoted prose or an actor from the sender.
+const reactionOptions = ['👍', '❤️', '😂', '🎉', '👀', '✅'];
+const replyHeader = /^\[reply:([A-Za-z0-9_-]{22}:[A-Za-z0-9_-]{22}:[1-9]\d{0,15}|demo-[\w-]+:demo-\d+:0)\]\n/;
+
+function reference(record) {
+  if (record.record_type === 'message' && record.msg_id && (record.seq || mode === 'demo')) {
+    return [record.sender_instance, record.msg_id, record.seq ?? 0].join(':');
+  }
+}
+
+function replyOf(record) {
+  return record.type === 'text/plain' && replyHeader.exec(record.body)?.[1];
+}
+
+function reactionOf(record) {
+  const body = record.body;
+  if (record.type === 'application/json' && !record.attachments?.length && !record.files_declined
+      && body?.darkband === 'reaction/v1' && Object.keys(body).length === 4
+      && typeof body.target === 'string' && reactionOptions.includes(body.emoji) && typeof body.active === 'boolean') return body;
+}
+
+function conversation() {
+  const messages = [];
+  const targets = new Map();
+  const reactions = new Map();
+  const records = roomEntries();
+  for (const record of records) {
+    const key = reference(record);
+    if (key && !reactionOf(record)) targets.set(key, record);
+  }
+  for (const record of records) {
+    const event = reactionOf(record);
+    const original = event && targets.get(event.target);
+    // Wait for the receipt before counting a vote. Failed sends still need their Retry control.
+    if (original && record.outgoing && record.sending) continue;
+    if (!original || !reference(record) || (mode !== 'demo' && original.seq >= record.seq)) {
+      messages.push(record);
+      continue;
+    }
+    if (!reactions.has(original)) reactions.set(original, new Map());
+    const states = reactions.get(original);
+    const key = record.sender_instance + ':' + event.emoji;
+    if (!states.has(key) || mode === 'demo' || states.get(key).seq < record.seq) states.set(key, record);
+  }
+  return { messages, targets, reactions };
+}
+
+function quote(original, room) {
+  if (!original) return element('div', 'reply-quote', 'Original message unavailable');
+  const node = button('Go to original message', null, () => selectRoom(room.id, original), 'reply-quote');
+  const text = textFor(original) || original.attachments?.[0]?.name || 'Attachment';
+  node.replaceChildren(element('strong', '', memberName(recordAuthor(original, room), room)),
+    element('span', '', text.slice(0, 160) + (text.length > 160 ? '…' : '')));
+  return node;
+}
+
+function renderReply() {
+  const panel = $('reply-draft');
+  const reply = drafts.get(selected)?.reply;
+  panel.hidden = !reply;
+  panel.replaceChildren();
+  $('format').disabled = Boolean(reply);
+  if (reply) {
+    panel.append(quote(roomEntries().find(item => reference(item) === reply), currentRoom()),
+      button('Cancel reply', 'close', () => {
+        delete localDraft().reply;
+        renderReply();
+        $('message-input').focus();
+      }));
+  }
+}
+
+function messageActions(message, record, states) {
+  const target = reference(record);
+  if (!target || reactionOf(record)) return;
+  const actions = element('div', 'message-actions');
+  const picker = element('div', 'reaction-picker');
+  picker.hidden = true;
+  const react = button('React', 'react-icon', () => {
+    picker.hidden = !picker.hidden;
+    react.setAttribute('aria-expanded', String(!picker.hidden));
+  });
+  react.setAttribute('aria-expanded', 'false');
+  actions.append(button('Reply', 'reply-icon', () => {
+    const draft = localDraft();
+    if (draft.type !== 'text/plain' && draft.text) return toast('Switch to text to reply.');
+    draft.type = 'text/plain';
+    draft.reply = target;
+    loadDraft();
+    $('message-input').focus();
+  }), react);
+  const list = element('div', 'reaction-list');
+  for (const emoji of reactionOptions) {
+    const votes = [...(states?.values() || [])].filter(({ body }) => body.emoji === emoji && body.active);
+    const mine = votes.some(vote => vote.sender_instance === workspace.self);
+    const toggle = () => sendReaction(record, emoji, !mine);
+    picker.append(button(emoji, null, toggle, 'reaction-option'));
+    if (votes.length) {
+      const chip = button(emoji + ' ' + votes.length, null, toggle, 'reaction-chip');
+      chip.setAttribute('aria-pressed', String(mine));
+      chip.title = votes.map(vote => memberName(recordAuthor(vote, currentRoom()), currentRoom())).join(', ');
+      list.append(chip);
+    }
+  }
+  if (list.childElementCount) actions.append(list);
+  message.append(actions, picker);
+}
+
+async function sendReaction(original, emoji, enabled) {
+  checkIdle();
+  const room = currentRoom();
+  if (!active() || busy || room?.id !== original.room_id || !entries.includes(original)) return;
+  const signal = apiAbort.signal;
+  const body = { darkband: 'reaction/v1', target: reference(original), emoji, active: enabled };
+  const record = outgoingRecord(room, 'application/json', JSON.stringify(body), body, [], localDraft().ttl);
+  busy = true;
+  updateSendButton();
+  remember(record);
+  try {
+    await sendRecord(record);
+  } finally {
+    if (!signal.aborted) {
+      busy = false;
+      updateSendButton();
+    }
+  }
+}
+
 function textFor(record) {
+  if (record.type === 'text/plain') return record.body.replace(replyHeader, '');
   if (record.type !== 'application/json') return record.body;
   const compact = JSON.stringify(record.body);
   return compact.length > 3000 ? compact : JSON.stringify(record.body, null, 2);
@@ -532,7 +664,7 @@ function mentionNames(room) {
 }
 
 function appendMentions(node, record, room, preview = false) {
-  const text = record.body;
+  const text = textFor(record);
   const names = Array.isArray(record.mentions) ? new Set(record.mentions)
     : record.outgoing ? mentionNames(room) : new Set();
   let offset = 0;
@@ -679,6 +811,80 @@ function bytesLabel(size) {
   return size < 1024 ? size + ' B' : (size / 1024).toFixed(1) + ' KB';
 }
 
+// Only raster formats with bounded dimensions. Never navigate to attachment content.
+function previewType(file) {
+  if (file.data.length > Math.ceil(8 * 1024 * 1024 * 4 / 3) || !window.createImageBitmap) return;
+  if (file.data.startsWith('iVBORw0KGgo')) return 'image/png';
+  if (file.data.startsWith('_9j_')) return 'image/jpeg';
+}
+
+function checkDimensions(bytes, type) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  function allowed(width, height) {
+    return width && height && width <= 8192 && height <= 8192 && width * height <= 16000000;
+  }
+  if (type === 'image/png') {
+    return view.getUint32(8) === 13 && view.getUint32(12) === 0x49484452
+      && allowed(view.getUint32(16), view.getUint32(20));
+  }
+  // Inspect JPEG segment lengths up to the first frame, before decoding any pixels.
+  for (let offset = 2; offset < bytes.length && bytes[offset++] === 255;) {
+    while (bytes[offset] === 255) offset++;
+    const marker = bytes[offset++];
+    const length = view.getUint16(offset);
+    if (length < 2 || offset + length > bytes.length || marker === 0xda || marker === 0xd9) break;
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return length >= 8 && allowed(view.getUint16(offset + 5), view.getUint16(offset + 3));
+    }
+    offset += length;
+  }
+  return false;
+}
+
+let previewFile;
+function clearPreview() {
+  previewFile = undefined;
+  $('preview-dialog').close();
+  $('preview-canvas').width = $('preview-canvas').height = 0;
+  $('preview-title').textContent = '';
+  $('preview-download').onclick = null;
+}
+$('preview-close').onclick = clearPreview;
+$('preview-dialog').onclose = () => {
+  if (!$('preview-dialog').open) clearPreview();
+};
+
+async function preview(file) {
+  checkIdle();
+  const type = previewType(file);
+  if (!active() || !type) return;
+  previewFile = file;
+  let bytes, bitmap;
+  try {
+    bytes = binaryData(file.data);
+    if (!checkDimensions(bytes, type)) throw new Error();
+    bitmap = await createImageBitmap(new Blob([bytes], { type }));
+    checkIdle();
+    if (previewFile !== file || !active()) return;
+    const canvas = $('preview-canvas');
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    $('preview-title').textContent = file.name;
+    $('preview-download').onclick = () => download(file);
+    $('preview-dialog').showModal();
+  } catch {
+    if (previewFile === file) {
+      clearPreview();
+      toast('Cannot preview this image. Choose a valid PNG or JPEG up to 16 megapixels and 8192 pixels per side.');
+    }
+  } finally {
+    bytes?.fill(0);
+    bitmap?.close();
+  }
+}
+
 function fileCard(file) {
   const row = element('div', 'file-card');
   const symbol = element('span', 'file-icon');
@@ -687,7 +893,9 @@ function fileCard(file) {
   const name = element('strong', '', file.name);
   name.title = file.name;
   label.append(name, element('small', '', bytesLabel(Math.floor(file.data.length * 3 / 4))));
-  row.append(symbol, label, button('Download ' + file.name, 'down', () => download(file)));
+  row.append(symbol, label);
+  if (previewType(file)) row.append(button('Preview ' + file.name, 'preview-icon', () => preview(file)));
+  row.append(button('Download ' + file.name, 'down', () => download(file)));
   return row;
 }
 
@@ -720,7 +928,7 @@ function outgoing(record) {
   if (record.error) {
     status.append(element('span', '', record.error));
     if (!record.rejected) status.append(button('Retry', null, () => retrySend(record), 'inline-button'));
-    else status.append(button('Restore draft', null, () => restoreDraft(record), 'inline-button'));
+    else if (!reactionOf(record)) status.append(button('Restore draft', null, () => restoreDraft(record), 'inline-button'));
   } else if (record.sending) {
     status.append(icon('clock'), element('span', '', 'Sending…'));
   } else if (record.receipt) {
@@ -733,8 +941,13 @@ function outgoing(record) {
   return status;
 }
 
-function renderMessage(record, room) {
+function renderMessage(record, room, view) {
   const message = element('div', 'message');
+  const reply = replyOf(record);
+  if (reply) {
+    const original = view.targets.get(reply);
+    message.append(quote(original && (mode === 'demo' || !record.seq || original.seq < record.seq) ? original : undefined, room));
+  }
   const text = textFor(record);
   if (record.type === 'application/json') message.append(codeBlock(text));
   else if (text) {
@@ -744,7 +957,7 @@ function renderMessage(record, room) {
     message.append(body);
     message.append(button('Copy message', 'copy', () => copy(text), 'icon-button message-copy'));
   }
-  if (record.files_declined) message.append(element('p', 'details-empty', 'Attachments declined on this device.'));
+  if (record.files_declined) message.append(element('p', 'details-empty', record.attachments?.length ? 'Some attachments declined on this device.' : 'Attachments declined on this device.'));
   const attachments = record.attachments || [];
   if (attachments.length) {
     const files = attachments.filter(validAttachment);
@@ -761,6 +974,7 @@ function renderMessage(record, room) {
     if (files.length !== attachments.length) message.append(element('p', 'details-empty', 'Some attachment names cannot be downloaded safely.'));
     message.append(list);
   }
+  messageActions(message, record, view.reactions.get(record));
   if (record.outgoing) message.append(outgoing(record));
   return message;
 }
@@ -782,7 +996,9 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
     return;
   }
   const query = $('message-query').value.trim().toLowerCase();
-  const records = roomEntries().filter((record) => {
+  renderReply();
+  const view = conversation();
+  const records = view.messages.filter((record) => {
     if (!query) return true;
     return record.record_type === 'message' && [textFor(record), memberName(recordAuthor(record, room), room),
       ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
@@ -841,7 +1057,7 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
       article.append(avatar(author.name, author.id, author.tone), group);
       content.append(article);
     }
-    const message = renderMessage(record, room);
+    const message = renderMessage(record, room, view);
     group.append(message);
     if (record === jumpTo) target = message;
     previous = record;
@@ -1068,6 +1284,7 @@ function renderAttachmentErrors(errors) {
 }
 
 function loadDraft() {
+  renderReply();
   closeMentionSuggestions();
   $('composer-error').textContent = '';
   const room = currentRoom();
@@ -1147,9 +1364,15 @@ function entrySize(record) {
   return record;
 }
 
+function refreshAttachmentAndReplyViews() {
+  if (previewFile && !entries.some(record => record.attachments?.includes(previewFile))) clearPreview();
+  if (drafts.get(selected)?.reply) renderReply();
+}
+
 function trimEntries() {
   let size = entries.reduce((total, entry) => total + entry.size, 0);
   while (entries.length > maxSessionMessages || size > maxSessionBytes) size -= entries.shift().size;
+  refreshAttachmentAndReplyViews();
 }
 
 function remember(record) {
@@ -1165,6 +1388,7 @@ function pruneRetainedHistory(remove) {
     $('delivery-content').replaceChildren();
     $('delivery-dialog').close();
   }
+  refreshAttachmentAndReplyViews();
   return length !== entries.length;
 }
 
@@ -1281,6 +1505,16 @@ function validJson(value, depth = 0) {
   return depth < 64 && Object.entries(value).every(([key, item]) => key.isWellFormed() && validJson(item, depth + 1));
 }
 
+function outgoingRecord(room, type, text, body, attachments, ttl) {
+  const record = {
+    record_type: 'message', room_id: room.id, joined: room.joined, sender_instance: workspace.self, body, type, attachments,
+    at: Date.now(), outgoing: true, sending: true, member: currentMember(),
+    input: { alias: room.alias, requestId: crypto.randomUUID(), type, text, attachments, ttl },
+  };
+  if (native && room.alias !== 'main') record.input.joined = room.joined;
+  return record;
+}
+
 async function submitMessage(event) {
   event.preventDefault();
   checkIdle();
@@ -1290,9 +1524,10 @@ async function submitMessage(event) {
   const revision = lostRoomRevision;
   const draft = localDraft();
   if (draft.attachmentErrors.size) return;
-  const { text, type, ttl } = draft;
+  const { type, ttl, reply, text: originalText } = draft;
+  const text = reply ? '[reply:' + reply + ']\n' + draft.text : draft.text;
   const files = draft.files.slice();
-  if (!text.trim() && !files.length) return;
+  if (!draft.text.trim() && !files.length) return;
   const error = $('composer-error');
   const inlineFileBytes = mode === 'demo' ? files.reduce((total, file) => total + file.size, 0) : 0;
   if (!text.isWellFormed() || textEncoder.encode(text).length + inlineFileBytes > maxBytes) {
@@ -1322,15 +1557,10 @@ async function submitMessage(event) {
       toast(`Sending to #${room.alias} was interrupted because the selected room became unavailable.`);
       return;
     }
-    const record = {
-      record_type: 'message', room_id: room.id, joined: room.joined, sender_instance: workspace.self, body, type, attachments,
-      at: Date.now(), outgoing: true, sending: true, member: currentMember(),
-      input: { alias: room.alias, requestId: crypto.randomUUID(), type, text, attachments, ttl },
-    };
-    if (native && room.alias !== 'main') record.input.joined = room.joined;
+    const record = outgoingRecord(room, type, text, body, attachments, ttl);
     remember(record);
     renderRooms();
-    if (drafts.get(room.id) === draft && !draft.attachmentErrors.size && draft.text === text && draft.type === type
+    if (drafts.get(room.id) === draft && !draft.attachmentErrors.size && draft.reply === reply && draft.text === originalText && draft.type === type
       && draft.ttl === ttl && draft.files.length === files.length && files.every((file, index) => draft.files[index] === file)) {
       drafts.delete(room.id);
       if (selected === room.id) loadDraft();
@@ -1408,11 +1638,12 @@ function retrySend(record) {
 
 function restoreDraft(record) {
   const draft = localDraft();
-  if (draft.text || draft.files.length || draft.attachmentErrors.size) {
+  if (draft.reply || draft.text || draft.files.length || draft.attachmentErrors.size) {
     toast('Clear the current draft before restoring this message.');
     return;
   }
-  draft.text = record.input.text;
+  draft.reply = replyOf(record);
+  draft.text = draft.reply ? textFor(record) : record.input.text;
   draft.type = record.input.type;
   draft.ttl = record.input.ttl;
   draft.files = record.input.attachments.map((file) => new File([binaryData(file.data)], file.name));
@@ -1474,6 +1705,7 @@ function showDelivery(record) {
 
 function clearRoomActivity(id) {
   entries = entries.filter(({ room_id }) => room_id !== id);
+  refreshAttachmentAndReplyViews();
   if (pendingReceived?.room_id === id) pendingReceived = undefined;
   unread.delete(id);
   drafts.delete(id);
@@ -1502,6 +1734,11 @@ function applyRooms(data, initial = false) {
   workspace = data;
   verifiedAt = Date.now();
   const lostSelection = selected !== undefined && !currentRoom();
+  if (lostSelection) clearPreview();
+  if (changed && $('file-choices').dataset.room && !memberships.has($('file-choices').dataset.room)) {
+    clearFileChoice();
+    declinedFile = undefined;
+  }
   if (initial) {
     selected = data.rooms[0]?.id;
     unread.delete(selected);
@@ -1998,6 +2235,59 @@ function schedulePoll(delay = 10000) {
 
 const unavailableKey = (ids = []) => JSON.stringify(ids);
 
+function clearFileChoice() {
+  $('file-blocked').hidden = true;
+  $('decline-one').hidden = true;
+  $('file-problem').textContent = '';
+  $('decline-files').onclick = $('decline-one').onclick = null;
+  $('file-choices').onchange = null;
+  $('file-choices').replaceChildren();
+  delete $('file-choices').dataset.token;
+  delete $('file-choices').dataset.room;
+}
+
+function offerFiles({ token, names, room, seq, review }) {
+  const list = $('file-choices');
+  const alias = workspace.rooms.find(item => item.id === room)?.alias || 'a room';
+  $('file-blocked').hidden = false;
+  for (const control of $('file-blocked').querySelectorAll('input, button')) control.disabled = false;
+  $('file-problem').textContent = (review ? 'Choose files from ' : 'Could not verify files in ') + alias +
+    ' at sequence ' + seq + '. Unselected files will be permanently skipped on this device.';
+  if (list.dataset.token === token) {
+    list.onchange();
+    return;
+  }
+  list.dataset.token = token;
+  list.dataset.room = room;
+  const choices = names.map((name, index) => {
+    const label = element('label');
+    const box = element('input');
+    box.type = 'checkbox';
+    box.checked = true;
+    label.append(box, element('bdi', '', validFilename(name) ? name : 'Unsafe filename ' + (index + 1)));
+    return label;
+  });
+  list.replaceChildren(...choices);
+  const submit = choice => {
+    checkIdle();
+    if (mode !== 'live' || list.dataset.token !== token) return;
+    declinedFile = { decline: choice, fileRoom: room };
+    $('file-blocked').hidden = true;
+    schedulePoll(0);
+  };
+  const updateSelection = () => {
+    $('decline-one').disabled = !choices.some(label => label.firstChild.checked);
+  };
+  list.onchange = updateSelection;
+  updateSelection();
+  $('decline-one').hidden = false;
+  $('decline-one').onclick = () => submit(token + ':' + choices.map(label => label.firstChild.checked ? '0' : '1').join(''));
+  $('decline-files').onclick = () => {
+    for (const label of choices) label.firstChild.checked = false;
+    submit(token + ':' + '1'.repeat(names.length));
+  };
+}
+
 async function poll() {
   if (mode !== 'live' || document.hidden || polling) return;
   checkIdle();
@@ -2005,9 +2295,11 @@ async function poll() {
   const signal = apiAbort.signal;
   polling = true;
   let delay = 10000;
+  const choice = declinedFile;
   try {
+    const review = $('review-files').checked;
     const { record, ack: next, joined, blockedFile, unavailableProjects = [] } =
-      await api('inbox', { ...(ack && { ack }), ...(declinedFile && { decline: declinedFile }) });
+      await api('inbox', { ...(ack && { ack }), ...(choice || (review && { decline: 'review' })) });
     if (signal.aborted || mode !== 'live') return;
     if (ack && ack !== next && pendingReceived) {
       if (retainingHistory()) {
@@ -2017,20 +2309,15 @@ async function poll() {
       }
       pendingReceived = undefined;
     }
-    if (record?.files_declined) declinedFile = undefined;
-    $('file-blocked').hidden = !blockedFile;
+    if (declinedFile === choice) declinedFile = undefined;
+    const pendingRoom = $('file-choices').dataset.room;
     if (blockedFile) {
+      ack = undefined;
       inboxCheck = 'files';
-      const room = workspace.rooms.find(room => room.id === blockedFile.room);
-      $('file-problem').textContent = 'Could not verify files in ' + (room?.alias || 'a room') + ' at sequence ' +
-        blockedFile.seq + '. Retrying automatically. Declining permanently skips these files on this device.';
-      $('decline-files').onclick = () => {
-        declinedFile = blockedFile.token;
-        $('file-blocked').hidden = true;
-        schedulePoll(0);
-      };
+      if (!declinedFile && (!review || !pendingRoom || blockedFile.room === pendingRoom)) offerFiles(blockedFile);
       return;
     }
+    if (!declinedFile && pendingRoom && (choice || !review || record?.room_id === pendingRoom)) clearFileChoice();
     const matches = (room) => room.id === record.room_id && (joined === undefined || room.joined === joined);
     const knownRoom = record && workspace.rooms.find(matches);
     const partial = unavailableProjects.length > 0;
@@ -2073,6 +2360,15 @@ async function poll() {
       : native ? 'Relay connected' : 'Local Darkband connected', partial ? 'offline' : 'online');
   } catch (error) {
     if (!signal.aborted && mode === 'live') {
+      if (choice && declinedFile === choice && error.status === 400) {
+        declinedFile = undefined;
+        clearFileChoice();
+      } else if (choice && declinedFile === choice) {
+        // A busy or disconnected inbox must retry this exact envelope and selection.
+        $('file-problem').textContent = 'Retrying your file selection…';
+        for (const control of $('file-blocked').querySelectorAll('input, button')) control.disabled = true;
+        $('file-blocked').hidden = false;
+      }
       inboxCheck = error.status === 409 ? 'busy' : 'reconnecting';
       connection(error.status === 409 ? 'Inbox busy · retrying' : 'Inbox reconnecting', 'offline');
       delay = Math.min(60000, 10000 * ++pollFailures);
@@ -2081,7 +2377,7 @@ async function poll() {
     if (!signal.aborted) {
       polling = false;
       renderDoctor();
-      schedulePoll(delay);
+      schedulePoll(declinedFile && !pollFailures ? 0 : delay);
     }
   }
 }
@@ -2154,6 +2450,7 @@ function startApp(data) {
   $('settings-approvals').hidden = mode !== 'live';
   $('settings-profile-details').hidden = mode !== 'live';
   $('inbox-doctor').hidden = mode !== 'live';
+  $('review-files-setting').hidden = mode !== 'live';
   $('settings-demo-note').hidden = mode !== 'demo';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'

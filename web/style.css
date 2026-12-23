@@ -193,6 +193,19 @@ pre { margin: 0; padding: 9px 11px; overflow: auto; max-height: 350px; tab-size:
 .message-copy { position: absolute; right: 1px; top: -5px; z-index: 1; opacity: 0; background: var(--raised); border: 1px solid var(--line); width: 26px; height: 26px; }
 .message-copy .icon { width: 14px; height: 14px; }
 .message:hover .message-copy, .message-copy:focus-visible { opacity: 1; }
+.message-actions, .reaction-picker, .reaction-list { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.message-actions, .reaction-list { margin-top: 4px; }
+.message-actions .icon-button, #reply-draft .icon-button { width: 28px; height: 28px; }
+.message-actions .icon, #reply-draft .icon { width: 15px; height: 15px; }
+.reaction-picker { padding: 3px; border: 1px solid #453853; border-radius: 8px; background: var(--raised); }
+.reaction-option, .reaction-chip { min-width: 30px; min-height: 28px; padding: 2px 6px; border: 1px solid transparent; border-radius: 7px; color: var(--body); background: transparent; }
+.reaction-chip { background: #211c31; border-color: #3b314f; font-size: 12px; }
+.reaction-chip[aria-pressed="true"] { color: var(--accent); background: #322447; border-color: #654a8c; }
+.reaction-option:hover, .reaction-chip:hover { background: #3a2b54; }
+.reply-quote { display: grid; gap: 2px; max-width: 100%; margin-bottom: 5px; border: 0; border-left: 3px solid #70529b; border-radius: 0 6px 6px 0; padding: 5px 9px; text-align: left; background: #201a30; color: var(--muted); overflow-wrap: anywhere; font-size: 12px; }
+.reply-quote strong { color: var(--accent); }
+.reply-quote span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+button.reply-quote:hover { background: #2d2242; }
 .attachment-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 7px; margin-top: 8px; max-width: 510px; }
 .file-card { min-width: 0; display: flex; align-items: center; gap: 9px; color: var(--text); border: 1px solid #373047; border-radius: 9px; padding: 8px; background: #1c1a2a; }
 .file-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 7px; flex: 0 0 auto; color: #c3a4ff; background: #30244a; }
@@ -241,8 +254,18 @@ pre { margin: 0; padding: 9px 11px; overflow: auto; max-height: 350px; tab-size:
 .note-dot { padding: 0 3px; }
 .composer-error { color: #f5b2c7; font-size: 11px; padding-left: 5px; overflow-wrap: anywhere; }
 .attachment-issues { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 9px 0; color: #f5b2c7; font-size: 11px; }
+#file-blocked { padding: 8px clamp(14px, 2.25vw, 34px); }
+#file-blocked .subtle-button, #file-problem { max-width: 100%; overflow-wrap: anywhere; }
+#file-problem { flex-basis: 100%; }
+#file-choices { flex: 0 0 100%; min-width: 0; max-height: min(25dvh, 180px); overflow-y: auto; scrollbar-width: thin; padding: 3px; border: 1px solid #3b314f; border-radius: 8px; background: var(--raised); }
+#file-choices:empty { display: none; }
+:is(#file-choices label, #review-files-setting) { display: flex; align-items: flex-start; gap: 7px; min-height: 32px; padding: 6px; color: var(--body); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; cursor: pointer; }
+:is(#file-choices label, #review-files-setting) input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent-fill); }
+#file-choices label:hover { background: #2d2242; border-radius: 5px; }
 .attachment-transfer { display: flex; align-items: center; gap: 8px; padding: 4px clamp(14px, 2.25vw, 34px); color: var(--muted); font-size: 11px; }
 .attachment-transfer progress { width: min(130px, 35%); accent-color: var(--accent-fill); }
+#reply-draft { display: flex; align-items: flex-start; gap: 4px; padding: 7px 7px 0 9px; }
+#reply-draft .reply-quote { flex: 1; min-width: 0; margin-bottom: 0; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 7px 9px 0; }
 .chip { display: flex; align-items: center; gap: 3px; min-width: 0; background: #2a233d; border: 1px solid #48395d; border-radius: 6px; padding: 3px 5px; color: #d6c4f5; font-size: 11px; }
 .chip span { max-width: 150px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
@@ -295,6 +318,7 @@ pre { margin: 0; padding: 9px 11px; overflow: auto; max-height: 350px; tab-size:
 .settings-card .access-fields { margin: 8px 0 0; }
 .settings-card .access-fields > div:last-child { border-bottom: 0; padding-bottom: 0; }
 #settings-profile-name { color: var(--body); overflow-wrap: anywhere; }
+#review-files-setting { margin-top: 12px; padding-left: 0; }
 .settings-note { color: var(--muted); font-size: 13px; line-height: 1.5; margin-top: 7px; }
 .settings-note:empty { display: none; }
 :is(#history-settings, #lock-settings) label { display: block; margin: 10px 0 5px; font-size: 12px; font-weight: 650; }
@@ -309,6 +333,9 @@ dialog::backdrop { background: #0a0914bf; }
 .dialog-header h2 { font-size: 17px; }
 dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
 .dialog-actions { display: flex; justify-content: flex-end; margin-top: 18px; }
+#preview-dialog { width: min(720px, calc(100vw - 24px)); max-width: none; max-height: calc(100dvh - 24px); }
+#preview-title { min-width: 0; overflow-wrap: anywhere; }
+#preview-canvas { display: block; margin-inline: auto; max-width: 100%; max-height: 65dvh; border-radius: 6px; }
 #mentions-dialog { width: min(540px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); }
 .mention-results { list-style: none; display: grid; gap: 7px; margin: 0; padding: 3px; }
 .mention-result { display: grid; gap: 5px; width: 100%; color: var(--body); border: 1px solid #363047; background: var(--sidebar); border-radius: 8px; padding: 10px 12px; text-align: left; overflow-wrap: anywhere; }
@@ -394,6 +421,7 @@ dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
   .entry { gap: 8px; margin-bottom: 16px; }
   .entry .avatar { width: 28px; height: 28px; font-size: 10px; border-radius: 8px; }
   .composer-area { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .message-actions .icon-button, .reaction-option, .reaction-chip { min-width: 34px; min-height: 34px; }
   .keyboard-note { display: none !important; }
   .message-copy { opacity: 1; position: static; display: inline-grid; vertical-align: middle; margin-top: 3px; }
 }

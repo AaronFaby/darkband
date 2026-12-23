@@ -102,7 +102,7 @@ export async function uploadFiles(payload: Payload, room: string, id: string, ex
   }
 }
 
-export async function downloadFiles(payload: Payload, room: string, id: string, seq: number, post: Post, progress?: Progress) {
+export async function downloadFiles(payload: Payload, room: string, id: string, seq: number, post: Post, progress?: Progress, skipped = '') {
   const files = payload.attachments;
   if (!files?.length) throw new Error('Missing file manifest');
   const secret = files[0].data.split('.')[1];
@@ -113,23 +113,35 @@ export async function downloadFiles(payload: Payload, room: string, id: string, 
   });
   const size = sizes.reduce((sum, length) => sum + length, 0);
   if (!size || size > FILE_BYTES) throw new Error('Invalid file size');
+  // Adjacent files can share a chunk. Verify the entire chunk whenever any selected byte needs it.
+  const needed = new Set<number>();
+  let end = 0;
+  for (const [i, length] of sizes.entries()) {
+    const start = end;
+    end += length;
+    if (skipped[i] === '1' || !length) continue;
+    for (let chunk = Math.floor(start / CHUNK_BYTES); chunk * CHUNK_BYTES < end; chunk++) needed.add(chunk);
+  }
   const key = await importKey(secret);
   const bytes = new Uint8Array(size);
   try {
     for (let index = 0; index * CHUNK_BYTES < size; index++) {
       const start = index * CHUNK_BYTES;
       const length = Math.min(size - start, CHUNK_BYTES);
+      if (!needed.has(index)) continue;
       const { data } = await request(post, { action: 'get', seq, index });
       const chunk = decodeField(data, length + CHUNK_OVERHEAD);
       const clear = new Uint8Array(await crypto.subtle.decrypt(params(chunk.subarray(0, 12), room, id, size, index), key, chunk.subarray(12)));
       bytes.set(clear, start);
       clear.fill(0);
-      progress?.('download', start + length, size);
+      if (start + length < size) progress?.('download', start + length, size);
     }
+    progress?.('download', size, size);
     let offset = 0;
-    payload.attachments = files.map(({ name }, i) => {
+    payload.attachments = files.flatMap(({ name }, i) => {
       const start = offset;
       offset += sizes[i];
+      if (skipped[i] === '1') return [];
       const parts = [];
       // Align non-final slices on a multiple of three bytes so their encodings concatenate.
       for (let at = start; at < offset; at += 49152) parts.push(base64url(bytes.subarray(at, Math.min(at + 49152, offset))));

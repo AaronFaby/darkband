@@ -246,6 +246,8 @@ the inbox. If you want to give up the files, use the exact refusal token
 printed by the CLI with `darkband inbox --decline-files=TOKEN` or choose
 **Decline these files** in the browser. The message still arrives with
 `files_declined: true`. This permanently skips the files for that instance.
+Newer web inboxes also support [individual selection](web-inbox.md#preview-and-choose-files).
+For a partial refusal, the same flag accompanies the retained attachments.
 
 An older recipient's inbox stops at a chunked message until it upgrades
 or the message expires. Confirm support before sending a large file to a

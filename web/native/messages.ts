@@ -1,4 +1,4 @@
-import { FileDeliveryError } from '../../src/room-inbox.ts';
+import { FileDeliveryError, validFileChoice } from '../../src/room-inbox.ts';
 import { historyView, validChange, validIdleMinutes } from '../../src/history.ts';
 import { changeHistory, pruneHistory } from './history.ts';
 import { CertificateValidityError, readInstanceCoHosted, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
@@ -419,8 +419,8 @@ export function createClient(access: Access) {
         return await readyProject({ room, log }, pins[id].alias);
       }
       if (action === 'inbox') {
-        const { ack, decline } = request(input, [], ['ack', 'decline']);
-        if (decline !== undefined && (typeof decline !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(decline))) throw new MessageError('Invalid request');
+        const { ack, decline, fileRoom } = request(input, [], ['ack', 'decline', 'fileRoom']);
+        if (decline !== undefined && !validFileChoice(decline)) throw new MessageError('Invalid request');
         if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) throw new MessageError('Invalid request');
         const failed = new Set<string>();
         let failure: unknown;
@@ -450,6 +450,10 @@ export function createClient(access: Access) {
             return result;
           } catch (error) {
             access.signal.throwIfAborted();
+            if (error instanceof FileDeliveryError) {
+              unavailable.delete(id);
+              throw error;
+            }
             if (error instanceof ReceiveCapacityError) {
               failed.add(id);
               failure ??= error;
@@ -470,7 +474,11 @@ export function createClient(access: Access) {
           handed = undefined;
         }
         const ids = [main.room.id, ...Object.keys(pins)];
-        for (let i = 0; i < ids.length; i++) {
+        if (fileRoom !== undefined) {
+          if (typeof fileRoom !== 'string' || !ids.includes(fileRoom) || !decline || decline === 'review') throw new MessageError('Invalid request');
+          nextRoom = ids.indexOf(fileRoom);
+        }
+        for (let i = 0; i < (fileRoom === undefined ? ids.length : 1); i++) {
           const id = ids[nextRoom % ids.length];
           nextRoom = (nextRoom + 1) % ids.length;
           if (failed.has(id)) continue;
