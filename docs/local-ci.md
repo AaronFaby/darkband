@@ -14,11 +14,35 @@ the result even when it was opened after the push. Only the status and
 a short description go to GitHub. A failed pre-push run has no new
 remote commit to annotate.
 
-The suite includes TypeScript checks, Node and Python tests, headless
+## How the hook chooses checks
+
+Both `git push` and [verification of a published commit](#verify-a-published-commit-or-retry-reporting)
+compare the commit with its merge base against the local `origin/main`.
+Fetch `origin` before checking a branch. The hook checks the cumulative
+diff, so a docs commit on top of a code change still gets full CI.
+The required GitHub status stays `ci/local-macos`. Its description
+identifies the suite that passed, including on a reporting retry.
+
+**Docs** runs `git diff --check`, then executes `test/docs.test.ts` and
+`test/wire-freeze.test.ts` separately with Node 24 without installing
+dependencies. Each file must report at least one test.
+Every changed path must be a regular, non-executable file
+in this list, including both sides of a rename.
+
+- `README.md`, `CONTRIBUTING.md` or `SECURITY.md` at the repository root
+- Markdown files ending in `.md` under `docs/`
+- `plugins/openclaw/README.md` or `skills/darkband/SKILL.md`
+
+**Full** runs for all other changes, including test files, CI scripts, dependencies,
+images and mixed branches. Missing or ambiguous merge bases and empty
+diffs also select full CI. A failed docs check blocks the push.
+
+The full suite includes TypeScript checks, Node and Python tests, headless
 Chromium, the demo, SDK interoperability, local and hosted relay tests,
 a Worker build, dry run and startup check, the standalone CLI build,
 isolated self-test and packaged CLI tests. Allow several minutes per
-branch. Each parallel source test group gets its own home and temporary
+branch. The unit and browser checks finish before the CLI groups run in
+parallel to reduce timeouts under load. Each group gets its own home and temporary
 directory. Packaging starts after all source groups finish. The Worker
 runs locally. No Cloudflare deployment is needed.
 

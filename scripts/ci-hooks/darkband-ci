@@ -29,21 +29,47 @@ is_darkband_origin() {
   is_darkband_url "${fetch_url%$'\n.'}" && is_darkband_url "${push_url%$'\n.'}"
 }
 
+# Inspect both sides of renames and every change since the branch forked.
+docs_only() {
+  local base=$1 sha=$2 changes=$3 header path
+  git diff --raw -z --no-renames --no-ext-diff --ignore-submodules=none "$base" "$sha" -- > "$changes" || return 1
+  [[ -s $changes ]] || return 1
+  while IFS= read -r -d '' header; do
+    IFS= read -r -d '' path || return 1
+    case $header in
+      ':100644 100644 '*|':000000 100644 '*|':100644 000000 '*) ;;
+      *) return 1 ;;
+    esac
+    case $path in
+      README.md|CONTRIBUTING.md|SECURITY.md|docs/*.md|plugins/openclaw/README.md|skills/darkband/SKILL.md) ;;
+      *) return 1 ;;
+    esac
+  done < "$changes"
+}
+
 run_suite() (
-  local sha=$1 scratch
-  [[ $(GIT_NO_REPLACE_OBJECTS=1 git cat-file -t "$sha") == commit ]] || fail "Expected a commit at $sha."
+  local sha=$1 base suite=full
+  export GIT_NO_REPLACE_OBJECTS=1
+  [[ $(git cat-file -t "$sha") == commit ]] || fail "Expected a commit at $sha."
   [[ -f "$ci_home/local-ci.sh" ]] || fail "The trusted runner is missing at $ci_home/local-ci.sh."
   # macOS per-user temp paths can exhaust the Unix socket path limit in tests.
+  # Keep scratch in this subshell. Bash 3.2 unwinds locals before EXIT on failure.
   scratch=$(mktemp -d /tmp/darkband-ci.XXXXXXXX) || fail 'Could not create an isolated checkout.'
   trap 'rm -rf "$scratch"' EXIT
   mkdir "$scratch/source" "$scratch/home" "$scratch/tmp" || fail 'Could not prepare the isolated checkout.'
-  printf 'Darkband local CI: checking %s\n' "$sha" >&2
-  GIT_NO_REPLACE_OBJECTS=1 git archive --format=tar "$sha" | tar -xf - -C "$scratch/source" || fail "Could not extract $sha."
+  if base=$(git merge-base --all refs/remotes/origin/main "$sha" 2>/dev/null) &&
+    is_sha "$base" && docs_only "$base" "$sha" "$scratch/changes"; then
+    suite=docs
+    git diff --check "$base" "$sha" -- >&2 || fail 'Documentation whitespace check failed.'
+  fi
+  printf 'Darkband local CI: checking %s (%s)\n' "$sha" "$suite" >&2
+  git archive --format=tar "$sha" | tar -xf - -C "$scratch/source" || fail "Could not extract $sha."
   cd "$scratch/source" || fail 'Could not enter the isolated checkout.'
   env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG="${LANG:-C}" \
     DARKBAND_CI_HOME="$ci_home" npm_config_cache="$ci_home/npm-cache" \
     PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}" \
-    /bin/bash "$ci_home/local-ci.sh" </dev/null
+    /bin/bash "$ci_home/local-ci.sh" "$suite" </dev/null >&2 || exit 1
+  printf '%s' "$suite"
 )
 
 receipt_for() {
@@ -56,13 +82,17 @@ record_receipt() {
   local receipt
   receipt=$(receipt_for "$1" "$2")
   mkdir -p "${receipt%/*}"
-  : > "$receipt"
+  printf '%s\n' "$3" > "$receipt"
 }
 
 report() {
-  local branch=$1 sha=$2 receipt remote_sha query
+  local branch=$1 sha=$2 receipt remote_sha query suite
   receipt=$(receipt_for "$branch" "$sha") || return 1
   [[ -f $receipt ]] || return 1
+  # Before suite selection, an empty receipt always represented the full run.
+  suite=$(cat "$receipt") || return 1
+  suite=${suite:-full}
+  [[ $suite == docs || $suite == full ]] || return 1
   is_darkband_origin || return 1
   # shellcheck disable=SC2016 # GitHub expands the GraphQL ref variable.
   query='query($ref: String!) { repository(owner: "AaronFaby", name: "darkband") { ref(qualifiedName: $ref) { target { oid } } } }'
@@ -72,7 +102,7 @@ report() {
   [[ $remote_sha == "$sha" ]] || return 1
   GH_DEBUG='' GH_PROMPT_DISABLED=1 gh api --hostname github.com --method POST \
     "repos/AaronFaby/darkband/statuses/$sha" -f state=success -f context=ci/local-macos \
-    -f 'description=Passed local macOS CI' </dev/null >/dev/null || return 1
+    -f "description=Passed local macOS CI ($suite)" </dev/null >/dev/null || return 1
   rm -f "$receipt"
 }
 
@@ -85,23 +115,27 @@ case ${1:-} in
   pre-push)
     branches=()
     tips=()
-    seen=' '
+    suites=()
     while read -r local_ref sha remote_ref remote_sha extra || [[ -n $local_ref ]]; do
       [[ -n $local_ref && -n $sha && -n $remote_ref && -n $remote_sha && -z $extra ]] || fail 'Malformed pre-push input.'
       [[ $remote_ref == refs/heads/* ]] || continue
       is_sha "$sha" || fail "Invalid commit ID $sha."
       [[ ! $sha =~ ^0+$ ]] || continue
       git check-ref-format "$remote_ref" || fail "Invalid branch ref $remote_ref."
-      if [[ $seen != *" $sha "* ]]; then
-        run_suite "$sha" || fail "Checks failed for $sha."
-        seen+="$sha "
+      suite=''
+      for ((i = 0; i < ${#tips[@]}; i++)); do
+        if [[ ${tips[i]} == "$sha" ]]; then suite=${suites[i]}; break; fi
+      done
+      if [[ -z $suite ]]; then
+        suite=$(run_suite "$sha") || fail "Checks failed for $sha."
       fi
+      suites+=("$suite")
       branches+=("${remote_ref#refs/heads/}")
       tips+=("$sha")
     done
     if [[ $2 == origin ]] && is_darkband_url "$3" && is_darkband_origin; then
       for ((i = 0; i < ${#tips[@]}; i++)); do
-        record_receipt "${branches[i]}" "${tips[i]}"
+        record_receipt "${branches[i]}" "${tips[i]}" "${suites[i]}"
       done
     fi
     ;;
@@ -121,8 +155,8 @@ case ${1:-} in
     is_sha "$4" || fail "Invalid commit ID $4."
     is_darkband_origin || fail 'Status reporting requires origin to be AaronFaby/darkband on github.com.'
     if [[ $1 == verify ]]; then
-      run_suite "$4" || fail "Checks failed for $4."
-      record_receipt "$3" "$4"
+      suite=$(run_suite "$4") || fail "Checks failed for $4."
+      record_receipt "$3" "$4" "$suite"
     fi
     if ! report "$3" "$4"; then
       report_pending "$3" "$4"

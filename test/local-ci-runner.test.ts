@@ -5,6 +5,37 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
+test('documentation CI runs only the docs and reference tests and propagates failure', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'db-docs-ci-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const node24 = join(cwd, 'node24/bin/node');
+  mkdirSync(dirname(node24), { recursive: true });
+  writeFileSync(node24, `#!/bin/bash
+set -eu
+if [[ $1 == -p ]]; then echo 24; exit; fi
+[[ $# == 2 && $1 == --test-reporter=tap ]]
+echo "$2" >> calls
+if [[ $2 == "$EMPTY_FILE" ]]; then echo '# tests 0'; else echo '# tests 1'; fi
+exit "$DOCS_TEST_STATUS"
+`, { mode: 0o755 });
+
+  const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
+  const files = ['test/docs.test.ts', 'test/wire-freeze.test.ts'];
+  for (const [status, empty] of [[0, ''], [19, ''], [0, files[0]], [0, files[1]]] as const) {
+    writeFileSync(join(cwd, 'calls'), '');
+    const result = spawnSync('/bin/bash', [runner, 'docs'], {
+      cwd, encoding: 'utf8', timeout: 10_000,
+      // Only Node 24 exists in this fixture, so entering the full suite fails.
+      env: { PATH: '/usr/bin:/bin', HOME: cwd, DARKBAND_CI_HOME: cwd, DOCS_TEST_STATUS: String(status), EMPTY_FILE: empty },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, empty ? 1 : status, result.stdout + result.stderr);
+    assert.deepEqual(readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n'),
+      status || empty === files[0] ? files.slice(0, 1) : files);
+    assert.equal(result.stdout.includes('documentation checks passed'), !empty && status === 0);
+  }
+});
+
 test('local CI isolates source workers and waits for them before packaging', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'db-ci-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -88,7 +119,8 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
   const events = readFileSync(join(cwd, 'events'), 'utf8').trim().split('\n').map((line) => line.split('\t'));
   assert.deepEqual(events.slice(-2), [['build'], ['test']]);
   const sourcePhase = events.slice(0, -2);
-  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 5);
+  assert.deepEqual(sourcePhase[0]?.slice(0, 2), ['source', 'unit']);
+  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 4);
   const sources = sourcePhase.filter(([event]) => event === 'source');
   assert.deepEqual(sources.map(([, name]) => name).sort(), [
     '--test-name-pattern=first', '--test-name-pattern=second', '--test-name-pattern=third', 'test/relay.test.mjs', 'unit',

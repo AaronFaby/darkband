@@ -18,6 +18,19 @@ export PYTHON="$DARKBAND_CI_HOME/python/bin/python"
 export PATH="$node24:$node26:$PATH" CI=true
 unset DARKBAND_BIN DARKBAND_WORKER_BUNDLE
 [[ $("$node24/node" -p 'process.versions.node.split(".")[0]') == 24 ]] || fail 'Node.js 24 is required'
+require_tests() {
+  awk '{ print } /^# tests / { count = $3 } END { exit !(count > 0) }' ||
+    fail "$1 ran no tests"
+}
+
+if [[ ${1:-full} == docs ]]; then
+  # Direct execution avoids Node counting a file with no tests as one passing test.
+  for file in test/docs.test.ts test/wire-freeze.test.ts; do
+    "$node24/node" --test-reporter=tap "$file" | require_tests "$file"
+  done
+  printf 'Darkband CI: documentation checks passed\n'
+  exit 0
+fi
 [[ $("$node26/node" -p 'process.versions.node.split(".")[0]') == 26 ]] || fail 'Node.js 26 is required'
 "$PYTHON" -I - <<'PY'
 import sys
@@ -70,11 +83,7 @@ run_source_check() (
 test_shard() {
   local label=$1
   shift
-  node --test --test-reporter=tap "$@" | tee "$logs/$label.tap" || return
-  if ! awk '/^# tests / { count = $3 } END { exit !(count > 0) }' "$logs/$label.tap"; then
-    printf '%s ran no tests\n' "$label" >&2
-    return 1
-  fi
+  node --test --test-reporter=tap "$@" | require_tests "$label"
 }
 
 unit_checks() {
@@ -116,10 +125,11 @@ for file in test/hosted-*.test.mjs; do
   if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
 done
 
-run_source_check 0 unit unit_checks &
-workers=("$!")
+# Eight concurrent unit files caused both listener and hosted CLI timeouts.
+# If contention returns, measure the remaining parallel CLI groups first.
+run_source_check 0 unit unit_checks
 run_source_check 1 local test_shard local "${local_files[@]}" &
-workers+=("$!")
+workers=("$!")
 for i in "${!patterns[@]}"; do
   run_source_check "$((i + 2))" "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
