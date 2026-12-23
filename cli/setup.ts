@@ -86,8 +86,8 @@ export function setupClient(db: DatabaseSync, workspace: string, active: () => b
   const setupId = metadata(db, 'setup:id');
   let backup: Awaited<ReturnType<typeof reviewBackup>> | undefined;
   function review() {
-    const { id, relay, masterHash, revision, createdAt } = backup!;
-    return { stage: 'restore', workspace, version, id, relay, masterHash, revision, createdAt };
+    const { id, relay, revision, createdAt } = backup!;
+    return { stage: 'restore', workspace, version, id, relay, revision, createdAt };
   }
   let dashboard: ReturnType<typeof dashboardClient> | undefined;
   let reviewed: ReturnType<typeof progress> | undefined;

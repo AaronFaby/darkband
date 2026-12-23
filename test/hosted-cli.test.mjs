@@ -403,6 +403,8 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   relay = await startRelay();
   await t.test('the relay refuses a competing predecessor refresh after restart', () =>
     assert.rejects(hostedRequest(origin, 'publish', { directory: staleRefresh }), /HTTP 409, rotation_pending/));
+  const recover = () => authenticatedHostedRequest(origin, 'recovery', { adminCert: old.adminCert }, old.adminSeed, now);
+  await assert.rejects(recover(), /HTTP 409, rotation_pending/);
   assert.deepEqual(await hostedRequest(origin, 'claim-rotation', { directory: stagedEarly }), {
     ok: true, version: directoryVersion(stagedEarly),
   });
@@ -410,6 +412,7 @@ test('hosted CLI rotates the administrator early and recovers after a multi-year
   const after = current();
   assert.ok(sameDirectory(after, stagedEarly), 'The relay must publish the staged rotation');
   assert.notEqual(directoryAdmin(after), directoryAdmin(before));
+  await assert.rejects(recover(), /HTTP 401, invalid_auth/);
   assert.deepEqual(after.manifest, before.manifest);
   assert.equal(published(), directoryVersion(after));
   for (const index of [0, 1, 2]) assert.equal(directoryCertificate(after, index), directoryCertificate(before, index));

@@ -14,9 +14,9 @@ import { directoryKey, enrollmentPublicationKey, publicationKey } from '../cli/s
 import { lockInbox, metadata, openState, readDocument, setMetadata, storeMetadata } from '../cli/state.ts';
 import { startWeb } from '../cli/web.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
-import { directoryVersion, type Directory } from '../src/directory.ts';
+import { createDirectory, directoryVersion, verifyDirectory, type Directory } from '../src/directory.ts';
 import type { Invite } from '../src/enrollment.ts';
-import { decode, encode, issue, prove, verifyRoom } from '../src/local.ts';
+import { decode, encode, issue, issueWithAdmin, prove, verifyRoom } from '../src/local.ts';
 // @ts-expect-error Reuse the untyped CLI integration fixture.
 import { alias, cli, fixture } from './fixtures/send.mjs';
 
@@ -522,7 +522,7 @@ test('local administrator dashboard manages enrollment and membership without ex
   using db = openState(path);
   await initializeHosted(db, path, relay, grants, undefined, undefined, undefined, true, true, false, 'persistent');
   await assert.rejects(startWeb(path, 'admin'), /Approve hosted enrollment first/);
-  const admin = metadata<{ adminSeed: string; revokerSeed: string; masterHash: string }>(db, 'hosted:admin')!;
+  const admin = metadata<{ adminCert: string; adminSeed: string; revokerSeed: string; masterHash: string }>(db, 'hosted:admin')!;
   const { masterSeed } = readDocument<{ masterSeed: string }>(join(path, 'master.json'));
   const proofFor = (invite: Invite) => prove(invite.grant, generateSigningKeyPair().privateSeed, nowSeconds());
   const digest = (proof: ReturnType<typeof prove>) => fingerprint(decode(proof.publicKey));
@@ -534,7 +534,7 @@ test('local administrator dashboard manages enrollment and membership without ex
   let failPublication = false;
   let pendingError: string | undefined;
   let denialError: string | undefined;
-  let onRecovery: (() => void) | undefined;
+  let onRecovery: (() => Response) | undefined;
   let onPending: (() => void) | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
     if (relayUnavailable) return Response.json({ error: 'private_relay_diagnostic' }, { status: 503 });
@@ -551,9 +551,8 @@ test('local administrator dashboard manages enrollment and membership without ex
       return Response.json({ ok: true, version: published });
     }
     if (url.endsWith('/recovery')) {
-      onRecovery?.();
       assert.deepEqual(Object.keys(JSON.parse(payload.body)), ['adminCert']);
-      return Response.json({ directory: metadata(db, directoryKey) });
+      return onRecovery?.() ?? Response.json({ directory: metadata(db, directoryKey) });
     }
     const input = JSON.parse(payload.body) as { invites: Invite[]; target: number };
     if (url.endsWith('/deny')) {
@@ -904,7 +903,8 @@ test('local administrator dashboard manages enrollment and membership without ex
     const reviewed = await call('restore-review', upload);
     assert.equal(raw, false);
     assert.equal(reviewed.stage, 'restore');
-    assert.equal(reviewed.masterHash, admin.masterHash);
+    assert.ok(!Object.hasOwn(reviewed, 'masterHash'));
+    assert.deepEqual(await call('setup'), reviewed);
     assert.equal(reviewed.revision, savedBackup.revision);
     assert.equal((await call('restore-cancel')).stage, 'new');
     await call('restore', confirm, 400);
@@ -916,13 +916,30 @@ test('local administrator dashboard manages enrollment and membership without ex
     relayUnavailable = true;
     await call('restore', confirm, 409);
     relayUnavailable = false;
-    onRecovery = () => storeMetadata(restored, 'concurrent', true);
+    onRecovery = () => Response.json({ error: 'rotation_pending' }, { status: 409 });
+    assert.match((await call('restore', confirm, 409)).error, /rotation is pending/i);
+
+    // Same authority and revision, independently valid signatures, different room genesis.
+    const at = nowSeconds();
+    const fork = await createDirectory(await issueWithAdmin(decode(admin.adminCert), decode(admin.adminSeed),
+      decode(admin.revokerSeed), initial.map(p => p.grant), initial, at, 0, undefined, true, true, true), admin, at);
+    await verifyDirectory(fork, admin.masterHash, at);
+    assert.equal(directoryVersion(fork), savedBackup.revision);
+    onRecovery = () => Response.json({ directory: fork });
+    await call('restore', confirm, 409);
+    assert.equal(metadata(restored, 'hosted:admin'), undefined);
+
+    onRecovery = () => {
+      storeMetadata(restored, 'concurrent', true);
+      return Response.json({ directory: metadata(db, directoryKey) });
+    };
     await call('restore', confirm, 409);
     onRecovery = undefined;
     assert.equal(metadata(restored, 'hosted:admin'), undefined);
     restored.prepare("DELETE FROM metadata WHERE name = 'concurrent'").run();
     const complete = await call('restore', { ...confirm, minimum: published });
     assert.equal(complete.stage, 'restored');
+    assert.equal(complete.masterHash, admin.masterHash);
     assert.equal(complete.revision, published);
     assert.ok(complete.revision > savedBackup.revision);
     assert.deepEqual(metadata(restored, 'hosted:admin'), admin);

@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { directoryAdmin, directoryDeadlines, directoryVersion, requireSignerSeed, verifyDirectory, type Directory } from '../src/directory.ts';
 import { verifyInviteSignature } from '../src/enrollment.ts';
 import { decode, fields, readRoomManifest } from '../src/local.ts';
-import { authenticatedHostedRequest } from './http.ts';
+import { authenticatedHostedRequest, RelayResponseError } from './http.ts';
 import { backupRecords } from './hosted-admin.ts';
 import { nowSeconds } from './provision.ts';
 import { directoryKey, publicationKey } from './signer.ts';
@@ -206,6 +206,9 @@ export async function recoveryDirectory(backup: Awaited<ReturnType<typeof review
     return current;
   } catch (error) {
     if (error instanceof WebClientError) throw error;
-    throw new WebClientError('Could not verify the current signed directory. Check the relay, signing credentials and pending rotations.', 409);
+    if (error instanceof RelayResponseError && error.status === 409 && error.code === 'rotation_pending') {
+      throw new WebClientError('Administrator rotation is pending. Finish the rotation and create a new backup before restoring.', 409);
+    }
+    throw new WebClientError('Could not verify the current signed directory. Check the relay and signing credentials.', 409);
   }
 }

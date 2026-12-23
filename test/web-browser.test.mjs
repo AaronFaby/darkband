@@ -236,11 +236,13 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   await checkStage('restore');
   assert.equal(await wizard.inputValue('#setup-restore-fingerprint'), '');
   assert.equal(await wizard.isChecked('#setup-restore-retired'), false);
-  assert.equal(await wizard.locator('#setup-master-hash').textContent(), pin);
+  assert.equal(await wizard.locator('#setup-master-hash').count(), 0);
+  assert.ok(!(await wizard.locator('body').innerText()).includes(pin));
   await wizard.fill('#setup-restore-fingerprint', pin);
   await wizard.check('#setup-restore-retired');
   await wizard.click('#setup-restore');
   await checkStage('restored');
+  assert.equal(await wizard.locator('#setup-master-hash').textContent(), pin);
   await wizard.click('#setup-finish');
   await wizard.locator('#create-backup').waitFor();
   assert.equal(await wizard.locator('#pin').textContent(), pin);

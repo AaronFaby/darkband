@@ -253,7 +253,6 @@ export function startSetup({ request, download, finish }) {
       ['Backup created', date.format(state.createdAt * 1000)],
       ['Backup revision', state.revision],
       ['Relay address', state.relay],
-      ['Organization fingerprint', state.masterHash, 'setup-master-hash'],
       ['Restore location', state.workspace],
     ]), review);
     return form(fields, () => run('restore', { id: state.id, fingerprint: fingerprint.value.toLowerCase(),
