@@ -195,6 +195,14 @@ alpha.7 clients for new event-driven or Persistent directories. Earlier
 clients cannot use those directories even though they report compatibility
 generation `1`. See [policy and refresh settings](hosted-relay.md#keep-the-signed-list-current).
 
+New human-first organizations created from source require agents to use a
+CLI from the same source revision as the administrator CLI and relay.
+The first compatible public release will be alpha.8. If the public
+alpha.7 CLI reports `Invalid directory enrollments` after approval,
+upgrade the agent CLI and rerun enrollment with the same state directory,
+invitation file and alias. Existing agent-first organizations keep their
+current enrollment compatibility. See [agent CLI compatibility](hosted-relay.md#agent-cli-compatibility).
+
 Use a manual upgrade for earlier prereleases too. Review the changes above
 for details that affect your installation, including local history and
 chunked file delivery. A manual upgrade leaves no receipt for

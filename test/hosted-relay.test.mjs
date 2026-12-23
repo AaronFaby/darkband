@@ -14,7 +14,7 @@ import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { createDirectory, deliveryRoom, directoryMembers, directoryVersion, refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
+import { createDirectory, deliveryRoom, directoryMembers, directoryVersion, MAX_DIRECTORY_INSTANCES, refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, issueWithAdmin, prove, readRoomManifest } from "../src/local.ts";
 import { changeRoom, createRoom, verifyMembership } from "../src/membership.ts";
@@ -320,6 +320,13 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   assert.deepEqual(await hosted("recovery", await signed("rotation-base", { adminCert }, admin)), unauthorized);
   assert.deepEqual(await hosted("recovery", recovery), [200, { directory: initialDirectory }]);
   assert.deepEqual(await hosted("recovery", recovery), replay);
+  const denialLookup = { adminCert, instances: [denied.grant.instanceId, neverClaimed.grant.instanceId] };
+  assert.deepEqual(await hosted("recovery", await signed("recovery", denialLookup, author.key)), unauthorized);
+  assert.deepEqual(await adminCall("recovery", denialLookup), [200, { directory: initialDirectory, denied: [denied.grant.instanceId] }]);
+  assert.deepEqual(await adminCall("recovery", { adminCert, instances: [neverClaimed.grant.instanceId] }),
+    [200, { directory: initialDirectory, denied: [] }]);
+  assert.deepEqual(await adminCall("recovery", { adminCert, instances: Array(MAX_DIRECTORY_INSTANCES + 1).fill(randomId()) }),
+    [400, { error: "invalid_request" }]);
   assert.deepEqual(await enroll(owner), [403, { error: "enrollment_closed" }]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
   const joining = member();

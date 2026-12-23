@@ -6,7 +6,7 @@ import { directoryAdmin, directoryDeadlines, directoryVersion, requireSignerSeed
 import { verifyInviteSignature } from '../src/enrollment.ts';
 import { decode, fields, readRoomManifest } from '../src/local.ts';
 import { authenticatedHostedRequest, RelayResponseError } from './http.ts';
-import { backupRecords } from './hosted-admin.ts';
+import { backupRecords, pendingInvitesForDirectory } from './hosted-admin.ts';
 import { nowSeconds } from './provision.ts';
 import { directoryKey, publicationKey } from './signer.ts';
 import { version } from './version.ts';
@@ -194,18 +194,30 @@ export async function reviewBackup(encoded: string, signal: AbortSignal) {
 export async function recoveryDirectory(backup: Awaited<ReturnType<typeof reviewBackup>>, minimum: number) {
   const { records, masterHash, relay } = backup;
   const { adminCert, adminSeed } = records['hosted:admin'];
+  const pending = pendingInvitesForDirectory(records['hosted:sibling-invites'], records[directoryKey]);
+  const upgrade = 'Could not check invitation denials. Update the relay to the same build as the CLI and retry recovery.';
   try {
-    const result = await authenticatedHostedRequest(relay, 'recovery', { adminCert }, adminSeed, nowSeconds());
-    const current = fields(result, 'directory').directory as Directory;
+    const instances = pending.map(({ invite }) => invite.grant.instanceId);
+    const request = instances.length ? { adminCert, instances } : { adminCert };
+    const result = await authenticatedHostedRequest(relay, 'recovery', request, adminSeed, nowSeconds());
+    const denied = instances.length ? result.denied : [];
+    if (!Array.isArray(denied)) throw new WebClientError(upgrade, 409);
+    if (denied.length > instances.length || denied.some(id => !instances.includes(id))) throw new Error();
+    const current = fields(result, 'directory', ...(instances.length ? ['denied'] : [])).directory as Directory;
     const now = nowSeconds();
     const room = await verifyDirectory(current, masterHash, now, records[directoryKey]);
     const deadlines = directoryDeadlines(current);
     if (room.relay !== relay || directoryAdmin(current) !== adminCert || deadlines.admin <= now || deadlines.signer <= now
       || (!deadlines.eventDriven && deadlines.list <= now)) throw new Error();
     if (directoryVersion(current) < minimum) throw new WebClientError('The relay is behind the minimum expected revision. Recovery stopped.', 409);
-    return current;
+    const invitations = pendingInvitesForDirectory(pending, current).filter(({ invite }) => !denied.includes(invite.grant.instanceId));
+    return { current, invitations };
   } catch (error) {
     if (error instanceof WebClientError) throw error;
+    // Older relays reject the extra instances field before returning a directory.
+    if (pending.length && error instanceof RelayResponseError && error.status === 400 && error.code === 'invalid_request') {
+      throw new WebClientError(upgrade, 409);
+    }
     if (error instanceof RelayResponseError && error.status === 409 && error.code === 'rotation_pending') {
       throw new WebClientError('Administrator rotation is pending. Finish the rotation and create a new backup before restoring.', 409);
     }

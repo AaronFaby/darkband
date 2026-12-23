@@ -824,7 +824,12 @@ export class Room extends DurableObject {
 
   async #administratorDirectory(operation, origin, input) {
     const { auth, body, data } = hostedEnvelope(input);
-    const { adminCert } = fields(data, ["adminCert"]);
+    const checking = operation === "recovery" && data && Object.hasOwn(data, "instances");
+    const { adminCert, instances } = fields(data, checking ? ["adminCert", "instances"] : ["adminCert"]);
+    if (checking) {
+      require(Array.isArray(instances) && instances.length <= MAX_DIRECTORY_INSTANCES, 400, "invalid_request");
+      for (const id of instances) decodeInput(id, 16);
+    }
     const saved = this.#directory.current();
     require(saved, 404, "unknown_room");
     require(saved.origin === origin, 403, "invalid_origin");
@@ -854,6 +859,9 @@ export class Room extends DurableObject {
       this.#acceptNonce(`admin:${serial}`, signed, committedAt, 401);
       this.#limitRequest(`${operation}:${serial}`, committedAt, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
       if (operation === "recovery") require(!this.#directory.rotationClaim(), 409, "rotation_pending");
+      // Denials are stored separately from the signed directory. Read both in the same transaction.
+      if (checking) return { directory, denied: instances.filter(id =>
+        first(this.sql, "SELECT denied FROM enrollments WHERE instance = ?", id)?.denied) };
       // A successor can recover from an expired list before publishing a fresh rotation.
       return { directory };
     });

@@ -155,6 +155,10 @@ export function createView(handlers) {
     if (entry.additional) title.append(element('span', 'badge', 'Additional instance'));
     card.append(title, labeledCode('Instance ID', entry.instance),
       element('p', 'compact-label', 'Invitation expires ' + date(entry.expiresAt)));
+    if (!approval && data.humanFirst && entry.kind === 'agent') {
+      card.append(element('p', 'compact-label',
+        'Ask the recipient to use an agent CLI from the same build as the relay. The public alpha.7 CLI cannot finish enrollment.'));
+    }
 
     if (approval) {
       const form = element('form', 'approval-form');

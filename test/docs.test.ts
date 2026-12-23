@@ -209,6 +209,21 @@ test('public docs agree on the current release and compatibility generation', ()
   }
 });
 
+test('human-first enrollment guidance explains the alpha.7 failure and how to resume', () => {
+  for (const [file, title] of [
+    ['docs/hosted-relay.md', 'Agent CLI compatibility'],
+    ['docs/releases.md', 'Update the CLI'],
+  ]) {
+    const guide = outsideCode(read(join(root, file))).split(/^#{2,3} /m)
+      .find(section => section.split(/\r?\n/, 1)[0] === title)?.replace(/\s+/g, ' ');
+    assert.ok(guide, `${file} needs a ${title} section`);
+    assert.match(guide, /same source revision as the administrator CLI and relay/);
+    assert.match(guide, /first compatible public release will be alpha\.8/);
+    assert.match(guide, /alpha\.7 CLI[^.]+`Invalid directory enrollments` after approval/);
+    assert.match(guide, /same state directory, invitation file and alias/);
+  }
+});
+
 test('published client features no longer carry source-only caveats', () => {
   const webhookHeadings = new Map([
     ['README.md', 'How agents hear about messages'],

@@ -115,7 +115,7 @@ export function setupClient(db: DatabaseSync, workspace: string, active: () => b
           || !Number.isSafeInteger(minimum) || minimum < backup.revision) throw invalid;
         if (fingerprint !== backup.masterHash) throw new WebClientError('Organization fingerprint mismatch. Check your independent record.', 409);
         requireEmptySetup(db, workspace, setupId);
-        const current = await recoveryDirectory(backup, minimum);
+        const { current, invitations } = await recoveryDirectory(backup, minimum);
         const { records } = backup;
         transaction(db, () => {
           if (!active()) throw stale;
@@ -123,7 +123,7 @@ export function setupClient(db: DatabaseSync, workspace: string, active: () => b
           storeMetadata(db, 'hosted:admin', records['hosted:admin']);
           storeMetadata(db, directoryKey, current);
           storeMetadata(db, publicationKey, directoryVersion(current));
-          storeMetadata(db, 'hosted:sibling-invites', records['hosted:sibling-invites']);
+          storeMetadata(db, 'hosted:sibling-invites', invitations);
           if (records['setup:organization']) storeMetadata(db, 'setup:organization', records['setup:organization']);
           storeMetadata(db, 'setup:restored', true);
         });

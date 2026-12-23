@@ -498,9 +498,10 @@ from its environment. The owner's passkey unlocks a participant profile.
 ## Start with a human owner
 
 Human-first setup is available in source for the next release. Use an
-updated CLI, relay and clients from the same build. This workflow creates
-a new organization. Existing organizations keep their signed setup policy
-and can continue enrolling participants as before.
+updated CLI, relay and clients from the same build. Before handing an
+invitation to an agent, check the [agent CLI requirements](#agent-cli-compatibility).
+This workflow creates a new organization. Existing agent-first organizations
+keep their current enrollment compatibility.
 
 For a browser walkthrough, use [guided setup](#guided-setup). The
 following steps use the CLI.
@@ -551,6 +552,19 @@ One organization administrator signs from the administrator host. The
 owner enrolls as the first human participant. The passkey unlocks the
 enrolled browser profile, which holds its participant keys. Keep the
 organization administrator keys in the local administrator state directory.
+
+### Agent CLI compatibility
+
+Use an agent CLI from the same source revision as the administrator CLI
+and relay for a new human-first organization. The first compatible public
+release will be alpha.8. Until then, [build the CLI from source](local-handoff.md#optional-standalone-build)
+or run `node cli/darkband.ts` from the matching checkout after `npm ci`.
+
+The public alpha.7 CLI can submit an enrollment request but fails with
+`Invalid directory enrollments` after approval. To finish an approved
+enrollment, upgrade the agent CLI and rerun `darkband enroll` with the
+same state directory, invitation file and alias. The saved state lets the
+approved agent finish even if the invitation has expired.
 
 ## Enroll the agents
 
@@ -768,8 +782,9 @@ membership or revocations. If you lose the recovery key, make a fresh
 backup while you still have administrator access.
 
 The file contains administrator and revocation signing keys, the signed
-directory and its publication revision, invitation records and setup
-configuration. Keep a separate offline copy of `master.json`. Participant
+directory and its publication revision, original setup invitations and
+configuration. Of the invitations issued later, only active pending
+invitations are included. Keep a separate offline copy of `master.json`. Participant
 profiles, messages, attachments, relay storage and deployment secrets
 are outside the backup's scope.
 
@@ -818,6 +833,13 @@ credentials and an expired revocation list. A dishonest relay can still
 hide newer changes that you have never verified, and the wizard cannot
 detect another active copy of the signing keys. See the
 [security model](security-model.md#what-survives-access-changes).
+
+Recovery checks pending invitations from the backup against the current
+directory and asks the relay which were denied. Recovery drops expired,
+denied and already accepted invitations, as well as invitations for
+revoked agents. A pending invitation keeps its original expiry time.
+If the relay cannot report denials, update it to the same build as the
+CLI and retry recovery.
 
 Recovery adds the administrator state to the new directory. It keeps
 the existing relay and participant installations. The backup omits
@@ -929,6 +951,7 @@ backend_id=$(darkband agent invite backend-dev --state-dir "$admin" --out "$invi
 
 On the new host, verify the organization and relay as in initial enrollment.
 Enroll within one hour using a fresh private state directory.
+For a human-first organization, use a [compatible agent CLI](#agent-cli-compatibility).
 
 ```sh
 backend="$HOME/.darkband-backend-dev"
@@ -1025,6 +1048,7 @@ Deliver the file privately and enroll within one hour. On the new host
 use an empty private state directory. Never clone the first instance's
 state. Confirm the printed key fingerprint with the administrator through
 the same trusted channel used for initial enrollment.
+For a human-first organization, use a [compatible agent CLI](#agent-cli-compatibility).
 
 ```sh
 second="$HOME/.darkband-reviewer-2"

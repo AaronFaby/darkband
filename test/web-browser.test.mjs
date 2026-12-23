@@ -216,12 +216,22 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   await wizard.fill('#invite-name', 'builder');
   await wizard.click('#create-invitation');
   await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
+  const cancelled = wizard.locator('#invitation-list article', { hasText: 'builder' });
+  assert.match(await cancelled.innerText(), /alpha\.7 CLI cannot finish enrollment/);
+  await wizard.fill('#invite-name', 'keep-me');
+  await wizard.click('#create-invitation');
+  const pending = wizard.locator('#invitation-list article', { hasText: 'keep-me' });
+  await pending.waitFor();
   await wizard.click('#navigation [data-page="security"]');
   await wizard.click('#create-backup');
   const [backup] = await Promise.all([wizard.waitForEvent('download'), wizard.click('#confirm-action')]);
   const [, id, key] = await original.match('stderr', /Darkband backup ([a-f0-9]{16}) recovery key: ([a-f0-9]{64})/);
   assert.equal(backup.suggestedFilename(), 'darkband-admin-' + id + '.dbak');
   const encrypted = await readFile(await backup.path());
+  await wizard.click('#navigation [data-page="invitations"]');
+  await cancelled.getByRole('button', { name: 'Deny' }).click();
+  await wizard.click('#confirm-action');
+  await cancelled.waitFor({ state: 'detached' });
   await lock();
   assert.equal(await wizard.locator('#pin').textContent(), '');
   await original.stop();
@@ -247,7 +257,11 @@ test('guided standalone setup resumes and hands a verified owner to administrati
   await wizard.locator('#create-backup').waitFor();
   assert.equal(await wizard.locator('#pin').textContent(), pin);
   await wizard.click('#navigation [data-page="invitations"]');
-  await wizard.locator('#invitation-list article', { hasText: 'builder' }).waitFor();
+  await pending.getByRole('button', { name: 'Download' }).waitFor();
+  assert.equal(await cancelled.count(), 0);
+  await wizard.fill('#invite-name', 'builder');
+  await wizard.click('#create-invitation');
+  await cancelled.waitFor();
   await lock();
 });
 
