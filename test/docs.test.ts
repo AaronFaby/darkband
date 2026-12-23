@@ -219,8 +219,10 @@ test('human-first enrollment requires alpha.8 or later and can resume after an a
       .find(section => section.split(/\r?\n/, 1)[0] === title)?.replace(/\s+/g, ' ');
     assert.ok(guide, `${file} needs a ${title} section`);
     assert.match(guide, /Human-first organizations require an agent CLI running alpha\.8 or later/);
-    assert.match(guide, /alpha\.7[^.]+`Invalid directory enrollments` after approval/);
-    assert.match(guide, /same state directory, invitation file and alias/);
+    const failure = guide.match(/alpha\.7[^.]+`Invalid directory enrollments` after approval[^.]*(?:\. [^.]*)?/);
+    assert.ok(failure, `${file} must describe the alpha.7 enrollment failure`);
+    assert.match(failure[0], /rerun (?:`darkband enroll`|enrollment) with the same state directory, invitation file and alias/,
+      `${file} must explain how to rerun enrollment after the alpha.7 failure`);
   }
 });
 

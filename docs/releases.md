@@ -184,8 +184,6 @@ because `grep` can match a single line in a multiline response.
 The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
 binds the archive to the release workflow, tag and source commit. If you
 reviewed a specific commit, compare it with `$commit` before installation.
-For `v0.1.0-alpha.8`, the source commit is
-`5fe6fa98f97df295b89879ede0817ed9f7041007`.
 The signed GitHub attestation covers the entire archive, including the
 executable and license notices. The CLI verification script runs the
 X-Wing self-test and previews deployment of the bundled Cloudflare Worker

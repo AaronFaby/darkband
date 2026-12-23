@@ -58,7 +58,8 @@ administrator over the trusted channel for approval. Stop if the CLI
 reports a human enrollment or the wrong hosting label. If interrupted,
 repeat with the same state directory, invitation file and alias. If
 alpha.7 reports `Invalid directory enrollments` after approval in a
-human-first organization, upgrade before retrying enrollment. An already
+human-first organization, upgrade the agent CLI and rerun enrollment
+with the same state directory, invitation file and alias. An already
 approved key can finish after expiry. If the grant expired before approval
 or was denied, ask the administrator for fresh provisioning.
 
