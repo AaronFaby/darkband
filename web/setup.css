@@ -23,6 +23,7 @@
   color: var(--accent);
   font-weight: 700;
 }
+.setup-progress.restore-progress { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .setup-panel {
   padding: clamp(16px, 3vw, 30px);
   background: linear-gradient(145deg, var(--raised), var(--surface) 65%);
@@ -30,6 +31,7 @@
 .setup-panel small { font-weight: 400; color: var(--muted); }
 .setup-panel .form-grid > label { align-content: start; }
 .setup-panel input[type="checkbox"] { flex: none; margin: 3px 0 0; }
+.setup-panel input[type="file"] { max-width: 100%; }
 .setup-panel a { text-decoration: none; }
 .setup-facts { margin: 0; }
 .setup-facts > div:first-child { border-top: 0; padding-top: 0; }
@@ -56,6 +58,7 @@
   border-top: 1px solid var(--line);
 }
 .setup-approval button { justify-self: start; }
+.setup-approval .setup-actions { margin-top: 0; }
 .setup-approval input { font: .87em/1.5 "SFMono-Regular", Consolas, monospace; }
 .setup-resume { font-size: 13px; }
 @media (min-width: 486px) {

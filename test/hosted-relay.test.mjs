@@ -134,7 +134,7 @@ test("hosted pre-auth budgets isolate sources and bound shared coordinator work"
   const admin = (op) => room.directoryRequest(op, origin, {}, sources[0].source);
   assert.equal((await admin("pending")).status, 401);
   db.prepare("UPDATE request_rates SET count = 60 WHERE scope = ?").run(`preauth:hosted:admin:${sources[0].bucket}`);
-  for (const op of ["pending", "publish", "claim-rotation", "rotation-base", "deny"]) {
+  for (const op of ["pending", "publish", "claim-rotation", "rotation-base", "recovery", "deny"]) {
     assert.equal((await admin(op)).status, 429, op);
   }
   assert.equal(count.get("preauth:hosted:admin:global").count, 1);
@@ -315,6 +315,11 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const approved = [200, { ok: true, version: 1 }];
   assert.deepEqual(await Promise.all([initialDirectory, initialDirectory].map((directory) => hosted("publish", { directory }))),
     [approved, approved]);
+  const recovery = await signed("recovery", { adminCert }, admin);
+  assert.deepEqual(await hosted("recovery", await signed("recovery", { adminCert }, author.key)), unauthorized);
+  assert.deepEqual(await hosted("recovery", await signed("rotation-base", { adminCert }, admin)), unauthorized);
+  assert.deepEqual(await hosted("recovery", recovery), [200, { directory: initialDirectory }]);
+  assert.deepEqual(await hosted("recovery", recovery), replay);
   assert.deepEqual(await enroll(owner), [403, { error: "enrollment_closed" }]);
   assert.deepEqual(await enroll(author), [200, { status: "approved", directory: initialDirectory }]);
   const joining = member();

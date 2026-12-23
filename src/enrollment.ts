@@ -5,7 +5,7 @@ import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, requireAgentName, requireGrant, type Grant } from './local.ts';
 
 export type Invite = { grant: Grant; signature: string; adminCert?: string; owner?: true };
-export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base';
+export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base' | 'recovery';
 
 const context = 'asm/v1/enrollment-grant';
 const requestContext = 'asm/v1/request';
@@ -68,7 +68,7 @@ export async function verifyInvite(value: Invite, masterHash: string, now: numbe
 
 async function requestMessage(operation: HostedOperation, body: string, ts: number, nonce: string) {
   if (typeof body !== 'string' || !body.isWellFormed()) throw new TypeError('Invalid hosted request body text');
-  const purpose = operation === 'pending' || operation === 'deny' || operation === 'rotation-base'
+  const purpose = operation === 'pending' || operation === 'deny' || operation === 'rotation-base' || operation === 'recovery'
     ? 'darkband-hosted-admin' : 'darkband-hosted-member';
   const digest = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(body))));
   return utf8.encode(JSON.stringify({ purpose, method: 'POST', path: `/v1/hosted/${operation}`, digest, ts, nonce }));

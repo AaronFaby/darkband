@@ -1,6 +1,8 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { directoryVersion } from '../src/directory.ts';
+import { recoveryDirectory, reviewBackup } from './backup.ts';
 import { isHttpsRelayOrigin, requireAgentName } from '../src/local.ts';
 import { dashboardClient, relayHealth } from './admin-dashboard.ts';
 import { deployOrganization, deploymentTarget, webHasPin } from './deploy.ts';
@@ -36,6 +38,10 @@ export function setupIdentity(workspace: string) {
 function progress(db: DatabaseSync, workspace: string) {
   const setup = metadata<Setup>(db, 'setup:organization');
   const base = { workspace, version };
+  if (metadata(db, 'setup:restored')) {
+    const { masterHash, relay } = metadata<{ masterHash: string; relay: string }>(db, 'hosted:admin')!;
+    return { ...base, stage: 'restored' as const, masterHash, relay, instance: undefined, revision: metadata<number>(db, publicationKey) };
+  }
   if (!setup) {
     if (metadata(db, 'hosted:admin')) throw new WebClientError('This directory already has administrator state. Use darkband admin or choose an empty setup directory.', 409);
     return { ...base, stage: 'new' as const, instance: undefined };
@@ -69,7 +75,20 @@ async function verifyTarget(relay: string, masterHash: string) {
   }
 }
 
-export function setupClient(db: DatabaseSync, workspace: string, active: () => boolean) {
+function requireEmptySetup(db: DatabaseSync, workspace: string, id: unknown) {
+  if (!id || metadata(db, 'setup:id') !== id || db.prepare("SELECT 1 FROM metadata WHERE name NOT IN ('state:role','setup:id')").get()
+    || readdirSync(workspace).some(name => !/^(state|setup)\.sqlite(-wal|-shm|-journal)?$/.test(name))) {
+    throw new WebClientError('Recovery requires a new, empty private setup directory.', 409);
+  }
+}
+
+export function setupClient(db: DatabaseSync, workspace: string, active: () => boolean, signal = new AbortController().signal) {
+  const setupId = metadata(db, 'setup:id');
+  let backup: Awaited<ReturnType<typeof reviewBackup>> | undefined;
+  function review() {
+    const { id, relay, revision, createdAt } = backup!;
+    return { stage: 'restore', workspace, version, id, relay, revision, createdAt };
+  }
   let dashboard: ReturnType<typeof dashboardClient> | undefined;
   let reviewed: ReturnType<typeof progress> | undefined;
   return async (action: string, input: unknown) => {
@@ -79,10 +98,45 @@ export function setupClient(db: DatabaseSync, workspace: string, active: () => b
     const fields = input as Record<string, unknown>;
     const count = Object.keys(fields).length;
     const state = progress(db, workspace);
-    if (action === 'setup' && !count) return reviewed = state;
+    if (action === 'setup' && !count) {
+      if (backup && state.stage === 'new') return review();
+      return reviewed = state;
+    }
     if (!reviewed || reviewed.stage !== state.stage || reviewed.instance !== state.instance || !active()) throw stale;
 
     if (state.stage === 'new') {
+      if (backup) {
+        if (action === 'restore-cancel' && !count) {
+          backup = undefined;
+          return state;
+        }
+        const { id, fingerprint, retired, minimum } = fields;
+        if (action !== 'restore' || count !== 4 || id !== backup.id || retired !== true || typeof minimum !== 'number'
+          || !Number.isSafeInteger(minimum) || minimum < backup.revision) throw invalid;
+        if (fingerprint !== backup.masterHash) throw new WebClientError('Organization fingerprint mismatch. Check your independent record.', 409);
+        requireEmptySetup(db, workspace, setupId);
+        const current = await recoveryDirectory(backup, minimum);
+        const { records } = backup;
+        transaction(db, () => {
+          if (!active()) throw stale;
+          requireEmptySetup(db, workspace, setupId);
+          storeMetadata(db, 'hosted:admin', records['hosted:admin']);
+          storeMetadata(db, directoryKey, current);
+          storeMetadata(db, publicationKey, directoryVersion(current));
+          storeMetadata(db, 'hosted:sibling-invites', records['hosted:sibling-invites']);
+          if (records['setup:organization']) storeMetadata(db, 'setup:organization', records['setup:organization']);
+          storeMetadata(db, 'setup:restored', true);
+        });
+        backup = undefined;
+        return reviewed = progress(db, workspace);
+      }
+      if (action === 'restore-review' && count === 1 && typeof fields.file === 'string') {
+        requireEmptySetup(db, workspace, setupId);
+        const candidate = await reviewBackup(fields.file, signal);
+        if (!active()) throw stale;
+        backup = candidate;
+        return review();
+      }
       const { label, owner, relay, provider, policy, allowCoHosted, coHosted } = fields;
       if (action !== 'initialize' || count !== 7 || typeof label !== 'string' || !label.trim() || label.length > 60
         || /[\p{Cc}\p{Cf}]/u.test(label) || typeof relay !== 'string' || !isHttpsRelayOrigin(relay)
@@ -95,7 +149,7 @@ export function setupClient(db: DatabaseSync, workspace: string, active: () => b
       }
       await initializeHosted(db, workspace, relay, { label: label.trim(), provider }, undefined, undefined, undefined,
         allowCoHosted, true, false, policy, owner, coHosted);
-    } else if (state.stage === 'ready') {
+    } else if (state.stage === 'ready' || state.stage === 'restored') {
       dashboard ??= dashboardClient(db, state, active);
       return dashboard(action, input);
     } else {

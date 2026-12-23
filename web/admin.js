@@ -189,10 +189,11 @@ async function open() {
     document.head.append(style);
     const { startSetup } = await import('./setup.js');
     if (!token) return;
-    clearSetup = startSetup({ request, download, finish: async () => {
+    clearSetup = startSetup({ request, download, finish: async restored => {
       await refresh();
-      document.querySelector('[data-page="invitations"]').click();
-      view.message('Setup complete. Invite your first collaborator.');
+      document.querySelector(restored ? '[data-page="security"]' : '[data-page="invitations"]').click();
+      view.message(restored ? 'Administrator restored. Review the directory and download a fresh backup.'
+        : 'Setup complete. Invite your first collaborator.');
     } });
     return;
   }

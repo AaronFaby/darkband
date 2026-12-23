@@ -41,7 +41,7 @@ const RECIPIENT_MESSAGE_LIMIT = 2048;
 const RECIPIENT_WIRE_BYTES = 16 * 1024 * 1024;
 const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook|files)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
-const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|directory|deny|monitor)$/;
+const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|recovery|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const webAssets = typeof DARKBAND_WEB_ASSETS === "undefined" ? {} : DARKBAND_WEB_ASSETS;
@@ -822,7 +822,7 @@ export class Room extends DurableObject {
     });
   }
 
-  async #rotationBase(origin, input) {
+  async #administratorDirectory(operation, origin, input) {
     const { auth, body, data } = hostedEnvelope(input);
     const { adminCert } = fields(data, ["adminCert"]);
     const saved = this.#directory.current();
@@ -835,11 +835,15 @@ export class Room extends DurableObject {
     const { certificate, signed } = await verified(async () => {
       const trust = new Trust(decode(manifest.members[0].grant.master));
       const certificate = await trust.verifyAdminCertificate(decode(adminCert), now);
-      const key = encode(certificate.publicKey);
-      const serial = await adminRotationSerial(directoryRoom(directory), previous, key);
-      require(key !== encode(readCertificatePublicKey(decode(previous))) && encode(certificate.serial) === encode(serial),
-        401, "invalid_auth");
-      const signed = await verifyHostedRequest("rotation-base", body, auth, certificate.publicKey, now);
+      if (operation === "recovery") {
+        require(adminCert === previous, 401, "invalid_auth");
+      } else {
+        const key = encode(certificate.publicKey);
+        const serial = await adminRotationSerial(directoryRoom(directory), previous, key);
+        require(key !== encode(readCertificatePublicKey(decode(previous))) && encode(certificate.serial) === encode(serial),
+          401, "invalid_auth");
+      }
+      const signed = await verifyHostedRequest(operation, body, auth, certificate.publicKey, now);
       return { certificate, signed };
     }, 401, "invalid_auth");
     return this.ctx.storage.transactionSync(() => {
@@ -848,7 +852,8 @@ export class Room extends DurableObject {
       require(committedAt >= certificate.validFrom && committedAt < certificate.expiresAt, 401, "invalid_auth");
       const serial = encode(certificate.serial);
       this.#acceptNonce(`admin:${serial}`, signed, committedAt, 401);
-      this.#limitRequest(`rotation-base:${serial}`, committedAt, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
+      this.#limitRequest(`${operation}:${serial}`, committedAt, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
+      if (operation === "recovery") require(!this.#directory.rotationClaim(), 409, "rotation_pending");
       // A successor can recover from an expired list before publishing a fresh rotation.
       return { directory };
     });
@@ -875,7 +880,8 @@ export class Room extends DurableObject {
           result = await this.#orderedProject(() => this.#publishDirectory(input, origin, operation === "claim-rotation"));
           break;
         case "rotation-base":
-          result = await this.#rotationBase(origin, input);
+        case "recovery":
+          result = await this.#administratorDirectory(operation, origin, input);
           break;
         case "monitor": {
           fields(input, []);

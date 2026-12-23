@@ -61,7 +61,7 @@ export async function request(origin: string, path: string, input: object, autho
     await response.body?.cancel().catch(() => {});
     throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
   }
-  const limit = /^\/v1\/hosted\/(directory|enroll|monitor|rotation-base)$/.test(path) ? directoryResponseLimit : relayResponseLimit;
+  const limit = /^\/v1\/hosted\/(directory|enroll|monitor|rotation-base|recovery)$/.test(path) ? directoryResponseLimit : relayResponseLimit;
   const output = await responseJSON(response, limit);
   if (!response.ok) throw new RelayResponseError(operation, response.status, output.error);
   return output;

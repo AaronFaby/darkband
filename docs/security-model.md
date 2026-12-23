@@ -212,8 +212,13 @@ contains organization signing authority. Keep the recovery key separate
 from the file and store the organization master key offline. The browser
 receives the encrypted file, and the administrator's terminal displays
 its fresh recovery key. Offline verification checks the file using that
-key. Currentness depends on comparing the snapshot with the latest
-verified state.
+key. [Guided recovery](hosted-relay.md#restore-an-administrator-backup)
+checks the live signed directory against the snapshot and the minimum
+revision supplied by the operator. A dishonest relay can withhold
+changes the operator has yet to verify. The operator must independently
+confirm the organization fingerprint and retire the old administrator
+and any separate refresh signer before activation. Two live copies can
+fork the directory history.
 
 ## Operating checklist
 
