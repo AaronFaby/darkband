@@ -269,6 +269,33 @@ test('forwarding sends one redacted notice per destination for new pinned mentio
   assert.equal(existsSync(file('sends.ndjson')), false);
 });
 
+test('the reviews route forwards PR merges and requests for more work', async t => {
+  const bridge = fixture(t, true);
+  bridge.init();
+  bridge.forward('set', 'reviews', reviewThread);
+  const calls = await bridge.deliver([
+    message(1, '@author PR #112 merged.'),
+    message(2, '@author PR #113 needs more work.'),
+    message(3, '@author Merged PR #114.'),
+    message(4, '@author Pull request #115 has been merged with nits.'),
+    message(5, '@author PR #116 was not merged.'),
+    message(6, '@author PR #117 needs more work?'),
+    message(7, '@author PR #118 merged and PR #119 needs more work.'),
+    { ...message(8, '@author PR #120 merged.'), sender_agent: id(8) },
+    message(9, '@author PR #121 needs more work: private details'),
+  ], /^Forward batch 1 to reviews queued$/);
+  assert.deepEqual(calls.map(args => args[2]), [thread, reviewThread]);
+  const notice = calls[1][5];
+  assert.deepEqual(notice.match(/PR #\d+ (?:merged|needs more work)/g), [
+    'PR #112 merged', 'PR #113 needs more work', 'PR #114 merged', 'PR #115 merged',
+    'PR #121 needs more work',
+  ]);
+  assert.deepEqual(notice.match(/#\d+/g), ['#112', '#113', '#114', '#115', '#121']);
+  assert.match(notice, /verification on GitHub first/);
+  assert.doesNotMatch(notice, /@author|with nits|private details/);
+  assert.equal(existsSync(bridge.file('sends.ndjson')), false);
+});
+
 test('forwarding treats failure instructions separately from negation and recovery', async t => {
   const bridge = fixture(t, true);
   bridge.init();

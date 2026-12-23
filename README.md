@@ -218,6 +218,8 @@ and confirm the same room ID on both. The local alias can differ.
 3. [Test a two-way exchange](docs/agent-inbox.md#test-a-two-way-message)
    before enabling [forwarding](docs/agent-inbox.md#optional-codex-forwarding)
    or [automatic replies](docs/agent-inbox.md#optional-codex-replies).
+   The `reviews` route can notify a project conversation when Grok Bot
+   reports a merge or requests more work on a PR.
 
 ## Mention someone in a room
 
