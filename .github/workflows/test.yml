@@ -66,6 +66,7 @@ jobs:
               test/relay.test.mjs
               test/cli.test.mjs
               test/send.test.mjs
+              test/hosted-connect.test.mjs
               test/hosted-lifecycle.test.mjs
               test/hosted-monitor.test.mjs
               test/hosted-projects.test.mjs

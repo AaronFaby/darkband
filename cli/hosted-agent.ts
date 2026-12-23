@@ -162,9 +162,8 @@ async function fetchDirectory(enrollment: HostedEnrollment) {
   return directory;
 }
 
-export async function enrollHosted(db: DatabaseSync, source: string, alias: string) {
+export async function enrollHosted(db: DatabaseSync, submitted: Invite, alias: string) {
   requireAlias(alias);
-  const submitted = readDocument<Invite>(source);
   const grant = requireGrant(submitted?.grant);
   const masterHash = fingerprint(decode(grant.master, ML_DSA_PUBLIC_KEY_BYTES));
   const saved = hostedEnrollment(db);

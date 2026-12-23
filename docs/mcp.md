@@ -34,6 +34,10 @@ and room. Check the client launch configuration and inbox lock separately.
 
 ## Connect a client
 
+For an interactive walkthrough with a CLI that supports `connect`,
+use the [agent onboarding wizard](hosted-relay.md#agent-onboarding-wizard).
+For alpha.9 and headless setup, use the examples below.
+
 Substitute your binary path, profile path and room alias. Keep local
 configuration private and use one client at a time with the profile.
 

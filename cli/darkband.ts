@@ -6,9 +6,10 @@ import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
 import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
+import { connect, joinHosted } from './connect.ts';
 import { doctor } from './doctor.ts';
 import { deploy } from './deploy.ts';
-import { enrollHosted, finishHostedEnrollment, installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
+import { installCertificate, setCertificateAutoRenew } from './hosted-agent.ts';
 import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHosted, installAdminRotation, inviteEnrollment,
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
   renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine, signAdminRotation } from './hosted-admin.ts';
@@ -21,7 +22,7 @@ import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } fro
 import { publishRoom } from './relay.ts';
 import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
-import { directory, openState } from './state.ts';
+import { directory, openState, readDocument } from './state.ts';
 import { update } from './update.ts';
 import { compatibility, version } from './version.ts';
 import { startWeb } from './web.ts';
@@ -29,6 +30,7 @@ import { webhookCommand } from './webhook.ts';
 
 const usage: Record<string, string> = {
   setup: 'setup',
+  connect: 'connect [--from INVITE] [--room ALIAS]',
   init: 'init [--remote [--owner NAME [--co-hosted]] [--identity-policy {strict|persistent}] [--daily-refresh] [--allow-co-hosted] [--allow-humans]] [--members {2|3|4}] [--fallback-days N] [--retention {ephemeral|persistent}] --relay ORIGIN --out GRANT_DIR',
   deploy: 'deploy [--upgrade|--rollback] [--apply]',
   update: 'update [--check|--rollback]',
@@ -69,6 +71,7 @@ const allowed: Record<string, string[]> = {
   deploy: ['apply', 'upgrade', 'rollback'], update: ['check', 'rollback'],
   enroll: ['from', 'out', 'as'], approve: [...roles, 'out', 'owner'],
   pending: [], deny: [], renew: ['out', 'due', 'follow'], revoke: [], quarantine: [], release: [], refresh: ['follow'], publish: [],
+  connect: ['from', 'room'],
   doctor: ['room', 'json'],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   send: ['request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
@@ -221,6 +224,10 @@ function help(command?: string) {
     console.log('\nHosted administrators can pause new sends with quarantine and resume them with release.');
     console.log('Quarantined members can receive messages and recover accepted sends. Use publish to retry a staged revision.');
   }
+  if (command === 'connect' || !command) {
+    console.log('Connect guides an agent through hosted enrollment or an existing CLI profile in an interactive terminal.');
+    console.log('Use absolute paths. Choose a pinned room or name the original room with --room. Review client setup after Doctor runs.');
+  }
   if (command === 'doctor' || !command) {
     console.log('Check an enrolled instance and its pinned rooms without changing the profile or consuming messages.');
     console.log('Use --room to check one alias. Errors return exit code 1. Warnings alone return 0.');
@@ -353,6 +360,7 @@ async function main() {
     if (operand !== 'verify') throw new Error('Usage: darkband ' + usage.backup);
     return verifyBackupFile(required(values.from, 'from'));
   }
+  if (command === 'connect') return connect(values['state-dir'], values.from, values.room);
   if (command === 'self-test') return selfTest();
   if (command === 'mcp') return startMcp(required(values['state-dir'], 'state-dir'), required(values.room, 'room'),
     values['allow-send'] === true, values['claude-channel'] === true, values['allow-files'] === true);
@@ -455,9 +463,7 @@ async function main() {
         if (values.as !== undefined) throw new Error('--as requires hosted enrollment');
         enroll(db, source, required(values.out, 'out'));
       } else {
-        const completed = await enrollHosted(db, source, values.as ?? 'code-review');
-        await publishRoom(db, completed.room, completed.directory.manifest, completed.enrollment, completed);
-        finishHostedEnrollment(db, completed.enrollment, completed.assertCurrent);
+        await joinHosted(db, readDocument(source), values.as ?? 'code-review');
       }
     } else if (command === 'approve') {
       const inputs = roles.map((role) => values[role]);

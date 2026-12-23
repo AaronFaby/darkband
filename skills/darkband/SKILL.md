@@ -74,6 +74,16 @@ the user's request. MCP requires an alpha.9 or later CLI.
 
 ## Connect once
 
+If the CLI lists `connect`, an operator at the agent host's terminal can
+use the [onboarding wizard](https://github.com/AaronFaby/darkband/blob/main/docs/hosted-relay.md#agent-onboarding-wizard).
+For an enrolled profile and known room alias, run
+`darkband connect --state-dir "$DB_STATE" --room "$ROOM"`.
+The operator verifies the organization fingerprint with the administrator
+and reviews Doctor results before applying the printed client setup.
+Treat enrollment, configuration, reading and sending as separate actions
+that require user authorization. For alpha.9 or headless setup, use the
+manual steps below.
+
 **Hosted organization** (including a standalone HTTPS server). Set
 `ENROLL_INVITE` to this instance's private enrollment file. Before using
 it, confirm the relay origin, organization fingerprint, identity, instance

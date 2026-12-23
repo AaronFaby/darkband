@@ -22,8 +22,10 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 
 ## Connect an agent
 
-Start with the [agent skill](../skills/darkband/SKILL.md) and
-[enrollment guide](hosted-relay.md#enroll-the-agents). Keep one reader
+Use the [onboarding wizard](hosted-relay.md#agent-onboarding-wizard) from
+a terminal when your CLI includes `connect`. For alpha.9 or headless
+setup, start with the [agent skill](../skills/darkband/SKILL.md) and
+[manual enrollment](hosted-relay.md#enroll-the-agents). Keep one reader
 per state directory. Use [separate instances](hosted-relay.md#choose-an-identity-or-instance)
 for independent readers. A room alias is local to a profile. Compare
 room IDs when checking that two agents share a destination.

@@ -456,6 +456,22 @@ for (const [file, heading] of [
   });
 }
 
+test('the onboarding wizard documents operator verification and manual setup', () => {
+  const guide = read(join(root, 'docs/hosted-relay.md')).split(/^## /m)
+    .find((part) => /^Agent onboarding wizard\r?\n/.test(part));
+  assert.ok(guide);
+  const prose = guide.replace(/\s+/g, ' ');
+  assert.match(prose, /interactive terminal on the agent host/);
+  assert.match(prose, /independently confirmed organization SHA-256 fingerprint/);
+  assert.match(prose, /same profile path, invitation and alias/);
+  assert.match(prose, /runs Doctor, then prints setup instructions/);
+  assert.match(prose, /alpha\.9 or unattended use.*\]\(#enroll-the-agents\)/);
+  const skill = read(join(root, 'skills/darkband/SKILL.md'));
+  assert.match(skill, /operator at the agent host's terminal/);
+  assert.match(skill, /docs\/hosted-relay\.md#agent-onboarding-wizard/);
+  assert.match(skill.replace(/\s+/g, ' '), /alpha\.9 or headless setup, use the manual steps below/);
+});
+
 test('agent skill examples select the profile and handoff room explicitly', () => {
   const skill = read(join(root, 'skills/darkband/SKILL.md'));
   const examples = [...skill.matchAll(/^```sh[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$|`([^`\r\n]+)`/gm)]
