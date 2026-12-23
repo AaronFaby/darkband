@@ -195,7 +195,7 @@ export async function recoveryDirectory(backup: Awaited<ReturnType<typeof review
   const { records, masterHash, relay } = backup;
   const { adminCert, adminSeed } = records['hosted:admin'];
   const pending = pendingInvitesForDirectory(records['hosted:sibling-invites'], records[directoryKey]);
-  const upgrade = 'Could not check invitation denials. Update the relay to the same build as the CLI and retry recovery.';
+  const upgrade = 'Could not check invitation denials. Update the relay to the same release as the CLI and retry recovery.';
   try {
     const instances = pending.map(({ invite }) => invite.grant.instanceId);
     const request = instances.length ? { adminCert, instances } : { adminCert };

@@ -679,7 +679,7 @@ test('local administrator dashboard manages enrollment and membership without ex
         let reply = Response.json({ directory });
         t.mock.method(globalThis, 'fetch', async () => reply);
         const recover = () => recoveryDirectory(backup, published);
-        const upgrade = { status: 409, message: /update the relay to the same build as the CLI and retry/i };
+        const upgrade = { status: 409, message: /update the relay to the same release as the CLI and retry/i };
         await assert.rejects(recover, upgrade);
         reply = Response.json({ directory, denied: 'invalid' });
         await assert.rejects(recover, upgrade);

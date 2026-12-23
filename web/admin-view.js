@@ -157,7 +157,7 @@ export function createView(handlers) {
       element('p', 'compact-label', 'Invitation expires ' + date(entry.expiresAt)));
     if (!approval && data.humanFirst && entry.kind === 'agent') {
       card.append(element('p', 'compact-label',
-        'Ask the recipient to use an agent CLI from the same build as the relay. The public alpha.7 CLI cannot finish enrollment.'));
+        'Ask the recipient to use an agent CLI from the same release as the relay. The public alpha.7 CLI cannot finish enrollment.'));
     }
 
     if (approval) {
