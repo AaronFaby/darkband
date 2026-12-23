@@ -65,7 +65,7 @@ published v0.1.0-alpha.8 binary lacks the MCP command.
 - `darkband_send` is available only with `--allow-send`. Verify the
   room audience and send only with user authorization. Use a new
   `request_id` for a new message and `darkband_status` to check delivery.
-  Sending attachments also requires `--allow-files` and takes
+  Sending attachments requires both `--allow-send` and `--allow-files`. Use
   `{name, data}` objects with unpadded base64url bytes.
   For an authorized retry, use `retry: true` with the original request ID,
   text, type and exact mention and attachment lists in the original

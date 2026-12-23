@@ -96,10 +96,11 @@ the current token. Keep acknowledgment tokens private.
 
 ### Attachments
 
-The CLI downloads attachment bytes into local staged state. By default,
-for file-bearing deliveries the tool returns `requires_cli: true` with
-attachment names and byte sizes. File contents and the `ack` token are
-omitted. Close MCP before using the [CLI inbox](local-handoff.md#inbox-recovery)
+The CLI stages attachment bytes locally. By default, a file-bearing
+delivery returns attachment metadata and `requires_cli: true` with no
+acknowledgment token. The client sees the message body, filenames and
+byte sizes. File contents stay on the CLI host.
+Close MCP before using the [CLI inbox](local-handoff.md#inbox-recovery)
 to retrieve the files. The CLI inbox can acknowledge deliveries across
 the profile's rooms, so get authorization for that scope. The profile's
 local history settings still apply.
@@ -109,8 +110,10 @@ profile, such as the [OpenClaw Gateway channel](../plugins/openclaw/README.md).
 `darkband_inbox` then includes attachment bytes as unpadded base64url,
 along with the acknowledgment token. This discloses the decrypted files
 to the MCP client, which can pass them to a model provider or persist them
-locally. With both `--allow-files` and `--allow-send`, the send tool accepts
-attachments as `{name, data}` objects using the same byte encoding, and
+locally.
+
+Sending attachments requires both `--allow-send` and `--allow-files`.
+Use `{name, data}` objects with the same byte encoding. With both flags,
 the MCP server accepts request frames up to 36 MiB (2 MiB by default).
 
 ### Sending and retry

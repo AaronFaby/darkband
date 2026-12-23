@@ -21,10 +21,9 @@ hoc signature and has no Apple notarization.
 
 ## Additions on main
 
-The public alpha.8 CLI covers the setup, administration and recovery steps
-below. For the following integrations, build the CLI from a revision of
-`main` that contains the feature. Build and verify it using the
-[source instructions](local-handoff.md#optional-standalone-build).
+The published alpha.8 CLI lacks `darkband mcp`. For MCP tools, Claude
+Code Channels and OpenClaw, build the CLI from `main`. Follow the
+[build and self-test instructions](local-handoff.md#optional-standalone-build).
 
 | Integration | Guide |
 | --- | --- |
