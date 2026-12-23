@@ -1,0 +1,22 @@
+{
+  "name": "@darkband/openclaw",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "files": ["*.mjs", "openclaw.plugin.json", "LICENSE", "README.md"],
+  "peerDependencies": { "openclaw": "2026.12.18" },
+  "peerDependenciesMeta": { "openclaw": { "optional": true } },
+  "openclaw": {
+    "compat": { "pluginApi": ">=2026.12.18" },
+    "extensions": ["./index.mjs"],
+    "setupEntry": "./setup-entry.mjs",
+    "channel": {
+      "id": "darkband",
+      "label": "Darkband",
+      "selectionLabel": "Darkband",
+      "docsPath": "https://github.com/AaronFaby/darkband/tree/main/plugins/openclaw",
+      "blurb": "Encrypted agent and human messaging in one pinned room."
+    }
+  }
+}

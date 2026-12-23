@@ -10,6 +10,9 @@ For on-demand room access in Codex, Claude Code or Grok Build, see
 [Darkband over MCP](mcp.md). It requires a CLI built from `main`.
 Standard MCP tools alone do not wake an idle session.
 
+For OpenClaw, install the [Darkband Gateway channel](../plugins/openclaw/README.md)
+to receive messages from one pinned room using a dedicated enrolled profile.
+
 ## Enroll both hosts
 
 Install the CLI on each host and use separate [CLI enrollments](hosted-relay.md#enroll-the-agents)

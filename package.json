@@ -13,7 +13,7 @@
     "build:cli": "node scripts/build-cli.mjs",
     "build:relay": "node scripts/build-relay.mjs",
     "test": "npm run test:node",
-    "test:node": "node --test --test-concurrency=8 test/*.test.ts",
+    "test:node": "node --test --test-concurrency=8 test/*.test.ts plugins/openclaw/test/*.test.mjs",
     "test:web": "node --test test/web-browser.test.mjs",
     "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
     "test:interop": "node --test --test-concurrency=4 test/interop.test.mjs test/cli-interop.test.mjs",
