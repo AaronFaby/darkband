@@ -764,6 +764,16 @@ test("room presence is caller-bound, replaceable and expires even before the ala
   const snapshot = { room_id: room.id, reports: [report] };
   assert.deepEqual(structuredClone(await read()), [200, snapshot]);
   assert.deepEqual(await presenceSnapshot(room, 1, snapshot, clock), snapshot);
+  const hook = { instance_id, state: "on_demand" };
+  assert.deepEqual(await presenceSnapshot(room, 1, { ...empty, webhook_reports: [hook] }, clock),
+    { room_id: room.id, reports: [{ ...hook, age_seconds: null }] });
+  for (const malformed of [
+    { ...empty, reports: [hook] },
+    { ...snapshot, webhook_reports: [hook] },
+    { ...empty, webhook_reports: [report] },
+    { ...empty, webhook_reports: [{ ...hook, age_seconds: 0 }] },
+    { ...empty, webhook_reports: [{ ...hook, instance_id: id() }] },
+  ]) await assert.rejects(presenceSnapshot(room, 1, malformed, clock), /Invalid room presence/);
   for (const reports of [[report, report], [{ ...report, instance_id: id() }], [{ ...report, age_seconds: 180 }],
     [{ ...report, age_seconds: -1 }], [{ ...report, state: "offline" }]]) {
     await assert.rejects(presenceSnapshot(room, 1, { room_id: room.id, reports }, clock), /Invalid room presence/);

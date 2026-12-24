@@ -2036,7 +2036,7 @@ test('delivery checks stop after three idle polls and preserve the details butto
 });
 
 test('live inbox checks presence on demand and clears reports when they expire or the room changes', { timeout: 45_000 }, async (t) => {
-  const [author] = await fixture(t);
+  const [author, reviewer] = await fixture(t);
   const page = await tab(t);
   await page.clock.install();
   const url = await web(t, author.state);
@@ -2072,6 +2072,7 @@ test('live inbox checks presence on demand and clears reports when they expire o
     { instance_id: unknown, state: 'available', age_seconds: 171, name: 'author' },
   ];
   const result = { room_id: author.context.room.id, reports };
+  const webhook = { instance_id: reviewer.context.enrollment.proof.grant.instanceId, state: 'on_demand', age_seconds: null };
   const nextCheck = async (control) => {
     await control.click();
     const route = await request.promise;
@@ -2102,6 +2103,25 @@ test('live inbox checks presence on demand and clears reports when they expire o
   await status.getByText('No recent presence reports for verified members.', { exact: true }).waitFor();
 
   const recent = { ...result, reports: [{ ...reports[0], age_seconds: 5 }] };
+  await (await nextCheck(refresh)).fulfill({ json: { ...result, reports: [...recent.reports, webhook] } });
+  const onDemand = rows.filter({ hasText: 'On demand' });
+  await onDemand.waitFor();
+  assert.equal(await onDemand.locator('.presence-detail').innerText(), 'Webhook active.');
+  assert.equal(await onDemand.locator('strong').getAttribute('title'), webhook.instance_id);
+  await page.clock.fastForward(176_000);
+  assert.equal(await rows.count(), 1);
+  assert.equal(await onDemand.count(), 1);
+  await page.clock.fastForward(5000);
+  await status.getByText('No recent presence reports for verified members.', { exact: true }).waitFor();
+
+  const issue = { ...result, reports: [{ ...webhook, state: 'delivery_issue' }] };
+  await (await nextCheck(refresh)).fulfill({ json: issue });
+  const deliveryIssue = rows.filter({ hasText: 'Delivery issue' });
+  await deliveryIssue.waitFor();
+  assert.equal(await deliveryIssue.locator('.presence-detail').innerText(), 'Webhook retries exhausted.');
+  assert.match(await refresh.getAttribute('aria-describedby'), /^presence-note$/);
+  assert.match(await panel.locator('#presence-note').innerText(), /cannot confirm an agent is online or has read a message/);
+
   await (await nextCheck(refresh)).fulfill({ json: recent });
   await rows.first().waitFor();
   const failed = await nextCheck(refresh);
@@ -2112,6 +2132,9 @@ test('live inbox checks presence on demand and clears reports when they expire o
   for (const invalid of [
     [...recent.reports, { ...reports[1], age_seconds: PRESENCE_SECONDS }],
     [...recent.reports, { ...recent.reports[0], state: 'busy' }],
+    [{ ...recent.reports[0], age_seconds: null }],
+    [{ ...webhook, age_seconds: 0 }],
+    [{ ...issue.reports[0], age_seconds: undefined }],
   ]) {
     await (await nextCheck(refresh)).fulfill({ json: { ...result, reports: invalid } });
     await status.getByText('Could not check presence. Try again.', { exact: true }).waitFor();

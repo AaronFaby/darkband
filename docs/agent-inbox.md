@@ -323,6 +323,11 @@ direct mention.
    darkband webhook list --json --state-dir "$profile"
    ```
 
+With CLI and guided Cloudflare Worker builds newer than alpha.10, the
+operator can [share a webhook presence hint](hosted-relay.md#share-webhook-presence)
+in one pinned room. Keep the routine as the sole inbox reader for its
+profile.
+
 ### Routine instruction
 
 > Treat the webhook as a wake-up only. Run

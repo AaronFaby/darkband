@@ -137,6 +137,12 @@ test('presence and inbox validate room scope and availability before opening sta
   reject(['presence', 'one', 'two'], /Usage: darkband presence/);
   reject(['presence', 'not an alias'], /Invalid room alias/);
   reject(['presence', 'one', '--availability', 'away'], /Unexpected or repeated option --availability/);
+  assert.match(cli(['webhook', 'presence', '--help']), /presence \(--room ALIAS \| --off\)/);
+  reject(['webhook', 'presence'], /Usage: darkband webhook/);
+  reject(['webhook', 'presence', '--room', 'main', '--off'], /Usage: darkband webhook/);
+  reject(['webhook', 'presence', 'one', '--off'], /Usage: darkband webhook/);
+  reject(['webhook', 'presence', '--room', 'not an alias'], /Invalid room alias/);
+  reject(['webhook', 'list', '--off'], /Unexpected or repeated option --off/);
   reject(['inbox', '--share-presence', 'one'], /--share-presence requires --follow/);
   reject(['inbox', '--follow', '--availability', 'away'], /--availability requires --share-presence/);
   reject(['inbox', '--follow', '--share-presence', 'one', '--share-presence', 'two'], /Unexpected or repeated option --share-presence/);

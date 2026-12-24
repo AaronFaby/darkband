@@ -25,6 +25,12 @@ const presenceLabels = new Map([
   ['available', 'Available'],
   ['busy', 'Busy'],
   ['away', 'Away'],
+  ['on_demand', 'On demand'],
+  ['delivery_issue', 'Delivery issue'],
+]);
+const presenceWebhookDetails = new Map([
+  ['on_demand', 'Webhook active.'],
+  ['delivery_issue', 'Webhook retries exhausted.'],
 ]);
 
 let mode = 'opening';
@@ -1433,17 +1439,22 @@ function clearPresence() {
 function updatePresence(state) {
   clearTimeout(presenceTimer);
   const now = Date.now();
-  const elapsed = Math.max(now - state.checkedAt, performance.now() - state.checkedMonotonic);
-  let nextUpdate = Infinity;
+  const elapsed = Math.max(now - state.checkedAt, performance.now() - state.checkedMonotonic) / 1000;
+  const snapshotRemaining = presenceLifetimeSeconds - elapsed;
+  let nextUpdate = snapshotRemaining;
   let unmatched = false;
   const list = state.panel.querySelector('.presence-reports');
   const members = new Map(state.room.members.map(person => [person.id, person]));
-  state.reports = state.reports.filter(({ age_seconds }) => age_seconds + elapsed / 1000 < presenceLifetimeSeconds);
+  state.reports = state.reports.filter(({ age_seconds }) => (age_seconds ?? 0) < snapshotRemaining);
   const rows = [];
   for (const { instance_id, state: label, age_seconds } of state.reports) {
-    const age = age_seconds + elapsed / 1000;
-    const minutes = Math.floor(age / 60);
-    nextUpdate = Math.min(nextUpdate, (60 * (minutes + 1) - age) * 1000);
+    let detail = presenceWebhookDetails.get(label);
+    if (age_seconds !== null) {
+      const age = age_seconds + elapsed;
+      const minutes = Math.floor(age / 60);
+      nextUpdate = Math.min(nextUpdate, 60 * (minutes + 1) - age);
+      detail = minutes ? `${minutes} min ago` : 'Less than a minute ago';
+    }
     const person = members.get(instance_id);
     if (!person) {
       unmatched = true;
@@ -1454,8 +1465,7 @@ function updatePresence(state) {
     const line = element('li', 'presence-report');
     const tag = element('span', 'presence-label', presenceLabels.get(label));
     tag.dataset.state = label;
-    const time = minutes ? `${minutes} min ago` : 'Less than a minute ago';
-    line.append(name, tag, element('small', 'presence-age', time));
+    line.append(name, tag, element('small', 'presence-detail', detail));
     rows.push(line);
   }
   list.replaceChildren(...rows);
@@ -1465,7 +1475,7 @@ function updatePresence(state) {
   const message = unmatched ? summary + ' Refresh verified members to check for new instances.' : summary;
   const status = state.panel.querySelector('.presence-status');
   if (status.textContent !== message) status.textContent = message;
-  if (state.reports.length) presenceTimer = setTimeout(() => updatePresence(state), Math.ceil(nextUpdate));
+  if (state.reports.length) presenceTimer = setTimeout(() => updatePresence(state), Math.ceil(nextUpdate * 1000));
 }
 
 async function checkPresence(state) {
@@ -1488,8 +1498,9 @@ async function checkPresence(state) {
     if (state !== presence) return;
     if (result.room_id !== state.room.id || !Array.isArray(result.reports) || !result.reports.every(report =>
       report && typeof report.instance_id === 'string' && /^[A-Za-z0-9_-]{22}$/.test(report.instance_id)
-      && presenceLabels.has(report.state) && Number.isSafeInteger(report.age_seconds)
-      && report.age_seconds >= 0 && report.age_seconds < presenceLifetimeSeconds)
+      && presenceLabels.has(report.state) && (presenceWebhookDetails.has(report.state)
+        ? report.age_seconds === null
+        : Number.isSafeInteger(report.age_seconds) && report.age_seconds >= 0 && report.age_seconds < presenceLifetimeSeconds))
       || new Set(result.reports.map(report => report.instance_id)).size !== result.reports.length) {
       throw new Error('Invalid presence response');
     }

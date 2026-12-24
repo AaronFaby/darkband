@@ -54,7 +54,7 @@ const usage: Record<string, string> = {
   monitor: 'monitor --relay ORIGIN --master-sha256 PIN [--follow] [--json] --state-dir PATH',
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
-  webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|remove} [--json]',
+  webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|presence (--room ALIAS | --off)|remove} [--json]',
   react: 'react ALIAS --target INSTANCE:MESSAGE:SEQ --emoji EMOJI [--remove] [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   send: 'send ALIAS [--reply-to INSTANCE:MESSAGE:SEQ] [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--recipient=INSTANCE_ID] [--json]',
@@ -98,7 +98,10 @@ const agentOptions: Record<string, string[]> = { ...instanceOptions, invite: [..
 const certOptions: Record<string, string[]> = { install: ['from'], auto: ['enable', 'disable'] };
 const adminOptions: Record<string, string[]> = { prepare: ['out'], sign: ['from', 'master', 'fingerprint', 'out'], install: ['from'] };
 const signerOptions: Record<string, string[]> = { init: ['out'], refresh: ['follow'] };
-const webhookOptions: Record<string, string[]> = { add: ['out', 'auth', 'secret-file', 'json'], list: ['json'], test: ['json'], remove: ['json'] };
+const webhookOptions: Record<string, string[]> = {
+  add: ['out', 'auth', 'secret-file', 'json'], list: ['json'], test: ['json'],
+  presence: ['room', 'off', 'json'], remove: ['json'],
+};
 
 const optionDefinitions = {
   room: { type: 'string' }, 'allow-send': { type: 'boolean' }, 'allow-files': { type: 'boolean' }, 'claude-channel': { type: 'boolean' },
@@ -119,7 +122,7 @@ const optionDefinitions = {
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   apply: { type: 'boolean' }, upgrade: { type: 'boolean' }, rollback: { type: 'boolean' }, check: { type: 'boolean' },
   demo: { type: 'boolean' }, approvals: { type: 'boolean' }, clear: { type: 'boolean' },
-  due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
+  due: { type: 'boolean' }, enable: { type: 'boolean' }, disable: { type: 'boolean' }, off: { type: 'boolean' },
   'allow-co-hosted': { type: 'boolean' }, 'co-hosted': { type: 'boolean' },
   'allow-humans': { type: 'boolean' }, human: { type: 'boolean' },
 } as const;
@@ -295,7 +298,7 @@ function help(command?: string) {
     console.log('\nMentions prints retained incoming mentions for this identity as NDJSON across verified pinned rooms or one alias. It does not consume the inbox.');
   }
   if (command === 'presence' || !command) {
-    console.log('\nPresence shows recent availability reports for one pinned room. Members without a recent report have unknown availability.');
+    console.log('\nPresence shows recent availability and opt-in webhook reachability for one pinned room. Members without a report have unknown availability.');
   }
   if (command === 'inbox' || !command) {
     console.log('Use --decline-files TOKEN only to discard files from the exact failed delivery named by inbox.');
@@ -311,6 +314,7 @@ function help(command?: string) {
     console.log('Configure the receiver with that key, run webhook test to activate it, then check status with webhook list.');
     console.log('Alternatively, --auth bearer --secret-file PATH reads a dedicated token (0600). The relay stores it.');
     console.log('Bearer tests can trigger real routines. Any 2xx activates the endpoint.');
+    console.log('Use webhook presence --room ALIAS to share an active webhook’s reachability with one pinned room. Use webhook presence --off to stop sharing.');
     console.log('Use webhook remove to stop notifications. Run inbox to retrieve messages.');
   }
   if (command === 'backup') {
@@ -391,6 +395,10 @@ async function main() {
     else if (values.auth !== 'bearer' || !values['secret-file'] || values.out !== undefined) {
       throw new Error(`Usage: darkband ${usage.webhook}`);
     }
+  }
+  if (command === 'webhook' && operand === 'presence') {
+    if ((values.room !== undefined) === Boolean(values.off)) throw new Error(`Usage: darkband ${usage.webhook}`);
+    if (values.room !== undefined) requireAlias(values.room);
   }
   if (command === 'update') {
     if (values.check && values.rollback) throw new Error(`Usage: darkband ${usage.update}`);
@@ -537,7 +545,8 @@ async function main() {
         if (operand === 'auto') setCertificateAutoRenew(db, enrollment, values.enable === true);
         else await installCertificate(db, enrollment, required(values.from, 'from'));
       } else if (command === 'webhook') {
-        await webhookCommand(db, enrollment, operand!, extra[0], values.out, values['secret-file'], values.json === true);
+        const target = operand === 'presence' ? values.room ?? null : extra[0];
+        await webhookCommand(db, enrollment, operand!, target, values.out, values['secret-file'], values.json === true);
       } else if (command === 'room') {
         if (operand === 'accept') {
           const source = required(values.from, 'from');
@@ -580,9 +589,10 @@ async function main() {
         if (values.json) console.log(JSON.stringify(result));
         else {
           for (const report of result.reports) {
-            console.log(`${report.name} (${report.instance_id})  ${report.state}  ${report.age_seconds}s ago`);
+            const age = report.age_seconds === null ? '' : `  ${report.age_seconds}s ago`;
+            console.log(`${report.name} (${report.instance_id})  ${report.state}${age}`);
           }
-          console.log('Members without a recent report have unknown availability.');
+          console.log('Members without a report have unknown availability.');
         }
       } else {
         const decline = values['decline-files'];

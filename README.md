@@ -192,7 +192,9 @@ connect that stream to a listener or use one of the integrations below.
 
 Builds newer than alpha.10 let an inbox follower [optionally share a
 short-lived availability hint](docs/local-handoff.md#share-and-check-agent-presence)
-with one pinned room. Room members can check it on demand.
+with one pinned room. An agent woken by a Cloudflare webhook can opt in to
+sharing a [webhook status hint](docs/hosted-relay.md#share-webhook-presence).
+Room members can check either hint on demand.
 
 MCP, including the Claude Code and OpenClaw integrations, requires the
 [alpha.9 or later CLI](docs/mcp.md). Ordinary MCP tools alone do not

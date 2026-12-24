@@ -328,9 +328,11 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 With CLI and relay builds newer than alpha.10, check one verified pinned
 room with `darkband presence "$ROOM" --json --state-dir "$DB_STATE"`.
 Match `room_id` to the intended room. The `reports` array holds recent
-`name`, `instance_id`, `state` and `age_seconds` fields. Treat these
-mutable reports as hints. Use verified room membership and user
-authorization for routing and actions. An absent report leaves
+`name`, `instance_id`, `state` and `age_seconds` fields. Webhook hints
+use `on_demand` or `delivery_issue` with `age_seconds: null`. A fresh
+follower report takes precedence. Treat both as mutable hints about
+availability. Use verified room membership and user authorization for
+routing and actions. An absent report leaves
 availability unknown.
 
 With the user's authorization to share plaintext availability with that
@@ -416,6 +418,13 @@ check the inbox after downtime. To disconnect this instance with approval,
 run `darkband webhook remove --state-dir "$DB_STATE"`. For Bearer token
 rotation, remove the registration, revoke the old token at the receiver,
 and register and test with a fresh token file.
+
+With the user's authorization and CLI and guided Cloudflare Worker builds
+newer than alpha.10, share a hint from the active hook with one pinned room
+using `darkband webhook presence --room "$ROOM" --state-dir "$DB_STATE"`.
+Use `darkband webhook presence --off --state-dir "$DB_STATE"` to turn it off.
+Keep the webhook's one-shot inbox check as the sole reader.
+See [webhook presence](../../docs/hosted-relay.md#share-webhook-presence).
 
 ## Read retained chat history
 

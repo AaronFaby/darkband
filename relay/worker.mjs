@@ -297,6 +297,11 @@ export class Room extends DurableObject {
     const { response, notices } = await this.#projectObject(id).projectRequest(path, origin, envelope, directory, json(saved.log), ticket);
     this.sql.exec("UPDATE project_requests SET pending = 0 WHERE room = ?", id);
     await this.#recordNotices(id, notices);
+    if (path.endsWith("/presence") && response.status === 200 && response.result.reports) {
+      const current = nowSeconds();
+      checkAccess(current);
+      this.#addWebhookPresence(root, response.result, current);
+    }
     return response;
   }
 
@@ -369,6 +374,7 @@ export class Room extends DurableObject {
           this.sql.exec("INSERT OR IGNORE INTO project_members (room,recipient,joined) VALUES (?,?,?)", id, index, epoch);
         } else {
           this.sql.exec("DELETE FROM project_members WHERE room = ? AND recipient = ?", id, index);
+          this.#hooks?.forgetRoom(id, index);
         }
       }
       this.#inbox.queue(room.membership.members);
@@ -590,6 +596,27 @@ export class Room extends DurableObject {
     this.#acceptNonce(caller, auth, now, 409);
     this.#limitRequest(encode(room.peers[caller].instanceId), now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
     this.#limitRequest(room.id, now, ROOM_REQUESTS_PER_MINUTE, "room_rate_limited");
+  }
+
+  #inRoom(root, id, recipient) {
+    return id === root.id || Boolean(first(this.sql,
+      "SELECT 1 FROM project_members WHERE room = ? AND recipient = ?", id, recipient));
+  }
+
+  #addWebhookPresence(root, result, now) {
+    if (!this.#hooks) return;
+    const reports = [];
+    for (const { recipient, state } of this.#hooks.presence(result.room_id)) {
+      const peer = root.peers[recipient];
+      if (!peer || !this.#inRoom(root, result.room_id, recipient)) continue;
+      const instance_id = encode(peer.instanceId);
+      const { validFrom, expiresAt } = certificateMetadata(peer.chain.instance);
+      if (now < validFrom || now >= expiresAt || root.quarantined?.includes(instance_id)
+        || result.reports.some(report => report.instance_id === instance_id)) continue;
+      reports.push({ instance_id, state });
+    }
+    // Older presence clients only understand the expiring follower reports.
+    if (reports.length) result.webhook_reports = reports;
   }
 
   #checkSender(room, caller) {
@@ -1026,6 +1053,7 @@ export class Room extends DurableObject {
               "WHERE seen <= ? AND expires > ? AND revision = ? AND epoch = ? ORDER BY instance",
               now, now, now, room.trust.sequence, roomEpoch(room)).toArray();
             result = { room_id: room.id, reports };
+            if (!project) this.#addWebhookPresence(room, result, now);
           }
           break;
         }
@@ -1048,7 +1076,14 @@ export class Room extends DurableObject {
         }
         case "webhook": {
           require(this.#hooks, 404, "webhooks_unavailable");
-          fields(input, input?.action === "add" || input?.action === "add-bearer" ? ["action", "url", "secret"] : ["action"]);
+          if (input?.action === "presence") {
+            fields(input, ["action", "room"]);
+            if (input.room !== null) {
+              this.#checkSender(room, caller);
+              decodeInput(input.room, 32);
+              require(this.#inRoom(room, input.room, caller), 403, "invalid_room");
+            }
+          } else fields(input, input?.action === "add" || input?.action === "add-bearer" ? ["action", "url", "secret"] : ["action"]);
           result = this.ctx.storage.transactionSync(() => {
             // Allow an immediate key rotation without making re-registration a throttle bypass.
             if (input.action === "test") this.#limitRequest(`webhook-test:${caller}`, authenticatedAt, 2, "webhook_test_limited");

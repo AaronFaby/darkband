@@ -16,7 +16,7 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   const harness = await workspace(t);
   const { cli, launch, origin, cwd } = harness;
   const admin = ['--state-dir', 'admin'];
-  const pin = await initializedMasterPin(launch([...admin, 'init', '--remote', '--relay', origin, '--out', 'grants']));
+  const pin = await initializedMasterPin(launch([...admin, 'init', '--remote', '--members', '3', '--relay', origin, '--out', 'grants']));
   // Exercise the real alarm, request signatures and SQLite persistence without outbound network access.
   const { outputFiles: [{ text }] } = await build({
     entryPoints: [fileURLToPath(new URL('../relay/worker.mjs', import.meta.url))],
@@ -35,17 +35,19 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   });
   const start = () => startWorkerd(harness, text, pin, { versionMetadata: true });
   const restricted = await startWorkerd(harness, text, pin);
-  const agents = ['author', 'reviewer'].map(name =>
+  const agents = ['author', 'reviewer', 'tester'].map(name =>
     launch(['--state-dir', name, 'enroll', '--from', 'grants/' + name + '.json', '--as', 'main']));
-  const [[, author], [, reviewer]] = await Promise.all(agents.map(agent =>
+  const [[, author], [, reviewer], [, tester]] = await Promise.all(agents.map(agent =>
     agent.match('stderr', /Enrollment key SHA-256 ([a-f0-9]{64})/)));
   await eventually(async () => JSON.parse(await cli([...admin, 'pending'])).every(row => row.fingerprint), 'Pending enrollment');
-  await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer]);
+  await cli([...admin, 'approve', '--author', author, '--reviewer', reviewer, '--tester', tester]);
   for (const agent of agents) {
     const { status, stderr } = await agent.done;
     assert.equal(status, 0, stderr);
   }
   const hook = ['--state-dir', 'reviewer', 'webhook'];
+  const presence = async alias => JSON.parse(await cli(['--state-dir', 'author', 'presence', alias, '--json']));
+  const share = async alias => JSON.parse(await cli([...hook, 'presence', '--room', alias, '--json']));
   const list = async () => JSON.parse(await cli([...hook, 'list', '--json']));
   await cli([...hook, 'list'], { failure: /HTTP 404, webhooks_unavailable/ });
   const doctor = async () => {
@@ -67,22 +69,42 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   assert.deepEqual(saved, { configured: true, origin: 'https://bot.example.com', active: false, test: 'none', delivery: 'none' });
   assert.equal((await doctor()).status, 'warning');
   assert.deepEqual(await list(), saved);
+  await cli([...hook, 'presence', '--room', 'main'], { failure: /inactive_webhook/ });
   await cli([...add, '--out', 'reviewer/key.json'], { failure: /already exists/ });
   assert.deepEqual(JSON.parse(await cli(['--state-dir', 'author', 'webhook', 'list', '--json'])), { configured: false });
   await cli([...hook, 'test']);
   await eventually(async () => (await list()).active, 'Webhook did not activate');
   assert.equal((await doctor()).status, 'ok');
+  const main = await presence('main');
+  assert.deepEqual(main.reports, []);
+  const on = await share('main');
+  assert.equal(on.presence_room, main.room_id);
+  assert.equal(on.last_delivered_at, undefined);
+  const reviewerId = JSON.parse(readFileSync(join(cwd, 'grants/reviewer.json'))).grant.instanceId;
+  const hint = { instance_id: reviewerId, state: 'on_demand', age_seconds: null, name: 'reviewer' };
+  assert.deepEqual((await presence('main')).reports, [hint]);
   await relay.stop();
   await start();
   assert.equal((await list()).test, 'delivered');
+  assert.deepEqual((await presence('main')).reports, [hint]);
   await cli(['--state-dir', 'author', 'send', 'main', '--request-id', 'hook-test'], { input: 'Private content' });
   await eventually(async () => (await list()).delivery === 'delivered', 'No webhook after restart');
   assert.equal(JSON.parse(await cli(['--state-dir', 'reviewer', 'inbox', '--json'])).body, 'Private content');
+  assert.ok((await list()).last_delivered_at > 0);
+  assert.deepEqual((await presence('main')).reports, [hint]);
   const authorState = ['--state-dir', 'author'];
   const reviewerState = ['--state-dir', 'reviewer'];
-  await cli([...authorState, 'room', 'create', 'project', '--members', 'author,reviewer']);
+  await cli([...authorState, 'room', 'create', 'project', '--members', 'author,reviewer,tester']);
   await cli([...authorState, 'room', 'invite', 'project', 'reviewer', '--out', 'project.json']);
   await cli([...reviewerState, 'room', 'accept', '--from', 'project.json', '--as', 'project']);
+  const project = await presence('project');
+  assert.deepEqual(project.reports, []);
+  assert.equal((await share('project')).presence_room, project.room_id);
+  assert.deepEqual((await presence('main')).reports, []);
+  assert.deepEqual((await presence('project')).reports, [hint]);
+  await cli([...hook, 'presence', '--off']);
+  assert.deepEqual((await presence('project')).reports, []);
+  await share('project');
   await cli([...authorState, 'webhook', 'add', endpoint, '--out', 'author/key.json']);
   await cli([...authorState, 'webhook', 'test']);
   const authorList = async () => JSON.parse(await cli([...authorState, 'webhook', 'list', '--json']));
@@ -91,6 +113,12 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   await cli([...reviewerState, 'send', 'project', '--request-id', 'project-wake'], { input: 'Project only' });
   await eventually(async () => (await authorList()).delivery === 'delivered', 'No project webhook');
   assert.equal(JSON.parse(await cli([...authorState, 'inbox', '--json'])).body, 'Project only');
+  await cli([...authorState, 'room', 'remove', 'project', 'reviewer']);
+  assert.equal((await list()).presence_room, undefined);
+  await cli([...hook, 'presence', '--room', 'project'], { failure: /invalid_room/ });
+  await cli([...authorState, 'room', 'add', 'project', 'reviewer']);
+  assert.deepEqual((await presence('project')).reports, []);
+  await share('main');
   await cli([...hook, 'remove']);
   assert.deepEqual(await list(), { configured: false });
   const file = join(cwd, 'reviewer/token');
@@ -114,9 +142,28 @@ test('signed and Bearer webhook activation, delivery and removal leave the inbox
   assert.match(await cli([...hook, 'list']), /· bearer \(inactive\)/);
   await cli([...hook, 'test']);
   await eventually(async () => (await list()).active, 'Bearer webhook did not activate');
+  assert.deepEqual((await presence('main')).reports, []);
+  await share('main');
+  assert.deepEqual((await presence('main')).reports, [hint]);
   await cli([...authorState, 'send', 'main', '--request-id', 'bearer-test'], { input: 'Still private' });
   await eventually(async () => (await list()).delivery === 'delivered', 'Missing Bearer delivery');
   assert.equal(JSON.parse(await cli([...reviewerState, 'inbox', '--json'])).body, 'Still private');
+  await cli([...admin, 'quarantine', 'reviewer']);
+  assert.deepEqual((await presence('main')).reports, []);
+  await cli([...hook, 'presence', '--room', 'main'], { failure: /sender_quarantined|quarantined/ });
+  await cli([...hook, 'presence', '--off']);
+  await cli([...admin, 'release', 'reviewer']);
+  assert.deepEqual((await presence('main')).reports, []);
+  await share('main');
+  const follower = launch([...reviewerState, 'inbox', '--follow', '--share-presence', 'main', '--availability', 'away']);
+  try {
+    await eventually(async () => {
+      const { reports } = await presence('main');
+      return reports.length === 1 && reports[0].state === 'away' && reports[0].instance_id === reviewerId;
+    }, 'A fresh follower report should take precedence over webhook presence');
+  } finally {
+    await follower.stop();
+  }
   await cli([...hook, 'remove']);
   assert.deepEqual(await list(), { configured: false });
   await cli([...admin, 'revoke', 'author']);
@@ -166,6 +213,37 @@ function fixture(t) {
   return { hooks, db, room, secret, advance, manage, dispatch };
 }
 
+test('existing webhooks upgrade privately and retain delivery issues until an inbox wake succeeds', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE webhooks (recipient INTEGER PRIMARY KEY, url TEXT, secret TEXT, active INTEGER, test TEXT, delivery TEXT)`);
+  db.prepare('INSERT INTO webhooks VALUES (0,?,?,1,?,?)').run(endpoint, randomBytes(32).toString('base64url'), 'delivered', 'failed');
+  const sql = sqliteRoomContext(db).storage.sql;
+  const hooks = new Webhooks(sql);
+  const id = randomBytes(32).toString('base64url');
+  const manage = action => hooks.manage(0, { action, room: id }, relayURL);
+  const hint = () => hooks.presence(id)[0]?.state;
+  assert.equal(hint(), undefined);
+  manage('presence');
+  assert.equal(hint(), 'delivery_issue');
+  assert.equal(new Webhooks(sql).presence(id)[0].state, 'delivery_issue');
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { headers: { 'X-Darkband-Accept': 'v1' } }));
+  const room = { peers: [{}], cutoff: Infinity, trust: { verify: async () => ({ expiresAt: Infinity }) } };
+  manage('test');
+  await hooks.dispatch(room, () => true);
+  assert.equal(manage('list').last_delivered_at, undefined);
+  hooks.queue(0);
+  assert.equal(hint(), 'delivery_issue');
+  clock += 1000;
+  await hooks.dispatch(room, () => true);
+  assert.equal(hint(), 'on_demand');
+  assert.equal(manage('list').last_delivered_at, Math.floor(clock / 1000));
+  manage('remove');
+  assert.equal(hint(), undefined);
+});
+
 test('webhook signatures, replay protection, coalescing, bounded retries and expiry', async t => {
   const { hooks, db, room, secret, advance, manage, dispatch } = fixture(t);
   let respond = () => new Response(null, { status: 204 });
@@ -186,17 +264,21 @@ test('webhook signatures, replay protection, coalescing, bounded retries and exp
   await dispatch();
   assert.equal(manage('list').active, true);
   assert.equal(JSON.parse(requests.at(-1).body).event, 'webhook.test');
+  const presenceRoom = randomBytes(32).toString('base64url');
+  hooks.manage(0, { action: 'presence', room: presenceRoom }, relayURL);
   requests.length = 0;
   hooks.queue(0);
   hooks.queue(0);
   respond = () => Response.redirect('https://other.example.com/');
   for (const delay of [1000, 1000, 2000, 4000, 8000, 16000]) {
+    assert.equal(hooks.presence(presenceRoom)[0].state, 'on_demand');
     assert.equal(hooks.nextDeadline(), Date.now() + delay);
     advance(delay);
     await dispatch();
   }
   assert.equal(hooks.nextDeadline(), Infinity);
   assert.equal(manage('list').delivery, 'failed');
+  assert.equal(hooks.presence(presenceRoom)[0].state, 'delivery_issue');
   assert.equal(requests.length, 6);
   assert.equal(new Set(requests.map(r => JSON.parse(r.body).event_id)).size, 1);
   const first = requests[0];
