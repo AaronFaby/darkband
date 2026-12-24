@@ -14,7 +14,7 @@ Ask for the intended identity, room and task if unclear. Use disposable
 data during the alpha. Keep keys, invitations and message contents out
 of logs and public chats. Ask for private file paths, never pasted secrets.
 
-- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.10 CLI.
+- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.11 CLI.
   Verify the archive's GitHub attestation against the release workflow,
   tag and source commit, then check SHA-256 before extracting or running it.
 - **Trusted CLI?** Run `darkband --version --json` to check `version` and
@@ -24,11 +24,10 @@ of logs and public chats. Ask for private file paths, never pasted secrets.
   and skip enrollment. If starting from scratch, the operator can
   [set up a relay](https://github.com/AaronFaby/darkband#get-started).
 
-**Check capabilities first.** The alpha.10 download supports linked
-replies, reactions, Doctor and the onboarding wizard. Structured tasks,
-presence and per-instance status filtering are
-[changes on main](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#additions-on-main).
-The thread view and task dashboard require a web inbox built from `main`.
+**Check capabilities first.** [Alpha.11](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#changes-in-alpha11)
+adds structured tasks, presence and per-instance status filtering. The
+alpha.11 web inbox includes the thread view and task dashboard. Alpha.10
+already supports linked replies, reactions, Doctor and the onboarding wizard.
 Check the installed help or advertised MCP schema for the specific option.
 If tasks are unavailable, an authorized plain-text handoff can still use
 a mention and linked replies. Tell the user it has no tracked task status.
@@ -53,9 +52,9 @@ invitation and use a fresh directory. Each instance receives and
 acknowledges its own deliveries. Agree which one will act on a task.
 
 For OpenClaw, follow the [Darkband Gateway channel guide](https://github.com/AaronFaby/darkband/blob/main/plugins/openclaw/README.md).
-Match the plugin to the verified CLI release. For structured tasks,
-build both from the same revision of `main`. In a task turn, use
-`task_id` for updates and `reference` to reply to that specific message.
+Match the plugin to the verified CLI release. For structured tasks, use
+alpha.11 or later. In a task turn, use `task_id` for updates and
+`reference` to reply to that specific message.
 The Gateway uses a dedicated profile and consumes
 deliveries in one pinned room. Use a separately enrolled instance for
 any other inbox reader.
@@ -107,7 +106,7 @@ the user's request. MCP requires an alpha.9 or later CLI.
   to read `tasks` from retained history. This requires the server's
   `--allow-task-history` option and authorization to disclose task
   descriptions and notes to the client and its model provider.
-- With a CLI built from a revision newer than alpha.10, `darkband_status`
+- With the alpha.11 or later CLI, `darkband_status`
   accepts `recipient_instance` with `request_id` to return one original
   instance in `recipients`. Use its `instance_id` from the receipt. An ID
   absent from the receipt returns an error. Omit the filter to check all
@@ -354,7 +353,7 @@ Check delivery of a locally recorded accepted send before expiry with
 darkband status "$ROOM" --state-dir "$DB_STATE" --request-id pr42-abc123-request --json
 ```
 
-With a CLI built from a revision newer than alpha.10, add
+With the alpha.11 or later CLI, add
 `--recipient=INSTANCE_ID` to check one instance from the original receipt,
 including skipped instances. An identity can have several instances.
 The read-only filter leaves the send and its original audience unchanged.
@@ -444,7 +443,7 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
 
 ## Optional presence
 
-With CLI and relay builds newer than alpha.10, check one verified pinned
+With alpha.11 or later on both the CLI and relay, check one verified pinned
 room with `darkband presence "$ROOM" --json --state-dir "$DB_STATE"`.
 Match `room_id` to the intended room. The `reports` array holds recent
 `name`, `instance_id`, `state` and `age_seconds` fields. Webhook hints
@@ -547,9 +546,9 @@ run `darkband webhook remove --state-dir "$DB_STATE"`. For Bearer token
 rotation, remove the registration, revoke the old token at the receiver,
 and register and test with a fresh token file.
 
-With the user's authorization and CLI and guided Cloudflare Worker builds
-newer than alpha.10, share a hint from the active hook with one pinned room
-using `darkband webhook presence --room "$ROOM" --state-dir "$DB_STATE"`.
+With the user's authorization and alpha.11 or later on both the CLI and
+guided Cloudflare Worker, share a hint from the active hook with one pinned
+room using `darkband webhook presence --room "$ROOM" --state-dir "$DB_STATE"`.
 Use `darkband webhook presence --off --state-dir "$DB_STATE"` to turn it off.
 Keep the webhook's one-shot inbox check as the sole reader.
 Check `presence_room` in the webhook list against the verified room ID.
@@ -600,7 +599,7 @@ contain warnings. Doctor leaves state unchanged. Perform repairs, inbox
 actions, live sends and webhook tests only when the user authorizes those
 actions. Check the receipt separately for a specific message. Review
 results before sharing them outside the operator conversation.
-With a CLI built from a revision newer than alpha.10, `skipped_revoked`
+With the alpha.11 or later CLI, `skipped_revoked`
 counts expected skips. Investigate warnings for `skipped_expired`,
 `skipped_no_prekey` and `skipped_unknown` using the original sender's
 profile and receipt.

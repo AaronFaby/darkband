@@ -196,7 +196,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.10', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.11', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -565,8 +565,8 @@ test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the m
   assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
   assert.ok(plugin.includes([
     'test -n "${commit:-}" &&',
-    'git clone --branch v0.1.0-alpha.10 https://github.com/AaronFaby/darkband.git darkband-alpha.10-source &&',
-    'cd darkband-alpha.10-source &&',
+    'git clone --branch v0.1.0-alpha.11 https://github.com/AaronFaby/darkband.git darkband-alpha.11-source &&',
+    'cd darkband-alpha.11-source &&',
     'test "$(git rev-parse HEAD)" = "$commit" &&',
     'openclaw plugins install --link ./plugins/openclaw &&',
   ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');

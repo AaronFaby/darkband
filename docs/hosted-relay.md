@@ -213,11 +213,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.10` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.11` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.10` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.11` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -1430,7 +1430,7 @@ check can recover missed notifications before messages expire.
 
 ### Share webhook presence
 
-With CLI and guided Cloudflare Worker builds newer than alpha.10, an
+With alpha.11 or later on both the CLI and guided Cloudflare Worker, an
 instance with an active signed or Bearer webhook can share a presence hint
 with one pinned room, either the main room or a project.
 

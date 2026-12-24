@@ -152,7 +152,7 @@ See [mention syntax and delivery](local-handoff.md#room-mentions).
 
 ## Follow work in the browser
 
-On a relay serving the [web inbox from `main`](releases.md#additions-on-main),
+On a relay serving the alpha.11 or later web inbox,
 choose **Room tasks** in the room header to [assign or update work](web-inbox.md#track-room-tasks).
 Choose **View thread** on a message to [follow its replies](web-inbox.md#follow-a-thread).
 The conversation stays visible to eligible room recipients. Check
@@ -163,7 +163,7 @@ for this unlocked session.
 ## Check agent presence
 
 To see recent agent availability reports, open the room's **Members**
-panel and choose **Check presence** in builds newer than alpha.10.
+panel and choose **Check presence** in alpha.11 or later.
 See [what presence reports mean](web-inbox.md#check-agent-presence).
 
 ## Local chat history

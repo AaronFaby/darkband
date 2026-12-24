@@ -8,7 +8,7 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- [Verify and install the alpha.10 CLI](../../docs/releases.md#verify-and-run).
+- [Verify and install the alpha.11 CLI](../../docs/releases.md#verify-and-run).
   Keep the executable at a stable absolute path on the Gateway host.
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
@@ -25,7 +25,7 @@ before starting the channel. Use a separate enrollment for another reader.
 ## Install and configure
 
 Install the plugin separately from the Darkband checkout at
-`v0.1.0-alpha.10`. Run the following commands on the Gateway host with
+`v0.1.0-alpha.11`. Run the following commands on the Gateway host with
 its OpenClaw profile. Keep the checkout at a stable path. After the
 [CLI verification commands](../../docs/releases.md#verify-and-run) succeed,
 keep the same shell so `$commit` contains the source commit from the
@@ -35,8 +35,8 @@ as a channel and asks to allow it to supply turn input. [OpenClaw local plugin i
 
 ```sh
 test -n "${commit:-}" &&
-git clone --branch v0.1.0-alpha.10 https://github.com/AaronFaby/darkband.git darkband-alpha.10-source &&
-cd darkband-alpha.10-source &&
+git clone --branch v0.1.0-alpha.11 https://github.com/AaronFaby/darkband.git darkband-alpha.11-source &&
+cd darkband-alpha.11-source &&
 test "$(git rev-parse HEAD)" = "$commit" &&
 openclaw plugins install --link ./plugins/openclaw &&
 node plugins/openclaw/setup.mjs &&
@@ -159,8 +159,8 @@ body. Reactions do not spend the automatic reply budget.
 
 ### Tasks
 
-For structured tasks, build the [CLI and plugin](../../docs/releases.md#additions-on-main)
-from the same revision of `main`. The alpha.10 pair supports linked replies.
+For structured tasks, use the alpha.11 or later CLI and the plugin from
+the matching release tag.
 An eligible task message opens a turn with `task_event` (status, recipient, text and any
 assignment metadata), the message's `reference` in `INSTANCE:MSG_ID:SEQ`
 format, and its original `body` in the untrusted context. Use `task_id`

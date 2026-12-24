@@ -103,7 +103,7 @@ Report an `expired_gap` record as missed delivery. If the session ends
 before acknowledgment, read the delivery again after reconnecting and use
 the current token. Keep acknowledgment tokens private.
 
-With a CLI built from a revision newer than alpha.10, `darkband_status`
+With the alpha.11 or later CLI, `darkband_status`
 accepts an optional `recipient_instance` alongside `request_id`. Use the
 `instance_id` from the original receipt. The usual `recipients` array
 contains one entry, including if that instance was skipped. An ID absent
@@ -150,7 +150,7 @@ from a reply.
 
 ### Task handoffs
 
-Task fields and retained task history are [additions on main](releases.md#additions-on-main).
+Task fields and retained task history require the alpha.11 or later CLI.
 The alpha.10 server supports linked replies without task tracking.
 Check that the server advertises `task_status` in the `darkband_send`
 schema. With send permission, assign work to one member using their
