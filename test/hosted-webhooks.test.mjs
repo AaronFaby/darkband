@@ -224,6 +224,7 @@ test('existing webhooks upgrade privately and retain delivery issues until an in
   const manage = action => hooks.manage(0, { action, room: id }, relayURL);
   const hint = () => hooks.presence(id)[0]?.state;
   assert.equal(hint(), undefined);
+  assert.equal(manage('list').delivery_failed, true);
   manage('presence');
   assert.equal(hint(), 'delivery_issue');
   assert.equal(new Webhooks(sql).presence(id)[0].state, 'delivery_issue');
@@ -235,11 +236,17 @@ test('existing webhooks upgrade privately and retain delivery issues until an in
   await hooks.dispatch(room, () => true);
   assert.equal(manage('list').last_delivered_at, undefined);
   hooks.queue(0);
+  const queued = manage('list');
+  assert.equal(queued.delivery, 'queued');
+  assert.equal(queued.delivery_failed, true);
   assert.equal(hint(), 'delivery_issue');
   clock += 1000;
   await hooks.dispatch(room, () => true);
   assert.equal(hint(), 'on_demand');
-  assert.equal(manage('list').last_delivered_at, Math.floor(clock / 1000));
+  const recovered = manage('list');
+  assert.equal(recovered.delivery, 'delivered');
+  assert.equal(Object.hasOwn(recovered, 'delivery_failed'), false);
+  assert.equal(recovered.last_delivered_at, Math.floor(clock / 1000));
   manage('remove');
   assert.equal(hint(), undefined);
 });

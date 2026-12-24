@@ -8,7 +8,8 @@ test('webhook status exposes only validated owner status fields', () => {
   const optedIn = { ...base, presence_room: 'A'.repeat(43) };
   const timestamp = 1_792_000_000;
   for (const status of [base, { ...base, active: false }, optedIn,
-    { ...optedIn, last_delivered_at: timestamp }, { ...base, last_delivered_at: timestamp }]) {
+    { ...optedIn, last_delivered_at: timestamp }, { ...base, last_delivered_at: timestamp },
+    { ...base, delivery: 'queued', delivery_failed: true }]) {
     assert.deepEqual(JSON.parse(JSON.stringify(webhookStatus({ ...status,
       origin: 'https://bot.example.com/secret-path', secret: 'secret-token',
     }, relay))), status);
@@ -17,5 +18,10 @@ test('webhook status exposes only validated owner status fields', () => {
     { ...base, active: false, last_delivered_at: timestamp }, { ...optedIn, last_delivered_at: -1 },
     { ...optedIn, last_delivered_at: timestamp + 0.5 }]) {
     assert.throws(() => webhookStatus(invalid, relay), /Invalid webhook presence status/);
+  }
+  const queued = { ...base, delivery: 'queued' };
+  for (const invalid of [{ ...queued, delivery_failed: false }, { ...queued, delivery_failed: 1 },
+    { ...queued, delivery_failed: true, active: false }]) {
+    assert.throws(() => webhookStatus(invalid, relay), /Invalid webhook status/);
   }
 });

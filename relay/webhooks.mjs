@@ -64,7 +64,7 @@ export class Webhooks {
 
   manage(recipient, { action, url, secret, room }, relay) {
     const sql = this.#sql;
-    const status = () => first(sql, `SELECT url,active,test,delivery,presence_room,last_delivered_at,instr(secret,?) = 1 AS bearer
+    const status = () => first(sql, `SELECT url,active,test,delivery,delivery_failed,presence_room,last_delivered_at,instr(secret,?) = 1 AS bearer
       FROM webhooks WHERE recipient = ?`, bearerPrefix, recipient);
     const saved = status();
     if (action === "add" || action === "add-bearer") {
@@ -95,7 +95,8 @@ export class Webhooks {
     return row ? { configured: true, origin: new URL(row.url).origin, active: Boolean(row.active),
       ...(row.presence_room && { presence_room: row.presence_room }),
       ...(row.last_delivered_at && { last_delivered_at: row.last_delivered_at }),
-      test: row.test, delivery: row.delivery, ...(row.bearer && { auth: "bearer" }) } : { configured: false };
+      test: row.test, delivery: row.delivery, ...(row.delivery_failed && { delivery_failed: true }),
+      ...(row.bearer && { auth: "bearer" }) } : { configured: false };
   }
 
   queue(recipient) {
@@ -163,7 +164,6 @@ export class Webhooks {
     if (isTest) {
       sql.exec("UPDATE webhooks SET test = ?, active = MAX(active,?) WHERE recipient = ?", status, Number(success), recipient);
     } else {
-      // Keep the last completed outcome while another wake is queued or retrying.
       sql.exec(`UPDATE webhooks SET delivery = ?, delivery_failed = ?,
         last_delivered_at = COALESCE(?, last_delivered_at) WHERE recipient = ?`,
         status, Number(!success), success ? Math.floor(Date.now() / 1000) : null, recipient);
