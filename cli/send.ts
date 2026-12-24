@@ -243,7 +243,8 @@ async function stageWire(db: DatabaseSync, context: PreparedRoom, record: SendRe
     const seed = decode(context.enrollment.seed, ML_DSA_SEED_BYTES);
     let proposed: Awaited<ReturnType<typeof sealClaimedSend>>;
     try {
-      proposed = await sealClaimedSend(room, own, selection, sessions, claimed, payload, seed);
+      proposed = await sealClaimedSend(context, selection, sessions, claimed, payload, seed);
+      if (!proposed) return;
     } catch (error) {
       if (error instanceof ClaimedSessionChangedError) throw new RelayResponseError('claim', 409, 'session_changed');
       throw error;

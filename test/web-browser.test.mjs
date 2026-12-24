@@ -2198,6 +2198,48 @@ test('live task threads include nested replies and accept status only from the a
   assert.equal(await query.inputValue(), '');
 });
 
+test('live task due dates refresh at UTC midnight for observers', { timeout: 45_000 }, async t => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  await refill(tester.db, tester.context);
+  const description = 'Review the published calendar';
+  const send = createWebClient(author.db, author.context.enrollment);
+  assert.equal((await send('send', { alias, requestId: 'observer-due-date', type: 'text/plain',
+    text: `@tester [task:assigned due=2025-01-02]\n${description}` })).status, 'accepted');
+
+  const page = await tab(t);
+  await page.clock.install({ time: new Date('2025-01-02T23:59:00Z') });
+  await page.addInitScript(() => {
+    window.alertCount = 0;
+    window.Notification = class {
+      static permission = 'granted';
+      constructor() { window.alertCount++; }
+      close() {}
+    };
+  });
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  const dueLabel = page.locator('#thread-content .task-meta time');
+  await dueLabel.filter({ hasText: 'Due today · 2025-01-02 UTC' }).waitFor();
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#close-settings').click();
+  await page.locator('#open-tasks').click();
+  await page.locator('#task-filter').selectOption('overdue');
+  const dialog = page.locator('#tasks-dialog');
+  await dialog.getByText('No matching tasks').waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+
+  await page.clock.fastForward('01:01');
+  const card = dialog.locator('.task-card').filter({ hasText: description });
+  await card.getByText('Overdue · 2025-01-02 UTC', { exact: true }).waitFor();
+  assert.equal(await dueLabel.textContent(), 'Overdue · 2025-01-02 UTC');
+  assert.equal(await page.locator('#task-reminder').isVisible(), false);
+  assert.equal(await page.evaluate(() => window.alertCount), 0);
+});
+
 test('live inbox renders literal messages, downloads exact bytes, and revokes its bearer on idle lock', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const body = '@reviewer <mark data-untrusted>Verbatim incoming message</mark>' + ' @reviewer'.repeat(100);
@@ -2611,7 +2653,7 @@ test('desktop alert filters respect mentions, room overrides and lock', { timeou
   assert.equal(await page.locator('#alert-default').inputValue(), 'all');
 });
 
-test('returning to a hidden focused thread clears only its unread messages', { timeout: 45_000 }, async t => {
+test('returning to a hidden or filtered focused thread clears only its displayed unread messages', { timeout: 45_000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const send = createWebClient(author.db, author.context.enrollment);
   async function submit(requestId, text) {
@@ -2656,15 +2698,16 @@ test('returning to a hidden focused thread clears only its unread messages', { t
       if (delivery.record?.body === text) ack = delivery.ack;
       return false;
     });
-    await submit(requestId, text);
+    const receipt = await submit(requestId, text);
     await page.clock.fastForward('00:11');
     await assertLocalApiResponse(await acknowledged);
+    return receipt;
   }
   const room = page.locator('#rooms .room-link[aria-current="true"]');
   const unread = room.locator('.unread');
   const mention = room.locator('.mention-unread');
   const unrelated = 'The room calendar has a new appointment';
-  await deliver('hidden-thread-unrelated', unrelated);
+  const { seq: unrelatedSeq } = await deliver('hidden-thread-unrelated', unrelated);
   assert.equal(await unread.textContent(), '1');
   assert.equal(await page.evaluate(() => window.alertCount), 1);
   const reply = '@reviewer The revised schedule is ready';
@@ -2682,6 +2725,61 @@ test('returning to a hidden focused thread clears only its unread messages', { t
   assert.equal(await unread.textContent(), '1');
   assert.equal(await focus.isVisible(), true);
   assert.equal(await thread.getByText(unrelated, { exact: true }).count(), 0);
+
+  for (const [overlay, open, close] of [
+    ['settings', 'open-settings', 'close-settings'],
+    ['tasks', 'open-tasks', 'close-tasks'],
+  ]) {
+    await page.locator('#' + open).click();
+    const text = '@reviewer Follow-up from ' + overlay;
+    await deliver('hidden-thread-' + overlay, `[reply:${target}]\n${text}`);
+    assert.equal(await unread.textContent(), '2');
+    assert.equal(await mention.textContent(), '@1');
+    assert.equal(await page.evaluate(() => window.alertCount), 2);
+    await page.locator('#' + close).click();
+    await mention.waitFor({ state: 'detached' });
+    assert.equal(await unread.textContent(), '1');
+    await thread.locator('.message-body').filter({ hasText: text }).waitFor();
+  }
+
+  await page.locator('#message-search-toggle').click();
+  const query = page.locator('#message-query');
+  await query.fill(root);
+  const filtered = '@reviewer The handoff is posted';
+  const { seq: savedSeq } = await deliver('filtered-thread-reply', `[reply:${target}]\n${filtered}`);
+  // Pause the poll timer so the reply becomes visible before the inbox acknowledges it.
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+  const pending = '@reviewer The handoff includes an appendix';
+  const pendingText = `[reply:${target}]\n${pending}`;
+  const received = page.waitForResponse(async response => response.url().endsWith('/api/inbox')
+    && (await response.json()).record?.body === pendingText);
+  const { seq: pendingSeq } = await submit('filtered-thread-pending', pendingText);
+  await page.clock.fastForward('00:11');
+  const { ack } = await (await received).json();
+  await mention.filter({ hasText: '@2' }).waitFor();
+  assert.equal(await unread.textContent(), '3');
+  assert.equal(await thread.locator('.message-body').filter({ hasText: 'The handoff' }).count(), 0);
+
+  const read = seq => page.waitForResponse(response => response.url().endsWith('/api/history')
+    && response.request().postDataJSON()?.mark?.read?.includes(seq));
+  const [marked] = await Promise.all([read(savedSeq), query.clear()]);
+  await assertLocalApiResponse(marked);
+  assert.deepEqual(marked.request().postDataJSON().mark.read, [savedSeq]);
+  await thread.locator('.message-body').filter({ hasText: pending }).waitFor();
+  await mention.filter({ hasText: '@1' }).waitFor();
+  assert.equal(await unread.textContent(), '2');
+
+  const acknowledged = page.waitForResponse(response => response.url().endsWith('/api/inbox')
+    && response.request().postDataJSON()?.ack === ack);
+  const markedAfterAck = read(pendingSeq);
+  await page.clock.runFor(200);
+  assert.equal((await acknowledged).request().postDataJSON().unread, true);
+  const response = await markedAfterAck;
+  await assertLocalApiResponse(response);
+  const { entries: retained } = await response.json();
+  assert.deepEqual(retained.filter(record => record.unread).map(record => record.seq), [unrelatedSeq]);
+  await mention.waitFor({ state: 'detached' });
+  assert.equal(await unread.textContent(), '1');
 });
 
 test('live inbox keeps private pins in local history and sends content-free desktop alerts', { timeout: 60_000 }, async t => {

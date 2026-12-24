@@ -383,6 +383,13 @@ Accepted CLI and MCP task send receipts include `task_id`, which always
 references the original assignment. Keep that reference to send an update
 when local history is unavailable.
 
+Assignment and reassignment wait for at least one instance of the named
+assignee to be able to receive the message. If the result is `pending`,
+have the assignee run their inbox to refill keys, then retry the original
+request with the same input and `--retry` ID. Other room members receive
+the handoff only once it can be queued for the assignee. Acceptance does
+not confirm that anyone has read it.
+
 ```sh
 printf '%s\n' 'I can review this today.' |
   darkband task update code-review --state-dir "$run/reviewer" --target "$TARGET" \

@@ -39,7 +39,8 @@ async function stageWire(context: Context, record: SendRecord, payload: Payload)
       return response;
     });
   if (claimed === 'pending' || claimed === 'unreconciled') throw new Error('Unable to reconcile active sessions');
-  const proposed = await sealClaimedSend(room, own, selection, sessions, claimed, payload, context.access.seed);
+  const proposed = await sealClaimedSend(context, selection, sessions, claimed, payload, context.access.seed);
+  if (!proposed) return false;
   for (const next of proposed.states) {
     const saved = sessions.get(next.sessionId);
     state.outgoing[next.sessionId] = {
@@ -54,6 +55,7 @@ async function stageWire(context: Context, record: SendRecord, payload: Payload)
   record.wire = proposed.wire;
   record.recipients = proposed.recipients;
   await context.save();
+  return true;
 }
 
 function saveAcceptance(context: Context, record: SendRecord, id: string, sequence: number) {
@@ -127,7 +129,9 @@ export async function send(context: Context, { requestId, type, text, attachment
   for (let attempt = 0; attempt < 4; attempt++) {
     if (!record.wire || replace) {
       try {
-        await stageWire(context, record, content);
+        if (!await stageWire(context, record, content)) {
+          return { status: 'pending', request_id: requestId, msg_id: record.id };
+        }
       } catch (error) {
         if (error instanceof BrowserResponseError && error.status === 409 && error.code === 'pending') {
           return { status: 'pending', request_id: requestId, msg_id: record.id };

@@ -1,14 +1,15 @@
 import type { Payload } from './crypto/pairwise-wire.ts';
+import { parseTask, validTaskOptions } from '../web/task-format.js';
 import { directoryMembers, type Directory } from './directory.ts';
 import { encode, roles, type Room } from './local.ts';
 import { membershipAt } from './membership.ts';
 
-type Context = { room: Room; own: number; directory?: Directory };
+export type MentionContext = { room: Room; own: number; directory?: Directory };
 export type MentionFields = { mentions?: string[]; mention_ids?: string[]; mentioned_me?: boolean };
 
 // A signed directory names an identity once. Later instances inherit that name,
 // even if the original instance no longer belongs to this room.
-function targets({ room, directory }: Context, members: readonly number[]) {
+function targets({ room, directory }: MentionContext, members: readonly number[]) {
   const ids = new Set(members.map(i => encode(room.peers[i].agentId)));
   const names = new Map<string, string>();
   if (directory) {
@@ -22,7 +23,7 @@ function targets({ room, directory }: Context, members: readonly number[]) {
   return names;
 }
 
-export function checkMentions(context: Context, eligible: readonly number[], names: readonly string[]) {
+export function checkMentions(context: MentionContext, eligible: readonly number[], names: readonly string[]) {
   if (!names.length) return;
   const available = targets(context, eligible);
   if (names.some(name => name !== 'everyone' && !available.has(name))) {
@@ -30,8 +31,18 @@ export function checkMentions(context: Context, eligible: readonly number[], nam
   }
 }
 
+// Web composers send the same text as the CLI, without separate task metadata.
+export function taskRecipientReady(context: MentionContext, payload: Payload, eligible: readonly number[], pending: ReadonlySet<number>) {
+  if (payload.type !== 'text/plain') return true;
+  const reply = /^\[reply:([^\]\n]{1,62})\]\n/.exec(payload.body);
+  if (reply && !validTaskOptions({ after: reply[1] })) return true;
+  const task = parseTask(reply ? payload.body.slice(reply[0].length) : payload.body);
+  if (task?.status !== (reply ? 'reassigned' : 'assigned')) return true;
+  return targets(context, eligible.filter(index => !pending.has(index))).has(task.to);
+}
+
 // Only the text travels on the wire. Never trust fields in a sender's JSON as routing metadata.
-export function mentionFields(context: Context, payload: Payload, epoch: number, outgoing = false): MentionFields {
+export function mentionFields(context: MentionContext, payload: Payload, epoch: number, outgoing = false): MentionFields {
   if (payload.type !== 'text/plain' || !payload.body.includes('@')) return {};
   const members = membershipAt(context.room, epoch)?.members;
   if (!members) return {};

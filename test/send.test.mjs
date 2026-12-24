@@ -544,7 +544,7 @@ test('MCP sends replies and reactions to the CLI only with explicit send permiss
 });
 
 test('MCP sends task assignments and updates through the existing inbox', { timeout: 40000 }, async t => {
-  const [author, reviewer] = await fixture(t, { members: 3 });
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
   const requester = await connectMcp(t, author, '--allow-send', '--allow-task-history');
   const assignee = await connectMcp(t, reviewer, '--allow-send');
   assert.deepEqual(await requester.call('darkband_inbox'), { record: null });
@@ -595,8 +595,12 @@ test('MCP sends task assignments and updates through the existing inbox', { time
   assert.equal(accepted.record.body, `[reply:${target}]\n@author [task:accepted]\n${update.text}`);
   assert.deepEqual(accepted.record.task_event, { status: 'accepted', to: 'author', text: update.text });
   await requester.call('darkband_ack', { ack: accepted.ack });
-  const reassignment = await requester.call('darkband_send', { request_id: 'mcp-handoff', task_status: 'reassigned',
-    reply_to: target, mentions: ['tester'], text: 'Please finish this review' });
+  const handoff = { request_id: 'mcp-handoff', task_status: 'reassigned',
+    reply_to: target, mentions: ['tester'], text: 'Please finish this review' };
+  assert.equal((await requester.call('darkband_send', handoff)).status, 'pending');
+  assert.equal((await requester.call('darkband_room', { include_tasks: true })).tasks[0].assignee, 'reviewer');
+  successful(await cli(tester.state, ['inbox']));
+  const reassignment = await requester.call('darkband_send', { ...handoff, retry: true });
   assert.equal(reassignment.task_id, target);
   assert.equal((await requester.call('darkband_room')).tasks, undefined);
   assert.equal((await requester.call('darkband_room', { include_tasks: false })).tasks, undefined);
@@ -1201,6 +1205,23 @@ for (const kind of ['one-time', 'fallback']) {
     }
   });
 }
+
+test('task assignment waits for the assignee even when a bystander can receive', async t => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  const args = ['task', 'assign', alias, '--to', 'tester', '--priority', 'high', '--json'];
+  const text = 'Review the handoff';
+  const pending = await cli(author.state, [...args, '--request-id', 'handover'], text);
+  assert.equal(pending.code, 1);
+  const receipt = JSON.parse(pending.stdout);
+  assert.equal(receipt.status, 'pending');
+  assert.equal(successful(await cli(author.state, ['task', 'list', alias, '--json'])).trim(), '');
+  for (const peer of [reviewer, tester]) assert.equal(successful(await cli(peer.state, ['inbox'])).trim(), '');
+
+  const sent = JSON.parse(successful(await cli(author.state, [...args, '--retry', 'handover'], text)));
+  assert.equal(sent.msg_id, receipt.msg_id);
+  assert.deepEqual(sent.recipients.map(r => r.status), ['queued', 'queued']);
+  assert.equal(JSON.parse(successful(await cli(tester.state, ['inbox']))).task_event.text, text);
+});
 
 test('a group send skips an empty pool and includes the peer after refill', { timeout: 40000 }, async (t) => {
   const [author, reviewer, tester] = await fixture(t, { members: 3 });

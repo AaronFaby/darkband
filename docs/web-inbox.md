@@ -234,6 +234,11 @@ as a thread.
    assignment, select the new assignee, and send a note. The task returns to
    **Assigned** and continues in its original thread.
 
+If an assignment or handoff says **Waiting for a recipient key**, ask
+the assignee to open their inbox, then retry the message. Darkband waits
+until it can queue the handoff for at least one of their instances before
+sending it to the room.
+
 The dashboard follows the same rules as the [CLI task commands](local-handoff.md#track-a-room-task).
 It uses authenticated identities to track the requester and assignee and
 count status updates from the assignee. Assignments and updates are visible
