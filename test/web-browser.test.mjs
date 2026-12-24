@@ -1332,7 +1332,7 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   assert.equal(await page.locator('#app-version').textContent(), 'dev');
   await page.getByRole('button', { name: 'Search messages', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search messages in this room' }).fill('NR-047');
-  assert.equal(await page.locator('#search-count').textContent(), '1 match');
+  assert.equal(await page.locator('#search-count').textContent(), '1 of 1');
   assert.equal(await page.locator('#thread-content .message').count(), 1);
   assert.equal(JSON.parse(await page.locator('#thread-content pre').textContent()).pass, 'NR-047');
 
@@ -1386,11 +1386,164 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   await delivery.click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('heading', { name: 'Message delivery' }).waitFor();
-  assert.equal(await dialog.getByText('acknowledged', { exact: true }).count(), 3);
+  await dialog.getByText('Acknowledged 3/3', { exact: true }).waitFor();
+  assert.equal(await dialog.getByText('Acknowledged', { exact: true }).count(), 3);
   for (const recipient of ['Jules Park', 'Relay Watch', 'Inés Vale']) {
     assert.equal(await dialog.getByText(recipient, { exact: true }).count(), 1);
   }
   assert.deepEqual(apiRequests, []);
+});
+
+test('live delivery shows progress for addressed instances and explains skipped instances', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const page = await tab(t);
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+
+  const [pulled, queued, revoked, expired, noPrekey, msg_id] = [1, 2, 3, 4, 5, 6]
+    .map(byte => Buffer.alloc(16, byte).toString('base64url'));
+  const known = author.context.enrollment.proof.grant.instanceId;
+  const skips = [
+    { instance_id: revoked, status: 'skipped', reason: 'revoked' },
+    { instance_id: expired, status: 'skipped', reason: 'expired' },
+    { instance_id: noPrekey, status: 'skipped', reason: 'no_prekey' },
+  ];
+  const addressed = [known, pulled, queued].map(instance_id => ({ instance_id, status: 'queued' }));
+  let request_id;
+  await page.route('**/api/send', route => {
+    request_id = route.request().postDataJSON().requestId;
+    return route.fulfill({ json: { request_id, msg_id, seq: 1, status: 'accepted', recipients: [...addressed, ...skips] } });
+  });
+  await page.route('**/api/status', route => {
+    assert.equal(route.request().postDataJSON().requestId, request_id);
+    const statuses = ['acknowledged', 'pulled', 'queued'];
+    const recipients = [...addressed.map((recipient, index) => ({ ...recipient, status: statuses[index] })), ...skips];
+    return route.fulfill({ json: { request_id, msg_id, seq: 1, expires_at: Math.floor(Date.now() / 1000) + 3600, recipients } });
+  });
+
+  await page.locator('#message-input').fill('Mixed delivery progress');
+  await page.locator('#send').click();
+  const message = page.locator('#thread-content .message').filter({ hasText: 'Mixed delivery progress' });
+  await message.getByText('Accepted by relay', { exact: true }).waitFor();
+  assert.deepEqual(await message.locator('.delivery-badge').allTextContents(), [
+    'Accepted by relay', 'Queued 3', 'Skipped (revoked) 1', 'Skipped (unexpected) 2',
+  ]);
+  await message.getByRole('button', { name: 'Delivery details' }).click();
+  const dialog = page.locator('#delivery-dialog');
+  await dialog.getByText('Acknowledged 1/3', { exact: true }).waitFor();
+  const expected = ['Acknowledged 1/3', 'Pulled 1', 'Queued 1', 'Skipped (revoked) 1', 'Skipped (unexpected) 2'];
+  assert.deepEqual(await dialog.locator('.delivery-summary .delivery-badge').allTextContents(), expected);
+  const rows = dialog.locator('.delivery-recipients .member');
+  assert.deepEqual(await rows.locator('.delivery-badge').allTextContents(), [
+    'Acknowledged', 'Pulled', 'Queued', 'Skipped · Revoked', 'Skipped · Certificate expired', 'Skipped · No prekey',
+  ]);
+  await rows.filter({ hasText: known }).getByText('author', { exact: true }).waitFor();
+  for (const id of [pulled, queued, revoked, expired, noPrekey]) await rows.getByText(id, { exact: true }).waitFor();
+  await dialog.getByText(/^Last checked/).waitFor();
+  assert.match(await dialog.locator('time').getAttribute('datetime'), /^\d{4}-\d\d-\d\dT/);
+  await dialog.getByText('Acknowledgment tracks delivery to an instance. Read status is unknown.').waitFor();
+  assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await dialog.getByRole('button', { name: 'Close delivery details' }).click();
+  assert.deepEqual(await message.locator('.delivery-badge').allTextContents(), expected);
+});
+
+test('demo navigates paged message matches and jumps back to the latest message on mobile', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const draft = page.locator('#message-input');
+  for (let i = 1; i <= 61; i++) {
+    await draft.fill(`Navigation sample ${i}`);
+    await draft.press('Enter');
+  }
+  const thread = page.locator('#thread');
+  const jumpLatest = page.getByRole('button', { name: 'Jump to latest messages', exact: true });
+  await thread.getByText('Navigation sample 61', { exact: true }).waitFor();
+  assert.equal(await jumpLatest.isVisible(), false);
+  await thread.evaluate(node => { node.scrollTop = 0; });
+  await jumpLatest.click();
+  assert.equal(await jumpLatest.isVisible(), false);
+  assert.ok(await thread.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 2));
+  assert.ok(await thread.evaluate(node => node === document.activeElement));
+
+  await page.getByRole('button', { name: 'Search messages', exact: true }).click();
+  const query = page.locator('#message-query');
+  const count = page.locator('#search-count');
+  const match = thread.locator('.message[aria-current="true"] .message-body');
+  await query.fill('Navigation sample');
+  assert.equal(await count.textContent(), '61 of 61');
+  assert.equal(await thread.getByText('Navigation sample 1', { exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Previous search result', exact: true }).click();
+  assert.equal(await match.textContent(), 'Navigation sample 60');
+  await query.press('Shift+Enter');
+  assert.equal(await count.textContent(), '59 of 61');
+  const next = page.getByRole('button', { name: 'Next search result', exact: true });
+  await next.click();
+  await next.click();
+  await query.press('Enter');
+  assert.equal(await count.textContent(), '1 of 61');
+  assert.equal(await match.textContent(), 'Navigation sample 1');
+  assert.ok(await match.evaluate(node => {
+    const active = node.getBoundingClientRect();
+    const viewport = node.closest('#thread').getBoundingClientRect();
+    return active.top >= viewport.top && active.bottom <= viewport.bottom;
+  }));
+  assert.ok(await query.evaluate(node => node === document.activeElement));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+
+  await page.locator('#sender-filter').selectOption({ label: 'Relay Watch' });
+  assert.equal(await count.textContent(), '0 matches');
+  assert.equal(await next.isDisabled(), true);
+  assert.equal(await match.count(), 0);
+  await page.locator('#sender-filter').selectOption('all');
+  assert.equal(await count.textContent(), '61 of 61');
+  assert.equal(await match.textContent(), 'Navigation sample 61');
+  assert.equal(await thread.getByText('Navigation sample 1', { exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Show rooms' }).click();
+  await page.locator('#lock-app').click();
+  assert.equal(await query.inputValue(), '');
+  assert.equal(await count.textContent(), '');
+  assert.equal(await match.count(), 0);
+});
+
+test('live message arrivals preserve the current search match and offer a jump to latest', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const send = createWebClient(author.db, author.context.enrollment);
+  function submit(requestId, text) {
+    return send('send', { alias, requestId, type: 'text/plain', text, attachments: [] });
+  }
+  const original = 'History sample one\n' + 'Earlier conversation\n'.repeat(70);
+  assert.equal((await submit('history-navigation-one', original)).status, 'accepted');
+  const page = await tab(t);
+  await page.clock.install();
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  const thread = page.locator('#thread');
+  const originalMessage = thread.locator('.message-body').filter({ hasText: 'History sample one' });
+  await originalMessage.waitFor();
+  await thread.evaluate(node => { node.scrollTop = 0; });
+  await page.getByRole('button', { name: 'Jump to latest messages', exact: true }).waitFor();
+
+  assert.equal((await submit('history-navigation-two', 'History sample two')).status, 'accepted');
+  await page.clock.fastForward('00:11');
+  const newMessages = page.getByRole('button', { name: 'New messages. Jump to latest messages', exact: true });
+  await newMessages.waitFor();
+  assert.equal(await thread.evaluate(node => node.scrollTop), 0);
+  await newMessages.click();
+  assert.ok(await thread.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 2));
+
+  await page.getByRole('button', { name: 'Search messages', exact: true }).click();
+  await page.locator('#message-query').fill('History sample');
+  await page.getByRole('button', { name: 'Previous search result', exact: true }).click();
+  const match = thread.locator('.message[aria-current="true"] .message-body');
+  assert.equal(await match.textContent(), original);
+  assert.equal((await submit('history-navigation-three', 'History sample three')).status, 'accepted');
+  await page.clock.fastForward('00:11');
+  await thread.getByText('History sample three', { exact: true }).waitFor();
+  assert.equal(await page.locator('#search-count').textContent(), '1 of 3');
+  assert.equal(await match.textContent(), original);
 });
 
 test('demo preserves a quoted reply across room switches and toggles a reaction', { timeout: 45_000 }, async (t) => {
@@ -1831,6 +1984,83 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await decline.getByText(/^Inbox locked\./).waitFor();
   assert.equal(await decline.locator('#access-instance').textContent(), '');
   assert.equal(await decline.locator('#app').isVisible(), false);
+});
+
+test('delivery checks stop after three idle polls and preserve the details button', { timeout: 45_000 }, async t => {
+  const [author] = await fixture(t);
+  const page = await tab(t);
+  await page.clock.install();
+  await page.goto(await web(t, author.state));
+  await Promise.all([
+    page.waitForResponse('**/api/inbox'),
+    page.locator('#confirm-access').click(),
+  ]);
+  let checks = 0;
+  page.on('request', request => { if (request.url().endsWith('/api/status')) checks++; });
+  await page.locator('#message-input').fill('Delivery progress');
+  await page.locator('#send').click();
+  const details = page.getByRole('button', { name: 'Delivery details' });
+  await details.waitFor();
+  const original = await details.elementHandle();
+  for (let i = 0; i < 3; i++) {
+    const status = page.waitForResponse('**/api/status');
+    await page.clock.fastForward('00:11');
+    await assertLocalApiResponse(await status);
+    await page.locator('.outgoing-meta .delivery-acknowledged').waitFor();
+  }
+  const idle = page.waitForResponse('**/api/inbox');
+  await page.clock.fastForward('00:11');
+  await assertLocalApiResponse(await idle);
+  assert.ok(await original.evaluate(node => node.isConnected));
+  const manual = page.waitForResponse('**/api/status');
+  await details.click();
+  await assertLocalApiResponse(await manual);
+  assert.equal(checks, 4);
+});
+
+test('desktop alert filters respect mentions, room overrides and lock', { timeout: 60_000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const page = await tab(t);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    window.alertCount = 0;
+    window.Notification = class {
+      static permission = 'granted';
+      constructor() { window.alertCount++; }
+      close() {}
+    };
+  });
+  await page.goto(await web(t, reviewer.state));
+  await Promise.all([page.waitForResponse('**/api/inbox'), page.locator('#confirm-access').click()]);
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#alert-default').selectOption('mentions');
+  await page.locator('#alert-overrides summary').click();
+  const room = page.locator('#room-alerts select');
+  const send = createWebClient(author.db, author.context.enrollment);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const deliver = async (requestId, text, expected) => {
+    assert.equal((await send('send', { alias, requestId, text, type: 'text/plain' })).status, 'accepted');
+    const received = page.waitForResponse(async response => response.url().endsWith('/api/inbox')
+      && (await response.json()).record?.body === text);
+    await page.clock.fastForward('00:11');
+    await received;
+    await page.locator('#thread-content').getByText(text, { exact: true }).waitFor({ state: 'attached' });
+    assert.equal(await page.evaluate(() => window.alertCount), expected);
+  };
+  await deliver('ordinary', 'Ordinary message', 0);
+  await deliver('everyone', '@everyone', 1);
+  await room.selectOption('muted');
+  await deliver('muted', '@reviewer', 1);
+  await room.selectOption('all');
+  await deliver('override', 'Room override', 2);
+  assert.equal(await page.locator('#rooms .unread').textContent(), '4');
+  await page.locator('#lock-app').click();
+  assert.equal(await room.count(), 0);
+  assert.equal(await page.locator('#alert-default').inputValue(), 'all');
 });
 
 test('live inbox keeps private pins in local history and sends content-free desktop alerts', { timeout: 60_000 }, async t => {

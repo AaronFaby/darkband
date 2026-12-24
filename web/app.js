@@ -28,6 +28,8 @@ let roomsOpen = false;
 let detailsOpen = !compact.matches;
 let settingsOpen = false;
 let searchOpen = false;
+let searchMatch;
+let searchLimit = pageSize;
 let busy = false;
 let ack;
 let pendingReceived;
@@ -47,8 +49,10 @@ let sessionDeadline = 0;
 let sessionMonotonicDeadline = Infinity;
 let serial = 0;
 let messageLimit = pageSize;
+let firstThreadRecord;
 let sharedFileLimit = filesPerPage;
 let viewingDelivery;
+const roomAlerts = new Map();
 let verifiedAt;
 let drafts = new Map();
 let unread = new Map();
@@ -173,6 +177,11 @@ function lock(message, revoke = true) {
   clearGallery();
   $('notification-setting').hidden = true;
   $('notify-inbox').checked = false;
+  roomAlerts.clear();
+  $('room-alerts').replaceChildren();
+  $('alert-overrides').open = false;
+  $('alert-default').value = 'all';
+  $('alert-options').hidden = true;
   $('notification-status').textContent = '';
   $('message-filter').value = 'all';
   $('sender-filter').replaceChildren(new Option('All senders', 'all'));
@@ -181,6 +190,7 @@ function lock(message, revoke = true) {
   $('review-files-setting').hidden = true;
   pendingReceived = undefined;
   entries = [];
+  firstThreadRecord = undefined;
   messagesSeen.clear();
   drafts.clear();
   renderReply();
@@ -231,8 +241,13 @@ function lock(message, revoke = true) {
   inboxCheck = 'checking';
   for (const id of ['inbox-doctor-status', 'inbox-doctor-rooms', 'inbox-doctor-sends']) $(id).textContent = '';
   $('open-settings').removeAttribute('aria-current');
+  searchOpen = false;
+  searchMatch = undefined;
+  searchLimit = pageSize;
+  $('search-navigation').hidden = true;
   $('message-search').hidden = true;
   $('message-search-toggle').setAttribute('aria-expanded', 'false');
+  updateJumpToLatest();
   $('toast').hidden = true;
   for (const id of ['message-input', 'room-query', 'message-query', 'file-input']) $(id).value = '';
   $('app').hidden = true;
@@ -388,10 +403,28 @@ function closeAlert() {
 
 const alertsEnabled = () => mode === 'live' && $('notify-inbox').checked && window.Notification?.permission === 'granted';
 
+function renderAlertRooms() {
+  $('room-alerts').replaceChildren(...workspace.rooms.map(room => {
+    const label = element('label', '', '#' + room.alias);
+    const select = element('select');
+    select.autocomplete = 'off';
+    select.append(new Option('Default', ''), new Option('All messages', 'all'),
+      new Option('Mentions only', 'mentions'), new Option('Muted', 'muted'));
+    select.value = roomAlerts.get(room.id) || '';
+    select.onchange = () => {
+      if (select.value) roomAlerts.set(room.id, select.value);
+      else roomAlerts.delete(room.id);
+    };
+    label.append(select);
+    return label;
+  }));
+}
+
 $('notify-inbox').onchange = async () => {
   const control = $('notify-inbox');
   const signal = apiAbort.signal;
   closeAlert();
+  $('alert-options').hidden = true;
   $('notification-status').textContent = '';
   if (!control.checked || mode !== 'live') return;
   try {
@@ -399,6 +432,8 @@ $('notify-inbox').onchange = async () => {
     checkSession(signal);
     if (!control.checked) return;
     if (!alertsEnabled()) throw new Error();
+    renderAlertRooms();
+    $('alert-options').hidden = false;
     $('notification-status').textContent = 'Enabled in this session while the tab is in the background.';
     schedulePoll(0);
   } catch {
@@ -409,14 +444,17 @@ $('notify-inbox').onchange = async () => {
   }
 };
 
-function notifyArrival() {
+function notifyArrival(entry) {
   if (!document.hidden || !alertsEnabled()) return;
+  const policy = roomAlerts.get(entry.room_id) || $('alert-default').value;
+  if (policy === 'muted' || (policy === 'mentions' && !entry.mentioned_me)) return;
   try {
     closeAlert();
     desktopAlert = new Notification('Darkband', { body: 'New message', tag: 'darkband-inbox' });
     desktopAlert.onclick = () => window.focus();
   } catch {
     $('notify-inbox').checked = false;
+    $('alert-options').hidden = true;
     $('notification-status').textContent = 'Desktop alerts are unavailable in this browser.';
   }
 }
@@ -546,7 +584,13 @@ function refreshSenders(room) {
   filter.value = senders.has(selectedSender) ? selectedSender : 'all';
 }
 
-$('sender-filter').onchange = $('message-filter').onchange = () => renderThread(true);
+function resetSearchResults() {
+  searchMatch = undefined;
+  searchLimit = pageSize;
+  renderThread();
+}
+
+$('sender-filter').onchange = $('message-filter').onchange = resetSearchResults;
 
 function openSearch(open, focus = true) {
   searchOpen = open;
@@ -555,8 +599,10 @@ function openSearch(open, focus = true) {
   if (!open) {
     $('message-query').value = '';
     $('message-filter').value = $('sender-filter').value = 'all';
+    resetSearchResults();
+  } else {
+    renderThread();
   }
-  renderThread();
   if (focus) $(open ? 'message-query' : 'message-search-toggle').focus();
 }
 
@@ -672,7 +718,7 @@ function renderRoom(jumpTo) {
     if (room.members.length > 3) stack.append(element('span', 'member-count', '+' + (room.members.length - 3)));
   }
   renderRooms();
-  renderThread(true, false, jumpTo);
+  renderThread(true, false, { jumpTo });
   renderDetails();
   loadDraft();
 }
@@ -680,6 +726,19 @@ function renderRoom(jumpTo) {
 function stayAtBottom() {
   const thread = $('thread');
   thread.scrollTop = thread.scrollHeight;
+}
+
+function nearThreadBottom(thread = $('thread')) {
+  return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 55;
+}
+
+function updateJumpToLatest(newArrival = false) {
+  const jump = $('jump-latest');
+  jump.hidden = searchOpen || !currentRoom() || nearThreadBottom();
+  if (jump.hidden || newArrival) {
+    $('jump-latest-label').textContent = jump.hidden ? 'Jump to latest' : 'New messages';
+    jump.ariaLabel = jump.hidden ? 'Jump to latest messages' : 'New messages. Jump to latest messages';
+  }
 }
 
 function emptyState(title, message) {
@@ -1120,6 +1179,25 @@ function codeBlock(text) {
   return frame;
 }
 
+function deliveryBadge(state, label) {
+  return element('span', 'delivery-badge delivery-' + state, label);
+}
+
+function deliveryBadges(recipients, checked) {
+  const counts = { queued: 0, pulled: 0, acknowledged: 0, revoked: 0, skipped: 0 };
+  for (const { status, reason } of recipients) {
+    counts[status === 'skipped' && reason === 'revoked' ? 'revoked' : status]++;
+  }
+  const addressed = counts.acknowledged + counts.pulled + counts.queued;
+  const badges = [];
+  if (checked && addressed) badges.push(deliveryBadge('acknowledged', `Acknowledged ${counts.acknowledged}/${addressed}`));
+  if (counts.pulled) badges.push(deliveryBadge('pulled', `Pulled ${counts.pulled}`));
+  if (counts.queued) badges.push(deliveryBadge('queued', `Queued ${counts.queued}`));
+  if (counts.revoked) badges.push(deliveryBadge('revoked', `Skipped (revoked) ${counts.revoked}`));
+  if (counts.skipped) badges.push(deliveryBadge('skipped', `Skipped (unexpected) ${counts.skipped}`));
+  return badges;
+}
+
 function outgoing(record) {
   const status = element('div', 'outgoing-meta');
   if (record.error) {
@@ -1129,11 +1207,11 @@ function outgoing(record) {
   } else if (record.sending) {
     status.append(icon('clock'), element('span', '', 'Sending…'));
   } else if (record.receipt) {
-    const acknowledged = record.delivery?.recipients?.filter(({ status }) => status === 'acknowledged').length || 0;
     const recipients = record.delivery?.recipients || record.receipt.recipients || [];
-    const label = acknowledged === 0 ? 'Accepted by relay' : `Acknowledged by ${acknowledged} of ${recipients.length}`;
-    status.append(icon('check'), element('span', '', label));
-    status.append(button('Delivery details', null, () => showDelivery(record), 'inline-button'));
+    if (!record.delivery) status.append(deliveryBadge('accepted', 'Accepted by relay'));
+    const details = button('Delivery details', null, () => showDelivery(record), 'inline-button delivery-details-button');
+    details.setAttribute('aria-haspopup', 'dialog');
+    status.append(...deliveryBadges(recipients, Boolean(record.delivery)), details);
   }
   return status;
 }
@@ -1172,17 +1250,22 @@ function renderMessage(record, room, view) {
     message.append(list);
   }
   messageActions(message, record, view.reactions.get(record));
-  if (record.outgoing) message.append(outgoing(record));
+  if (record.outgoing) {
+    if (record.receipt) message.dataset.delivery = record.receipt.request_id;
+    message.append(outgoing(record));
+  }
   return message;
 }
 
-function renderThread(scrollDown = false, preserve = false, jumpTo) {
+function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep = 0, arrival = false } = {}) {
   const thread = $('thread');
-  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 55;
+  const scrollTop = thread.scrollTop;
+  const nearBottom = nearThreadBottom(thread);
   const content = $('thread-content');
   content.replaceChildren();
   const room = currentRoom();
   if (!room) {
+    firstThreadRecord = undefined;
     const empty = emptyState('No room selected', workspace.rooms.length
       ? 'Choose a verified room to view its messages and start composing.'
       : 'Refresh the verified room list or add a room.');
@@ -1190,6 +1273,7 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
       ? button('Show rooms', null, () => $('show-rooms').click(), 'subtle-button')
       : button('Manage rooms', null, openRoomGuide, 'subtle-button'));
     content.append(empty);
+    updateJumpToLatest();
     return;
   }
   if (searchOpen) refreshSenders(room);
@@ -1200,25 +1284,52 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
   renderReply();
   const view = conversation();
   const records = view.messages.filter((record) => {
+    if (filtering && record.record_type !== 'message') return false;
     if (sender !== 'all' && record.sender_instance !== sender) return false;
     if ((filter === 'files' && !record.attachments?.some(validAttachment)) || (filter === 'mentions' && !record.mentioned_me)
       || (filter === 'replies' && !replyOf(record)) || (filter === 'mine' && record.sender_instance !== workspace.self)
       || (filter === 'pinned' && !record.pinned)) return false;
     if (!query) return true;
-    return record.record_type === 'message' && [textFor(record), memberName(recordAuthor(record, room), room),
+    return [textFor(record), memberName(recordAuthor(record, room), room),
       ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
   });
-  if (searchOpen) $('search-count').textContent = filtering ? `${records.length} ${records.length === 1 ? 'match' : 'matches'}` : '';
+  let searchIndex = -1;
+  if (filtering && records.length) {
+    const previousIndex = records.indexOf(searchMatch);
+    searchIndex = previousIndex < 0 ? records.length - 1 : (previousIndex + searchStep + records.length) % records.length;
+  }
+  const shouldScrollToMatch = searchIndex >= 0 && (searchStep !== 0 || searchMatch !== records[searchIndex]);
+  searchMatch = records[searchIndex];
+  $('search-navigation').hidden = !filtering;
+  $('search-previous').disabled = $('search-next').disabled = !filtering || records.length < 2;
+  const searchCount = $('search-count');
+  const position = !filtering ? '' : searchMatch ? `${searchIndex + 1} of ${records.length}` : '0 matches';
+  if (searchCount.textContent !== position) searchCount.textContent = position;
   if (!records.length) {
+    firstThreadRecord = undefined;
     content.append(filtering ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
       : emptyState('No messages yet', 'New messages will appear here while this inbox is open.'));
+    updateJumpToLatest();
     return;
   }
-  if (records.length > messageLimit) {
+  if (arrival && (filtering || !nearBottom)) {
+    const firstIndex = records.indexOf(firstThreadRecord);
+    if (firstIndex >= 0) {
+      const visibleRange = records.length - firstIndex;
+      if (filtering) searchLimit = Math.max(searchLimit, visibleRange);
+      else messageLimit = Math.max(messageLimit, visibleRange);
+    }
+  }
+  if (searchMatch && records.length - searchIndex > searchLimit) {
+    searchLimit = Math.ceil((records.length - searchIndex) / pageSize) * pageSize;
+  }
+  const limit = filtering ? searchLimit : messageLimit;
+  if (records.length > limit) {
     const earlier = element('div', 'system-entry');
     earlier.append(button('Show earlier messages', null, () => {
       const oldHeight = thread.scrollHeight;
-      messageLimit += pageSize;
+      if (filtering) searchLimit += pageSize;
+      else messageLimit += pageSize;
       renderThread(false, true);
       thread.scrollTop = thread.scrollHeight - oldHeight;
     }, 'subtle-button'));
@@ -1228,8 +1339,11 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
   let previous;
   let day;
   let target;
+  let searchTarget;
   const now = new Date().toDateString();
-  for (const record of records.slice(-messageLimit)) {
+  const displayed = records.slice(-limit);
+  firstThreadRecord = displayed[0];
+  for (const record of displayed) {
     const recordDate = new Date(record.at);
     const nextDay = recordDate.toDateString();
     if (day !== nextDay) {
@@ -1265,6 +1379,11 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
     const message = renderMessage(record, room, view);
     group.append(message);
     if (record === jumpTo) target = message;
+    if (record === searchMatch) {
+      message.classList.add('search-match');
+      message.setAttribute('aria-current', 'true');
+      if (shouldScrollToMatch) searchTarget = message;
+    }
     previous = record;
   }
   if (target) {
@@ -1272,7 +1391,10 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
     target.tabIndex = -1;
     target.scrollIntoView({ block: 'center' });
     target.focus({ preventScroll: true });
-  } else if (!preserve && (scrollDown || (nearBottom && !query))) stayAtBottom();
+  } else if (searchTarget) searchTarget.scrollIntoView({ block: 'center' });
+  else if (!filtering && !preserve && (scrollDown || nearBottom)) stayAtBottom();
+  else thread.scrollTop = scrollTop;
+  updateJumpToLatest(arrival);
 }
 
 function detailsSection(title, count) {
@@ -1803,6 +1925,7 @@ async function sendRecord(record, retry = false) {
     if (signal.aborted || !active()) return;
     if (receipt.status === 'accepted') {
       record.receipt = receipt;
+      if (!reactionOf(record)) record.deliveryChecksLeft = 3;
       record.msg_id = receipt.msg_id;
       record.seq = receipt.seq;
       if (retainingHistory()) {
@@ -1868,47 +1991,91 @@ function renderDelivery(record, failure) {
   if (failure) content.append(element('p', '', failure));
   const recipients = record.delivery?.recipients || record.receipt.recipients || [];
   const room = workspace.rooms.find(({ id }) => id === record.room_id);
-  if (!recipients.length) content.append(element('p', '', 'No recipient status is available.'));
-  for (const recipient of recipients) {
-    const person = room?.members.find(({ id }) => id === recipient.instance_id);
-    const name = person ? memberName(person, room) : recipient.instance_id;
-    const row = element('div', 'member');
-    const label = element('div', 'member-label');
-    label.append(element('strong', '', name), element('small', '', recipient.reason?.replaceAll('_', ' ') || recipient.status));
-    row.append(avatar(name, recipient.instance_id, person?.tone), label);
-    content.append(row);
+  const labels = { queued: 'Queued', pulled: 'Pulled', acknowledged: 'Acknowledged' };
+  const reasons = { revoked: 'Revoked', expired: 'Certificate expired', no_prekey: 'No prekey' };
+  if (recipients.length) {
+    const summary = element('div', 'delivery-summary');
+    summary.append(...deliveryBadges(recipients, Boolean(record.delivery)));
+    const list = element('ul', 'delivery-recipients');
+    list.setAttribute('role', 'list');
+    for (const { instance_id, status, reason } of recipients) {
+      const person = room?.members.find(({ id }) => id === instance_id);
+      const name = person?.name || instance_id;
+      const row = element('li', 'member');
+      const label = element('div', 'member-label');
+      label.append(element('strong', '', name));
+      if (person) label.append(element('small', '', instance_id));
+      const state = status === 'skipped' && reason === 'revoked' ? 'revoked' : status;
+      const text = labels[status] ?? (reasons[reason] ? 'Skipped · ' + reasons[reason] : 'Skipped');
+      row.append(avatar(name, instance_id, person?.tone), label, deliveryBadge(state, text));
+      list.append(row);
+    }
+    content.append(summary, list);
+  } else {
+    content.append(element('p', '', 'No recipient status is available.'));
   }
+  const times = element('p', 'delivery-note');
+  if (record.deliveryCheckedAt !== undefined) {
+    const checked = new Date(record.deliveryCheckedAt);
+    const time = element('time', '', checked.toLocaleString());
+    time.dateTime = checked.toISOString();
+    times.append('Last checked ', time);
+  } else times.append('Showing the send receipt.');
   if (record.delivery?.expires_at) {
-    content.append(element('p', '', 'Expires ' + new Date(record.delivery.expires_at * 1000).toLocaleString()));
+    times.append(' · Expires ' + new Date(record.delivery.expires_at * 1000).toLocaleString());
   }
+  content.append(times, element('p', 'delivery-note', 'Acknowledgment tracks delivery to an instance. Read status is unknown.'));
 }
 
-async function refreshDelivery() {
-  const record = viewingDelivery;
-  if (!active() || !record) return;
+// Spend at most one status lookup per idle poll, only for recent sends in this session.
+function checkRecentDelivery() {
+  if (document.hidden || settingsOpen || searchOpen || busy || viewingDelivery || !selected) return;
+  const record = entries.findLast(entry => entry.room_id === selected && entry.deliveryChecksLeft > 0
+    && entry.at > Date.now() - 120000 && !entry.checkingDelivery
+    && (entry.delivery || entry.receipt)?.recipients?.some(r => r.status === 'queued' || r.status === 'pulled'));
+  if (!record) return;
+  record.deliveryChecksLeft--;
+  void refreshDelivery(record);
+}
+
+async function refreshDelivery(record) {
+  if (!active() || !record || record.checkingDelivery) return;
   const signal = apiAbort.signal;
-  $('refresh-delivery').disabled = true;
+  record.checkingDelivery = true;
+  if (viewingDelivery === record) $('refresh-delivery').disabled = true;
   try {
     const result = mode === 'demo' ? {
       expires_at: Math.floor(Date.now() / 1000) + 604800,
       recipients: record.receipt.recipients.map((recipient) => ({ ...recipient, status: 'acknowledged' })),
     } : await api('status', { alias: record.input.alias, requestId: record.input.requestId });
-    if (signal.aborted || !active()) return;
+    if (signal.aborted || !active() || !entries.includes(record)) return;
+    if (mode === 'live' && (result.msg_id !== record.receipt.msg_id || result.seq !== record.receipt.seq)) {
+      throw new Error('Delivery details do not match this message.');
+    }
     record.delivery = result;
+    record.deliveryCheckedAt = Date.now();
     if (viewingDelivery === record) renderDelivery(record);
-    if (selected === record.room_id) renderThread();
+    if (selected === record.room_id) {
+      const meta = $('thread').querySelector('[data-delivery="' + CSS.escape(record.receipt.request_id) + '"] .outgoing-meta');
+      if (meta) {
+        for (const badge of meta.querySelectorAll('.delivery-badge')) badge.remove();
+        meta.prepend(...deliveryBadges(result.recipients, true));
+      }
+    }
   } catch (error) {
     if (!signal.aborted && active() && viewingDelivery === record) renderDelivery(record, error.message);
   } finally {
-    if (!signal.aborted && active()) $('refresh-delivery').disabled = false;
+    record.checkingDelivery = false;
+    if (!signal.aborted && viewingDelivery === record) $('refresh-delivery').disabled = false;
   }
 }
 
 function showDelivery(record) {
   viewingDelivery = record;
+  $('refresh-delivery').disabled = true;
   renderDelivery(record);
   $('delivery-dialog').showModal();
-  void refreshDelivery();
+  void refreshDelivery(record);
 }
 
 function clearRoomActivity(id) {
@@ -1935,11 +2102,15 @@ function applyRooms(data, initial = false) {
     || previousRooms.some(({ id, joined }) => !memberships.has(id) || memberships.get(id) !== joined);
   for (const { id, joined } of data.rooms) {
     if (joined === undefined) continue;
-    if (joinedEpochs.has(id) && joinedEpochs.get(id) !== joined) clearRoomActivity(id);
+    if (joinedEpochs.has(id) && joinedEpochs.get(id) !== joined) {
+      roomAlerts.delete(id);
+      clearRoomActivity(id);
+    }
     joinedEpochs.set(id, joined);
   }
   pruneRetainedHistory(({ room_id }) => !memberships.has(room_id));
   workspace = data;
+  if (changed && alertsEnabled()) renderAlertRooms();
   verifiedAt = Date.now();
   const lostSelection = selected !== undefined && !currentRoom();
   if (lostSelection) {
@@ -2556,12 +2727,12 @@ async function poll() {
           if (entry.record_type === 'message' && !reactionOf(entry) && (document.hidden || settingsOpen || selected !== record.room_id)) {
             entry.unread = true;
             if (entry.mentioned_me) entry.mentionUnread = true;
-            notifyArrival();
+            notifyArrival(entry);
           }
           remember(entry);
           if (entry.record_type === 'message') pendingReceived = entry;
           if (selected === record.room_id) {
-            renderThread();
+            renderThread(false, false, { arrival: entry.record_type === 'message' && !reactionOf(entry) });
             renderDetails();
           }
           renderRooms();
@@ -2572,6 +2743,7 @@ async function poll() {
     }
     ack = next;
     if (next) delay = 180;
+    if (!next && !record && !partial) checkRecentDelivery();
     pollFailures = 0;
     inboxCheck = partial ? 'projects' : 'ready';
     connection(partial ? 'Relay connected · project rooms unavailable'
@@ -2829,9 +3001,22 @@ async function start() {
 $('confirm-access').addEventListener('click', confirmAccess);
 $('confirm-lock').addEventListener('click', () => lock());
 $('room-query').addEventListener('input', renderRooms);
-$('message-query').addEventListener('input', () => renderThread());
+$('message-query').addEventListener('input', resetSearchResults);
+$('message-query').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || $('search-next').disabled) return;
+  event.preventDefault();
+  renderThread(false, true, { searchStep: event.shiftKey ? -1 : 1 });
+});
+$('search-previous').onclick = () => renderThread(false, true, { searchStep: -1 });
+$('search-next').onclick = () => renderThread(false, true, { searchStep: 1 });
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
 $('close-search').addEventListener('click', () => openSearch(false));
+$('thread').addEventListener('scroll', () => updateJumpToLatest());
+$('jump-latest').onclick = () => {
+  $('thread').focus({ preventScroll: true });
+  stayAtBottom();
+  updateJumpToLatest();
+};
 $('mentions-toggle').addEventListener('click', () => {
   $('mentions-dialog').showModal();
   renderRooms();
@@ -2915,7 +3100,7 @@ $('delivery-dialog').addEventListener('close', () => {
   viewingDelivery = undefined;
   $('delivery-content').replaceChildren();
 });
-$('refresh-delivery').addEventListener('click', refreshDelivery);
+$('refresh-delivery').addEventListener('click', () => refreshDelivery(viewingDelivery));
 $('attach').addEventListener('click', () => { if (currentRoom()) $('file-input').click(); });
 $('file-input').addEventListener('change', addFiles);
 $('dismiss-attachment-errors').addEventListener('click', () => {
