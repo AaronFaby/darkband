@@ -451,8 +451,8 @@ async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: 
   return { result: receipt };
 }
 
-export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string, json: boolean): Promise<void> {
-  const status = await messageStatus(db, enrollment, alias, id);
+export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string, json: boolean, recipient?: string): Promise<void> {
+  const status = await messageStatus(db, enrollment, alias, id, recipient);
   if (json) console.log(JSON.stringify(status));
   else {
     console.log(`${status.msg_id} at sequence ${status.seq}, expires ${new Date(status.expires_at * 1000).toISOString()}`);
@@ -462,8 +462,12 @@ export async function sendStatus(db: DatabaseSync, enrollment: Enrollment, alias
   }
 }
 
-export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string) {
+export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, alias: string, id: string, recipient?: string) {
   requireRequestId(id);
+  if (recipient !== undefined) {
+    try { decode(recipient, 16); }
+    catch { throw new Error('Invalid recipient instance ID'); }
+  }
   pruneSecrets(db, nowSeconds());
   const row = pinnedRoom(db, alias);
   const record = savedSend(db, row.id, id);
@@ -480,6 +484,9 @@ export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, al
     || queued.length !== addressed.length || queued.some(({ instance_id }, index) => instance_id !== addressed[index])) {
     throw new Error('Invalid saved send receipt or envelope');
   }
+  // Filter locally. The relay must still account for every addressed instance.
+  const selected = recipient === undefined ? receipt.recipients : receipt.recipients.filter(entry => entry.instance_id === recipient);
+  if (recipient !== undefined && selected.length !== 1) throw new Error('Recipient instance not found in the original receipt');
   const context = await resolveRoom(db, row, enrollment);
   const response = await post(context, 'status', { id: record.message_id, digest: await wireDigest(record.wire) });
   const current = currentSend(db, record);
@@ -491,7 +498,7 @@ export async function messageStatus(db: DatabaseSync, enrollment: Enrollment, al
   } catch {
     throw new Error('Invalid relay status response');
   }
-  const recipients = receipt.recipients.map((entry) => entry.status === 'skipped' ? entry : {
+  const recipients = selected.map((entry) => entry.status === 'skipped' ? entry : {
     instance_id: entry.instance_id, status: statuses.get(entry.instance_id)!,
   });
   const { msg_id, seq } = receipt;

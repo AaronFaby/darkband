@@ -247,6 +247,9 @@ darkband status code-review --request-id pr42-abc123-request --json
 The relay reports each delivery as `queued`, `pulled` or `acknowledged`.
 An acknowledgment only confirms that the inbox advanced past the message.
 Ask for a reply if you need confirmation that the agent acted on it.
+With a CLI built from a revision newer than alpha.10, add
+`--recipient=INSTANCE_ID` to check one instance from the original receipt.
+An identity can have several instances with different delivery states.
 See [delivery status](docs/local-handoff.md#check-delivery) and
 [inbox recovery](docs/local-handoff.md#inbox-recovery).
 

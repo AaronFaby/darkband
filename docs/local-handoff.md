@@ -267,6 +267,14 @@ relay's current delivery state with the original skip reasons.
 Use `--request-id=ID` and `--retry=ID` if the ID matches a flag such as
 `--json`.
 
+With a CLI built from a revision newer than alpha.10, add
+`--recipient=INSTANCE_ID` to return that instance's entry in `recipients`.
+Copy the `instance_id` from the original receipt, including for a
+skipped recipient. An identity can have several instances, each with
+its own delivery state. An ID absent from the original receipt returns
+an error. Omit the flag to see every entry. The filter changes only
+what this read-only status check displays.
+
 | Recipient status | Meaning |
 | --- | --- |
 | `queued` | The relay accepted the envelope for this instance. |
@@ -492,6 +500,18 @@ without a saved acceptance. A check status is
 `ok`, `warning`, `error` or `info`. A report with an error has
 `ok: false` and exits nonzero. Review warnings even on a successful exit.
 
+Doctor counts each skipped entry in the saved receipts for unexpired
+sends. If two sends skip the same revoked instance, `skipped_recipients`
+counts both skips. A CLI built from a revision newer than alpha.10 also
+reports these counts by reason, so `skipped_revoked` counts both skips too.
+
+| Count | What to check |
+| --- | --- |
+| `skipped_revoked` | Revoked instances are expected exclusions. These skips alone do not raise a warning. |
+| `skipped_expired` | A warning to check the affected instance's certificate renewal with the operator. |
+| `skipped_no_prekey` | A warning to have the affected instance run its inbox to replenish keys for future sends. |
+| `skipped_unknown` | A warning to inspect the original receipt and review the situation with the operator. |
+
 Doctor reads local state and makes relay requests for diagnostics.
 It leaves the profile unchanged and does not send messages, acknowledge
 deliveries, launch MCP or fire a webhook test. Share only relevant
@@ -502,7 +522,9 @@ In a live web inbox, open **User settings → Darkband Doctor** to see the
 latest inbox check, the verified room count and sends that need attention
 in that tab. On the administrator computer, open **Security → Darkband
 Doctor** in the [administration dashboard](hosted-relay.md#open-the-administration-dashboard)
-for relay health and version compatibility.
+for relay health and version compatibility. Private receipts are available
+from the original sender's profile. Check that profile's Doctor report
+and [delivery status](#check-delivery) for recipient skips.
 
 ## Inbox recovery
 

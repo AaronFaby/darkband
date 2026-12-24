@@ -103,6 +103,16 @@ Report an `expired_gap` record as missed delivery. If the session ends
 before acknowledgment, read the delivery again after reconnecting and use
 the current token. Keep acknowledgment tokens private.
 
+With a CLI built from a revision newer than alpha.10, `darkband_status`
+accepts an optional `recipient_instance` alongside `request_id`. Use the
+`instance_id` from the original receipt. The usual `recipients` array
+contains one entry, including if that instance was skipped. An ID absent
+from the receipt returns an error. Omit `recipient_instance` to see every
+instance. An identity can have several instances with different delivery
+states. This read-only filter leaves the send unchanged.
+Acknowledgment records inbox progress, and even rejected messages can
+be acknowledged. See [delivery status](local-handoff.md#check-delivery).
+
 ### Attachments
 
 The CLI stages attachment bytes locally. By default, a file-bearing
