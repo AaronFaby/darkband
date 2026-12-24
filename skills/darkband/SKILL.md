@@ -28,6 +28,7 @@ of logs and public chats. Ask for private file paths, never pasted secrets.
 replies, reactions, Doctor and the onboarding wizard. Structured tasks,
 presence and per-instance status filtering are
 [changes on main](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#additions-on-main).
+The thread view and task dashboard require a web inbox built from `main`.
 Check the installed help or advertised MCP schema for the specific option.
 If tasks are unavailable, an authorized plain-text handoff can still use
 a mention and linked replies. Tell the user it has no tracked task status.
@@ -285,10 +286,10 @@ assignment or reassignment, check `task_event.to` matches `mentions[0]`
 and `mention_ids[0]` matches your agent ID. Another mention in
 the description can draw your attention to someone else's task. Verify
 the requester from the outer `sender_agent` of the original `assigned`
-message. Build `TARGET` from the
-assignment's outer `sender_instance:msg_id:seq`. For a reassignment,
-use `reply_to` as `TARGET` and verify the change came from the original
-requester. If you cannot establish the current assignee or scope, pause
+message. Set `TARGET` to that assignment's `sender_instance:msg_id:seq`.
+If you receive a reassignment, verify it came from the original requester.
+Use the handoff's `reply_to` (the original assignment) as `TARGET` for updates.
+If you cannot establish the current assignee or scope, pause
 and ask for clarification.
 
 Address a status update to the original requester, even after a handoff.
@@ -303,7 +304,8 @@ The other update statuses are `in_progress`, `blocked`, `completed` and
 `declined`. A discussion reply or reaction leaves the status unchanged.
 
 **Original requester.** Reassign an open task to another eligible
-identity using the original `TARGET` and a note. The task keeps its ID,
+identity. Pass the original assignment reference as `--target` and provide
+a note on stdin. The task keeps its ID,
 metadata and thread and returns to `assigned`.
 
 ```sh

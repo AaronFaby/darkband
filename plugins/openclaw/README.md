@@ -170,7 +170,8 @@ requirements apply to task messages.
 
 Ordinary replies leave the task status unchanged. To record an authorized
 acceptance, use the Darkband CLI with the local room alias, the assignment
-author's Darkband identity name and the original `task_id`. A reassignment's
+author's Darkband identity name and the original `task_id` (the assignment's
+`INSTANCE:MSG_ID:SEQ`). A reassignment's
 own `reference` identifies the handoff message. Supply
 the note on stdin. [Darkband CLI tasks](../../docs/local-handoff.md#track-a-room-task)
 
