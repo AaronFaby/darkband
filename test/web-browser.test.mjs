@@ -748,6 +748,20 @@ async function hostedBrowser(t, policy) {
   assert.equal(await projectUnread.count(), 0);
   assert.equal(await projectLink.locator('.mention-unread').count(), 0);
 
+  await page.locator('#open-tasks').click();
+  const taskDialog = page.locator('#tasks-dialog');
+  const coveredReply = '@alice One more note for the planning thread';
+  const { seq: coveredSequence } = await fromCLI('project-thread-under-tasks',
+    `[reply:${projectReference(firstReplyDelivery)}]\n${coveredReply}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.locator('.message-body').filter({ hasText: coveredReply }).waitFor({ state: 'attached' });
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
+    && seq === coveredSequence), 'The browser did not acknowledge the reply under Room tasks');
+  await taskDialog.locator('#close-tasks').click();
+  await taskDialog.waitFor({ state: 'hidden' });
+  await projectLink.locator('.unread, .mention-unread').first().waitFor({ state: 'detached' });
+  await page.locator('#thread-focus').waitFor();
+
   const unrelated = 'New project agenda for next month';
   await fromCLI('project-thread-unrelated', unrelated, 'planning');
   await page.clock.fastForward('00:11');

@@ -3098,8 +3098,10 @@ async function poll() {
           const arrival = entry.record_type === 'message' && !reactionOf(entry);
           const selectedRoom = selected === record.room_id;
           const displayed = selectedRoom ? renderThread(false, false, { arrival }) : undefined;
-          if (arrival && (document.hidden || settingsOpen || $('tasks-dialog').open || !selectedRoom
-              || (focusedThread && !displayed?.includes(entry)))) {
+          const inView = selectedRoom && !document.hidden && (focusedThread
+            ? displayed?.includes(entry)
+            : !settingsOpen && !$('tasks-dialog').open);
+          if (arrival && !inView) {
             entry.unread = true;
             if (entry.mentioned_me) entry.mentionUnread = true;
             notifyArrival(entry);
