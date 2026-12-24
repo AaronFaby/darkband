@@ -32,7 +32,7 @@ const ENROLL_CONTEXT = 'asm/v1/enroll';
 const ROOM_CONTEXT = 'asm/v1/membership';
 const REQUEST_CONTEXT = 'asm/v1/request';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const operations = new Set(['files', 'publish', 'claim', 'send', 'pull', 'ack', 'status', 'session-ack', 'session-reset', 'events', 'rooms', 'membership', 'webhook']);
+const operations = new Set(['files', 'publish', 'claim', 'send', 'pull', 'ack', 'status', 'session-ack', 'session-reset', 'events', 'rooms', 'membership', 'webhook', 'presence']);
 
 export function encode(bytes: Uint8Array): string {
   requireBytes(bytes, undefined, 'Bytes to encode');

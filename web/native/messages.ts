@@ -1,3 +1,4 @@
+import { presenceSnapshot } from '../../src/presence.ts';
 import { FileDeliveryError, validFileChoice } from '../../src/room-inbox.ts';
 import { historyView, validChange, validIdleMinutes } from '../../src/history.ts';
 import { changeHistory, pruneHistory } from './history.ts';
@@ -9,7 +10,7 @@ import { AccessDenied, BrowserResponseError, type Access } from './access.ts';
 import { ProjectUnavailable, projectAgent, projectIdentifier, projectListing, publishMembership, readProjectInvite, verifiedProject, verifyProjectInvite, type ProjectPin } from './projects.ts';
 import { confirmDelivery, ensurePrekeys, inbox, type PollState, ReceiveCapacityError } from './room-inbox.ts';
 import { send, status } from './room-send.ts';
-import { type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, pruneReceiveState,
+import { post, type Context, MessageError, type MessageState, nowSeconds, positiveSequence, prune, pruneReceiveState,
   requireCurrent } from './room-state.ts';
 
 const mainAlias = 'main';
@@ -493,6 +494,16 @@ export function createClient(access: Access) {
         }
         if (failure) throw failure;
         return { record: null, unavailableProjects: unavailableIds() };
+      }
+      if (action === 'presence') {
+        const { alias } = request(input, ['alias']);
+        if (typeof alias !== 'string' || !validAlias.test(alias)) throw new MessageError('Invalid request');
+        const id = alias === mainAlias ? main.room.id : Object.keys(pins).find(id => pins[id].alias === alias);
+        if (!id) throw new MessageError('No room is pinned under that alias.');
+        const context = await resolve(id);
+        const result = await presenceSnapshot(context.room, context.own, await post(context, 'presence', {}), nowSeconds());
+        requireCurrent(context);
+        return result;
       }
       if (action === 'send' || action === 'status') {
         const data = action === 'send'

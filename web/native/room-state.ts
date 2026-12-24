@@ -60,7 +60,7 @@ export function requireCurrent({ access, room, own }: Context) {
   if (now >= room.cutoff) throw new MessageError('The signed revocation list has expired. Try again shortly.', 503);
 }
 
-type Operation = 'files' | 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'rooms' | 'membership';
+type Operation = 'presence' | 'files' | 'publish' | 'claim' | 'send' | 'status' | 'pull' | 'ack' | 'session-ack' | 'rooms' | 'membership';
 export async function post(context: Context, operation: Operation, input: object, at = nowSeconds()) {
   requireCurrent(context);
   const { access, room } = context;

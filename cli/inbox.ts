@@ -10,6 +10,7 @@ import { verifyPrekey, type PrekeyKind } from '../src/crypto/prekey.ts';
 import { recipientEligibility } from '../src/directory.ts';
 import { decode, encode } from '../src/local.ts';
 import { mentionFields } from '../src/mentions.ts';
+import { PRESENCE_SECONDS, type Availability } from '../src/presence.ts';
 import { memberSince } from '../src/membership.ts';
 import { discardSessionAck, expiredGap, needsSessionAck, openDelivery, receiveFiles, prepareDelivery, readDelivery, sameDelivery,
   sessionAckSenders, verifyPendingSender, type Delivery, type WireDelivery } from '../src/room-inbox.ts';
@@ -394,7 +395,8 @@ export async function resetSession(db: DatabaseSync, enrollment: Enrollment, ali
   await expectOK(context, 'session-reset', signControl(context, 'reset', sender, sessionId));
 }
 
-export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean, mentionsOnly = false, decline?: string): Promise<void> {
+export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enrollment, follow: boolean, mentionsOnly = false, decline?: string,
+  share?: { roomId: string; state: Availability }): Promise<void> {
   const lock = lockInbox(workspace);
   let events: RoomEvents | undefined;
   try {
@@ -402,6 +404,8 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
     const countRooms = db.prepare('SELECT COUNT(*) AS count FROM rooms');
     const dataVersion = db.prepare('PRAGMA data_version');
     const resumed = new Set<string>();
+    let reportAt = 0;
+    let presenceFailed = false;
     const lastRefill = new Map<string, number>();
     const unavailable = new Set<string>();
     for (;;) {
@@ -445,6 +449,23 @@ export async function inbox(db: DatabaseSync, workspace: string, enrollment: Enr
           if (!context.directory || !follow || handled || nowSeconds() - (lastRefill.get(room.id) ?? 0) >= 60) {
             await refill(db, context);
             lastRefill.set(room.id, nowSeconds());
+          }
+          if (follow && share?.roomId === room.id) {
+            const now = nowSeconds();
+            if (now >= reportAt) {
+              reportAt = now + PRESENCE_SECONDS / 2;
+              try {
+                const result = await post(context, 'presence', { state: share.state, epoch: context.room.membership?.epoch ?? 1 });
+                if (result?.ok !== true) throw new Error('Invalid presence acknowledgment');
+                if (presenceFailed) console.error('Room presence sharing resumed.');
+                presenceFailed = false;
+              } catch {
+                // Optional metadata must never block an inbox on an older or unavailable relay.
+                if (!presenceFailed) console.error('Could not share room presence. Continuing inbox delivery and retrying later.');
+                presenceFailed = true;
+              }
+            }
+            recheckAt = Math.min(recheckAt, reportAt);
           }
           if (events?.connected) {
             const { expiresAt } = certificateMetadata(context.room.peers[context.own].chain.instance);

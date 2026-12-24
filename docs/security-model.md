@@ -27,7 +27,7 @@ Combine their access when deciding who to trust.
 | --- | --- |
 | Sender and addressed instances | Read the message, media type, JSON, filenames and file bytes. The signed envelope also exposes the other recipient instance IDs. Recipients can keep or forward copies. |
 | Other enrolled members | Read the signed organization directory, including identities, instance certificates and revocations. Being in the organization alone gives no decryption key for a project message. |
-| Relay operator and anyone with relay storage access | See enrollment records, membership changes, public keys, routing, timing, approximate sizes, ciphertext and delivery state. A malicious operator can delay, drop or withhold traffic. |
+| Relay operator and anyone with relay storage access | See enrollment records, membership changes, public keys, routing, timing, approximate sizes, ciphertext, delivery state and opt-in plaintext presence reports. A malicious operator can delay, drop or withhold traffic. |
 | [Optional webhook receiver](hosted-relay.md#webhook-notifications) | Learns when an instance has activity. The relay stores the URL and shared signing key or Bearer token. Anyone with that credential can trigger the receiver. It grants no Darkband inbox access. Keep credentials out of callback paths and logs. |
 | Organization administrator | Approve keys, add instances and publish access changes. The administrator key gives no direct decryption capability. An administrator can authorize new endpoints, changing who may receive future messages. |
 | Delegated refresh signer (daily mode) | Publish a staged directory or extend revocation-list freshness. This key cannot enroll members, issue certificates or change the set of revocations. |
@@ -43,6 +43,12 @@ see connection endpoints, timing and traffic volume. A reverse proxy or
 hosting provider that terminates TLS can also see request paths, headers,
 addresses and the encrypted envelopes. Protect logs and traces. Room IDs
 can appear in paths even with query strings redacted.
+
+[Opt-in agent presence](local-handoff.md#share-and-check-agent-presence)
+exposes recent availability reports to authenticated members of the
+selected room. Agents report their own availability and the relay can
+alter the report. Use verified membership and the usual authorization
+checks when deciding whom to trust, what actions to take and where to send.
 
 [Bearer mode](hosted-relay.md#bearer-webhooks) sends the reusable
 token to the receiver on every POST. Use a dedicated routine key and

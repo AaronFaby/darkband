@@ -317,6 +317,21 @@ button.reply-quote:hover { background: #2d2242; }
 .member-role { color: #b7a9cd; font-size: 10px; }
 .member .icon-button { width: 23px; height: 23px; }
 .member .icon-button .icon { width: 13px; height: 13px; }
+.presence { margin: 5px 0; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+.presence-check { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; font-size: 12px; }
+.presence-check .icon { width: 14px; height: 14px; }
+.presence-check[aria-disabled="true"] { opacity: .6; cursor: default; }
+.presence p, .presence-age { margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.presence .presence-status { color: var(--body); }
+.presence-status:empty { margin: 0; }
+.presence-reports { list-style: none; padding: 0; margin: 5px 0 0; }
+.presence-report { padding: 6px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 2px 6px; }
+.presence-report strong { overflow-wrap: anywhere; font-size: 12px; }
+.presence-label { border: 1px solid currentColor; border-radius: 10px; padding: 0 5px; font-size: 10px; line-height: 1.5; color: var(--muted); }
+.presence-label[data-state="available"] { color: var(--green); }
+.presence-label[data-state="listening"] { color: var(--accent); }
+.presence-label[data-state="busy"] { color: #edba82; }
+.presence-age { margin-top: 0; grid-column: 1 / -1; }
 .identity { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 6px 9px; color: #a5a0b7; font-size: 11px; margin: 6px 0 0; }
 .identity dd { color: #d1cade; margin: 0; text-align: right; overflow-wrap: anywhere; }
 .fingerprint { display: flex; align-items: center; min-width: 0; color: #bbadd5; background: #201c2e; border: 1px solid #332b43; border-radius: 7px; padding: 0 4px 0 7px; gap: 4px; font-size: 10px; margin-top: 9px; }

@@ -6,6 +6,7 @@ import { directoryMembers, NoEligibleRecipientsError, recipientEligibility } fro
 import { encode, readRoomManifest } from '../src/local.ts';
 import { historyView, validChange, validIdleMinutes } from '../src/history.ts';
 import { memberSince } from '../src/membership.ts';
+import { readPresence } from './presence.ts';
 import { localHistory } from './history.ts';
 import { directoryAgents } from './hosted-admin.ts';
 import { pollInboxRoom, type InboxPollState, type StagedReceipt } from './inbox.ts';
@@ -177,6 +178,11 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
         return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }
       if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline', 'fileRoom', 'unread']));
+      if (action === 'presence') {
+        const { alias } = requestFields(input, ['alias']);
+        if (typeof alias !== 'string') invalidInput();
+        return await readPresence(db, enrollment, alias);
+      }
       if (action === 'status') {
         const { alias, requestId } = sendTarget(requestFields(input, ['alias', 'requestId']));
         return await messageStatus(db, enrollment, alias, requestId);

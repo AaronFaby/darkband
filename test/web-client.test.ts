@@ -24,6 +24,20 @@ type Delivery = {
   ack?: string;
 };
 
+test('local web presence is read-only and does not move the room cursor', async (t) => {
+  const [author, reviewer] = await fixture(t);
+  const client = createWebClient(reviewer.db, reviewer.context.enrollment);
+  const cursor = () => reviewer.db.prepare('SELECT cursor FROM rooms WHERE alias = ?').get(alias)?.cursor;
+  const before = cursor();
+  await assert.rejects(client('presence', { alias, state: 'busy' }), WebClientError);
+  assert.deepEqual(await client('presence', { alias }), { room_id: author.context.room.id, reports: [] });
+  const context = { ...author.context, refreshedAt: nowSeconds() };
+  assert.deepEqual(await post(context, 'presence', { state: 'available', epoch: 1 }), { ok: true });
+  const result = await client('presence', { alias }) as { reports: { name: string; state: string }[] };
+  assert.deepEqual(result.reports.map(({ name, state }) => [name, state]), [['author', 'available']]);
+  assert.equal(cursor(), before);
+});
+
 test('web inbox replays staged records until confirmed and recovers a lost relay acknowledgment', { timeout: 90_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const send = createWebClient(author.db, author.context.enrollment);
