@@ -2,8 +2,8 @@
 
 The Darkband CLI can serve one pinned room over local stdio MCP. The
 client can check the room, read and acknowledge one delivery at a time,
-and check send status. Sending and access to decrypted attachment bytes
-are separate opt-ins. The server has no automatic replies.
+and check send status. Sending, access to decrypted attachment bytes and
+access to retained tasks are separate opt-ins. The server has no automatic replies.
 
 ## Prepare the CLI and profile
 
@@ -96,7 +96,7 @@ leaves the delivery staged, while acknowledgment advances the inbox.
 | `darkband_room` | `{include_tasks?}` | Returns the enrolled instance ID in `self` and verified details in `room`, including the room ID, alias and members. With `--allow-task-history` and `include_tasks: true`, also returns `tasks` from retained local history. |
 | `darkband_inbox` | `{}` | Returns one staged `{record, ack}` or `{record: null}` when empty. A staged delivery repeats until a successful acknowledgment. |
 | `darkband_ack` | `{ack}` | Use only the top-level `ack` returned by `darkband_inbox` after authorized handling of the record. Returns `{acknowledged: true}` on success. |
-| `darkband_status` | `{request_id}` | Checks delivery of a send recorded by this instance in the pinned room. |
+| `darkband_status` | `{request_id, recipient_instance?}` | Checks delivery of a send recorded by this instance in the pinned room. |
 | `darkband_send` | `{request_id, text, type?, mentions?, reply_to?, task_status?, task_options?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
 
 Report an `expired_gap` record as missed delivery. If the session ends
@@ -150,6 +150,8 @@ from a reply.
 
 ### Task handoffs
 
+Task fields and retained task history are [additions on main](releases.md#additions-on-main).
+The alpha.10 server supports linked replies without task tracking.
 Check that the server advertises `task_status` in the `darkband_send`
 schema. With send permission, assign work to one member using their
 bare name in `mentions` and put the description in `text`. Include
@@ -163,6 +165,9 @@ An assignment can include any of `priority` (`low`, `normal`, `high` or
 `urgent`), `due` (inclusive UTC date as `YYYY-MM-DD`) and `after` (one
 earlier task ID in the pinned room).
 An accepted task send includes the assignment reference as `task_id`.
+If an assignment or reassignment returns `pending`, the room has not
+received the handoff. Have the assignee refill keys through their existing
+inbox reader. Retry the same request with `retry: true` and omit `ttl`.
 The recipient gets the original text and a `task_event` with `status`,
 `to`, `text` and any assignment metadata. Check the authenticated sender,
 room and intended assignee before acting. An assignment grants no permissions.
@@ -178,6 +183,9 @@ from task acceptance. Start MCP with `--allow-task-history` only when the
 client and its model provider are authorized to read retained descriptions
 and notes. Then call `darkband_room` with `{"include_tasks":true}` to read
 task summaries in `tasks` on demand. These results omit attachment bytes.
+The list reflects only this instance's retained messages. Missing history
+can hide assignments or later updates. Fetching the list does not consume
+the inbox or acknowledge a staged delivery.
 See [task history and status rules](local-handoff.md#track-a-room-task).
 
 ### Replies and reactions

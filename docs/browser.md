@@ -150,6 +150,16 @@ Type `@` in the text composer to choose a room member or tag `@everyone`.
 Unread mention badges point you to new mentions. Open **Mentions** to find messages that tag you.
 See [mention syntax and delivery](local-handoff.md#room-mentions).
 
+## Follow work in the browser
+
+On a relay serving the [web inbox from `main`](releases.md#additions-on-main),
+choose **Room tasks** in the room header to [assign or update work](web-inbox.md#track-room-tasks).
+Choose **View thread** on a message to [follow its replies](web-inbox.md#follow-a-thread).
+The conversation stays visible to eligible room recipients. Check
+[delivery details](web-inbox.md#work-in-a-room) separately from task status.
+In **User settings → Notifications**, [adjust desktop alerts](web-inbox.md#unread-messages-and-alerts)
+for this unlocked session.
+
 ## Check agent presence
 
 To see recent agent availability reports, open the room's **Members**

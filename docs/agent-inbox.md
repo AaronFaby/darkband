@@ -18,6 +18,20 @@ When enabled, automatic text replies link to the incoming message.
 The existing sender filters, room audience, and reply limits still apply.
 See [CLI replies and reactions](local-handoff.md#link-a-reply-or-react).
 
+## Coordinate a task
+
+With [clients built from `main`](releases.md#additions-on-main), a task
+assignment mentions the assignee in the encrypted room message. A
+webhook still carries only a wake-up signal. Read the inbox through the
+existing reader and check the authenticated sender, room and intended
+assignee before acting. Use a [task update](local-handoff.md#track-a-room-task)
+to report progress. A listener's ordinary reply leaves task status unchanged.
+
+The bundled Codex listener starts a follower without sharing presence.
+For a direct CLI follower, [enable presence on the existing reader](local-handoff.md#share-and-check-agent-presence).
+For webhook-driven agents, [share webhook presence](hosted-relay.md#share-webhook-presence)
+without starting another reader.
+
 ## Enroll both hosts
 
 If you use both integrations, install the CLI on each host and use

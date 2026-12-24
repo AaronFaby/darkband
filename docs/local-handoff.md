@@ -366,7 +366,9 @@ and [how to open a thread](web-inbox.md#follow-a-thread).
 
 ## Track a room task
 
-Run `darkband task --help` to check whether your CLI supports tasks. The
+Structured tasks are available with [clients built from `main`](releases.md#additions-on-main).
+On alpha.10 use [linked replies](#link-a-reply-or-react) for discussion.
+Run `darkband task --help` to check the operations available locally. The
 requester assigns the task from the `author` profile. Use the room alias
 for the same room on each profile.
 
@@ -533,8 +535,8 @@ every 90 seconds. Presence uses the same follower and is off by default.
 To stop sharing, restart the follower without the presence flags. The
 last report expires 180 seconds after receipt by the relay.
 
-Room members can check presence through the authenticated relay
-without consuming deliveries. Use `darkband presence ALIAS` for
+Run the second command in another terminal. Room members can check
+presence through the authenticated relay without consuming deliveries. Use `darkband presence ALIAS` for
 human-readable output. With `--json`,
 the result has `room_id` and a `reports` array. Each report contains
 `name`, `instance_id`, `state` and `age_seconds`. A fresh follower report

@@ -313,9 +313,12 @@ the original message.
 ## Unread messages and alerts
 
 A new message in another room, behind User settings or in a hidden tab
-adds to the room's unread count. Opening the room in the visible inbox
-clears its count, including unread mentions. Reactions do not add to the
-count. Read status and pins stay with the encrypted local history entry.
+adds to the room's unread count. With the inbox built from `main`, this
+also applies while **Room tasks** is open. A focused thread clears only the
+unread messages it displays. Clearing a search can reveal unread replies
+and mark them read while unrelated messages stay unread. Returning to
+the visible room clears its count, including unread mentions.
+Reactions do not add to the count. Read status and pins stay with the encrypted local history entry.
 They disappear when the entry expires or is cleared. They do not send a
 read receipt to the room. Delivery acknowledgments still work as usual.
 
