@@ -697,7 +697,7 @@ async function hostedBrowser(t, policy) {
   await page.locator('#mentions-dialog .mention-result').filter({ hasText: projectIncoming }).click();
   await page.locator('#thread-content .mention-jump mark.mention').filter({ hasText: '@alice' }).waitFor();
   await page.locator('#thread-content').getByText(projectReply, { exact: true }).waitFor();
-  assert.equal(await projectLink.locator('.unread, .mention-unread').count(), 0);
+  await projectLink.locator('.unread, .mention-unread').first().waitFor({ state: 'detached' });
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
 
@@ -1450,7 +1450,9 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
   const filter = page.locator('#message-filter');
   const sender = page.locator('#sender-filter');
   const query = page.locator('#message-query');
+  const option = await sender.locator('option').first().elementHandle();
   await filter.selectOption('pinned');
+  assert.ok(await option.evaluate(node => node.isConnected));
   await sender.selectOption({ label: 'Jules Park' });
   await query.fill('north-ridge-handoff.md');
   assert.equal(await thread.locator('.message').count(), 1);
@@ -1880,13 +1882,20 @@ test('live inbox keeps private pins in local history and sends content-free desk
     && response.request().postDataJSON()?.ack);
   await page.clock.fastForward(500);
   await assertLocalApiResponse(await acknowledgment);
-  const markedRead = page.waitForResponse(response => response.url().endsWith('/api/history')
-    && response.request().postDataJSON()?.mark?.through);
+  const badge = page.locator('#rooms .unread');
+  await badge.waitFor({ state: 'attached' });
+  await page.route('**/api/history', route => route.fulfill({ status: 500, json: { error: 'Write failed' } }), { times: 1 });
   await page.evaluate(() => {
     delete document.hidden;
     document.dispatchEvent(new Event('visibilitychange'));
   });
+  await page.locator('#toast').filter({ hasText: 'Could not save read status' }).waitFor();
+  assert.deepEqual(await badge.allTextContents(), ['1']);
+  const markedRead = page.waitForResponse(response => response.url().endsWith('/api/history')
+    && response.request().postDataJSON()?.mark?.through);
+  await page.locator('#rooms [aria-current="true"]').click();
   await assertLocalApiResponse(await markedRead);
+  await badge.waitFor({ state: 'detached' });
   const message = page.locator('#thread-content .message').filter({ hasText: body });
   const pinSaved = page.waitForResponse(response => response.url().endsWith('/api/history')
     && response.request().postDataJSON()?.mark?.pinned);

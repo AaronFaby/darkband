@@ -421,25 +421,27 @@ function notifyArrival() {
   }
 }
 
-function markVisibleRoom() {
+async function markVisibleRoom() {
   const room = currentRoom();
   if (!room || document.hidden || settingsOpen || mode !== 'live') return;
-  let through = 0;
-  for (const entry of entries) {
-    if (entry.room_id !== room.id || !entry.unread || entry.joined !== room.joined) continue;
-    delete entry.unread;
-    delete entry.mentionUnread;
-    through = Math.max(through, entry.seq);
-  }
-  if (!through) return;
-  unread.delete(room.id);
-  renderRooms();
+  const visible = entries.filter(entry => entry.unread && entry.room_id === room.id && entry.joined === room.joined);
+  if (!visible.length) return;
   if (retainingHistory()) {
     const signal = apiAbort.signal;
-    void api('history', { mark: { room_id: room.id, joined: room.joined, through } }).catch(() => {
-      if (!signal.aborted) toast('Could not save read status. Unread indicators may return.');
-    });
+    const through = Math.max(...visible.map(entry => entry.seq));
+    try {
+      await api('history', { mark: { room_id: room.id, joined: room.joined, through } });
+    } catch {
+      if (!signal.aborted) toast('Could not save read status. Reopen the room to retry.');
+      return;
+    }
+    if (signal.aborted) return;
   }
+  for (const entry of visible) {
+    delete entry.unread;
+    delete entry.mentionUnread;
+  }
+  renderRooms();
 }
 
 async function togglePin(record) {
@@ -528,15 +530,19 @@ $('gallery-more').onclick = () => {
 
 function refreshSenders(room) {
   const filter = $('sender-filter');
-  const selectedSender = filter.value;
   const senders = new Map(room.members.map(member => [member.id, memberName(member, room)]));
   for (const entry of roomEntries()) {
     if (entry.sender_instance && !senders.has(entry.sender_instance)) {
       senders.set(entry.sender_instance, memberName(recordAuthor(entry, room), room));
     }
   }
-  filter.replaceChildren(new Option('All senders', 'all'));
-  for (const [id, name] of senders) filter.append(new Option(name, id));
+  const options = [['all', 'All senders'], ...senders];
+  if (filter.options.length === options.length && options.every(([id, name], index) => {
+    const option = filter.options[index];
+    return option.value === id && option.textContent === name;
+  })) return;
+  const selectedSender = filter.value;
+  filter.replaceChildren(...options.map(([id, name]) => new Option(name, id)));
   filter.value = senders.has(selectedSender) ? selectedSender : 'all';
 }
 
@@ -1195,7 +1201,7 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
   const view = conversation();
   const records = view.messages.filter((record) => {
     if (sender !== 'all' && record.sender_instance !== sender) return false;
-    if ((filter === 'files' && !record.attachments?.length) || (filter === 'mentions' && !record.mentioned_me)
+    if ((filter === 'files' && !record.attachments?.some(validAttachment)) || (filter === 'mentions' && !record.mentioned_me)
       || (filter === 'replies' && !replyOf(record)) || (filter === 'mine' && record.sender_instance !== workspace.self)
       || (filter === 'pinned' && !record.pinned)) return false;
     if (!query) return true;

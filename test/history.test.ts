@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { localHistory, remember } from '../cli/history.ts';
-import { cutoff, historyBytes, historyLimit, historyView, validChange, type HistoryEntry } from '../src/history.ts';
+import { cutoff, historyBytes, historyLimit, historyView, markEntry, validChange, type HistoryEntry } from '../src/history.ts';
 import { changeHistory, remember as saveBrowser } from '../web/native/history.ts';
 // @ts-expect-error Shared CLI fixture.
 import { alias, cli, fixture, successful } from './fixtures/send.mjs';
@@ -20,6 +20,53 @@ test('inbox expiry uses the storage window across JSON transport', () => {
     const now = 4_000_000_000;
     assert.equal(durationMs, retention === 'forever' ? null : now - cutoff(retention, now));
   }
+});
+
+test('history accepts only standalone, well-formed marks', () => {
+  const membership = { room_id: 'A'.repeat(43), joined: 1 };
+  const pin = { ...membership, seq: 1, pinned: true };
+  const read = { ...membership, through: 2 };
+  for (const mark of [pin, { ...pin, pinned: false }, read]) {
+    assert.equal(validChange({ mark }), true);
+  }
+  for (const mark of [
+    { ...pin, room_id: 'short' }, { ...pin, room_id: '+'.repeat(43) }, { ...pin, joined: 0 },
+    { ...pin, seq: Number.MAX_SAFE_INTEGER + 1 }, { ...pin, pinned: 'true' },
+    { ...read, through: 0 }, { ...read, extra: true }, { ...pin, ...read },
+  ]) {
+    assert.equal(validChange({ mark }), false, JSON.stringify(mark));
+  }
+  assert.equal(validChange({ mark: pin, clear: true }), false);
+  assert.equal(validChange({ mark: read, retention: '7d' }), false);
+});
+
+test('history marks only matching memberships and unread sequences through the cutoff', () => {
+  const entry: HistoryEntry = { ...message(1), seq: 2, pinned: true, unread: true };
+  const pin = { room_id: entry.room_id, joined: entry.joined, seq: entry.seq, pinned: true };
+  const read = { room_id: entry.room_id, joined: entry.joined, through: entry.seq };
+  assert.equal(markEntry(entry, pin), false);
+  assert.equal(markEntry(entry, { ...pin, room_id: 'other', pinned: false }), false);
+  assert.equal(markEntry(entry, { ...read, joined: entry.joined + 1 }), false);
+  assert.equal(markEntry(entry, { ...read, through: entry.seq - 1 }), false);
+  assert.equal(entry.unread, true);
+  assert.equal(markEntry(entry, read), true);
+  assert.equal(markEntry(entry, read), false);
+  assert.deepEqual(entry, { ...message(1), seq: 2, pinned: true });
+});
+
+test('a browser history pin expires at the existing retention boundary', t => {
+  const state = {};
+  let now = 4_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const entry = { ...message(now), room_id: 'A'.repeat(43) };
+  const mark = { room_id: entry.room_id, joined: entry.joined, seq: entry.seq, pinned: true };
+  saveBrowser(state, entry);
+  const pinned = changeHistory(state, { mark }, []);
+  assert.equal(pinned.changed, true);
+  assert.deepEqual(pinned.entries, [{ ...entry, pinned: true }]);
+  assert.equal(changeHistory(state, { mark }, []).changed, false);
+  now += 86_400_000;
+  assert.deepEqual(changeHistory(state, { retention: 'forever' }, []).entries, []);
 });
 
 test('browser history expires before extension, respects both limits and never backfills off', () => {
