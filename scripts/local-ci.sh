@@ -31,8 +31,8 @@ case $suite in
   quick|standard)
     [[ $# -gt 0 ]] || fail "$suite requires test paths"
     for file; do
-      [[ $file =~ ^test/[a-zA-Z0-9_-]+\.test\.(ts|mjs)$ ||
-         $file =~ ^plugins/openclaw/test/[a-zA-Z0-9_-]+\.test\.mjs$ ]] ||
+      [[ $file =~ ^test/[a-z0-9-]+\.test\.(ts|mjs)$ ||
+         $file =~ ^plugins/openclaw/test/[a-z0-9-]+\.test\.mjs$ ]] ||
         fail "Invalid test path: $file"
     done
     ;;

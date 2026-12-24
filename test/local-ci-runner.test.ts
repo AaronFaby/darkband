@@ -131,6 +131,7 @@ echo '# pass 2'
 
   for (const args of [
     ['quick'], ['standard', '--test'], ['quick', 'test/../bad.test.ts'],
+    ['quick', 'test/Uppercase.test.ts'], ['standard', 'plugins/openclaw/test/under_score.test.mjs'],
     ['standard', 'plugins/openclaw/test/bad.test.ts'], ['full', ts], ['unknown'],
   ]) {
     const result = run(args);

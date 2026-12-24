@@ -251,6 +251,17 @@ fi
   assert.equal(log('suite-log').at(-1), 'full second');
 
   git('restore', 'README.md');
+  for (const [path, ...expected] of [
+    ['cli/tasks.ts', 'test/task-coordination.test.ts', 'test/send.test.mjs'],
+    ['web/task-format.js', 'test/task-coordination.test.ts', 'test/send.test.mjs',
+      'test/client-delivery.test.ts', 'test/web-browser.test.mjs'],
+    ['plugins/openclaw/channel.mjs', 'plugins/openclaw/test/channel.test.mjs', 'plugins/openclaw/test/entry.test.mjs',
+      'plugins/openclaw/test/setup.test.mjs', 'plugins/openclaw/test/transport.test.mjs', 'test/send.test.mjs'],
+  ]) {
+    git('switch', '--detach', docs);
+    pushCandidate(commitFiles({ [path]: '// fixture' }), 'standard-mapping');
+    assert.deepEqual(log('arguments'), ['standard', ...expected], path);
+  }
   git('switch', '--detach', docs);
   const quick = commitFiles({ 'test/task-coordination.test.ts': '// fixture' });
   pushCandidate(quick, 'tests');
@@ -297,14 +308,29 @@ fi
   const notes = commitFiles({ 'README.md': '# New docs\n' });
   pushUpdate('delivery', followup, notes);
   assert.deepEqual(log('arguments'), ['docs']);
-  const code = commitFiles({ 'web/app.js': '// changed UI' });
-  pushUpdate('delivery', followup, code);
+  mock('tip', notes);
+  git('update-ref', 'refs/remotes/origin/delivery', notes);
+  assert.equal(log('status-log').at(-1), 'description=Passed local macOS CI (docs-incremental)');
+
+  // Model a no-fast-forward merge followed by a docs edit in the fixture only.
+  const side = commitFiles({ 'docs/README.md': '# Side branch\n' });
+  const merge = git('commit-tree', side + '^{tree}', '-p', notes, '-p', side, '-m', 'Merge docs');
+  git('switch', '--detach', merge);
+  const afterMerge = commitFiles({ 'README.md': '# After merge\n' });
+  pushUpdate('delivery', notes, afterMerge);
   assert.deepEqual(log('arguments'), ['full']);
+
+  git('switch', '--detach', notes);
+  const code = commitFiles({ 'web/app.js': '// changed UI' });
+  pushUpdate('delivery', notes, code);
+  assert.deepEqual(log('arguments'), ['full']);
+  pushUpdate('delivery', notes, side);
+  assert.deepEqual(log('arguments'), ['docs']);
   git('update-ref', 'refs/remotes/origin/main', docs);
-  pushUpdate('delivery', followup, notes);
+  pushUpdate('delivery', notes, side);
   assert.deepEqual(log('arguments'), ['full']);
   git('update-ref', 'refs/remotes/origin/main', second);
   mock('local-ci.sh', readFileSync(join(env.MOCK_CI, 'local-ci.sh'), 'utf8') + '\n# updated runner\n');
-  pushUpdate('delivery', followup, notes);
+  pushUpdate('delivery', notes, side);
   assert.deepEqual(log('arguments'), ['full']);
 });
