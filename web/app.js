@@ -830,18 +830,22 @@ function indexConversations(messages, targets) {
       roots.set(record, root);
       counts.set(root, (counts.get(root) ?? 0) + 1);
     }
-    if (!id || record.type !== 'text/plain' || !record.sender_agent) continue;
+    if (record.type !== 'text/plain' || !record.sender_agent) continue;
     const header = /^@([a-z][a-z0-9-]{0,20}) \[task:([a-z_]{1,16})\]\n/.exec(textFor(record));
     if (!header || !taskLabels.has(header[2]) || header[1] === 'everyone') continue;
     const [, to, status] = header;
     const text = textFor(record).slice(header[0].length);
     const recipient = record.mention_ids?.[0];
     if (!text.trim() || !recipient || record.mentions?.[0] !== to) continue;
-    if (!reply && status === 'assigned') {
+    if (id && !reply && status === 'assigned') {
       tasks.set(id, { id, record, status, to, text, assignee: recipient, requester: record.sender_agent });
     } else if (reply && status !== 'assigned') {
       const task = tasks.get(reply);
       if (!task || closedTask(task) || task.assignee !== record.sender_agent || task.requester !== recipient) continue;
+      if (!id) {
+        if (record.outgoing && record.sending) task.pending = true;
+        continue;
+      }
       task.status = status;
       task.note = text;
       updates.set(record, { status, text, to });
@@ -907,9 +911,10 @@ function openThread(root) {
   }
   draft.type = 'text/plain';
   focusedThread = reference(root);
+  messageLimit = pageSize;
   openSearch(false, false);
   loadDraft();
-  renderThread(false, false, { jumpTo: root });
+  renderThread(true, false, { jumpTo: root });
 }
 
 function startTask(task) {
@@ -942,7 +947,7 @@ function taskRecipient(room, draft) {
   const members = taskMembers(room);
   if (!draft.target) return draft.agent && identity(members.get(draft.to)) === draft.agent ? draft.to : undefined;
   const task = conversation().tasks.get(draft.target);
-  if (task && !closedTask(task) && task.assignee === identity(currentMember())) {
+  if (task && !task.pending && !closedTask(task) && task.assignee === identity(currentMember())) {
     return [...members].find(([, member]) => identity(member) === task.requester)?.[0];
   }
 }
@@ -1061,7 +1066,9 @@ function messageActions(message, record, view) {
   }
   const task = view.tasks.get(target);
   if (task && task.assignee === identity(currentMember()) && !closedTask(task)) {
-    actions.append(button('Update task', null, () => startTask(task), 'thread-count'));
+    const update = button('Update task', null, () => startTask(task), 'thread-count');
+    update.disabled = Boolean(task.pending);
+    actions.append(update);
   }
   const list = element('div', 'reaction-list');
   for (const emoji of reactionOptions) {
@@ -1527,6 +1534,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
     return [textFor(record), memberName(recordAuthor(record, room), room),
       ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
   });
+  if (root && mode !== 'demo') records.sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
   let searchIndex = -1;
   if (filtering && records.length) {
     const previousIndex = records.indexOf(searchMatch);
@@ -1576,7 +1584,6 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   let searchTarget;
   const now = new Date().toDateString();
   const displayed = records.slice(-limit);
-  if (root && !filtering && !displayed.includes(root)) displayed.unshift(root);
   firstThreadRecord = displayed[0];
   for (const record of displayed) {
     const recordDate = new Date(record.at);
@@ -1630,6 +1637,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   else if (!filtering && !preserve && (scrollDown || nearBottom)) stayAtBottom();
   else thread.scrollTop = scrollTop;
   updateJumpToLatest(arrival);
+  return displayed;
 }
 
 function detailsSection(title, count) {
@@ -2239,6 +2247,7 @@ async function submitMessage(event) {
       return;
     }
     const record = outgoingRecord(room, type, text, body, attachments, ttl);
+    if (task) record.taskDraft = { task, text: originalText };
     remember(record);
     renderRooms();
     if (drafts.get(room.id) === draft && !draft.attachmentErrors.size && draft.reply === reply && draft.text === originalText && draft.type === type
@@ -2275,6 +2284,7 @@ async function sendRecord(record, retry = false) {
     } : await api('send', retry ? { ...input, retry: true } : { ...input, ttl });
     if (signal.aborted || !active()) return;
     if (receipt.status === 'accepted') {
+      delete record.taskDraft;
       record.receipt = receipt;
       if (!reactionOf(record)) record.deliveryChecksLeft = 3;
       record.msg_id = receipt.msg_id;
@@ -2320,12 +2330,16 @@ function retrySend(record) {
 
 function restoreDraft(record) {
   const draft = localDraft();
-  if (draft.task || focusedThread || draft.reply || draft.text || draft.files.length || draft.attachmentErrors.size) {
+  if (draft.task || (focusedThread && record.taskDraft?.task.target !== focusedThread)
+    || draft.reply || draft.text || draft.files.length || draft.attachmentErrors.size) {
     toast('Clear the current draft before restoring this message.');
     return;
   }
-  draft.reply = replyOf(record);
-  draft.text = draft.reply ? textFor(record) : record.input.text;
+  if (record.taskDraft) Object.assign(draft, record.taskDraft);
+  else {
+    draft.reply = replyOf(record);
+    draft.text = draft.reply ? textFor(record) : record.input.text;
+  }
   draft.type = record.input.type;
   draft.ttl = record.input.ttl;
   draft.files = record.input.attachments.map((file) => new File([binaryData(file.data)], file.name));
@@ -3079,17 +3093,18 @@ async function poll() {
       const key = messageKey(entry);
       if (!messagesSeen.has(key)) {
         if (!entries.some((existing) => messageKey(existing) === key)) {
-          if (entry.record_type === 'message' && !reactionOf(entry) && (document.hidden || settingsOpen || focusedThread || $('tasks-dialog').open || selected !== record.room_id)) {
+          remember(entry);
+          if (entry.record_type === 'message') pendingReceived = entry;
+          const arrival = entry.record_type === 'message' && !reactionOf(entry);
+          const selectedRoom = selected === record.room_id;
+          const displayed = selectedRoom ? renderThread(false, false, { arrival }) : undefined;
+          if (arrival && (document.hidden || settingsOpen || $('tasks-dialog').open || !selectedRoom
+              || (focusedThread && !displayed?.includes(entry)))) {
             entry.unread = true;
             if (entry.mentioned_me) entry.mentionUnread = true;
             notifyArrival(entry);
           }
-          remember(entry);
-          if (entry.record_type === 'message') pendingReceived = entry;
-          if (selected === record.room_id) {
-            renderThread(false, false, { arrival: entry.record_type === 'message' && !reactionOf(entry) });
-            renderDetails();
-          }
+          if (selectedRoom) renderDetails();
           renderRooms();
         }
         messagesSeen.add(key);

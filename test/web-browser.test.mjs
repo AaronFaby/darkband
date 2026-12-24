@@ -728,6 +728,38 @@ async function hostedBrowser(t, policy) {
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
 
+  const { agentId: authorAgent, instanceId: authorInstance } = meta('author', 'hosted:enrollment').proof.grant;
+  const projectThread = page.locator('#thread-content');
+  const projectReference = ({ msg_id, seq }) => [authorInstance, msg_id, seq].join(':');
+  const firstReply = 'Draft notes for the planning project';
+  const firstReplyDelivery = await fromCLI('project-thread-reply',
+    `[reply:${projectReference(projectDelivery)}]\n${firstReply}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.getByText(firstReply, { exact: true }).waitFor();
+  await projectThread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: projectIncoming }) })
+    .getByRole('button', { name: 'View thread', exact: true }).click();
+  await page.locator('#thread-focus').waitFor();
+
+  const nested = '@alice Follow-up on the planning notes';
+  await fromCLI('project-thread-nested', `[reply:${projectReference(firstReplyDelivery)}]\n${nested}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.locator('.message-body').filter({ hasText: nested }).waitFor();
+  const projectUnread = projectLink.locator('.unread');
+  assert.equal(await projectUnread.count(), 0);
+  assert.equal(await projectLink.locator('.mention-unread').count(), 0);
+
+  const unrelated = 'New project agenda for next month';
+  await fromCLI('project-thread-unrelated', unrelated, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectUnread.waitFor();
+  assert.equal(await projectUnread.textContent(), '1');
+  assert.equal(await projectThread.getByText(unrelated, { exact: true }).count(), 0);
+  await roomList.getByRole('button', { name: 'main' }).click();
+  assert.equal(await projectUnread.textContent(), '1');
+  await projectLink.click();
+  await projectUnread.waitFor({ state: 'detached' });
+  await projectThread.getByText(unrelated, { exact: true }).waitFor();
+
   const projectDraft = page.locator('#message-input');
   const sendWithStalledAttachment = async (name) => {
     await page.evaluate(() => {
@@ -777,7 +809,6 @@ async function hostedBrowser(t, policy) {
 
   const browserAlias = 'web-planning';
   const browserProject = roomList.getByRole('button', { name: /^web-planning/ });
-  const { agentId: authorAgent, instanceId: authorInstance } = meta('author', 'hosted:enrollment').proof.grant;
   const reviewerAgent = meta('reviewer', 'hosted:enrollment').proof.grant.agentId;
   await page.getByRole('button', { name: 'Add rooms' }).click();
   await page.locator('#open-create-project').click();
@@ -1733,6 +1764,66 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   assert.equal(await query.inputValue(), '');
 });
 
+test('demo pages earlier replies in a reopened long thread without gaps', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.goto(await web(t));
+  const input = page.locator('#message-input');
+  const thread = page.locator('#thread-content');
+  const bodies = thread.locator('.message-body');
+  const original = 'Discuss the release notes';
+  const root = thread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: original }) });
+  const replies = Array.from({ length: 61 }, (_, index) => `Release note reply ${index + 1}`);
+
+  await input.fill(original);
+  await input.press('Enter');
+  await root.getByRole('button', { name: 'View thread', exact: true }).click();
+  for (const reply of replies) {
+    await input.fill(reply);
+    await input.press('Enter');
+  }
+  await bodies.filter({ hasText: replies.at(-1) }).waitFor();
+  await page.getByRole('button', { name: 'Back to room' }).click();
+  await root.getByRole('button', { name: '61 replies', exact: true }).click();
+
+  const earlier = thread.getByRole('button', { name: 'Show earlier messages', exact: true });
+  await earlier.waitFor();
+  assert.deepEqual(await bodies.allTextContents(), replies.slice(-60));
+  await earlier.click();
+  assert.deepEqual(await bodies.allTextContents(), [original, ...replies]);
+  assert.equal(await earlier.count(), 0);
+});
+
+test('live inbox restores a rejected assignment with its task draft intact', { timeout: 45_000 }, async (t) => {
+  const [author] = await fixture(t);
+  const page = await tab(t);
+  await page.goto(await web(t, author.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  await page.locator('#open-tasks').click();
+  await page.locator('#new-task').click();
+  const assignee = page.getByRole('combobox', { name: 'Assign to' });
+  const input = page.locator('#message-input');
+  const description = 'Check the reviewed draft';
+  const wireText = `@reviewer [task:assigned]\n${description}`;
+  await assignee.selectOption({ label: 'reviewer' });
+  await input.fill(description);
+
+  await page.route('**/api/send', route => route.fulfill({
+    status: 400, json: { error: 'Check the message format and retry.' },
+  }), { times: 1 });
+  const send = page.locator('#send');
+  const [rejected] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
+  assert.equal(rejected.status(), 400);
+  assert.equal(rejected.request().postDataJSON().text, wireText);
+  await page.getByRole('button', { name: 'Restore draft', exact: true }).click();
+  assert.ok(await assignee.isVisible());
+  assert.equal(await assignee.inputValue(), 'reviewer');
+  assert.equal(await input.inputValue(), description);
+
+  const [accepted] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
+  assert.equal(accepted.request().postDataJSON().text, wireText);
+  assert.equal((await accepted.json()).status, 'accepted');
+});
+
 test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   await page.goto(await web(t));
@@ -1940,10 +2031,24 @@ test('live task threads include nested replies and accept status only from the a
   const discussion = 'I will check the figures first.';
   await sendFromThread(discussion, discussion);
 
-  await message(description).getByRole('button', { name: 'Update task', exact: true }).click();
+  const update = message(description).getByRole('button', { name: 'Update task', exact: true });
+  await update.click();
   await page.locator('#task-status').selectOption('completed');
   const note = 'The figures match the report.';
-  await sendFromThread(note, `@author [task:completed]\n${note}`);
+  const pendingCompletion = Promise.withResolvers();
+  await page.route('**/api/send', route => pendingCompletion.resolve(route), { times: 1 });
+  const completed = sendFromThread(note, `@author [task:completed]\n${note}`);
+  const route = await pendingCompletion.promise;
+  try {
+    assert.equal(await update.isDisabled(), true);
+    assert.equal(await message(description).locator('[data-status="assigned"]').count(), 1);
+  } finally {
+    await route.continue();
+    await completed;
+  }
+  await update.waitFor({ state: 'detached' });
+  await message(description).locator('[data-status="completed"]').waitFor();
+  assert.equal(await message(note).count(), 1);
   await exit.click();
   await message(unrelated).waitFor();
   await open.click();
