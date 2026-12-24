@@ -347,6 +347,10 @@ test('CLI tasks round-trip through messages and project only valid updates from 
     [[...assign, '--to', 'missing'], description],
     [[...assign, '--to', 'reviewer', '--to', 'tester'], description],
     [[...assign, '--to', 'reviewer', '--attach', file], ' \n'],
+    [[...assign, '--to', 'reviewer', '--priority', 'asap'], description],
+    [[...assign, '--to', 'reviewer', '--due', '2025-02-29'], description],
+    [['--due', ...assign, '--to', 'reviewer'], description],
+    [[...assign, '--to', 'reviewer', '--after', 'unknown'], description],
   ]) {
     const result = await cli(author.state, args, body);
     assert.equal(result.code, 1, result.stderr);
@@ -374,6 +378,7 @@ test('CLI tasks round-trip through messages and project only valid updates from 
   for (const [args, body] of [
     [[...update, '--target', 'invalid', '--status', 'accepted'], note],
     [[...update, '--target', target, '--status', 'assigned'], note],
+    [[...update, '--target', target, '--status', 'reassigned'], note],
     [[...update, '--target', target, '--status', 'accepted'], '\n'],
   ]) {
     const result = await cli(reviewer.state, args, body);
@@ -433,6 +438,66 @@ test('CLI tasks round-trip through messages and project only valid updates from 
   assert.deepEqual(await list(author), []);
 });
 
+test('CLI tasks retain assignment details and accept updates from the current assignee', { timeout: 40000 }, async t => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  const run = async (agent, args, body) => successful(await cli(agent.state, args, body));
+  const records = stdout => stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const project = async id => records(await run(author, ['task', 'list', alias, '--json'])).find(task => task.id === id);
+  await run(author, ['inbox']);
+  await run(tester, ['inbox']);
+
+  const assign = ['task', 'assign', alias, '--to', 'reviewer'];
+  const prerequisite = JSON.parse(await run(author, [...assign, '--json'], 'Confirm the figures')).task_id;
+  const due = '2024-02-29';
+  const assignment = ['--due', due, '--json', ...assign, '--after', prerequisite, '--priority'];
+  const description = 'Review the report';
+  const assigned = JSON.parse(await run(author, [...assignment, 'urgent', '--request-id', 'scheduled'], description));
+  const target = assigned.task_id;
+  assert.deepEqual(JSON.parse(await run(author, [...assignment, 'urgent', '--retry', 'scheduled'], description)), assigned);
+  const changedPriority = await cli(author.state, [...assignment, 'low', '--retry', 'scheduled'], description);
+  assert.equal(changedPriority.code, 1, changedPriority.stderr);
+  assert.match(changedPriority.stderr, /Retry room, input type or stdin content changed/);
+
+  const options = { priority: 'urgent', due, after: prerequisite };
+  const received = records(await run(reviewer, ['inbox'])).find(record => record.msg_id === assigned.msg_id);
+  assert.deepEqual(received.task_event, { status: 'assigned', to: 'reviewer', text: description, ...options });
+  const initial = await project(target);
+  assert.deepEqual({ priority: initial.priority, due: initial.due, after: initial.after }, options);
+  assert.equal(initial.blocked_by, 'assigned');
+  assert.equal(initial.deadline, 'overdue');
+  const display = await run(author, ['task', 'list', alias]);
+  assert.ok(display.includes(`priority urgent · due ${due} (overdue) · after ${prerequisite} (blocked by assigned)`));
+
+  const update = ['task', 'update', alias, '--to', 'author', '--target'];
+  await run(reviewer, [...update, target, '--status', 'accepted'], 'I can start the review');
+  await run(reviewer, ['send', alias, '--reply-to', target, '--mention', 'author'], '[task:reassigned]\nUnauthorized reassignment');
+  const reassign = ['task', 'reassign', alias, '--target', target, '--to', 'tester', '--json'];
+  const note = 'Please take over the review';
+  const reassigned = JSON.parse(await run(author, [...reassign, '--request-id', 'handover'], note));
+  assert.equal(reassigned.task_id, target);
+  assert.deepEqual(JSON.parse(await run(author, [...reassign, '--retry', 'handover'], note)), reassigned);
+  await run(reviewer, [...update, target, '--status', 'blocked'], 'The old assignee can no longer update this task');
+  await run(reviewer, [...update, prerequisite, '--status', 'completed'], 'Figures confirmed');
+  await run(author, ['inbox']);
+  const handedOver = await project(target);
+  const { updates, ...projected } = handedOver;
+  assert.deepEqual(projected, {
+    id: target, requester: 'author', requester_id: initial.requester_id,
+    assignee: 'tester', assignee_id: tester.context.enrollment.proof.grant.agentId,
+    status: 'assigned', description, deadline: 'overdue', ...options,
+  });
+  assert.deepEqual(updates.map(event => event.status), ['accepted', 'reassigned']);
+  assert.equal(updates.at(-1).text, note);
+
+  await run(tester, ['inbox']);
+  await run(tester, [...update, target, '--status', 'completed'], 'Report reviewed');
+  await run(author, ['inbox']);
+  const completed = await project(target);
+  assert.equal(completed.status, 'completed');
+  assert.equal(Object.hasOwn(completed, 'deadline'), false);
+  assert.equal(Object.hasOwn(completed, 'blocked_by'), false);
+});
+
 test('MCP sends replies and reactions to the CLI only with explicit send permission', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const original = JSON.parse(successful(await send(author, '--request-id', 'original', 'Original message')));
@@ -480,12 +545,18 @@ test('MCP sends replies and reactions to the CLI only with explicit send permiss
 
 test('MCP sends task assignments and updates through the existing inbox', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t, { members: 3 });
-  const requester = await connectMcp(t, author, '--allow-send');
+  const requester = await connectMcp(t, author, '--allow-send', '--allow-task-history');
   const assignee = await connectMcp(t, reviewer, '--allow-send');
   assert.deepEqual(await requester.call('darkband_inbox'), { record: null });
 
-  const assignment = { request_id: 'mcp-assign', task_status: 'assigned', mentions: ['reviewer'], text: 'Review the report' };
+  await assignee.refused('darkband_room', { include_tasks: true });
+  await requester.refused('darkband_room', { include_tasks: 'yes' });
+  const task_options = { priority: 'high', due: '2027-12-31' };
+  const assignment = { task_options, request_id: 'mcp-assign', task_status: 'assigned', mentions: ['reviewer'], text: 'Review the report' };
   for (const input of [
+    { ...assignment, task_options: { due: '2027-02-29' } },
+    { ...assignment, task_options: { override: true } },
+    { ...assignment, task_options: null },
     { ...assignment, mentions: ['everyone'] },
     { ...assignment, mentions: ['reviewer', 'author'] },
     { ...assignment, text: ' \n' },
@@ -498,8 +569,8 @@ test('MCP sends task assignments and updates through the existing inbox', { time
   await requester.refused('darkband_send', { ...assignment, retry: true, mentions: ['tester'] });
   const assigned = await assignee.call('darkband_inbox');
   assert.equal(assigned.record.msg_id, root.msg_id);
-  assert.equal(assigned.record.body, `@reviewer [task:assigned]\n${assignment.text}`);
-  assert.deepEqual(assigned.record.task_event, { status: 'assigned', to: 'reviewer', text: assignment.text });
+  assert.equal(assigned.record.body, `@reviewer [task:assigned priority=high due=2027-12-31]\n${assignment.text}`);
+  assert.deepEqual(assigned.record.task_event, { ...task_options, status: 'assigned', to: 'reviewer', text: assignment.text });
   await assignee.call('darkband_ack', { ack: assigned.ack });
 
   const target = `${assigned.record.sender_instance}:${assigned.record.msg_id}:${assigned.record.seq}`;
@@ -507,6 +578,7 @@ test('MCP sends task assignments and updates through the existing inbox', { time
   const update = { request_id: 'mcp-update', task_status: 'accepted', reply_to: target, mentions: ['author'], text: 'I will review it' };
   for (const input of [
     { ...update, reply_to: undefined },
+    { ...update, task_options },
     { ...update, mentions: [] },
     { ...update, task_status: 'assigned' },
     { ...update, reaction: { target, emoji: '👍', active: true } },
@@ -522,6 +594,16 @@ test('MCP sends task assignments and updates through the existing inbox', { time
   assert.equal(accepted.record.body, `[reply:${target}]\n@author [task:accepted]\n${update.text}`);
   assert.deepEqual(accepted.record.task_event, { status: 'accepted', to: 'author', text: update.text });
   await requester.call('darkband_ack', { ack: accepted.ack });
+  const reassignment = await requester.call('darkband_send', { request_id: 'mcp-handoff', task_status: 'reassigned',
+    reply_to: target, mentions: ['tester'], text: 'Please finish this review' });
+  assert.equal(reassignment.task_id, target);
+  assert.equal((await requester.call('darkband_room')).tasks, undefined);
+  const { tasks } = await requester.call('darkband_room', { include_tasks: true });
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].assignee, 'tester');
+  assert.equal(tasks[0].priority, 'high');
+  assert.equal(tasks[0].status, 'assigned');
+  assert.deepEqual(tasks[0].updates.map(item => item.status), ['accepted', 'reassigned']);
 });
 
 test('OpenClaw transport exchanges encrypted files only with explicit MCP capabilities', { timeout: 40000 }, async t => {

@@ -1,3 +1,5 @@
+import { allowsTaskChange, deadline, parseTask, taskHeader, validTaskOptions } from './task-format.js';
+
 const $ = (id) => document.getElementById(id);
 const namespace = 'http://www.w3.org/2000/svg';
 const phone = matchMedia('(max-width: 600px)');
@@ -178,6 +180,7 @@ function lock(message, revoke = true) {
   queue = Promise.resolve();
   clearTimeout(pollTimer);
   clearTimeout(idleTimer);
+  clearTaskReminder();
   idleTimer = undefined;
   clearTimeout(toastTimer);
   for (const url of downloads) URL.revokeObjectURL(url);
@@ -461,13 +464,13 @@ $('notify-inbox').onchange = async () => {
   }
 };
 
-function notifyArrival(entry) {
+function notifyArrival(entry, body = 'New message') {
   if (!document.hidden || !alertsEnabled()) return;
   const policy = roomAlerts.get(entry.room_id) || $('alert-default').value;
   if (policy === 'muted' || (policy === 'mentions' && !entry.mentioned_me)) return;
   try {
     closeAlert();
-    desktopAlert = new Notification('Darkband', { body: 'New message', tag: 'darkband-inbox' });
+    desktopAlert = new Notification('Darkband', { body, tag: 'darkband-inbox' });
     desktopAlert.onclick = () => window.focus();
   } catch {
     $('notify-inbox').checked = false;
@@ -805,7 +808,7 @@ function reactionOf(record) {
 }
 
 let focusedThread;
-const taskLabels = new Map([['assigned', 'Assigned'], ['accepted', 'Accepted'], ['in_progress', 'In progress'],
+const taskLabels = new Map([['assigned', 'Assigned'], ['reassigned', 'Reassigned'], ['accepted', 'Accepted'], ['in_progress', 'In progress'],
   ['blocked', 'Blocked'], ['completed', 'Completed'], ['declined', 'Declined']]);
 const closedTask = task => task.status === 'completed' || task.status === 'declined';
 const identity = member => member?.agent ?? member?.id;
@@ -835,25 +838,33 @@ function indexConversations(messages, targets) {
       counts.set(root, (counts.get(root) ?? 0) + 1);
     }
     if (record.type !== 'text/plain' || !record.sender_agent) continue;
-    const header = /^@([a-z][a-z0-9-]{0,20}) \[task:([a-z_]{1,16})\]\n/.exec(textFor(record));
-    if (!header || !taskLabels.has(header[2]) || header[1] === 'everyone') continue;
-    const [, to, status] = header;
-    const text = textFor(record).slice(header[0].length);
+    const event = parseTask(textFor(record), mode === 'demo');
+    if (!event || !taskLabels.has(event.status)) continue;
+    const { to, status, text } = event;
     const recipient = record.mention_ids?.[0];
-    if (!text.trim() || !recipient || record.mentions?.[0] !== to) continue;
+    if (!recipient || record.mentions?.[0] !== to) continue;
     if (id && !reply && status === 'assigned') {
-      tasks.set(id, { id, record, status, to, text, assignee: recipient, requester: record.sender_agent });
+      if (event.after && mode !== 'demo' && Number(event.after.split(':')[2]) >= record.seq) continue;
+      tasks.set(id, { ...event, id, record, assignee: recipient, requester: record.sender_agent });
     } else if (reply && status !== 'assigned') {
       const task = tasks.get(reply);
-      if (!task || closedTask(task) || task.assignee !== record.sender_agent || task.requester !== recipient) continue;
+      if (!task || closedTask(task)) continue;
+      const reassign = status === 'reassigned';
+      if (!allowsTaskChange(status, record.sender_agent, recipient, task.requester, task.assignee)) continue;
       if (!id) {
         if (record.outgoing && record.sending) task.pending = true;
         continue;
       }
-      task.status = status;
+      if (reassign) Object.assign(task, { assignee: recipient, to, status: 'assigned' });
+      else task.status = status;
       task.note = text;
       updates.set(record, { status, text, to });
     }
+  }
+  for (const task of tasks.values()) {
+    if (!task.after) continue;
+    const prior = tasks.get(task.after);
+    if (prior?.status !== 'completed') task.blockedBy = prior?.status ?? 'missing';
   }
   return { tasks, updates, roots, counts };
 }
@@ -864,23 +875,90 @@ function taskBadge(task) {
   return badge;
 }
 
+const todayUtc = () => new Date().toISOString().slice(0, 10);
+const overdueTask = (task, today) => task.due && task.due < today && !closedTask(task);
+
+function appendTaskDetails(parent, task, tasks, id, today = todayUtc()) {
+  if (!task.priority && !task.due && !task.after) return;
+  const details = element('span', 'task-meta');
+  details.id = id;
+  if (task.priority) {
+    const priority = task.priority[0].toUpperCase() + task.priority.slice(1) + ' priority';
+    const tone = task.priority === 'urgent' ? ' urgent' : task.priority === 'high' ? ' caution' : '';
+    details.append(element('span', 'task-chip' + tone, priority));
+  }
+  if (task.due) {
+    const overdue = overdueTask(task, today);
+    const dueToday = task.due === today && !closedTask(task);
+    const label = overdue ? 'Overdue' : dueToday ? 'Due today' : 'Due';
+    const date = element('time', 'task-chip' + (overdue ? ' urgent' : dueToday ? ' caution' : ''), label + ' · ' + task.due + ' UTC');
+    date.dateTime = task.due;
+    details.append(date);
+  }
+  if (task.after) {
+    const dependency = tasks.get(task.after);
+    const label = !dependency ? 'Dependency unavailable'
+      : (task.blockedBy ? 'Waiting on ' : 'Dependency complete · ') + dependency.text.slice(0, 80);
+    details.append(element('span', 'task-chip' + (task.blockedBy ? ' caution' : ''), label));
+  }
+  parent.append(details);
+  if (parent.tagName === 'BUTTON') parent.setAttribute('aria-describedby', id);
+}
+
+let taskTimer;
+function clearTaskReminder() {
+  clearTimeout(taskTimer);
+  $('task-reminder').hidden = true;
+  $('task-reminder').textContent = '';
+  $('open-tasks').title = 'Room tasks';
+}
+
+function refreshTaskReminder(tasks) {
+  clearTaskReminder();
+  const mine = [...tasks.values()].filter(task => task.due && !closedTask(task) && task.assignee === identity(currentMember()));
+  const now = Date.now();
+  const count = mine.filter(task => deadline(task.due, now)).length;
+  if (count) {
+    $('task-reminder').textContent = String(count);
+    $('task-reminder').hidden = false;
+    $('open-tasks').title = 'Room tasks · ' + count + ' due soon or overdue';
+  }
+  if (mode !== 'live' || !mine.length) return;
+  // Recompute locally at UTC midnight. Ordinary assignment alerts already cover new arrivals.
+  taskTimer = setTimeout(() => {
+    checkIdle();
+    if (mode !== 'live' || !currentRoom()) return;
+    const changed = mine.some(task => deadline(task.due) !== deadline(task.due, now));
+    renderThread(false, true);
+    if (changed && !$('task-reminder').hidden) {
+      notifyArrival({ room_id: selected, mentioned_me: true }, 'Task reminder');
+    }
+  }, 86400000 - now % 86400000);
+}
+
 function renderTasks(view = conversation()) {
   const room = currentRoom();
   if (!room) return;
   const tasks = [...view.tasks.values()].reverse();
+  const today = todayUtc();
   const filter = $('task-filter').value;
   const query = $('task-query').value.trim().toLowerCase();
   const list = $('task-list');
   list.replaceChildren();
   $('new-task').disabled = !taskMembers(room).size;
   for (const task of tasks) {
+    if (filter === 'due' && (task.assignee !== identity(currentMember()) || closedTask(task) || !deadline(task.due))) continue;
     if (filter === 'mine' && task.assignee !== identity(currentMember())) continue;
     if ((filter === 'open' && closedTask(task)) || (filter === 'closed' && !closedTask(task))) continue;
+    if (filter === 'priority' && (closedTask(task) || !['high', 'urgent'].includes(task.priority))) continue;
+    if (filter === 'overdue' && !overdueTask(task, today)) continue;
+    if (filter === 'blocked' && (closedTask(task) || !(task.blockedBy || task.status === 'blocked'))) continue;
     const route = recordAuthor(task.record, room).name + ' → @' + task.to;
     if (query && ![task.text, route, task.note].some(value => value?.toLowerCase().includes(query))) continue;
     const card = button('View task: ' + task.text.slice(0, 120), null, () => openThread(task.record), 'task-card');
     card.replaceChildren(taskBadge(task), element('strong', 'task-description', task.text.slice(0, 240)),
       element('span', 'task-route', route));
+    appendTaskDetails(card, task, view.tasks, 'task-card-' + list.childElementCount, today);
     if (task.note) card.append(element('span', 'task-note', task.note.slice(0, 180)));
     list.append(card);
   }
@@ -921,37 +999,65 @@ function openThread(root) {
   renderThread(true, false, { jumpTo: root });
 }
 
-function startTask(task) {
+function startTask(task, reassign = false) {
   $('tasks-dialog').close();
   const draft = localDraft();
   if (draft.reply || draft.task || draft.text || draft.files.length) return toast('Finish or clear the current draft first.');
   if (!task) focusedThread = undefined;
   draft.type = 'text/plain';
-  draft.task = task ? { target: task.id, status: 'accepted' } : { status: 'assigned', to: '' };
+  draft.task = !task ? { status: 'assigned', to: '' }
+    : reassign ? { target: task.id, status: 'reassigned', to: '' } : { target: task.id, status: 'accepted' };
   openSearch(false, false);
   loadDraft();
-  $(task ? 'task-status' : 'task-to').focus();
+  $(task && !reassign ? 'task-status' : 'task-to').focus();
 }
 
-function renderTaskDraft(task) {
+function renderTaskDraft(task, tasks) {
   $('task-draft').hidden = !task;
-  $('task-to').hidden = !task || Boolean(task.target);
-  $('task-status').hidden = !task?.target;
+  const reassign = task?.status === 'reassigned';
+  const assigning = Boolean(task && !task.target);
+  $('task-to').hidden = !assigning && !reassign;
+  $('task-status').hidden = !task?.target || reassign;
+  $('task-options').hidden = !assigning;
   $('task-to').replaceChildren();
+  $('task-after').replaceChildren();
+  $('task-priority').value = task?.priority ?? '';
+  $('task-due').value = task?.due ?? '';
   if (!task) return;
-  if (task.target) $('task-status').value = task.status;
-  else {
-    $('task-to').append(new Option('Assign to…', ''));
-    for (const [name, member] of taskMembers(currentRoom())) $('task-to').append(new Option(member.name, name));
-    $('task-to').value = task.to;
+  if (!assigning && !reassign) {
+    $('task-status').value = task.status;
+    return;
+  }
+  tasks ??= conversation().tasks;
+  const title = reassign ? 'Reassign to' : 'Assign to';
+  const assignee = reassign ? tasks.get(task.target)?.assignee : undefined;
+  $('task-to').setAttribute('aria-label', title);
+  $('task-to').append(new Option(title + '…', ''));
+  for (const [name, member] of taskMembers(currentRoom())) {
+    if (identity(member) !== assignee && (!reassign || identity(member) !== identity(currentMember()))) $('task-to').append(new Option(member.name, name));
+  }
+  $('task-to').value = task.to;
+  if (assigning) {
+    $('task-after').append(new Option('No dependency', ''));
+    for (const prior of tasks.values()) {
+      $('task-after').append(new Option(prior.text.slice(0, 120), prior.id));
+    }
+    if (task.after && !tasks.has(task.after)) $('task-after').append(new Option('Dependency unavailable', task.after));
+    $('task-after').value = task.after ?? '';
   }
 }
 
 function taskRecipient(room, draft) {
   const members = taskMembers(room);
-  if (!draft.target) return draft.agent && identity(members.get(draft.to)) === draft.agent ? draft.to : undefined;
+  const selectedAgent = draft.agent && identity(members.get(draft.to)) === draft.agent;
+  if (!draft.target) return selectedAgent && (!draft.after || conversation().tasks.has(draft.after)) ? draft.to : undefined;
   const task = conversation().tasks.get(draft.target);
-  if (task && !task.pending && !closedTask(task) && task.assignee === identity(currentMember())) {
+  if (!task || task.pending || closedTask(task)) return;
+  if (draft.status === 'reassigned') {
+    return task.requester === identity(currentMember()) && selectedAgent && draft.agent !== task.assignee
+      && draft.agent !== task.requester ? draft.to : undefined;
+  }
+  if (task.assignee === identity(currentMember())) {
     return [...members].find(([, member]) => identity(member) === task.requester)?.[0];
   }
 }
@@ -970,9 +1076,20 @@ $('task-query').oninput = $('task-filter').onchange = () => renderTasks();
 $('new-task').onclick = () => startTask();
 $('task-to').onchange = () => {
   const to = $('task-to').value;
-  localDraft().task = { status: 'assigned', to, agent: identity(taskMembers(currentRoom()).get(to)) };
+  const agent = identity(taskMembers(currentRoom()).get(to));
+  localDraft().task = { ...localDraft().task, to, agent };
   updateSendButton();
 };
+for (const field of ['priority', 'due', 'after']) {
+  const input = $('task-' + field);
+  input.onchange = () => {
+    const draft = localDraft();
+    if (!draft.task || draft.task.target) return;
+    draft.task = { ...draft.task };
+    if (input.value) draft.task[field] = input.value;
+    else delete draft.task[field];
+  };
+}
 $('task-status').onchange = () => {
   localDraft().task = { ...localDraft().task, status: $('task-status').value };
 };
@@ -1017,10 +1134,10 @@ function quote(original, room) {
   return node;
 }
 
-function renderReply() {
+function renderReply(tasks) {
   const panel = $('reply-draft');
   const { reply, task } = drafts.get(selected) ?? {};
-  renderTaskDraft(task);
+  renderTaskDraft(task, tasks);
   const target = task?.target ?? reply;
   panel.hidden = !target;
   panel.replaceChildren();
@@ -1035,7 +1152,7 @@ function renderReply() {
   }
 }
 
-function messageActions(message, record, view) {
+function messageActions(message, record, view, room) {
   const states = view.reactions.get(record);
   const target = reference(record);
   if (!target || reactionOf(record)) return;
@@ -1073,6 +1190,12 @@ function messageActions(message, record, view) {
     const update = button('Update task', null, () => startTask(task), 'thread-count');
     update.disabled = Boolean(task.pending);
     actions.append(update);
+  }
+  if (task && task.requester === identity(currentMember()) && !closedTask(task)
+    && [...taskMembers(room).values()].some(member => ![task.requester, task.assignee].includes(identity(member)))) {
+    const reassign = button('Reassign task', null, () => startTask(task, true), 'thread-count');
+    reassign.disabled = Boolean(task.pending);
+    actions.append(reassign);
   }
   const list = element('div', 'reaction-list');
   for (const emoji of reactionOptions) {
@@ -1455,9 +1578,10 @@ function renderMessage(record, room, view) {
     const summary = focusedThread ? element('div', 'task-summary-button')
       : button('View task: ' + task.text.slice(0, 120), null, () => openThread(record), 'task-summary-button');
     summary.replaceChildren(taskBadge(task), element('span', 'task-description', 'Task for @' + task.to));
+    appendTaskDetails(summary, task, view.tasks, 'task-message-' + task.id);
     message.append(summary);
   } else if (progress) {
-    message.append(taskBadge(progress), element('span', 'task-route', ' · Update for @' + progress.to));
+    message.append(taskBadge(progress), element('span', 'task-route', (progress.status === 'reassigned' ? ' · To @' : ' · Update for @') + progress.to));
   }
   if (record.type === 'application/json') message.append(codeBlock(text));
   else if (text) {
@@ -1484,7 +1608,7 @@ function renderMessage(record, room, view) {
     if (files.length !== attachments.length) message.append(element('p', 'details-empty', 'Some attachment names cannot be downloaded safely.'));
     message.append(list);
   }
-  messageActions(message, record, view);
+  messageActions(message, record, view, room);
   if (record.outgoing) {
     if (record.receipt) message.dataset.delivery = record.receipt.request_id;
     message.append(outgoing(record));
@@ -1500,6 +1624,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   content.replaceChildren();
   const room = currentRoom();
   if (!room) {
+    clearTaskReminder();
     displayedThread = [];
     const empty = emptyState('No room selected', workspace.rooms.length
       ? 'Choose a verified room to view its messages and start composing.'
@@ -1517,6 +1642,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   const query = searchOpen ? $('message-query').value.trim().toLowerCase() : '';
   const filtering = query || sender !== 'all' || filter !== 'all';
   const view = conversation();
+  refreshTaskReminder(view.tasks);
   if ($('tasks-dialog').open) renderTasks(view);
   const root = view.targets.get(focusedThread);
   if (focusedThread && !root) {
@@ -1526,7 +1652,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   const count = view.counts.get(root) ?? 0;
   $('thread-focus').hidden = !root;
   $('thread-label').textContent = root ? 'Thread · ' + count + (count === 1 ? ' reply' : ' replies') + ' · Visible to room' : '';
-  renderReply();
+  renderReply(view.tasks);
   const records = view.messages.filter((record) => {
     if (root && record !== root && view.roots.get(record) !== root) return false;
     if (filtering && record.record_type !== 'message') return false;
@@ -1865,7 +1991,7 @@ function updateSendButton() {
   }
   const draft = localDraft();
   $('send').disabled = busy || draft.attachmentErrors.size > 0 || (!draft.text.trim() && (!draft.files.length || draft.task))
-    || Boolean(draft.task && !draft.task.target && !draft.task.agent);
+    || Boolean(draft.task && (!draft.task.target || draft.task.status === 'reassigned') && !draft.task.agent);
 }
 
 function closeMentionSuggestions(dismiss = false) {
@@ -2211,8 +2337,10 @@ async function submitMessage(event) {
   const target = task ? task.target : reply ?? focusedThread;
   const to = task && taskRecipient(room, task);
   if (task && !to) return toast('Check the task status and room membership before sending.');
+  const options = task && Object.fromEntries(['priority', 'due', 'after'].filter(key => task[key]).map(key => [key, task[key]]));
+  if (options && !validTaskOptions(options, mode === 'demo')) return toast('Check the task priority, due date and dependency.');
   const text = (target ? '[reply:' + target + ']\n' : '') +
-    (task ? '@' + to + ' [task:' + task.status + ']\n' : '') + originalText;
+    (task ? '@' + to + ' ' + taskHeader(task.status, options) : '') + originalText;
   const files = draft.files.slice();
   if (!draft.text.trim() && (task || !files.length)) return;
   const error = $('composer-error');

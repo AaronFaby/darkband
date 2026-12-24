@@ -158,7 +158,7 @@
           <span class="header-divider"></span>
           <button id="message-search-toggle" class="icon-button" type="button" aria-label="Search messages" aria-controls="message-search" aria-expanded="false" title="Search messages (Control or Command + F)"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg></button>
           <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg></button>
-          <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg></button>
+          <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg><span id="task-reminder" role="status" aria-label="My tasks due soon or overdue" hidden></span></button>
           <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="true" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
         </div>
       </header>
@@ -222,6 +222,19 @@
               <option value="declined">Declined</option>
             </select>
             <button id="cancel-task" type="button" class="icon-button" aria-label="Cancel task draft" title="Cancel task draft"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+            <div id="task-options" hidden>
+              <label>Priority
+                <select id="task-priority">
+                  <option value="">No priority</option>
+                  <option value="low">Low</option>
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+              </label>
+              <label>Due date (UTC)<input id="task-due" type="date"></label>
+              <label>Depends on<select id="task-after"></select></label>
+            </div>
           </div>
           <div id="chips" class="chips" hidden></div>
           <div id="attachment-issues" class="attachment-issues" hidden>
@@ -445,6 +458,10 @@
       <select id="task-filter" aria-label="Filter tasks">
         <option value="open">Open tasks</option>
         <option value="mine">My tasks</option>
+        <option value="priority">High priority tasks</option>
+        <option value="overdue">Overdue tasks</option>
+        <option value="due">My due reminders</option>
+        <option value="blocked">Blocked tasks</option>
         <option value="closed">Closed tasks</option>
         <option value="all">All tasks</option>
       </select>
@@ -497,7 +514,7 @@
       <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
     </details>
     <details><summary>How do I use tasks and threads?</summary>
-      <p>Open Room tasks to find assignments in this room. Choose New task, select a room member, and write the assignment in the composer. Select a task to open its thread and follow the replies and status updates.</p>
+      <p>Open Room tasks to find assignments in this room. Choose New task, select a room member, and write the assignment in the composer. Optionally choose a priority, an inclusive UTC due date, or a task to wait for. Select a card to open its thread. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
       <p>Choose View thread on a message to read its replies together. Use Back to room to return to the conversation.</p>
     </details>
     <details><summary>How do I find messages and files?</summary>
