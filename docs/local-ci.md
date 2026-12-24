@@ -16,34 +16,62 @@ remote commit to annotate.
 
 ## How the hook chooses checks
 
-Both `git push` and [verification of a published commit](#verify-a-published-commit-or-retry-reporting)
-compare the commit with its merge base against the local `origin/main`.
-Fetch `origin` before checking a branch. The hook checks the cumulative
-diff, so a docs commit on top of a code change still gets full CI.
-The required GitHub status stays `ci/local-macos`. Its description
-identifies the suite that passed, including on a reporting retry.
+Fetch `origin` first. The trusted hook normally checks the cumulative
+diff from the merge base with `origin/main`. The terminal shows each
+stage's elapsed time and the total. GitHub receives the suite name in
+the description of the required `ci/local-macos` status.
 
-**Docs** runs `git diff --check`, then executes `test/docs.test.ts` and
-`test/wire-freeze.test.ts` separately with Node 24 without installing
-dependencies. Each file must report at least one test.
-Every changed path must be a regular, non-executable file
-in this list, including both sides of a rename.
+| Suite | When the hook selects it | Checks |
+| --- | --- | --- |
+| Docs | Only the Markdown paths below | Whitespace, documentation and frozen references |
+| Quick | Only eligible test files, optionally with docs | Docs checks, clean install using npm's download cache, type checks and each changed test file |
+| Standard | Recognized application files below, optionally with tests or docs | Quick checks plus the relevant integration suites |
+| Full | Everything else, including shared delivery, identity, cryptography, relay, dependencies, packaging and CI changes | Entire suite, including packaged binaries |
 
-- `README.md`, `CONTRIBUTING.md` or `SECURITY.md` at the repository root
-- Markdown files ending in `.md` under `docs/`
-- `plugins/openclaw/README.md` or `skills/darkband/SKILL.md`
+Quick accepts regular files named `test/<name>.test.ts` or
+`test/<name>.test.mjs` and OpenClaw's `plugins/openclaw/test/<name>.test.mjs`
+with lowercase letters, digits and hyphens in the name. Changes to CI,
+docs and frozen-reference tests themselves select Full. Each selected file
+must run at least one test. A test-only change to a large browser suite
+still runs that entire file.
 
-**Full** runs for all other changes, including test files, CI scripts, dependencies,
-images and mixed branches. Missing or ambiguous merge bases and empty
-diffs also select full CI. A failed docs check blocks the push.
+Standard combines these groups and runs each test file once.
+
+- `web/app.js`, `web/index.html` and `web/style.css` run browser, web client
+  and web server tests.
+- `cli/tasks.ts` runs task coordination and send tests. The shared
+  `web/task-format.js` and its declaration also run client delivery and
+  browser tests.
+- The OpenClaw channel, config, entry, setup and transport modules run
+  the plugin tests and send integrations.
+
+Eligible docs are `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, Markdown
+under `docs/`, `plugins/openclaw/README.md` and `skills/darkband/SKILL.md`.
+Unknown paths, nonregular or executable files, deleted code or tests,
+empty changes and missing or ambiguous bases select Full. Both sides of a
+rename count.
+
+### Review follow-ups
+
+On a single branch push to the project's GitHub origin, the hook can use
+the previous remote tip for a docs-only or test-only follow-up. It requires
+a successful GitHub status report from this clone for that exact tip and
+branch, unchanged installed scripts and `origin/main`, and a forward
+history without intervening merges. The hook keeps the latest verified
+commit and script/base fingerprint per branch under the common Git
+directory. The status says `docs-incremental` or `quick-incremental`.
+Without that evidence, or for any application changes, it checks the
+cumulative diff. Manual verification always uses the cumulative diff
+unless Full is required or requested.
 
 The full suite includes TypeScript checks, Node and Python tests, headless
 Chromium, the demo, SDK interoperability, local and hosted relay tests,
 a Worker build, dry run and startup check, the standalone CLI build,
 isolated self-test and packaged CLI tests. Allow several minutes per
 branch. The unit and browser checks finish before the CLI groups run in
-parallel to reduce timeouts under load. Each group gets its own home and temporary
-directory. Packaging starts after all source groups finish. The Worker
+parallel to reduce timeouts under load. Each group gets its own home and
+temporary directory. The local relay group runs at most three test files
+at once. Packaging starts only after all source groups pass. The Worker
 runs locally. No Cloudflare deployment is needed.
 
 ## Scope
@@ -58,9 +86,14 @@ the suite.
 The check covers the outgoing commit on this Mac. Linux builds and
 the proposed merge result are separate checks. The hooks apply to one
 clone and its linked worktrees. They cannot enforce checks on GitHub
-edits, other clones, or clients that skip Git hooks. Tag pushes and
-branch deletions skip the suite. The Tests and [release](releases.md)
-workflows are manual and may incur GitHub charges. Leave Tests disabled
+edits, other clones, or clients that skip Git hooks. Branch deletions and
+non-release tags skip the suite.
+Pushing a version tag starting with `v` and a digit checks the tagged
+commit, including for annotated tags. The hook runs Full unless this clone
+already reported a full check for that exact commit on `main` with the
+same installed scripts and base. Tag checks do not post a new status.
+The Tests and [release](releases.md) workflows are manual and may incur
+GitHub charges. Leave Tests disabled
 unless you explicitly want to run the hosted matrix.
 
 Cloud agents can push and open PRs after running the checks available
@@ -130,6 +163,10 @@ branch=$(git branch --show-current)
 sha=$(git rev-parse HEAD)
 "$helper" verify origin "$branch" "$sha"
 ```
+
+Verification on `main` always runs Full. To force that coverage on any
+published branch, use `"$helper" verify-full origin "$branch" "$sha"`.
+Before tagging a release, verify the reviewed `main` commit this way.
 
 If the suite passed but reporting failed, check GitHub authentication
 and retry with `"$helper" report origin "$branch" "$sha"`. This requires
