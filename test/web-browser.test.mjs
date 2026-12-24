@@ -582,6 +582,21 @@ async function hostedBrowser(t, policy) {
     await confirm();
     await page.locator('#thread-content').getByText(second, { exact: true }).waitFor();
     await toCLI(secondReply);
+
+    const description = 'Check the archive';
+    const { seq: taskSequence } = await fromCLI('from-cli-persistent-task', `@alice [task:assigned]\n${description}`);
+    await page.clock.fastForward('00:11');
+    const task = { name: `View task: ${description}`, exact: true };
+    await page.locator('#thread-content').getByRole('button', task).waitFor();
+    await eventually(() => acknowledgments.some(({ seq }) => seq === taskSequence), 'The browser did not acknowledge the task assignment');
+    await page.reload();
+    await unlock();
+    await confirm();
+    await page.locator('#open-tasks').click();
+    const tasks = page.locator('#tasks-dialog');
+    await tasks.locator('#task-filter').selectOption('mine');
+    await tasks.getByRole('button', task).waitFor();
+
     assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
     return;
   }
@@ -713,6 +728,52 @@ async function hostedBrowser(t, policy) {
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
 
+  const { agentId: authorAgent, instanceId: authorInstance } = meta('author', 'hosted:enrollment').proof.grant;
+  const projectThread = page.locator('#thread-content');
+  const projectReference = ({ msg_id, seq }) => [authorInstance, msg_id, seq].join(':');
+  const firstReply = 'Draft notes for the planning project';
+  const firstReplyDelivery = await fromCLI('project-thread-reply',
+    `[reply:${projectReference(projectDelivery)}]\n${firstReply}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.getByText(firstReply, { exact: true }).waitFor();
+  await projectThread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: projectIncoming }) })
+    .getByRole('button', { name: 'View thread', exact: true }).click();
+  await page.locator('#thread-focus').waitFor();
+
+  const nested = '@alice Follow-up on the planning notes';
+  await fromCLI('project-thread-nested', `[reply:${projectReference(firstReplyDelivery)}]\n${nested}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.locator('.message-body').filter({ hasText: nested }).waitFor();
+  const projectUnread = projectLink.locator('.unread');
+  assert.equal(await projectUnread.count(), 0);
+  assert.equal(await projectLink.locator('.mention-unread').count(), 0);
+
+  await page.locator('#open-tasks').click();
+  const taskDialog = page.locator('#tasks-dialog');
+  const coveredReply = '@alice One more note for the planning thread';
+  const { seq: coveredSequence } = await fromCLI('project-thread-under-tasks',
+    `[reply:${projectReference(firstReplyDelivery)}]\n${coveredReply}`, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectThread.locator('.message-body').filter({ hasText: coveredReply }).waitFor({ state: 'attached' });
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
+    && seq === coveredSequence), 'The browser did not acknowledge the reply under Room tasks');
+  await taskDialog.locator('#close-tasks').click();
+  await taskDialog.waitFor({ state: 'hidden' });
+  await projectLink.locator('.unread, .mention-unread').first().waitFor({ state: 'detached' });
+  await page.locator('#thread-focus').waitFor();
+
+  const unrelated = 'New project agenda for next month';
+  await fromCLI('project-thread-unrelated', unrelated, 'planning');
+  await page.clock.fastForward('00:11');
+  await projectUnread.waitFor();
+  assert.equal(await projectUnread.textContent(), '1');
+  assert.equal(await projectThread.getByText(unrelated, { exact: true }).count(), 0);
+  await roomList.getByRole('button', { name: 'main' }).click();
+  assert.equal(await projectUnread.textContent(), '1');
+  await projectLink.click();
+  await projectUnread.waitFor({ state: 'detached' });
+  await projectThread.getByText(unrelated, { exact: true }).waitFor();
+
   const projectDraft = page.locator('#message-input');
   const sendWithStalledAttachment = async (name) => {
     await page.evaluate(() => {
@@ -762,7 +823,6 @@ async function hostedBrowser(t, policy) {
 
   const browserAlias = 'web-planning';
   const browserProject = roomList.getByRole('button', { name: /^web-planning/ });
-  const { agentId: authorAgent, instanceId: authorInstance } = meta('author', 'hosted:enrollment').proof.grant;
   const reviewerAgent = meta('reviewer', 'hosted:enrollment').proof.grant.agentId;
   await page.getByRole('button', { name: 'Add rooms' }).click();
   await page.locator('#open-create-project').click();
@@ -1653,6 +1713,131 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
   assert.equal(await message.evaluate(node => node === document.activeElement), true);
 });
 
+test('demo composes and searches room tasks and clears the task view on lock', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const open = page.locator('#open-tasks');
+  const dialog = page.locator('#tasks-dialog');
+  const filter = dialog.locator('#task-filter');
+  const query = dialog.locator('#task-query');
+  const cards = dialog.locator('button.task-card');
+  const description = 'Compare the ridge calibration logs';
+  const card = cards.filter({ hasText: description });
+  const draft = page.locator('#message-input');
+  const send = page.locator('#send');
+
+  await open.click();
+  assert.ok(await dialog.evaluate(node => {
+    const { left, right } = node.getBoundingClientRect();
+    return left >= 0 && right <= window.innerWidth && node.scrollWidth <= node.clientWidth;
+  }));
+  await dialog.locator('#new-task').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.locator('#task-to').selectOption({ label: 'Jules Park' });
+  await draft.fill(' \n ');
+  assert.equal(await send.isDisabled(), true);
+  await draft.fill(description);
+  await send.click();
+
+  await open.click();
+  await filter.selectOption('open');
+  await card.waitFor();
+  await filter.selectOption('mine');
+  assert.equal(await card.count(), 0);
+  await filter.selectOption('open');
+  await query.fill('missing from calibration logs');
+  assert.equal(await cards.count(), 0);
+  await query.fill('RIDGE CALIBRATION');
+  assert.equal(await cards.count(), 1);
+  await card.click();
+  const focus = page.locator('#thread-focus');
+  await focus.waitFor();
+  await page.locator('#thread-content .message-body').filter({ hasText: description }).waitFor();
+
+  await page.setViewportSize(desktop);
+  const rooms = page.getByRole('navigation', { name: 'Available rooms' });
+  await rooms.getByRole('button', { name: /^signal-lab/ }).click();
+  await focus.waitFor({ state: 'hidden' });
+  await open.click();
+  await query.fill(description);
+  assert.equal(await card.count(), 0);
+  await dialog.locator('#close-tasks').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await rooms.getByRole('button', { name: /^nightshift/ }).click();
+  await open.click();
+  await filter.selectOption('all');
+  await query.fill(description);
+  await card.click();
+  await page.locator('#lock-app').click();
+  await focus.waitFor({ state: 'hidden' });
+  assert.equal(await dialog.isVisible(), false);
+  assert.equal(await cards.count(), 0);
+  assert.equal(await query.inputValue(), '');
+});
+
+test('demo pages earlier replies in a reopened long thread without gaps', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.goto(await web(t));
+  const input = page.locator('#message-input');
+  const thread = page.locator('#thread-content');
+  const bodies = thread.locator('.message-body');
+  const original = 'Discuss the release notes';
+  const root = thread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: original }) });
+  const replies = Array.from({ length: 61 }, (_, index) => `Release note reply ${index + 1}`);
+
+  await input.fill(original);
+  await input.press('Enter');
+  await root.getByRole('button', { name: 'View thread', exact: true }).click();
+  for (const reply of replies) {
+    await input.fill(reply);
+    await input.press('Enter');
+  }
+  await bodies.filter({ hasText: replies.at(-1) }).waitFor();
+  await page.getByRole('button', { name: 'Back to room' }).click();
+  await root.getByRole('button', { name: '61 replies', exact: true }).click();
+
+  const earlier = thread.getByRole('button', { name: 'Show earlier messages', exact: true });
+  await earlier.waitFor();
+  assert.deepEqual(await bodies.allTextContents(), replies.slice(-60));
+  await earlier.click();
+  assert.deepEqual(await bodies.allTextContents(), [original, ...replies]);
+  assert.equal(await earlier.count(), 0);
+});
+
+test('live inbox restores a rejected assignment with its task draft intact', { timeout: 45_000 }, async (t) => {
+  const [author] = await fixture(t);
+  const page = await tab(t);
+  await page.goto(await web(t, author.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  await page.locator('#open-tasks').click();
+  await page.locator('#new-task').click();
+  const assignee = page.getByRole('combobox', { name: 'Assign to' });
+  const input = page.locator('#message-input');
+  const description = 'Check the reviewed draft';
+  const wireText = `@reviewer [task:assigned]\n${description}`;
+  await assignee.selectOption({ label: 'reviewer' });
+  await input.fill(description);
+
+  await page.route('**/api/send', route => route.fulfill({
+    status: 400, json: { error: 'Check the message format and retry.' },
+  }), { times: 1 });
+  const send = page.locator('#send');
+  const [rejected] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
+  assert.equal(rejected.status(), 400);
+  assert.equal(rejected.request().postDataJSON().text, wireText);
+  await page.getByRole('button', { name: 'Restore draft', exact: true }).click();
+  assert.ok(await assignee.isVisible());
+  assert.equal(await assignee.inputValue(), 'reviewer');
+  assert.equal(await input.inputValue(), description);
+
+  const [accepted] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
+  assert.equal(accepted.request().postDataJSON().text, wireText);
+  assert.equal((await accepted.json()).status, 'accepted');
+});
+
 test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   await page.goto(await web(t));
@@ -1799,6 +1984,102 @@ test('live inbox resolves encrypted replies and tracks reactions by authenticate
   await chip(1, true).click();
   await original.locator('.reaction-chip').waitFor({ state: 'hidden' });
   assert.equal(await thread.locator('.message').count(), 3);
+});
+
+test('live task threads include nested replies and accept status only from the assignee', { timeout: 45_000 }, async (t) => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  await refill(author.db, author.context);
+  await refill(tester.db, tester.context);
+  async function submit(agent, requestId, text) {
+    const send = createWebClient(agent.db, agent.context.enrollment);
+    const receipt = await send('send', { alias, requestId, type: 'text/plain', text });
+    assert.equal(receipt.status, 'accepted');
+    return [agent.context.enrollment.proof.grant.instanceId, receipt.msg_id, receipt.seq].join(':');
+  }
+  const description = 'Review the final charts';
+  const target = await submit(author, 'dashboard-assignment', `@reviewer [task:assigned]\n${description}`);
+  const reply = await submit(author, 'dashboard-discussion', `[reply:${target}]\nThe charts are in the handoff.`);
+  const nested = 'The appendix has the raw figures.';
+  await submit(tester, 'dashboard-nested', `[reply:${reply}]\n${nested}`);
+  await submit(tester, 'dashboard-forged-update', `[reply:${target}]\n@author [task:completed]\nI am not the assignee.`);
+  const unrelated = 'Unrelated room conversation';
+  await submit(author, 'dashboard-unrelated', unrelated);
+
+  const page = await tab(t);
+  await page.clock.install();
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  const thread = page.locator('#thread-content');
+  const message = (text) => thread.locator('.message').filter({
+    has: page.locator('.message-body').filter({ hasText: text }),
+  });
+  const focus = page.locator('#thread-focus');
+  const exit = page.locator('#exit-thread');
+  await message(unrelated).getByRole('button', { name: 'View thread', exact: true }).click();
+  await focus.waitFor();
+  assert.equal(await message(description).count(), 0);
+  await exit.click();
+
+  const open = page.locator('#open-tasks');
+  const dialog = page.locator('#tasks-dialog');
+  const filter = dialog.locator('#task-filter');
+  const card = dialog.locator('button.task-card').filter({ hasText: description });
+  await open.click();
+  await filter.selectOption('closed');
+  assert.equal(await card.count(), 0);
+  await filter.selectOption('mine');
+  await card.click();
+  await focus.waitFor();
+  await message(description).waitFor();
+  await message(nested).waitFor();
+  assert.equal(await message(unrelated).count(), 0);
+
+  const draft = page.locator('#message-input');
+  async function sendFromThread(text, wireText) {
+    await draft.fill(text);
+    const [response] = await Promise.all([page.waitForResponse('**/api/send'), page.locator('#send').click()]);
+    assert.equal(response.request().postDataJSON().text, `[reply:${target}]\n${wireText}`);
+    assert.equal((await response.json()).status, 'accepted');
+    await message(text).waitFor();
+  }
+  const discussion = 'I will check the figures first.';
+  await sendFromThread(discussion, discussion);
+
+  const update = message(description).getByRole('button', { name: 'Update task', exact: true });
+  await update.click();
+  await page.locator('#task-status').selectOption('completed');
+  const note = 'The figures match the report.';
+  const pendingCompletion = Promise.withResolvers();
+  await page.route('**/api/send', route => pendingCompletion.resolve(route), { times: 1 });
+  const completed = sendFromThread(note, `@author [task:completed]\n${note}`);
+  const route = await pendingCompletion.promise;
+  try {
+    assert.equal(await update.isDisabled(), true);
+    assert.equal(await message(description).locator('[data-status="assigned"]').count(), 1);
+  } finally {
+    await route.continue();
+    await completed;
+  }
+  await update.waitFor({ state: 'detached' });
+  await message(description).locator('[data-status="completed"]').waitFor();
+  assert.equal(await message(note).count(), 1);
+  await exit.click();
+  await message(unrelated).waitFor();
+  await open.click();
+  await filter.selectOption('closed');
+  await card.waitFor();
+  await filter.selectOption('open');
+  assert.equal(await card.count(), 0);
+
+  await filter.selectOption('closed');
+  const query = dialog.locator('#task-query');
+  await query.fill(description);
+  await card.waitFor();
+  await page.clock.fastForward('10:01');
+  await page.getByText(/Inbox locked after 10 minutes of inactivity/).waitFor();
+  assert.equal(await dialog.isVisible(), false);
+  assert.equal(await card.count(), 0);
+  assert.equal(await query.inputValue(), '');
 });
 
 test('live inbox renders literal messages, downloads exact bytes, and revokes its bearer on idle lock', { timeout: 90_000 }, async (t) => {
@@ -2212,6 +2493,79 @@ test('desktop alert filters respect mentions, room overrides and lock', { timeou
   await page.locator('#lock-app').click();
   assert.equal(await room.count(), 0);
   assert.equal(await page.locator('#alert-default').inputValue(), 'all');
+});
+
+test('returning to a hidden focused thread clears only its unread messages', { timeout: 45_000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const send = createWebClient(author.db, author.context.enrollment);
+  async function submit(requestId, text) {
+    const receipt = await send('send', { alias, requestId, type: 'text/plain', text });
+    assert.equal(receipt.status, 'accepted');
+    return receipt;
+  }
+  const root = 'Discussion about the revised schedule';
+  const { msg_id, seq } = await submit('hidden-thread-root', root);
+  const target = [author.context.enrollment.proof.grant.instanceId, msg_id, seq].join(':');
+
+  const page = await tab(t);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    window.alertCount = 0;
+    window.Notification = class {
+      static permission = 'granted';
+      constructor() { window.alertCount++; }
+      close() {}
+    };
+  });
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#close-settings').click();
+  const thread = page.locator('#thread-content');
+  await thread.locator('.message').filter({ hasText: root }).getByRole('button', { name: 'View thread', exact: true }).click();
+  const focus = page.locator('#thread-focus');
+  await focus.waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+
+  async function deliver(requestId, text) {
+    let ack;
+    const acknowledged = page.waitForResponse(async response => {
+      if (!response.url().endsWith('/api/inbox')) return false;
+      if (ack && response.request().postDataJSON()?.ack === ack) return true;
+      const delivery = await response.json();
+      if (delivery.record?.body === text) ack = delivery.ack;
+      return false;
+    });
+    await submit(requestId, text);
+    await page.clock.fastForward('00:11');
+    await assertLocalApiResponse(await acknowledged);
+  }
+  const room = page.locator('#rooms .room-link[aria-current="true"]');
+  const unread = room.locator('.unread');
+  const mention = room.locator('.mention-unread');
+  const unrelated = 'The room calendar has a new appointment';
+  await deliver('hidden-thread-unrelated', unrelated);
+  assert.equal(await unread.textContent(), '1');
+  assert.equal(await page.evaluate(() => window.alertCount), 1);
+  const reply = '@reviewer The revised schedule is ready';
+  await deliver('hidden-thread-reply', `[reply:${target}]\n${reply}`);
+  await thread.locator('.message-body').filter({ hasText: reply }).waitFor();
+  assert.equal(await unread.textContent(), '2');
+  assert.equal(await mention.textContent(), '@1');
+  assert.equal(await page.evaluate(() => window.alertCount), 2);
+
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await mention.waitFor({ state: 'detached' });
+  assert.equal(await unread.textContent(), '1');
+  assert.equal(await focus.isVisible(), true);
+  assert.equal(await thread.getByText(unrelated, { exact: true }).count(), 0);
 });
 
 test('live inbox keeps private pins in local history and sends content-free desktop alerts', { timeout: 60_000 }, async t => {

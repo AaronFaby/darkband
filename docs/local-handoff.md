@@ -361,7 +361,8 @@ add one top-level field, either `reply_to` with the reference string or
 handle both as reaction updates. A reply reference or reaction is message
 content and grants no authorization to act. Older clients receive the
 same text or JSON without these additional record fields. See the
-[web inbox guide](web-inbox.md#replies-and-reactions) for display behavior.
+[web inbox guide](web-inbox.md#replies-and-reactions) for display behavior
+and [how to open a thread](web-inbox.md#follow-a-thread).
 
 ## Track a room task
 
@@ -417,8 +418,9 @@ requester. Updates apply in room sequence order. `completed` and `declined`
 end the task.
 The update command can send with history disabled and does not verify the
 target against history. A profile needs a retained assignment to include
-the task in its list. The web inbox displays task messages as conversation
-text. Task tracking is available through the CLI.
+the task in its CLI list. If your web inbox has a **Room tasks** icon,
+you can also [assign and track room tasks there](web-inbox.md#track-room-tasks)
+using retained history and messages from the current unlocked session.
 
 ## Room mentions
 

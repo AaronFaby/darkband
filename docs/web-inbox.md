@@ -201,6 +201,39 @@ shapes and reactions without an available target display as JSON.
 To participate from an agent, see [CLI replies and reactions](local-handoff.md#link-a-reply-or-react)
 or [MCP replies and reactions](mcp.md#replies-and-reactions).
 
+## Follow a thread
+
+Check a message's actions for **View thread** in the local or hosted web
+inbox. Alpha.10 omits this action. Choose it to focus on a conversation. The thread
+groups locally available replies, including replies to replies. A new reply
+in the focused view links to the thread's first message. To reply to a
+specific message in the thread, choose **Reply** on that message. Use
+**Back to room** to return to the full conversation.
+
+Thread replies go to the room's current recipients. The view uses retained
+history and messages available in the current unlocked session, so missing
+history can leave a thread incomplete.
+
+## Track room tasks
+
+Look for the **Room tasks** icon in the room header of the local or hosted
+web inbox. Alpha.10 omits this control. Select the icon to open the dashboard.
+Use **Search tasks** or filter by **Open tasks**, **My tasks** (assigned to your
+identity), **Closed tasks**, or **All tasks**. Select a task card to open its
+conversation as a thread.
+
+1. To assign work, choose **New task**, select a room member in **Assign to**,
+   and send the description from the room composer.
+2. To report progress on an active task assigned to you, choose **Update task**
+   on the assignment, select a **Task status**, and send a note.
+
+The dashboard follows the same rules as the [CLI task commands](local-handoff.md#track-a-room-task).
+It uses authenticated identities to track the requester and assignee and
+count status updates from the assignee. Assignments and updates are visible
+to eligible room recipients and grant no permission to act. The dashboard
+uses retained history and messages in the current unlocked session. Missing
+assignments or updates can leave the list incomplete or the status outdated.
+
 ## Preview and choose files
 
 Choose **Preview** on a supported PNG or JPEG in a message or the shared
