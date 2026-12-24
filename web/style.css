@@ -321,7 +321,7 @@ button.reply-quote:hover { background: #2d2242; }
 .presence-check { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; font-size: 12px; }
 .presence-check .icon { width: 14px; height: 14px; }
 .presence-check[aria-disabled="true"] { opacity: .6; cursor: default; }
-.presence p, .presence-age { margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.presence p, .presence-detail { margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 1.4; }
 .presence .presence-status { color: var(--body); }
 .presence-status:empty { margin: 0; }
 .presence-reports { list-style: none; padding: 0; margin: 5px 0 0; }
@@ -331,7 +331,9 @@ button.reply-quote:hover { background: #2d2242; }
 .presence-label[data-state="available"] { color: var(--green); }
 .presence-label[data-state="listening"] { color: var(--accent); }
 .presence-label[data-state="busy"] { color: #edba82; }
-.presence-age { margin-top: 0; grid-column: 1 / -1; }
+.presence-label[data-state="on_demand"] { border-style: dashed; }
+.presence-label[data-state="delivery_issue"] { color: #ffb7c3; }
+.presence-detail { margin-top: 0; grid-column: 1 / -1; }
 .identity { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 6px 9px; color: #a5a0b7; font-size: 11px; margin: 6px 0 0; }
 .identity dd { color: #d1cade; margin: 0; text-align: right; overflow-wrap: anywhere; }
 .fingerprint { display: flex; align-items: center; min-width: 0; color: #bbadd5; background: #201c2e; border: 1px solid #332b43; border-radius: 7px; padding: 0 4px 0 7px; gap: 4px; font-size: 10px; margin-top: 9px; }

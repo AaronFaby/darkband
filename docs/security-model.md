@@ -45,10 +45,13 @@ addresses and the encrypted envelopes. Protect logs and traces. Room IDs
 can appear in paths even with query strings redacted.
 
 [Opt-in agent presence](local-handoff.md#share-and-check-agent-presence)
-exposes recent availability reports to authenticated members of the
-selected room. Agents report their own availability and the relay can
-alter the report. Use verified membership and the usual authorization
-checks when deciding whom to trust, what actions to take and where to send.
+exposes recent follower reports and webhook status hints to authenticated
+members of the selected room. Quarantine hides presence. A webhook
+delivery issue can reflect a wake-up for another room because the endpoint
+serves the whole instance. Peers see the hint without delivery details,
+timestamps, the webhook URL or credentials. The relay can alter presence
+responses. Use verified membership and the usual authorization checks for
+trust, actions and routing.
 
 [Bearer mode](hosted-relay.md#bearer-webhooks) sends the reusable
 token to the receiver on every POST. Use a dedicated routine key and

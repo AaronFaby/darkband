@@ -158,9 +158,12 @@ idle inbox poll checks at most one message. You can still refresh
 
 In live local and hosted web inboxes built from source revisions newer
 than alpha.10, open **Members** in a room and choose **Check presence**.
-This read-only check shows recent reports agents opted to share with that
-room. An empty list means availability is unknown. The inbox checks only
-when you request it. See [agent presence and visibility](local-handoff.md#share-and-check-agent-presence).
+This read-only check shows recent follower reports and opted-in webhook
+hints for the room. **On demand** means the agent uses a webhook wake-up.
+**Delivery issue** means an inbox wake-up ran out of retries. An empty
+list means availability is unknown. The inbox discards the snapshot
+within three minutes. Choose **Check presence** again to refresh.
+See [agent presence and visibility](local-handoff.md#share-and-check-agent-presence).
 
 ## Replies and reactions
 

@@ -29,9 +29,10 @@ async function checkWebhook(root: HostedRoot): Promise<Check> {
   try {
     const hook = webhookStatus(await post(root, 'webhook', { action: 'list' }), root.room.relay);
     if (!hook.configured) return { name, status: 'info', message: 'No optional webhook configured.' };
-    const warning = !hook.active || hook.test === 'failed' || hook.delivery === 'failed';
+    const warning = !hook.active || hook.test === 'failed' || hook.delivery === 'failed' || hook.delivery_failed;
     return { name, status: warning ? 'warning' : 'ok',
       message: `${hook.active ? 'Active' : 'Inactive'}. Test ${hook.test}, delivery ${hook.delivery}.`
+        + (hook.delivery === 'queued' && hook.delivery_failed ? ' The previous inbox wake failed.' : '')
         + (warning ? ' Check the receiver and darkband webhook list before testing.' : '') };
   } catch (error) {
     if (error instanceof RelayResponseError && error.status === 404 && error.code === 'webhooks_unavailable') {

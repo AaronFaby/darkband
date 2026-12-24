@@ -27,6 +27,22 @@ export class Webhooks {
         attempts INTEGER NOT NULL DEFAULT 0, again INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (recipient,event)
       );
     `);
+    const columns = new Set(sql.exec("PRAGMA table_info(webhooks)").toArray().map(row => row.name));
+    if (!columns.has("presence_room")) sql.exec("ALTER TABLE webhooks ADD COLUMN presence_room TEXT");
+    if (!columns.has("last_delivered_at")) sql.exec("ALTER TABLE webhooks ADD COLUMN last_delivered_at INTEGER");
+    if (!columns.has("delivery_failed")) {
+      sql.exec("ALTER TABLE webhooks ADD COLUMN delivery_failed INTEGER NOT NULL DEFAULT 0");
+      sql.exec("UPDATE webhooks SET delivery_failed = 1 WHERE delivery = 'failed'");
+    }
+  }
+
+  forgetRoom(id, recipient) {
+    this.#sql.exec("UPDATE webhooks SET presence_room = NULL WHERE presence_room = ? AND recipient = ?", id, recipient);
+  }
+
+  presence(id) {
+    return this.#sql.exec(`SELECT recipient, CASE WHEN delivery_failed THEN 'delivery_issue' ELSE 'on_demand' END AS state
+      FROM webhooks WHERE active = 1 AND presence_room = ? ORDER BY recipient`, id).toArray();
   }
 
   remove(recipient) {
@@ -46,9 +62,9 @@ export class Webhooks {
     }
   }
 
-  manage(recipient, { action, url, secret }, relay) {
+  manage(recipient, { action, url, secret, room }, relay) {
     const sql = this.#sql;
-    const status = () => first(sql, `SELECT url,active,test,delivery,instr(secret,?) = 1 AS bearer
+    const status = () => first(sql, `SELECT url,active,test,delivery,delivery_failed,presence_room,last_delivered_at,instr(secret,?) = 1 AS bearer
       FROM webhooks WHERE recipient = ?`, bearerPrefix, recipient);
     const saved = status();
     if (action === "add" || action === "add-bearer") {
@@ -62,6 +78,10 @@ export class Webhooks {
       sql.exec("INSERT INTO webhooks(recipient,url,secret) VALUES (?,?,?)", recipient, endpoint, secret);
     } else if (action === "remove") {
       this.remove(recipient);
+    } else if (action === "presence") {
+      require(saved, 404, "missing_webhook");
+      require(room === null || saved.active, 409, "inactive_webhook");
+      sql.exec("UPDATE webhooks SET presence_room = ? WHERE recipient = ?", room, recipient);
     } else if (action === "test") {
       require(saved, 404, "missing_webhook");
       const last = first(sql, "SELECT last FROM webhook_tests WHERE recipient = ?", recipient);
@@ -73,7 +93,10 @@ export class Webhooks {
     } else require(action === "list", 400, "invalid_request");
     const row = action === "list" ? saved : status();
     return row ? { configured: true, origin: new URL(row.url).origin, active: Boolean(row.active),
-      test: row.test, delivery: row.delivery, ...(row.bearer && { auth: "bearer" }) } : { configured: false };
+      ...(row.presence_room && { presence_room: row.presence_room }),
+      ...(row.last_delivered_at && { last_delivered_at: row.last_delivered_at }),
+      test: row.test, delivery: row.delivery, ...(row.delivery_failed && { delivery_failed: true }),
+      ...(row.bearer && { auth: "bearer" }) } : { configured: false };
   }
 
   queue(recipient) {
@@ -140,7 +163,11 @@ export class Webhooks {
     const status = success ? "delivered" : "failed";
     if (isTest) {
       sql.exec("UPDATE webhooks SET test = ?, active = MAX(active,?) WHERE recipient = ?", status, Number(success), recipient);
-    } else if (row.again) this.queue(recipient);
-    else sql.exec("UPDATE webhooks SET delivery = ? WHERE recipient = ?", status, recipient);
+    } else {
+      sql.exec(`UPDATE webhooks SET delivery = ?, delivery_failed = ?,
+        last_delivered_at = COALESCE(?, last_delivered_at) WHERE recipient = ?`,
+        status, Number(!success), success ? Math.floor(Date.now() / 1000) : null, recipient);
+      if (row.again) this.queue(recipient);
+    }
   }
 }
