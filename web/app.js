@@ -1183,10 +1183,18 @@ function deliveryBadge(state, label) {
   return element('span', 'delivery-badge delivery-' + state, label);
 }
 
+function deliveryState(status, reason) {
+  if (status === 'queued' || status === 'pulled' || status === 'acknowledged') return status;
+  if (status !== 'skipped') return 'unknown';
+  if (reason === 'revoked') return 'revoked';
+  if (reason === 'expired' || reason === 'no_prekey') return 'skipped';
+  return 'unexpected';
+}
+
 function deliveryBadges(recipients, checked) {
-  const counts = { queued: 0, pulled: 0, acknowledged: 0, revoked: 0, skipped: 0 };
+  const counts = { queued: 0, pulled: 0, acknowledged: 0, revoked: 0, skipped: 0, unexpected: 0, unknown: 0 };
   for (const { status, reason } of recipients) {
-    counts[status === 'skipped' && reason === 'revoked' ? 'revoked' : status]++;
+    counts[deliveryState(status, reason)]++;
   }
   const addressed = counts.acknowledged + counts.pulled + counts.queued;
   const badges = [];
@@ -1194,7 +1202,9 @@ function deliveryBadges(recipients, checked) {
   if (counts.pulled) badges.push(deliveryBadge('pulled', `Pulled ${counts.pulled}`));
   if (counts.queued) badges.push(deliveryBadge('queued', `Queued ${counts.queued}`));
   if (counts.revoked) badges.push(deliveryBadge('revoked', `Skipped (revoked) ${counts.revoked}`));
-  if (counts.skipped) badges.push(deliveryBadge('skipped', `Skipped (unexpected) ${counts.skipped}`));
+  if (counts.skipped) badges.push(deliveryBadge('skipped', `Skipped ${counts.skipped}`));
+  if (counts.unexpected) badges.push(deliveryBadge('unexpected', `Skipped (unexpected) ${counts.unexpected}`));
+  if (counts.unknown) badges.push(deliveryBadge('unknown', `Unknown status ${counts.unknown}`));
   return badges;
 }
 
@@ -1991,8 +2001,10 @@ function renderDelivery(record, failure) {
   if (failure) content.append(element('p', '', failure));
   const recipients = record.delivery?.recipients || record.receipt.recipients || [];
   const room = workspace.rooms.find(({ id }) => id === record.room_id);
-  const labels = { queued: 'Queued', pulled: 'Pulled', acknowledged: 'Acknowledged' };
-  const reasons = { revoked: 'Revoked', expired: 'Certificate expired', no_prekey: 'No prekey' };
+  const labels = {
+    queued: 'Queued', pulled: 'Pulled', acknowledged: 'Acknowledged', revoked: 'Skipped · Revoked',
+    unexpected: 'Skipped (unexpected)', unknown: 'Unknown status',
+  };
   if (recipients.length) {
     const summary = element('div', 'delivery-summary');
     summary.append(...deliveryBadges(recipients, Boolean(record.delivery)));
@@ -2005,8 +2017,8 @@ function renderDelivery(record, failure) {
       const label = element('div', 'member-label');
       label.append(element('strong', '', name));
       if (person) label.append(element('small', '', instance_id));
-      const state = status === 'skipped' && reason === 'revoked' ? 'revoked' : status;
-      const text = labels[status] ?? (reasons[reason] ? 'Skipped · ' + reasons[reason] : 'Skipped');
+      const state = deliveryState(status, reason);
+      const text = labels[state] ?? (reason === 'expired' ? 'Skipped · Certificate expired' : 'Skipped · No prekey');
       row.append(avatar(name, instance_id, person?.tone), label, deliveryBadge(state, text));
       list.append(row);
     }

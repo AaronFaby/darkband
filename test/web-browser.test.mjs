@@ -1401,24 +1401,26 @@ test('live delivery shows progress for addressed instances and explains skipped 
   await page.goto(await web(t, reviewer.state));
   await page.getByRole('button', { name: 'Continue to inbox' }).click();
 
-  const [pulled, queued, revoked, expired, noPrekey, msg_id] = [1, 2, 3, 4, 5, 6]
+  const [pulled, queued, revoked, expired, noPrekey, unexpected, unknown, msg_id] = [1, 2, 3, 4, 5, 6, 7, 8]
     .map(byte => Buffer.alloc(16, byte).toString('base64url'));
   const known = author.context.enrollment.proof.grant.instanceId;
   const skips = [
     { instance_id: revoked, status: 'skipped', reason: 'revoked' },
     { instance_id: expired, status: 'skipped', reason: 'expired' },
     { instance_id: noPrekey, status: 'skipped', reason: 'no_prekey' },
+    { instance_id: unexpected, status: 'skipped', reason: 'constructor' },
   ];
   const addressed = [known, pulled, queued].map(instance_id => ({ instance_id, status: 'queued' }));
+  const unrecognized = { instance_id: unknown, status: 'revoked', reason: 'revoked' };
   let request_id;
   await page.route('**/api/send', route => {
     request_id = route.request().postDataJSON().requestId;
-    return route.fulfill({ json: { request_id, msg_id, seq: 1, status: 'accepted', recipients: [...addressed, ...skips] } });
+    return route.fulfill({ json: { request_id, msg_id, seq: 1, status: 'accepted', recipients: [...addressed, ...skips, unrecognized] } });
   });
   await page.route('**/api/status', route => {
     assert.equal(route.request().postDataJSON().requestId, request_id);
     const statuses = ['acknowledged', 'pulled', 'queued'];
-    const recipients = [...addressed.map((recipient, index) => ({ ...recipient, status: statuses[index] })), ...skips];
+    const recipients = [...addressed.map((recipient, index) => ({ ...recipient, status: statuses[index] })), ...skips, unrecognized];
     return route.fulfill({ json: { request_id, msg_id, seq: 1, expires_at: Math.floor(Date.now() / 1000) + 3600, recipients } });
   });
 
@@ -1427,19 +1429,22 @@ test('live delivery shows progress for addressed instances and explains skipped 
   const message = page.locator('#thread-content .message').filter({ hasText: 'Mixed delivery progress' });
   await message.getByText('Accepted by relay', { exact: true }).waitFor();
   assert.deepEqual(await message.locator('.delivery-badge').allTextContents(), [
-    'Accepted by relay', 'Queued 3', 'Skipped (revoked) 1', 'Skipped (unexpected) 2',
+    'Accepted by relay', 'Queued 3', 'Skipped (revoked) 1', 'Skipped 2', 'Skipped (unexpected) 1', 'Unknown status 1',
   ]);
   await message.getByRole('button', { name: 'Delivery details' }).click();
   const dialog = page.locator('#delivery-dialog');
   await dialog.getByText('Acknowledged 1/3', { exact: true }).waitFor();
-  const expected = ['Acknowledged 1/3', 'Pulled 1', 'Queued 1', 'Skipped (revoked) 1', 'Skipped (unexpected) 2'];
+  const expected = [
+    'Acknowledged 1/3', 'Pulled 1', 'Queued 1', 'Skipped (revoked) 1', 'Skipped 2', 'Skipped (unexpected) 1', 'Unknown status 1',
+  ];
   assert.deepEqual(await dialog.locator('.delivery-summary .delivery-badge').allTextContents(), expected);
   const rows = dialog.locator('.delivery-recipients .member');
   assert.deepEqual(await rows.locator('.delivery-badge').allTextContents(), [
     'Acknowledged', 'Pulled', 'Queued', 'Skipped · Revoked', 'Skipped · Certificate expired', 'Skipped · No prekey',
+    'Skipped (unexpected)', 'Unknown status',
   ]);
   await rows.filter({ hasText: known }).getByText('author', { exact: true }).waitFor();
-  for (const id of [pulled, queued, revoked, expired, noPrekey]) await rows.getByText(id, { exact: true }).waitFor();
+  for (const id of [pulled, queued, revoked, expired, noPrekey, unexpected, unknown]) await rows.getByText(id, { exact: true }).waitFor();
   await dialog.getByText(/^Last checked/).waitFor();
   assert.match(await dialog.locator('time').getAttribute('datetime'), /^\d{4}-\d\d-\d\dT/);
   await dialog.getByText('Acknowledgment tracks delivery to an instance. Read status is unknown.').waitFor();

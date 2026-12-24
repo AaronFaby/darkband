@@ -227,7 +227,7 @@ button.reply-quote:hover { background: #2d2242; }
 .delivery-badge::before { content: ''; flex: 0 0 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .delivery-accepted, .delivery-pulled { background: #2b2342; color: #c7b2f8; }
 .delivery-acknowledged { background: #1b342e; color: var(--green); }
-.delivery-skipped { background: #392b22; color: #f1c49b; }
+.delivery-revoked, .delivery-skipped, .delivery-unexpected { background: #392b22; color: #f1c49b; }
 .outgoing-meta .delivery-details-button { min-height: 24px; padding-inline: 5px; font-size: 11px; }
 #delivery-dialog { width: 420px; max-height: calc(100dvh - 32px); }
 #delivery-content { display: grid; gap: 10px; }
