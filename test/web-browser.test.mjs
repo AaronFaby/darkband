@@ -15,6 +15,7 @@ import { certificateMetadata } from '../src/crypto/identity.ts';
 import { directoryCertificate, directoryMembers, reviseDirectory } from '../src/directory.ts';
 import { prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
+import { PRESENCE_SECONDS } from '../src/presence.ts';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { alias, fixture } from './fixtures/send.mjs';
 
@@ -2107,6 +2108,15 @@ test('live inbox checks presence on demand and clears reports when they expire o
   assert.equal(await rows.count(), 0);
   await failed.fulfill({ status: 502, json: { error: 'relay unavailable' } });
   await status.getByText('Could not check presence. Try again.', { exact: true }).waitFor();
+
+  for (const invalid of [
+    [...recent.reports, { ...reports[1], age_seconds: PRESENCE_SECONDS }],
+    [...recent.reports, { ...recent.reports[0], state: 'busy' }],
+  ]) {
+    await (await nextCheck(refresh)).fulfill({ json: { ...result, reports: invalid } });
+    await status.getByText('Could not check presence. Try again.', { exact: true }).waitFor();
+    assert.equal(await rows.count(), 0);
+  }
 
   const delayed = await nextCheck(refresh);
   await otherRoom.click();

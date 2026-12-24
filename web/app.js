@@ -19,7 +19,7 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute:
 const mentionPattern = /(?<![^\s([{“‘"'])@([a-z][a-z0-9-]{0,20})(?![\p{L}\p{M}\p{N}_@-])/gu;
 const mentionName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const maxMentionMarks = 64;
-const presenceLifetimeSeconds = 180;
+const presenceLifetimeSeconds = 180; // Match PRESENCE_SECONDS in src/presence.ts.
 const presenceLabels = new Map([
   ['listening', 'Listening'],
   ['available', 'Available'],
@@ -1488,7 +1488,9 @@ async function checkPresence(state) {
     if (state !== presence) return;
     if (result.room_id !== state.room.id || !Array.isArray(result.reports) || !result.reports.every(report =>
       report && typeof report.instance_id === 'string' && /^[A-Za-z0-9_-]{22}$/.test(report.instance_id)
-      && presenceLabels.has(report.state) && Number.isSafeInteger(report.age_seconds) && report.age_seconds >= 0)) {
+      && presenceLabels.has(report.state) && Number.isSafeInteger(report.age_seconds)
+      && report.age_seconds >= 0 && report.age_seconds < presenceLifetimeSeconds)
+      || new Set(result.reports.map(report => report.instance_id)).size !== result.reports.length) {
       throw new Error('Invalid presence response');
     }
     state.reports = result.reports;

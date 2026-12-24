@@ -30,6 +30,9 @@ test('local web presence is read-only and does not move the room cursor', async 
   const cursor = () => reviewer.db.prepare('SELECT cursor FROM rooms WHERE alias = ?').get(alias)?.cursor;
   const before = cursor();
   await assert.rejects(client('presence', { alias, state: 'busy' }), WebClientError);
+  await assert.rejects(client('presence', { alias: 'invalid alias' }), {
+    constructor: WebClientError, message: 'Invalid request', status: 400,
+  });
   assert.deepEqual(await client('presence', { alias }), { room_id: author.context.room.id, reports: [] });
   const context = { ...author.context, refreshedAt: nowSeconds() };
   assert.deepEqual(await post(context, 'presence', { state: 'available', epoch: 1 }), { ok: true });

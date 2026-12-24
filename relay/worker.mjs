@@ -1006,10 +1006,10 @@ export class Room extends DurableObject {
       let result;
       switch (operation) {
         case "presence": {
-          this.#checkSender(room, caller);
           const now = nowSeconds();
           checkAccess(now);
           if (Object.hasOwn(input ?? {}, "state")) {
+            this.#checkSender(room, caller);
             const { state, epoch } = fields(input, ["state", "epoch"]);
             require(isAvailability(state), 400, "invalid_request");
             require(epoch === roomEpoch(room), 409, "membership_changed");
