@@ -1,8 +1,10 @@
+import { allowsTaskChange, closedTask, deadline, taskBlocker, type TaskOptions } from '../web/task-format.js';
 import type { HistoryEntry } from '../src/history.ts';
 import { conversationFields, type TaskStatus } from './conversation.ts';
 
-type Update = { id: string; status: TaskStatus; text: string };
-type Task = {
+type Update = { id: string; status: TaskStatus; text: string; to?: string };
+type Task = TaskOptions & {
+  deadline?: ReturnType<typeof deadline>; blocked_by?: TaskStatus | 'missing';
   id: string; requester: string; requester_id: string; assignee: string; assignee_id: string;
   description: string; status: TaskStatus; updates: Update[];
 };
@@ -16,18 +18,32 @@ export function roomTasks(entries: HistoryEntry[], names: ReadonlyMap<string, { 
     const recipient = entry.mention_ids?.[0];
     if (!event || !recipient || entry.mentions?.[0] !== event.to) continue;
     const id = [entry.sender_instance, entry.msg_id, entry.seq].join(':');
-    const { status, text } = event;
+    const { status, text, to, ...options } = event;
     if (!reply_to) {
-      tasks.set(id, { id, status, description: text, requester_id: entry.sender_agent,
+      tasks.set(id, { ...options, id, status, description: text, requester_id: entry.sender_agent,
         requester: names.get(entry.sender_agent)?.name ?? entry.sender_agent,
-        assignee: event.to, assignee_id: recipient, updates: [] });
+        assignee: to, assignee_id: recipient, updates: [] });
       continue;
     }
     const task = tasks.get(reply_to);
-    if (!task || task.assignee_id !== entry.sender_agent || task.requester_id !== recipient
-      || task.status === 'completed' || task.status === 'declined') continue;
-    task.status = status;
-    task.updates.push({ id, status, text });
+    if (!task || closedTask(task)) continue;
+    if (!allowsTaskChange(status, entry.sender_agent, recipient, task.requester_id, task.assignee_id)) continue;
+    if (status === 'reassigned') {
+      task.assignee_id = recipient;
+      task.assignee = to;
+      task.status = 'assigned';
+      task.updates.push({ id, status, text, to });
+    } else {
+      task.status = status;
+      task.updates.push({ id, status, text });
+    }
+  }
+  for (const task of tasks.values()) {
+    if (closedTask(task)) continue;
+    const timing = deadline(task.due);
+    if (timing) task.deadline = timing;
+    const blocker = taskBlocker(task, tasks);
+    if (blocker) task.blocked_by = blocker;
   }
   return [...tasks.values()];
 }

@@ -45,7 +45,7 @@ try {
   });
   await writeFile(config, JSON.stringify({
     main, mainFormat: 'module', output, disableExperimentalSEAWarning: true,
-    assets: { 'worker-output': workerOutput, ...Object.fromEntries(['index.html', 'app.js', 'style.css', 'approvals.html', 'approvals.js', 'approvals.css',
+    assets: { 'worker-output': workerOutput, ...Object.fromEntries(['index.html', 'app.js', 'task-format.js', 'style.css', 'approvals.html', 'approvals.js', 'approvals.css',
       'admin.html', 'admin.css', 'admin.js', 'admin-view.js', 'setup.js', 'setup.css'].map((file) =>
       [`web/${file}`, fileURLToPath(new URL(`../web/${file}`, import.meta.url))])) },
   }));

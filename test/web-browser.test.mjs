@@ -1778,6 +1778,89 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   assert.equal(await query.inputValue(), '');
 });
 
+test('demo assigns and reassigns tasks with priorities, UTC deadlines, and dependencies', { timeout: 45_000 }, async (t) => {
+  const page = await browser.newPage({ timezoneId: 'America/Los_Angeles', viewport: { width: 360, height: 740 } });
+  page.setDefaultTimeout(15_000);
+  t.after(() => page.close());
+  await page.clock.setFixedTime(new Date('2026-12-22T00:30:00Z'));
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  assert.equal(await page.evaluate(() => new Date().getDate()), 21);
+  const dialog = page.locator('#tasks-dialog');
+  const open = page.locator('#open-tasks');
+  const newTask = dialog.locator('#new-task');
+  const filter = dialog.locator('#task-filter');
+  const assignTo = page.locator('#task-to');
+  const due = page.getByRole('textbox', { name: 'Due date (UTC)', exact: true });
+  const input = page.locator('#message-input');
+  const send = page.locator('#send');
+  const prior = 'Collect the receiver logs';
+  const description = 'Review the receiver logs';
+
+  await open.click();
+  await newTask.click();
+  await assignTo.selectOption({ label: 'Jules Park' });
+  assert.equal(await due.getAttribute('type'), 'text');
+  await input.fill(prior);
+  await due.fill('2026-02-30');
+  await due.evaluate(field => field.form.requestSubmit());
+  await page.locator('#toast').filter({ hasText: 'Check the task priority, due date and dependency.' }).waitFor();
+  assert.equal(await input.inputValue(), prior);
+  await due.fill('2026-12-22');
+  await send.click();
+
+  await open.click();
+  const priorCard = dialog.getByRole('button', { name: `View task: ${prior}`, exact: true });
+  await priorCard.getByText('Due today · 2026-12-22 UTC', { exact: true }).waitFor();
+  await newTask.click();
+  await page.locator('#task-priority').selectOption('urgent');
+  await due.fill('2026-12-21');
+  await page.locator('#task-after').selectOption({ label: prior });
+  await assignTo.selectOption({ label: 'Inés Vale' });
+  await input.fill(description);
+  await send.click();
+
+  await open.click();
+  const card = dialog.getByRole('button', { name: `View task: ${description}`, exact: true });
+  await card.getByText('Urgent priority', { exact: true }).waitFor();
+  await card.getByText('Overdue · 2026-12-21 UTC', { exact: true }).waitFor();
+  await card.getByText(`Waiting on ${prior}`, { exact: true }).waitFor();
+  for (const option of ['priority', 'overdue', 'blocked']) {
+    await filter.selectOption(option);
+    assert.equal(await card.count(), 1);
+    assert.equal(await priorCard.count(), 0);
+  }
+  await card.click();
+  const summary = page.locator('#thread-content .task-summary-button');
+  await summary.getByText('Urgent priority', { exact: true }).waitFor();
+  await summary.getByText(`Waiting on ${prior}`, { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'Reassign task', exact: true }).click();
+  const reassign = page.getByRole('combobox', { name: 'Reassign to', exact: true });
+  await reassign.waitFor();
+  assert.equal(await page.locator('#task-options').isVisible(), false);
+  assert.equal(await page.locator('#task-status').isVisible(), false);
+  assert.equal(await reassign.locator('option').filter({ hasText: 'Inés Vale' }).count(), 0);
+  const note = 'Hand off the review to Relay Watch';
+  await input.fill(note);
+  assert.equal(await send.isDisabled(), true);
+  await reassign.selectOption({ label: 'Relay Watch' });
+  await send.click();
+  await summary.getByText('Task for @relay-watch', { exact: true }).waitFor();
+  await summary.getByText('Assigned', { exact: true }).waitFor();
+  await summary.getByText('Urgent priority', { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'Back to room' }).click();
+  await open.click();
+  await card.getByText('Mira Chen → @relay-watch', { exact: true }).waitFor();
+  await card.getByText('Overdue · 2026-12-21 UTC', { exact: true }).waitFor();
+  await card.click();
+  const thread = page.locator('#thread-content');
+  await thread.getByText(description, { exact: true }).waitFor();
+  await thread.getByText(note, { exact: true }).waitFor();
+  await summary.getByText(`Waiting on ${prior}`, { exact: true }).waitFor();
+});
+
 test('demo pages earlier replies in a reopened long thread without gaps', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   await page.goto(await web(t));
@@ -1997,7 +2080,8 @@ test('live task threads include nested replies and accept status only from the a
     return [agent.context.enrollment.proof.grant.instanceId, receipt.msg_id, receipt.seq].join(':');
   }
   const description = 'Review the final charts';
-  const target = await submit(author, 'dashboard-assignment', `@reviewer [task:assigned]\n${description}`);
+  const after = 'A'.repeat(22) + ':' + 'B'.repeat(21) + 'A:99';
+  const target = await submit(author, 'dashboard-assignment', `@reviewer [task:assigned priority=high due=2025-01-03 after=${after}]\n${description}`);
   const reply = await submit(author, 'dashboard-discussion', `[reply:${target}]\nThe charts are in the handoff.`);
   const nested = 'The appendix has the raw figures.';
   await submit(tester, 'dashboard-nested', `[reply:${reply}]\n${nested}`);
@@ -2006,7 +2090,15 @@ test('live task threads include nested replies and accept status only from the a
   await submit(author, 'dashboard-unrelated', unrelated);
 
   const page = await tab(t);
-  await page.clock.install();
+  await page.clock.install({ time: new Date('2025-01-01T23:59:00Z') });
+  await page.addInitScript(() => {
+    window.alerts = [];
+    window.Notification = class {
+      static permission = 'granted';
+      constructor(title, options) { window.alerts.push(options.body); }
+      close() {}
+    };
+  });
   await page.goto(await web(t, reviewer.state));
   await page.getByRole('button', { name: 'Continue to inbox' }).click();
   const thread = page.locator('#thread-content');
@@ -2024,7 +2116,28 @@ test('live task threads include nested replies and accept status only from the a
   const dialog = page.locator('#tasks-dialog');
   const filter = dialog.locator('#task-filter');
   const card = dialog.locator('button.task-card').filter({ hasText: description });
+  const reminder = page.locator('#task-reminder');
+  assert.equal(await reminder.isVisible(), false);
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#close-settings').click();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.fastForward('01:01');
+  await reminder.waitFor();
+  assert.equal(await reminder.textContent(), '1');
+  assert.deepEqual(await page.evaluate(() => window.alerts), ['Task reminder']);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
   await open.click();
+  await filter.selectOption('due');
+  await card.getByText('Dependency unavailable').waitFor();
+  await filter.selectOption('blocked');
+  await card.waitFor();
   await filter.selectOption('closed');
   assert.equal(await card.count(), 0);
   await filter.selectOption('mine');
@@ -2061,13 +2174,16 @@ test('live task threads include nested replies and accept status only from the a
     await completed;
   }
   await update.waitFor({ state: 'detached' });
+  await reminder.waitFor({ state: 'hidden' });
   await message(description).locator('[data-status="completed"]').waitFor();
+  assert.equal(await message(description).getByText(/Dependency|Waiting on/).count(), 0);
   assert.equal(await message(note).count(), 1);
   await exit.click();
   await message(unrelated).waitFor();
   await open.click();
   await filter.selectOption('closed');
   await card.waitFor();
+  assert.equal(await card.getByText(/Dependency|Waiting on/).count(), 0);
   await filter.selectOption('open');
   assert.equal(await card.count(), 0);
 

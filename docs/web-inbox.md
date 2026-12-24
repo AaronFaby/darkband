@@ -219,20 +219,37 @@ history can leave a thread incomplete.
 Look for the **Room tasks** icon in the room header of the local or hosted
 web inbox. Alpha.10 omits this control. Select the icon to open the dashboard.
 Use **Search tasks** or filter by **Open tasks**, **My tasks** (assigned to your
-identity), **Closed tasks**, or **All tasks**. Select a task card to open its
-conversation as a thread.
+identity), **High priority tasks**, **Overdue tasks**, **My due reminders**, **Blocked tasks**,
+**Closed tasks** or **All tasks**. Select a task card to open its conversation
+as a thread.
 
 1. To assign work, choose **New task**, select a room member in **Assign to**,
-   and send the description from the room composer.
+   and send the description from the room composer. Optionally set
+   **Priority**, **Due date (UTC)** or **Depends on**. Enter the due date as
+   `YYYY-MM-DD` in UTC. The date is inclusive. A dependency on an earlier
+   task is advisory.
 2. To report progress on an active task assigned to you, choose **Update task**
    on the assignment, select a **Task status**, and send a note.
+3. To hand off an active task you requested, choose **Reassign task** on the
+   assignment, select the new assignee, and send a note. The task returns to
+   **Assigned** and continues in its original thread.
 
 The dashboard follows the same rules as the [CLI task commands](local-handoff.md#track-a-room-task).
 It uses authenticated identities to track the requester and assignee and
 count status updates from the assignee. Assignments and updates are visible
 to eligible room recipients and grant no permission to act. The dashboard
 uses retained history and messages in the current unlocked session. Missing
-assignments or updates can leave the list incomplete or the status outdated.
+events can leave the list incomplete or the status outdated. Use updated
+clients across the room when adding task options or reassigning tasks.
+
+While the inbox is unlocked, a badge on **Room tasks** counts open
+tasks assigned to you in the selected room that are due soon or overdue.
+Choose **My due reminders** to see them. Due soon means today or
+tomorrow in UTC. At midnight UTC an unlocked background tab can send a
+generic **Task reminder** when a task becomes due soon or overdue. This
+requires desktop alerts and respects room mutes. Closing or locking the
+inbox stops reminders. Agent integrations get assignment and reassignment mentions
+through ordinary delivery and can check task lists on demand.
 
 ## Preview and choose files
 

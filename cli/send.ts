@@ -1,4 +1,5 @@
-import { reactionText, taskText, type Reaction, type TaskStatus } from './conversation.ts';
+import { taskHeader } from '../web/task-format.js';
+import { reactionText, taskText, type TaskOptions, type Reaction, type TaskStatus } from './conversation.ts';
 import { checkFiles, transferKey, uploadFiles } from '../src/attachments.ts';
 import { FILE_BYTES } from '../src/attachment-limits.ts';
 import { createHash } from 'node:crypto';
@@ -104,10 +105,10 @@ function readAttachments(paths: readonly string[]): NonNullable<Payload['attachm
 }
 
 function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[],
-  mentions: readonly string[] = [], reply?: string, task?: TaskStatus): SendInput {
+  mentions: readonly string[] = [], reply?: string, task?: TaskStatus, options?: TaskOptions): SendInput {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
   const prefix = (reply ? '[reply:' + reply + ']\n' : '') + mentions.map(name => '@' + name + ' ').join('');
-  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + (task ? taskText(task, text) : text) };
+  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + (task ? taskText(task, text, options) : text) };
   const attachments = loadAttachments();
   if (attachments.length > 0) payload.attachments = attachments;
   const size = checkFiles(payload);
@@ -116,7 +117,11 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
     digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
       .update(JSON.stringify(payload.attachments)).digest('hex');
   }
-  if (task) digest = createHash('sha256').update('darkband-task\0').update(digest).update(task).digest('hex');
+  if (task) {
+    // Preserve the retry fingerprint of assignments issued before optional fields existed.
+    const event = options && Object.keys(options).length ? taskHeader(task, options) : task;
+    digest = createHash('sha256').update('darkband-task\0').update(digest).update(event).digest('hex');
+  }
   if (reply) digest = createHash('sha256').update('darkband-reply\0').update(digest).update(reply).digest('hex');
   if (mentions.length) {
     digest = createHash('sha256').update('darkband-send-mentions\0').update(digest).update(JSON.stringify(mentions)).digest('hex');
@@ -131,7 +136,7 @@ function validateMentions(type: Payload['type'], mentions: readonly string[]) {
   }
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[], reply?: string, task?: TaskStatus): Promise<SendInput> {
+async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[], reply?: string, task?: TaskStatus, options?: TaskOptions): Promise<SendInput> {
   validateMentions(type, mentions);
   const chunks: Buffer[] = [];
   let length = 0;
@@ -144,7 +149,7 @@ async function readInput(type: Payload['type'], paths: readonly string[], mentio
     }
     const input = Buffer.concat(chunks);
     try {
-      return prepareInput(type, input, () => readAttachments(paths), mentions, reply, task);
+      return prepareInput(type, input, () => readAttachments(paths), mentions, reply, task, options);
     } finally {
       input.fill(0);
     }
@@ -312,10 +317,10 @@ function taskId(enrollment: Enrollment, receipt: Receipt, target?: string) {
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = [],
-  ttl?: number, mentions: readonly string[] = [], reply?: string, event?: Reaction | TaskStatus): Promise<boolean> {
+  ttl?: number, mentions: readonly string[] = [], reply?: string, event?: Reaction | TaskStatus, options?: TaskOptions): Promise<boolean> {
   const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, async () =>
     typeof event === 'object' ? prepareInput('application/json', Buffer.from(reactionText(event)), () => [])
-      : readInput(type, paths, mentions, reply, event), ttl,
+      : readInput(type, paths, mentions, reply, event, options), ttl,
     (id) => console.error(`Request ID ${id}`));
   if (result.status === 'pending') {
     console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${result.request_id}`);
@@ -330,14 +335,14 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
 
 export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string,
   retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number,
-  mentions: readonly string[] = [], reply?: string, task?: TaskStatus) {
+  mentions: readonly string[] = [], reply?: string, task?: TaskStatus, options?: TaskOptions) {
   validateMentions(type, mentions);
   if (reply !== undefined && type !== 'text/plain') throw new Error('--reply-to requires text/plain');
   const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
     if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
     const buffer = Buffer.from(text, 'utf8');
     try {
-      return prepareInput(type, buffer, () => attachments, mentions, reply, task);
+      return prepareInput(type, buffer, () => attachments, mentions, reply, task, options);
     } catch (error) {
       throw new SendInputError('Check the message format and attachment names, encoding, and total size', { cause: error });
     } finally {

@@ -373,7 +373,7 @@ for the same room on each profile.
 ```sh
 printf '%s\n' 'Review PR 42 at the agreed commit.' |
   darkband task assign code-review --state-dir "$run/author" --to reviewer \
-    --request-id pr42-assignment --json
+    --priority high --due 2027-01-02 --request-id pr42-assignment --json
 darkband inbox --state-dir "$run/reviewer" --json
 ```
 
@@ -391,31 +391,68 @@ darkband inbox --state-dir "$run/author" --json
 darkband task list code-review --state-dir "$run/author" --json
 ```
 
-`assign` reads a nonblank description on stdin. `update` reads a nonblank
-note and accepts `accepted`, `in_progress`, `blocked`, `completed` or
-`declined`. Pass one bare eligible name to `--to`. Assignments name the
-assignee and updates name the original requester. `everyone` is reserved
-for broadcasts. Both commands accept `--attach`, `--request-id`, `--retry`,
+`assign` reads a nonblank description on stdin. Its optional `--priority`
+accepts `low`, `normal`, `high` or `urgent`. `--due YYYY-MM-DD` gives the
+inclusive UTC due date. `--after TASK_ID` records one advisory dependency
+on an earlier task in the same room. The assignee can still report progress
+while a dependency is open.
+
+Only the original requester can reassign an open task. Use the original
+task ID, name a different eligible member, and give a nonblank note on
+stdin. Reassignment changes the assignee and resets the status to `assigned`.
+The task ID, description, metadata and thread carry forward. This example
+uses the `tester` from the [multi-agent setup](#include-a-tester-and-an-operator).
+
+```sh
+printf '%s\n' 'Please take over the review.' |
+  darkband task reassign code-review --state-dir "$run/author" --target "$TARGET" --to tester
+```
+
+`update` reads a nonblank note and accepts `accepted`, `in_progress`,
+`blocked`, `completed` or `declined`. Pass one bare eligible name to `--to`.
+Assignments and reassignments name the assignee. Updates name the original
+requester. `everyone` is reserved for broadcasts. All three send commands
+accept `--attach`, `--request-id`, `--retry`,
 `--ttl` and `--json`. For retries, repeat the original input and task
 options, use `--retry REQUEST_ID` in place of `--request-id`, and omit
 `--ttl`. For discussion, use `darkband send --reply-to` with the same reference.
 
-Task messages go to all eligible room recipients. The body of an
-assignment starts with `@reviewer [task:assigned]` on its own line, followed
-by the description. An update starts with `[reply:INSTANCE:MSG_ID:SEQ]` on
-its own line, then `@author [task:accepted]` on the next line, followed by
-the note. CLI inbox and history records and MCP inbox messages can include
-`task_event` with `status`, `to` and `text`. Updates also carry `reply_to`.
-Task messages convey requests and status and grant no permission to act.
+Task messages go to all eligible room recipients. The task header is part
+of the encrypted room text. A bare assignment starts with
+`@reviewer [task:assigned]` on its own line, followed by the description.
+If present, the optional fields appear in `priority`, `due`, `after` order.
+
+```text
+@reviewer [task:assigned priority=high due=2027-01-02 after=INSTANCE:MSG_ID:SEQ]
+Review PR 42 at the agreed commit.
+```
+
+An update starts with `[reply:INSTANCE:MSG_ID:SEQ]` on its own line, then
+`@author [task:accepted]` on the next line, followed by the note. A
+reassignment uses the same reply line and `@tester [task:reassigned]`
+before its note. CLI inbox and history records and MCP inbox messages can
+include `task_event` with `status`, `to`, `text` and any assignment metadata.
+Updates and reassignments also carry `reply_to`. Task messages convey
+requests and status and grant no permission to act. Upgrade participants
+before using the coordination fields or reassignments. Older clients can
+show these messages as plain text or show stale task state.
 
 `task list` derives its results from retained local history. With `--json`,
 it emits one JSON object per task with `id` (the assignment reference),
 `status`, `description`, `assignee`, `requester`, `assignee_id`, `requester_id`
 and `updates`. `assignee_id` and `requester_id` are the respective agent
-identity IDs. An update counts when its authenticated sender is the assignee
-identity, it references the original assignment and it addresses the original
-requester. Updates apply in room sequence order. `completed` and `declined`
-end the task.
+identity IDs. Optional fields include `priority`, `due` and `after`.
+For open tasks, `blocked_by` reports the dependency's status or `missing`
+until the dependency is `completed`. A missing prerequisite or a reference
+to the same or a later sequence leaves the assignment visible with
+`blocked_by: "missing"`. `deadline` is `due_soon` if due today
+or tomorrow in UTC, or `overdue` if the due date has passed.
+
+Events apply in room sequence order. A status update counts when its
+authenticated sender is the current assignee, it references the original
+assignment and it addresses the original requester. A reassignment counts
+when its authenticated sender is the original requester. `completed` and
+`declined` are terminal and prevent further updates or reassignments.
 The update command can send with history disabled and does not verify the
 target against history. A profile needs a retained assignment to include
 the task in its CLI list. If your web inbox has a **Room tasks** icon,

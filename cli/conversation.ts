@@ -1,3 +1,6 @@
+import { parseTask, taskHeader, type TaskOptions } from '../web/task-format.js';
+export { validTaskOptions, type TaskOptions } from '../web/task-format.js';
+
 // These are conventions inside the existing encrypted payload, never sender credentials.
 export const emojis = ['👍', '❤️', '😂', '🎉', '👀', '✅'];
 export type Reaction = { target: string; emoji: string; active: boolean };
@@ -20,7 +23,7 @@ export function reactionText({ target, emoji, active }: Reaction) {
   return JSON.stringify({ darkband: 'reaction/v1', target, emoji, active });
 }
 
-export const taskStatuses = ['assigned', 'accepted', 'in_progress', 'blocked', 'completed', 'declined'] as const;
+export const taskStatuses = ['assigned', 'reassigned', 'accepted', 'in_progress', 'blocked', 'completed', 'declined'] as const;
 export type TaskStatus = typeof taskStatuses[number];
 
 export function validTask(status: unknown, to: unknown, reply?: string): status is TaskStatus {
@@ -29,15 +32,15 @@ export function validTask(status: unknown, to: unknown, reply?: string): status 
     && (status === 'assigned' ? reply === undefined : validTarget(reply));
 }
 
-export function taskText(status: TaskStatus, text: string) {
+export function taskText(status: TaskStatus, text: string, options?: TaskOptions) {
   if (!text.trim()) throw new Error('A task requires a description or update on stdin');
-  return '[task:' + status + ']\n' + text;
+  return taskHeader(status, options) + text;
 }
 
 type ConversationFields = {
   reply_to?: string;
   reaction?: Reaction;
-  task_event?: { status: TaskStatus; to: string; text: string };
+  task_event?: TaskOptions & { status: TaskStatus; to: string; text: string };
 };
 
 export function conversationFields(record: { type?: string; body?: unknown; attachments?: readonly unknown[]; files_declined?: boolean }): ConversationFields {
@@ -46,10 +49,9 @@ export function conversationFields(record: { type?: string; body?: unknown; atta
     const reply = /^\[reply:([^\]\n]{1,62})\]\n/.exec(body);
     const reply_to = validTarget(reply?.[1]) ? reply[1] : undefined;
     const content = reply_to ? body.slice(reply![0].length) : body;
-    const header = /^@([a-z][a-z0-9-]{0,20}) \[task:([a-z_]{1,16})\]\n/.exec(content);
-    if (header && validTask(header[2], header[1], reply_to)) {
-      const text = content.slice(header[0].length);
-      if (text.trim()) return { ...(reply_to && { reply_to }), task_event: { status: header[2], to: header[1], text } };
+    const event = parseTask(content);
+    if (event && validTask(event.status, event.to, reply_to)) {
+      return { ...(reply_to && { reply_to }), task_event: { ...event, status: event.status } };
     }
     if (reply_to) return { reply_to };
   }

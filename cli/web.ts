@@ -16,6 +16,7 @@ import { createWebClient, WebClientError } from './web-client.ts';
 const assets = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
+  ['/task-format.js', { file: 'task-format.js', type: 'text/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
 ]);
 const approvalAssets = new Map([

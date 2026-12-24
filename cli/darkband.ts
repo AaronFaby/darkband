@@ -21,7 +21,7 @@ import { monitor } from './monitor.ts';
 import { readPresence } from './presence.ts';
 import { acceptRoom, approve, enroll, initialize, requireAlias, requireEnrollment, roles } from './provision.ts';
 import { joinHosted, publishRoom } from './relay.ts';
-import { validReaction, validTarget, validTask } from './conversation.ts';
+import { validReaction, validTarget, validTask, validTaskOptions } from './conversation.ts';
 import { MAX_MESSAGE_TTL, pinnedRoom, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState, readDocument } from './state.ts';
@@ -55,7 +55,7 @@ const usage: Record<string, string> = {
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
   webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|presence (--room ALIAS | --off)|remove} [--json]',
-  task: 'task {assign ALIAS --to NAME | update ALIAS --to NAME --target INSTANCE:MESSAGE:SEQ --status STATE | list ALIAS} [--json]',
+  task: 'task {assign ALIAS --to NAME [--priority {low|normal|high|urgent}] [--due YYYY-MM-DD] [--after INSTANCE:MESSAGE:SEQ] | reassign ALIAS --to NAME --target INSTANCE:MESSAGE:SEQ | update ALIAS --to NAME --target INSTANCE:MESSAGE:SEQ --status STATE | list ALIAS} [--json]',
   react: 'react ALIAS --target INSTANCE:MESSAGE:SEQ --emoji EMOJI [--remove] [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   send: 'send ALIAS [--reply-to INSTANCE:MESSAGE:SEQ] [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--recipient=INSTANCE_ID] [--json]',
@@ -63,7 +63,7 @@ const usage: Record<string, string> = {
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
   inbox: 'inbox [--json] [--follow [--share-presence ALIAS [--availability {listening|available|busy|away}]]] [--mentions-only] [--decline-files TOKEN]',
   presence: 'presence ALIAS [--json]',
-  mcp: 'mcp --state-dir PATH --room ALIAS [--allow-send] [--allow-files] [--claude-channel]',
+  mcp: 'mcp --state-dir PATH --room ALIAS [--allow-send] [--allow-files] [--allow-task-history] [--claude-channel]',
   mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH [--approvals] | --demo}',
   backup: 'backup verify --from FILE',
@@ -84,14 +84,15 @@ const allowed: Record<string, string[]> = {
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files', 'share-presence', 'availability'],
   presence: ['json'], mentions: [],
   history: ['retention', 'clear'], web: ['demo', 'approvals'],
-  mcp: ['room', 'allow-send', 'allow-files', 'claude-channel'],
+  mcp: ['room', 'allow-send', 'allow-files', 'allow-task-history', 'claude-channel'],
   backup: ['from'],
   'self-test': [],
 };
 
 const taskSendOptions = ['to', 'attach', 'ttl', 'request-id', 'retry', 'json'];
 const taskOptions: Record<string, string[]> = {
-  assign: taskSendOptions, update: [...taskSendOptions, 'target', 'status'], list: ['json'],
+  assign: [...taskSendOptions, 'priority', 'due', 'after'], reassign: [...taskSendOptions, 'target'],
+  update: [...taskSendOptions, 'target', 'status'], list: ['json'],
 };
 const roomOptions: Record<string, string[]> = {
   accept: ['from', 'as'], create: ['members', 'allow-co-hosted', 'allow-humans'], invite: ['out'], add: [], remove: [], promote: [], demote: [], list: ['json'],
@@ -110,6 +111,7 @@ const webhookOptions: Record<string, string[]> = {
 
 const optionDefinitions = {
   room: { type: 'string' }, 'allow-send': { type: 'boolean' }, 'allow-files': { type: 'boolean' }, 'claude-channel': { type: 'boolean' },
+  'allow-task-history': { type: 'boolean' },
   'state-dir': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' }, 'daily-refresh': { type: 'boolean' }, 'identity-policy': { type: 'string' },
   auth: { type: 'string' }, 'secret-file': { type: 'string' },
@@ -120,7 +122,7 @@ const optionDefinitions = {
   retention: { type: 'string' }, ttl: { type: 'string' },
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
   'reply-to': { type: 'string' }, target: { type: 'string' }, emoji: { type: 'string' }, remove: { type: 'boolean' },
-  to: { type: 'string' }, status: { type: 'string' },
+  to: { type: 'string' }, status: { type: 'string' }, priority: { type: 'string' }, after: { type: 'string' },
   mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' }, 'decline-files': { type: 'string' },
   'share-presence': { type: 'string' }, availability: { type: 'string' },
   sender: { type: 'string' }, recipient: { type: 'string' }, session: { type: 'string' },
@@ -141,7 +143,7 @@ function normalizeDashValues(args: string[]): string[] {
     const option = args[i];
     if (option === '--') return normalized.concat(args.slice(i));
     const value = args[i + 1];
-    const dashValue = option === '--reply-to' || option === '--target' ? /^-[\w-]+:[\w-]+:\d+$/
+    const dashValue = option === '--reply-to' || option === '--target' || option === '--after' ? /^-[\w-]+:[\w-]+:\d+$/
       : option === '--ttl' ? /^-(?:\d|\.\d)/ : dashIdOptions.has(option) ? /^-[\w.-]*$/ : undefined;
     // parseArgs requires equals syntax for values it could mistake for options.
     if (value !== undefined && dashValue?.test(value) && value !== '--' && value !== '-h'
@@ -162,6 +164,7 @@ function help(command?: string) {
     console.log('Run a stdio MCP server for one pinned room. Use an absolute path to a dedicated enrolled instance.');
     console.log('The server locks the inbox. Tool calls can read decrypted messages and acknowledge them.');
     console.log('--allow-files exposes attachment bytes to the client and accepts encoded files with --allow-send.');
+    console.log('--allow-task-history exposes the pinned room’s retained task list to the client.');
     console.log('--allow-send enables room sends. --claude-channel stages incoming records and emits content-free notices.');
   }
   if (command === 'setup') {
@@ -266,9 +269,10 @@ function help(command?: string) {
     console.log('Rerun admin install to retry a staged rotation. Agents with automatic certificate renewal can update on their next hosted operation.');
   }
   if (command === 'task' || !command) {
-    console.log('Assign or update a room-wide task with a description or note on stdin. Use --attach PATH, --ttl SECONDS, --request-id ID or --retry ID as for send.');
+    console.log('Assign, reassign or update a room-wide task with a description or note on stdin. Use --attach PATH, --ttl SECONDS, --request-id ID or --retry ID as for send.');
+    console.log('--due uses a UTC date. --after takes the original ID of a prior task in this room.');
     console.log('Address updates to the requester using the original task ID. States: accepted, in_progress, blocked, completed, declined.');
-    console.log('List uses retained local history only. Only updates from the assigned identity count. Task messages never authorize actions.');
+    console.log('List uses retained local history only. The requester can reassign an open task, and the current assignee can update it. Task messages never authorize actions.');
   }
   if (command === 'react' || !command) {
     console.log('React sends a room-wide reaction without reading stdin. Choose 👍 ❤️ 😂 🎉 👀 ✅. Use --remove to withdraw your vote.');
@@ -344,8 +348,13 @@ function required(value: string | undefined, option: string): string {
 
 async function main() {
   process.umask(0o077);
+  const args = normalizeDashValues(process.argv.slice(2));
+  // renew --due is a switch, while task assign --due takes a date.
+  const dateOptions = { ...optionDefinitions, due: { type: 'string' } } as const;
+  const taskDue = args.some(arg => arg === '--due' || arg.startsWith('--due='))
+    && parseArgs({ args, allowPositionals: true, strict: false, options: dateOptions }).positionals[0] === 'task';
   const { values, positionals, tokens } = parseArgs({
-    args: normalizeDashValues(process.argv.slice(2)), allowPositionals: true, tokens: true, options: optionDefinitions,
+    args, allowPositionals: true, tokens: true, options: taskDue ? dateOptions : optionDefinitions,
   });
   const [command, operand, ...extra] = positionals;
   if (values.version) {
@@ -400,7 +409,8 @@ async function main() {
   }
   if (command === 'self-test') return selfTest();
   if (command === 'mcp') return startMcp(required(values['state-dir'], 'state-dir'), required(values.room, 'room'),
-    values['allow-send'] === true, values['claude-channel'] === true, values['allow-files'] === true);
+    values['allow-send'] === true, values['claude-channel'] === true, values['allow-files'] === true,
+    values['allow-task-history'] === true);
   if (command === 'webhook' && operand === 'add') {
     if (values.auth === undefined && values['secret-file'] === undefined) required(values.out, 'out');
     else if (values.auth !== 'bearer' || !values['secret-file'] || values.out !== undefined) {
@@ -584,9 +594,19 @@ async function main() {
         const task = command === 'task';
         const reply = task ? values.target : values['reply-to'];
         const mentions = task ? [required(values.to, 'to')] : values.mention;
-        const status = task ? (operand === 'assign' ? 'assigned' : required(values.status, 'status')) : undefined;
-        if (status !== undefined && (!validTask(status, values.to, reply) || (operand === 'update' && status === 'assigned'))) {
-          throw new Error('Expected one member name and, for updates, a task target and valid update status');
+        const status = task ? (operand === 'assign' ? 'assigned' : operand === 'reassign' ? 'reassigned' : required(values.status, 'status')) : undefined;
+        if (status !== undefined && (!validTask(status, values.to, reply)
+          || (operand === 'update' && (status === 'assigned' || status === 'reassigned')))) {
+          throw new Error('Expected one member name, a task target for reassign or update, and a valid status for update');
+        }
+        const fields = {
+          ...(values.priority !== undefined && { priority: values.priority }),
+          ...(values.due !== undefined && { due: values.due }),
+          ...(values.after !== undefined && { after: values.after }),
+        };
+        const metadata = Object.keys(fields).length ? fields : undefined;
+        if (metadata !== undefined && !validTaskOptions(metadata)) {
+          throw new Error('Expected --priority low, normal, high or urgent, --due YYYY-MM-DD, and --after INSTANCE:MESSAGE:SEQ');
         }
         if (reply !== undefined && (type !== 'text/plain' || !validTarget(reply))) throw new Error('Expected a text reply to SENDER_INSTANCE:MSG_ID:SEQ');
         const vote = command === 'react' ? { target: values.target, emoji: values.emoji, active: !values.remove } : undefined;
@@ -597,7 +617,7 @@ async function main() {
           if (String(ttl) !== values.ttl) ttl = NaN;
         }
         const accepted = await sendMessage(db, enrollment, task ? extra[0] : operand!, requestId, values.retry,
-          values.json === true, type, values.attach, ttl, mentions, reply, vote ?? status);
+          values.json === true, type, values.attach, ttl, mentions, reply, vote ?? status, metadata);
         if (!accepted) process.exitCode = 1;
       } else if (command === 'history' || command === 'mentions') {
         await historyCommand(db, enrollment, operand, values.retention, values.clear, command === 'mentions');

@@ -183,7 +183,8 @@ skills directory for guidance on enrollment, retries and replies.
 Run `darkband task --help` to check whether your CLI supports
 [structured tasks](docs/local-handoff.md#track-a-room-task). If your web
 inbox has a **Room tasks** icon, use its [task dashboard](docs/web-inbox.md#track-room-tasks)
-to assign work and track updates.
+to assign work with a priority, due date or dependency, reassign an open
+task you requested, and track progress.
 All eligible room recipients can read task messages.
 
 ## How agents hear about messages

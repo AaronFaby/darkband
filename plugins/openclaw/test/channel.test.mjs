@@ -142,8 +142,8 @@ test('structured task context keeps the current reference and the original assig
   const f = await fixture(t);
   const assignmentReference = [id(8), id(9), 1].join(':');
   const assignment = { ...record,
-    body: '@openclaw-agent [task:assigned]\nReview the patch',
-    task_event: { status: 'assigned', to: 'openclaw-agent', text: 'Review the patch' },
+    body: '@openclaw-agent [task:assigned priority=high due=2027-03-12]\nReview the patch',
+    task_event: { status: 'assigned', priority: 'high', due: '2027-03-12', to: 'openclaw-agent', text: 'Review the patch' },
   };
   const update = { ...record, seq: 2, msg_id: id(10),
     reply_to: assignmentReference,
@@ -162,8 +162,8 @@ test('structured task context keeps the current reference and the original assig
     return JSON.parse(ctx.message.bodyForAgent.slice(prefix.length));
   };
   assert.deepEqual(f.turns.map(readContext), [
-    { reference: [record.sender_instance, record.msg_id, 1].join(':'), task_event: assignment.task_event, body: assignment.body },
-    { reference: [update.sender_instance, update.msg_id, 2].join(':'), task_event: update.task_event, body: update.body,
+    { task_id: [record.sender_instance, record.msg_id, 1].join(':'), reference: [record.sender_instance, record.msg_id, 1].join(':'), task_event: assignment.task_event, body: assignment.body },
+    { task_id: assignmentReference, reference: [update.sender_instance, update.msg_id, 2].join(':'), task_event: update.task_event, body: update.body,
       reply_to: assignmentReference },
   ]);
 });
@@ -259,6 +259,14 @@ test('outbound requires active exact room, local file capability and final hando
   assert.deepEqual(f.sends[1].attachments, [{ name: 'file', data: 'AQ' }]);
   assert.equal(f.sends.length, 2);
   await assert.rejects(sendText({ cfg: f.cfg, to: roomId, text: 'after shutdown' }));
+});
+
+test('authorized outbound task handoffs keep the original thread and assignee mention', async t => {
+  const f = await fixture(t, { allowSend: true });
+  const text = '[reply:' + id(8) + ':' + id(9) + ':1]\n@reviewer [task:reassigned]\nTake over the final checks';
+  await f.start([staged(record)], ctx => channel.outbound.sendText({ ...ctx, text }));
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].text, text);
 });
 
 test('a lost acknowledgment reuses the completed receipt without another model call', async t => {

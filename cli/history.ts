@@ -129,15 +129,26 @@ export async function historyCommand(db: DatabaseSync, enrollment: Enrollment, a
   }
 }
 
-export async function listTasks(db: DatabaseSync, enrollment: Enrollment, alias: string, json: boolean) {
+export async function retainedTasks(db: DatabaseSync, enrollment: Enrollment, alias: string) {
   const { entries, rooms, retention } = await verifiedHistory(db, enrollment, alias);
   const { directory, manifest } = rooms[0].context;
   const names = directoryAgents(directory ? directoryMembers(directory) : readRoomManifest(manifest).data.members);
-  const tasks = roomTasks(entries, names);
+  return { tasks: roomTasks(entries, names), retention };
+}
+
+export async function listTasks(db: DatabaseSync, enrollment: Enrollment, alias: string, json: boolean) {
+  const { tasks, retention } = await retainedTasks(db, enrollment, alias);
   if (!json && !tasks.length) console.log(retention === 'off' ? 'Local history is off.' : 'No retained tasks.');
   for (const task of tasks) {
-    console.log(json ? JSON.stringify(task)
-      : `[${task.status}] ${task.requester} → ${task.assignee}  ${task.id}  ${JSON.stringify(task.description)}`);
+    if (json) {
+      console.log(JSON.stringify(task));
+    } else {
+      const summary = `[${task.status}] ${task.requester} → ${task.assignee}  ${task.id}  ${JSON.stringify(task.description)}`;
+      console.log([summary, task.priority && `priority ${task.priority}`,
+        task.due && `due ${task.due}${task.deadline ? ` (${task.deadline.replace('_', ' ')})` : ''}`,
+        task.after && `after ${task.after}${task.blocked_by ? ` (blocked by ${task.blocked_by})` : ''}`,
+      ].filter(Boolean).join(' · '));
+    }
   }
 }
 
