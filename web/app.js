@@ -62,7 +62,7 @@ let sessionDeadline = 0;
 let sessionMonotonicDeadline = Infinity;
 let serial = 0;
 let messageLimit = pageSize;
-let firstThreadRecord;
+let displayedThread = [];
 let sharedFileLimit = filesPerPage;
 let viewingDelivery;
 const roomAlerts = new Map();
@@ -206,7 +206,7 @@ function lock(message, revoke = true) {
   $('review-files-setting').hidden = true;
   pendingReceived = undefined;
   entries = [];
-  firstThreadRecord = undefined;
+  displayedThread = [];
   messagesSeen.clear();
   drafts.clear();
   clearTaskView();
@@ -478,14 +478,18 @@ function notifyArrival(entry) {
 
 async function markVisibleRoom() {
   const room = currentRoom();
-  if (!room || document.hidden || settingsOpen || focusedThread || $('tasks-dialog').open || mode !== 'live') return;
-  const visible = entries.filter(entry => entry.unread && entry.room_id === room.id && entry.joined === room.joined);
+  if (!room || document.hidden || settingsOpen || $('tasks-dialog').open || mode !== 'live') return;
+  const visible = (focusedThread ? displayedThread : entries).filter(entry =>
+    entry.unread && entry.room_id === room.id && entry.joined === room.joined
+    && !(focusedThread && entry === pendingReceived && retainingHistory()));
   if (!visible.length) return;
   if (retainingHistory()) {
     const signal = apiAbort.signal;
-    const through = Math.max(...visible.map(entry => entry.seq));
+    const sequences = visible.map(entry => entry.seq);
+    // A room-wide cutoff would also clear earlier messages outside this thread.
+    const read = focusedThread ? { read: sequences } : { through: Math.max(...sequences) };
     try {
-      await api('history', { mark: { room_id: room.id, joined: room.joined, through } });
+      await api('history', { mark: { room_id: room.id, joined: room.joined, ...read } });
     } catch {
       if (!signal.aborted) toast('Could not save read status. Reopen the room to retry.');
       return;
@@ -1496,7 +1500,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   content.replaceChildren();
   const room = currentRoom();
   if (!room) {
-    firstThreadRecord = undefined;
+    displayedThread = [];
     const empty = emptyState('No room selected', workspace.rooms.length
       ? 'Choose a verified room to view its messages and start composing.'
       : 'Refresh the verified room list or add a room.');
@@ -1548,14 +1552,14 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   const position = !filtering ? '' : searchMatch ? `${searchIndex + 1} of ${records.length}` : '0 matches';
   if (searchCount.textContent !== position) searchCount.textContent = position;
   if (!records.length) {
-    firstThreadRecord = undefined;
+    displayedThread = [];
     content.append(filtering ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
       : emptyState('No messages yet', 'New messages will appear here while this inbox is open.'));
     updateJumpToLatest();
     return;
   }
   if (arrival && (filtering || !nearBottom)) {
-    const firstIndex = records.indexOf(firstThreadRecord);
+    const firstIndex = records.indexOf(displayedThread[0]);
     if (firstIndex >= 0) {
       const visibleRange = records.length - firstIndex;
       if (filtering) searchLimit = Math.max(searchLimit, visibleRange);
@@ -1583,9 +1587,8 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   let target;
   let searchTarget;
   const now = new Date().toDateString();
-  const displayed = records.slice(-limit);
-  firstThreadRecord = displayed[0];
-  for (const record of displayed) {
+  displayedThread = records.slice(-limit);
+  for (const record of displayedThread) {
     const recordDate = new Date(record.at);
     const nextDay = recordDate.toDateString();
     if (day !== nextDay) {
@@ -1637,7 +1640,6 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   else if (!filtering && !preserve && (scrollDown || nearBottom)) stayAtBottom();
   else thread.scrollTop = scrollTop;
   updateJumpToLatest(arrival);
-  return displayed;
 }
 
 function detailsSection(title, count) {
@@ -3063,7 +3065,10 @@ async function poll() {
         }
         scheduleHistoryExpiry();
       }
+      // A tab can regain focus before the acknowledgment saves its unread entry.
+      const recheck = focusedThread && pendingReceived.unread && displayedThread.includes(pendingReceived);
       pendingReceived = undefined;
+      if (recheck) markVisibleRoom();
     }
     if (declinedFile === choice) declinedFile = undefined;
     const pendingRoom = $('file-choices').dataset.room;
@@ -3097,9 +3102,9 @@ async function poll() {
           if (entry.record_type === 'message') pendingReceived = entry;
           const arrival = entry.record_type === 'message' && !reactionOf(entry);
           const selectedRoom = selected === record.room_id;
-          const displayed = selectedRoom ? renderThread(false, false, { arrival }) : undefined;
+          if (selectedRoom) renderThread(false, false, { arrival });
           const inView = selectedRoom && !document.hidden && (focusedThread
-            ? displayed?.includes(entry)
+            ? displayedThread.includes(entry)
             : !settingsOpen && !$('tasks-dialog').open);
           if (arrival && !inView) {
             entry.unread = true;

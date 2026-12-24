@@ -26,12 +26,14 @@ test('history accepts only standalone, well-formed marks', () => {
   const membership = { room_id: 'A'.repeat(43), joined: 1 };
   const pin = { ...membership, seq: 1, pinned: true };
   const read = { ...membership, through: 2 };
-  for (const mark of [pin, { ...pin, pinned: false }, read]) {
+  for (const mark of [pin, { ...pin, pinned: false }, read, { ...membership, read: [1, 3] }]) {
     assert.equal(validChange({ mark }), true);
   }
   for (const mark of [
     { ...pin, room_id: 'short' }, { ...pin, room_id: '+'.repeat(43) }, { ...pin, joined: 0 },
     { ...pin, seq: Number.MAX_SAFE_INTEGER + 1 }, { ...pin, pinned: 'true' },
+    { ...membership, read: [] }, { ...membership, read: [1, 0] }, { ...read, read: [1] },
+    { ...membership, read: Array(historyLimit + 1).fill(1) }, { ...membership, read: '1' },
     { ...read, through: 0 }, { ...read, extra: true }, { ...pin, ...read },
   ]) {
     assert.equal(validChange({ mark }), false, JSON.stringify(mark));
@@ -52,6 +54,15 @@ test('history marks only matching memberships and unread sequences through the c
   assert.equal(markEntry(entry, read), true);
   assert.equal(markEntry(entry, read), false);
   assert.deepEqual(entry, { ...message(1), seq: 2, pinned: true });
+});
+
+test('focused reads preserve unrelated unread entries and other memberships', () => {
+  const entry = { ...message(1), seq: 3, unread: true as const };
+  const mark = { room_id: entry.room_id, joined: entry.joined, read: [1, 3] };
+  assert.equal(markEntry({ ...entry, seq: 2 }, mark), false);
+  assert.equal(markEntry({ ...entry, joined: 2 }, mark), false);
+  assert.equal(markEntry(entry, mark), true);
+  assert.equal(entry.unread, undefined);
 });
 
 test('a browser history pin expires at the existing retention boundary', t => {

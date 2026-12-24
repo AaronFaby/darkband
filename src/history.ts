@@ -14,24 +14,26 @@ export type HistoryEntry = Payload & MentionFields & {
   sender_instance: string; sender_agent: string; sender_kind: string; co_hosted: boolean;
   outgoing?: true; receipt?: Receipt; unread?: true; pinned?: true;
 };
-type Mark = { room_id: string; joined: number } & ({ seq: number; pinned: boolean } | { through: number });
+type Mark = { room_id: string; joined: number } & ({ seq: number; pinned: boolean } | { through: number } | { read: number[] });
 export type HistoryChange = { clear?: true; retention?: Retention; mark?: Mark };
 
 function validMark(value: unknown): value is Mark {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const mark = value as Mark;
   const count = Object.keys(mark).length;
-  return typeof mark.room_id === 'string' && /^[A-Za-z0-9_-]{43}$/.test(mark.room_id)
-    && Number.isSafeInteger(mark.joined) && mark.joined > 0
-    && ('through' in mark ? count === 3 && Number.isSafeInteger(mark.through) && mark.through > 0
-      : count === 4 && Number.isSafeInteger(mark.seq) && mark.seq > 0 && typeof mark.pinned === 'boolean');
+  if (typeof mark.room_id !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(mark.room_id)
+    || !Number.isSafeInteger(mark.joined) || mark.joined <= 0) return false;
+  if ('read' in mark) return count === 3 && Array.isArray(mark.read) && mark.read.length > 0
+    && mark.read.length <= historyLimit && mark.read.every(seq => Number.isSafeInteger(seq) && seq > 0);
+  if ('through' in mark) return count === 3 && Number.isSafeInteger(mark.through) && mark.through > 0;
+  return count === 4 && Number.isSafeInteger(mark.seq) && mark.seq > 0 && typeof mark.pinned === 'boolean';
 }
 
 // Local bookkeeping only. Never let a mark cross a leave/rejoin boundary or extend retention.
 export function markEntry(entry: HistoryEntry, mark: Mark) {
   if (entry.room_id !== mark.room_id || entry.joined !== mark.joined) return false;
-  if ('through' in mark) {
-    if (!entry.unread || entry.seq > mark.through) return false;
+  if (!('pinned' in mark)) {
+    if (!entry.unread || ('read' in mark ? !mark.read.includes(entry.seq) : entry.seq > mark.through)) return false;
     delete entry.unread;
   } else {
     if (entry.seq !== mark.seq || Boolean(entry.pinned) === mark.pinned) return false;

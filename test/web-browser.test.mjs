@@ -2495,6 +2495,79 @@ test('desktop alert filters respect mentions, room overrides and lock', { timeou
   assert.equal(await page.locator('#alert-default').inputValue(), 'all');
 });
 
+test('returning to a hidden focused thread clears only its unread messages', { timeout: 45_000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const send = createWebClient(author.db, author.context.enrollment);
+  async function submit(requestId, text) {
+    const receipt = await send('send', { alias, requestId, type: 'text/plain', text });
+    assert.equal(receipt.status, 'accepted');
+    return receipt;
+  }
+  const root = 'Discussion about the revised schedule';
+  const { msg_id, seq } = await submit('hidden-thread-root', root);
+  const target = [author.context.enrollment.proof.grant.instanceId, msg_id, seq].join(':');
+
+  const page = await tab(t);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    window.alertCount = 0;
+    window.Notification = class {
+      static permission = 'granted';
+      constructor() { window.alertCount++; }
+      close() {}
+    };
+  });
+  await page.goto(await web(t, reviewer.state));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#close-settings').click();
+  const thread = page.locator('#thread-content');
+  await thread.locator('.message').filter({ hasText: root }).getByRole('button', { name: 'View thread', exact: true }).click();
+  const focus = page.locator('#thread-focus');
+  await focus.waitFor();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+
+  async function deliver(requestId, text) {
+    let ack;
+    const acknowledged = page.waitForResponse(async response => {
+      if (!response.url().endsWith('/api/inbox')) return false;
+      if (ack && response.request().postDataJSON()?.ack === ack) return true;
+      const delivery = await response.json();
+      if (delivery.record?.body === text) ack = delivery.ack;
+      return false;
+    });
+    await submit(requestId, text);
+    await page.clock.fastForward('00:11');
+    await assertLocalApiResponse(await acknowledged);
+  }
+  const room = page.locator('#rooms .room-link[aria-current="true"]');
+  const unread = room.locator('.unread');
+  const mention = room.locator('.mention-unread');
+  const unrelated = 'The room calendar has a new appointment';
+  await deliver('hidden-thread-unrelated', unrelated);
+  assert.equal(await unread.textContent(), '1');
+  assert.equal(await page.evaluate(() => window.alertCount), 1);
+  const reply = '@reviewer The revised schedule is ready';
+  await deliver('hidden-thread-reply', `[reply:${target}]\n${reply}`);
+  await thread.locator('.message-body').filter({ hasText: reply }).waitFor();
+  assert.equal(await unread.textContent(), '2');
+  assert.equal(await mention.textContent(), '@1');
+  assert.equal(await page.evaluate(() => window.alertCount), 2);
+
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await mention.waitFor({ state: 'detached' });
+  assert.equal(await unread.textContent(), '1');
+  assert.equal(await focus.isVisible(), true);
+  assert.equal(await thread.getByText(unrelated, { exact: true }).count(), 0);
+});
+
 test('live inbox keeps private pins in local history and sends content-free desktop alerts', { timeout: 60_000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const page = await tab(t);
