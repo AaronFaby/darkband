@@ -551,7 +551,8 @@ test('MCP sends task assignments and updates through the existing inbox', { time
 
   await assignee.refused('darkband_room', { include_tasks: true });
   await requester.refused('darkband_room', { include_tasks: 'yes' });
-  const task_options = { priority: 'high', due: '2027-12-31' };
+  const after = 'A'.repeat(22) + ':' + 'B'.repeat(21) + 'A:99';
+  const task_options = { priority: 'high', due: '2027-12-31', after };
   const assignment = { task_options, request_id: 'mcp-assign', task_status: 'assigned', mentions: ['reviewer'], text: 'Review the report' };
   for (const input of [
     { ...assignment, task_options: { due: '2027-02-29' } },
@@ -569,7 +570,7 @@ test('MCP sends task assignments and updates through the existing inbox', { time
   await requester.refused('darkband_send', { ...assignment, retry: true, mentions: ['tester'] });
   const assigned = await assignee.call('darkband_inbox');
   assert.equal(assigned.record.msg_id, root.msg_id);
-  assert.equal(assigned.record.body, `@reviewer [task:assigned priority=high due=2027-12-31]\n${assignment.text}`);
+  assert.equal(assigned.record.body, `@reviewer [task:assigned priority=high due=2027-12-31 after=${after}]\n${assignment.text}`);
   assert.deepEqual(assigned.record.task_event, { ...task_options, status: 'assigned', to: 'reviewer', text: assignment.text });
   await assignee.call('darkband_ack', { ack: assigned.ack });
 
@@ -598,10 +599,13 @@ test('MCP sends task assignments and updates through the existing inbox', { time
     reply_to: target, mentions: ['tester'], text: 'Please finish this review' });
   assert.equal(reassignment.task_id, target);
   assert.equal((await requester.call('darkband_room')).tasks, undefined);
+  assert.equal((await requester.call('darkband_room', { include_tasks: false })).tasks, undefined);
   const { tasks } = await requester.call('darkband_room', { include_tasks: true });
   assert.equal(tasks.length, 1);
   assert.equal(tasks[0].assignee, 'tester');
   assert.equal(tasks[0].priority, 'high');
+  assert.equal(tasks[0].after, after);
+  assert.equal(tasks[0].blocked_by, 'missing');
   assert.equal(tasks[0].status, 'assigned');
   assert.deepEqual(tasks[0].updates.map(item => item.status), ['accepted', 'reassigned']);
 });

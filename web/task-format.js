@@ -45,3 +45,16 @@ export function allowsTaskChange(status, sender, recipient, requester, assignee)
     ? sender === requester && recipient !== requester && recipient !== assignee
     : sender === assignee && recipient === requester;
 }
+
+export const closedTask = task => task.status === 'completed' || task.status === 'declined';
+
+// Dependencies are advisory. A bad reference cannot erase an assignment or introduce a cycle.
+export function taskBlocker(task, tasks) {
+  if (!task.after || closedTask(task)) return;
+  const prior = tasks.get(task.after);
+  if (!prior) return 'missing';
+  // Demo records have sequence zero and use insertion order.
+  const seq = Number(task.id.split(':')[2]);
+  if (seq && Number(task.after.split(':')[2]) >= seq) return 'missing';
+  if (prior.status !== 'completed') return prior.status;
+}

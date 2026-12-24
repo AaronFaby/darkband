@@ -1,4 +1,4 @@
-import { allowsTaskChange, deadline, parseTask, taskHeader, validTaskOptions } from './task-format.js';
+import { allowsTaskChange, closedTask, deadline, parseTask, taskBlocker, taskHeader, validTaskOptions } from './task-format.js';
 
 const $ = (id) => document.getElementById(id);
 const namespace = 'http://www.w3.org/2000/svg';
@@ -810,7 +810,6 @@ function reactionOf(record) {
 let focusedThread;
 const taskLabels = new Map([['assigned', 'Assigned'], ['reassigned', 'Reassigned'], ['accepted', 'Accepted'], ['in_progress', 'In progress'],
   ['blocked', 'Blocked'], ['completed', 'Completed'], ['declined', 'Declined']]);
-const closedTask = task => task.status === 'completed' || task.status === 'declined';
 const identity = member => member?.agent ?? member?.id;
 const handle = member => mode === 'demo' ? member.handle : member.name;
 
@@ -844,7 +843,6 @@ function indexConversations(messages, targets) {
     const recipient = record.mention_ids?.[0];
     if (!recipient || record.mentions?.[0] !== to) continue;
     if (id && !reply && status === 'assigned') {
-      if (event.after && mode !== 'demo' && Number(event.after.split(':')[2]) >= record.seq) continue;
       tasks.set(id, { ...event, id, record, assignee: recipient, requester: record.sender_agent });
     } else if (reply && status !== 'assigned') {
       const task = tasks.get(reply);
@@ -861,11 +859,7 @@ function indexConversations(messages, targets) {
       updates.set(record, { status, text, to });
     }
   }
-  for (const task of tasks.values()) {
-    if (!task.after) continue;
-    const prior = tasks.get(task.after);
-    if (prior?.status !== 'completed') task.blockedBy = prior?.status ?? 'missing';
-  }
+  for (const task of tasks.values()) task.blockedBy = taskBlocker(task, tasks);
   return { tasks, updates, roots, counts };
 }
 
@@ -879,7 +873,8 @@ const todayUtc = () => new Date().toISOString().slice(0, 10);
 const overdueTask = (task, today) => task.due && task.due < today && !closedTask(task);
 
 function appendTaskDetails(parent, task, tasks, id, today = todayUtc()) {
-  if (!task.priority && !task.due && !task.after) return;
+  const showDependency = task.after && !closedTask(task);
+  if (!task.priority && !task.due && !showDependency) return;
   const details = element('span', 'task-meta');
   details.id = id;
   if (task.priority) {
@@ -895,8 +890,8 @@ function appendTaskDetails(parent, task, tasks, id, today = todayUtc()) {
     date.dateTime = task.due;
     details.append(date);
   }
-  if (task.after) {
-    const dependency = tasks.get(task.after);
+  if (showDependency) {
+    const dependency = task.blockedBy === 'missing' ? undefined : tasks.get(task.after);
     const label = !dependency ? 'Dependency unavailable'
       : (task.blockedBy ? 'Waiting on ' : 'Dependency complete · ') + dependency.text.slice(0, 80);
     details.append(element('span', 'task-chip' + (task.blockedBy ? ' caution' : ''), label));
@@ -1082,7 +1077,7 @@ $('task-to').onchange = () => {
 };
 for (const field of ['priority', 'due', 'after']) {
   const input = $('task-' + field);
-  input.onchange = () => {
+  input[field === 'due' ? 'oninput' : 'onchange'] = () => {
     const draft = localDraft();
     if (!draft.task || draft.task.target) return;
     draft.task = { ...draft.task };

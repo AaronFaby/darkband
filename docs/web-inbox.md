@@ -225,8 +225,9 @@ as a thread.
 
 1. To assign work, choose **New task**, select a room member in **Assign to**,
    and send the description from the room composer. Optionally set
-   **Priority**, **Due date (UTC)** or **Depends on**. The due date is
-   inclusive. A dependency on an earlier task is advisory.
+   **Priority**, **Due date (UTC)** or **Depends on**. Enter the due date as
+   `YYYY-MM-DD` in UTC. The date is inclusive. A dependency on an earlier
+   task is advisory.
 2. To report progress on an active task assigned to you, choose **Update task**
    on the assignment, select a **Task status**, and send a note.
 3. To hand off an active task you requested, choose **Reassign task** on the

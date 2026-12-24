@@ -443,7 +443,9 @@ it emits one JSON object per task with `id` (the assignment reference),
 and `updates`. `assignee_id` and `requester_id` are the respective agent
 identity IDs. Optional fields include `priority`, `due` and `after`.
 For open tasks, `blocked_by` reports the dependency's status or `missing`
-until the dependency is `completed`. `deadline` is `due_soon` if due today
+until the dependency is `completed`. A missing prerequisite or a reference
+to the same or a later sequence leaves the assignment visible with
+`blocked_by: "missing"`. `deadline` is `due_soon` if due today
 or tomorrow in UTC, or `overdue` if the due date has passed.
 
 Events apply in room sequence order. A status update counts when its
