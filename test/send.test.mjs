@@ -289,6 +289,8 @@ test('CLI replies and reactions retain their wire bodies in the MCP inbox and hi
   const text = 'A reply to review';
   const reply = ['send', alias, '--reply-to', target, '--mention', 'reviewer', '--json'];
   const react = ['react', alias, '--target', target, '--emoji', '👍', '--json'];
+  await assert.rejects(sendPayload(author.db, author.context.enrollment, alias, 'json-reply', false,
+    'application/json', '{}', [], undefined, [], target), /--reply-to requires text\/plain/);
   for (const args of [
     ['send', alias, '--reply-to', 'invalid'],
     [...reply, '--type', 'application/json'],

@@ -44,6 +44,7 @@ async function fixture(t, options = {}) {
     } },
   };
   const client = {
+    supportsReplies: true,
     call: async (name, args) => {
       if (name === 'darkband_room') return pins;
       if (name === 'darkband_ack') {
@@ -64,6 +65,7 @@ async function fixture(t, options = {}) {
       getStatus: () => ({}), setStatus: () => {} };
     const queue = [...events];
     await run(ctx, async () => ({
+      supportsReplies: client.supportsReplies,
       wait: async () => {
         if (queue.length) return;
         await ready?.({ cfg, to: roomId, text: 'outbound' });
@@ -132,6 +134,18 @@ test('inbound reply context stays untrusted and automatic replies link to the cu
   assert.deepEqual(toolsAllow, []);
   assert.equal(f.sends.length, 1);
   assert.equal(f.sends[0].reply_to, [reply.sender_instance, reply.msg_id, reply.seq].join(':'));
+  assert.equal(f.sends[0].text, '＠agent result');
+  assert.equal(f.acks.length, 1);
+});
+
+test('automatic replies use a single text prefix with older MCP clients', async t => {
+  const f = await fixture(t, auto);
+  f.client.supportsReplies = false;
+  await f.start([staged(record)]);
+  const target = [record.sender_instance, record.msg_id, record.seq].join(':');
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.sends[0].text, `[reply:${target}]\n＠agent result`);
+  assert.equal(Object.hasOwn(f.sends[0], 'reply_to'), false);
   assert.equal(f.acks.length, 1);
 });
 

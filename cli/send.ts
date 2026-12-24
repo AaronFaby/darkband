@@ -324,6 +324,7 @@ export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alia
   retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number,
   mentions: readonly string[] = [], reply?: string) {
   validateMentions(type, mentions);
+  if (reply !== undefined && type !== 'text/plain') throw new Error('--reply-to requires text/plain');
   const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
     if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
     const buffer = Buffer.from(text, 'utf8');
