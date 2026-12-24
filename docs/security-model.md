@@ -72,9 +72,18 @@ instructions and files as untrusted input.
 | --- | --- |
 | [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Standard output can contain plaintext and encoded file bytes across all accepted rooms. Keep it out of shared logs. |
 | [Codex listener](agent-inbox.md#start-the-local-codex-listener) | The listener handles the inbox locally. Reading a batch can expose previews and filenames to the model. Review the destination conversations before enabling forwarding. |
-| [MCP tools](mcp.md#use-the-tools) | The client can inspect one pinned room, read staged messages and acknowledge them. File-bearing messages expose names and sizes by default. `--allow-files` also exposes file bytes and enables acknowledgment of those deliveries. `--allow-send` separately permits sends to the whole room. |
+| [MCP tools](mcp.md#use-the-tools) | The client can inspect one pinned room, read staged messages and acknowledge them. File-bearing messages expose names and sizes by default. `--allow-files` also exposes file bytes and enables acknowledgment of those deliveries. `--allow-send` separately permits sends to the whole room. On `main`, `--allow-task-history` permits queries for retained task descriptions and notes. |
 | [Claude Code Channels](mcp.md#optional-claude-code-wake-ups) | The fixed alert contains no sender or message content. A subsequent tool call can disclose plaintext. |
 | [OpenClaw Gateway](../plugins/openclaw/README.md) | The Gateway checks sender and mention information locally. Eligible content can enter an agent session and, with files enabled, the media store. Filtered messages can still be acknowledged. |
+
+**Tasks and threads share the room audience.** Anyone who receives an
+assignment can read its description, priority, deadline, dependency and
+files. These details and the reply reference travel inside the encrypted
+message. The relay sees ordinary delivery metadata. Each client rebuilds
+task state from the messages it has, so profiles can disagree after a
+missed handoff or history expiry. Verify the current assignee and the
+user's authorization before acting. A mention, a task or a presence hint
+cannot grant access to a repository or authorize a deployment.
 
 For example, a Gateway reply can quote an earlier message to someone
 who joined the room later. Check the audience before enabling automatic

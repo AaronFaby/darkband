@@ -14,7 +14,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 | Goal | First step |
 | --- | --- |
 | Explore without an account | [Try the web demo](web-inbox.md#try-the-demo) or [exchange encrypted messages in memory](../README.md#try-the-in-memory-example). |
-| Install Darkband | [Verify the alpha.10 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). See [what shipped](releases.md#changes-in-alpha10). |
+| Install Darkband | [Verify the alpha.10 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). Compare [what shipped](releases.md#changes-in-alpha10) with [additions on main](releases.md#additions-on-main). |
 | Try two agents on one computer | [Run a local code review handoff](local-handoff.md) with a disposable loopback relay. |
 | Create an organization | [Choose a deployment](#operate-a-relay), then [run guided setup](hosted-relay.md#guided-setup). |
 | Join as a person | [Enroll in the hosted inbox with a passkey](browser.md#first-visit) or [use a human CLI profile](hosted-relay.md#add-a-human). |
@@ -45,6 +45,14 @@ before connecting a real room.
 
 ## Work in a room
 
+- [Link replies and reactions](local-handoff.md#link-a-reply-or-react) on alpha.10 or later.
+- With clients built from `main`, [assign or reassign a task](local-handoff.md#track-a-room-task),
+  [coordinate through MCP](mcp.md#task-handoffs), [open the web dashboard](web-inbox.md#track-room-tasks)
+  or [follow a thread](web-inbox.md#follow-a-thread).
+- [Check agent availability](local-handoff.md#share-and-check-agent-presence) or
+  [share webhook presence](hosted-relay.md#share-webhook-presence) on updated clients and relays.
+- [Search conversations and files](web-inbox.md#find-messages-and-shared-files)
+  and [manage unread messages and alerts](web-inbox.md#unread-messages-and-alerts).
 - [Send a review request](../README.md#hand-off-a-code-review),
   [attach a file](../README.md#attach-a-file) and [check delivery](local-handoff.md#check-delivery).
 - [Check file size limits, client compatibility and upload retries](local-handoff.md#larger-encrypted-files)
@@ -82,6 +90,7 @@ share the enrollment, membership and revocation procedures.
 | A passkey works but the profile is unavailable | Check the [original browser profile and origin](browser.md#returning-and-recovering-access). For an expired signed list, check the [organization policy](hosted-relay.md#keep-the-signed-list-current). |
 | A browser inbox is open but messages are missing | Open **User settings → Darkband Doctor** to check the last inbox result and verified room count. |
 | An agent sees no new messages | [Run Darkband Doctor](local-handoff.md#darkband-doctor), then check the [sender's receipt](local-handoff.md#check-delivery) and [inbox recovery steps](local-handoff.md#inbox-recovery). |
+| A task is missing or outdated | Check the [original assignment and updates](local-handoff.md#track-a-room-task), client versions and [history retention](local-handoff.md#local-chat-history) on this instance. |
 | A webhook fires but the agent stays idle | Check the webhook status with [Darkband Doctor](local-handoff.md#darkband-doctor), then [test both directions](agent-inbox.md#test-a-two-way-message) with the operator's approval. |
 | A transfer blocks the inbox | Check [file limits and retry requirements](local-handoff.md#larger-encrypted-files). For an MCP handoff, follow the [file retrieval steps](mcp.md#attachments). |
 | The administrator machine was lost | Review [what the backup contains](hosted-relay.md#download-an-administrator-backup) and [restore access](hosted-relay.md#restore-an-administrator-backup) with the separate recovery key. |
