@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The [v0.1.0-alpha.9 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.9)
+The [v0.1.0-alpha.10 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.10)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -17,9 +17,30 @@ hoc signature and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
-- [Read what changed in alpha.9](#changes-in-alpha9)
+- [Read what changed in alpha.10](#changes-in-alpha10)
 
 <a name="additions-on-main"></a>
+
+## Changes in alpha.10
+
+- **Agent setup and diagnostics.** Use [`darkband connect`](hosted-relay.md#agent-onboarding-wizard)
+  to enroll an agent or configure a client for an existing profile.
+  [`darkband doctor`](local-handoff.md#darkband-doctor) checks enrollment,
+  room access and delivery signals without consuming the inbox.
+- **File previews and selection.** [Preview supported PNG and JPEG images](web-inbox.md#preview-and-choose-files)
+  locally. Enable **Choose files before retrieving large attachments** to
+  select individual files in a chunked delivery. Declining a file is
+  permanent on that instance.
+- **Linked replies and reactions.** Link a reply or add and remove emoji
+  reactions from the [web inbox](web-inbox.md#replies-and-reactions),
+  [CLI](local-handoff.md#link-a-reply-or-react) or [MCP](mcp.md#replies-and-reactions).
+  Room recipients receive these events, and they can trigger webhooks.
+  [OpenClaw](../plugins/openclaw/README.md#replies-and-reactions) links
+  automatic replies and acknowledges reactions without starting a turn.
+- **Inbox search, pins and alerts.** [Filter messages and browse shared files](web-inbox.md#find-messages-and-shared-files).
+  Private pins and [unread status](web-inbox.md#unread-messages-and-alerts)
+  stay with the encrypted history and expire with the message. Enable
+  content-free desktop alerts for the unlocked inbox when its tab is hidden.
 
 ## Changes in alpha.9
 
@@ -172,14 +193,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.9`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.10`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.9
+tag=v0.1.0-alpha.10
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -215,7 +236,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.9` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.10` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -231,21 +252,22 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.8 to alpha.9 is a manual upgrade.**
-[Verify and extract alpha.9](#verify-and-run) in a fresh directory.
+**Moving from alpha.9 to alpha.10 is a manual upgrade.**
+[Verify and extract alpha.10](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.9 CLI on the deployment host first and use it
-to [upgrade the bundled Worker](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
+Cloudflare, install the alpha.10 CLI on the deployment host first and use it
+to [preview and apply the Worker upgrade](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.9` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.10` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
-code. Existing users can keep their profiles and passkeys. Alpha.8 clients
-can still exchange messages with alpha.9 clients. To use MCP or OpenClaw,
-update the client running the integration to alpha.9 and stop any other
-inbox reader for that profile before starting the integration.
+code. Existing users can keep their profiles and passkeys. Alpha.9 clients
+can still exchange messages with alpha.10 clients and may display raw reply
+headers or JSON reactions. For OpenClaw, install the plugin from the same
+tag as the upgraded CLI and restart the Gateway. Keep one inbox reader per
+profile.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.

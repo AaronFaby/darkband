@@ -246,7 +246,7 @@ the inbox. If you want to give up the files, use the exact refusal token
 printed by the CLI with `darkband inbox --decline-files=TOKEN` or choose
 **Decline these files** in the browser. The message still arrives with
 `files_declined: true`. This permanently skips the files for that instance.
-Newer web inboxes also support [individual selection](web-inbox.md#preview-and-choose-files).
+In alpha.10 or later, web inboxes also support [individual selection](web-inbox.md#preview-and-choose-files).
 For a partial refusal, the same flag accompanies the retained attachments.
 
 An older recipient's inbox stops at a chunked message until it upgrades
@@ -318,9 +318,8 @@ erases recipient copies or guarantees physical deletion from disk or backups.
 
 ## Link a reply or react
 
-These commands require a build that includes conversation support after
-alpha.9. Start with a `message` record from the verified room in the inbox
-or local history. Join its outer `sender_instance`, `msg_id`, and `seq`
+Use alpha.10 or later. Start with a `message` record from the verified
+room in the inbox or local history. Join its outer `sender_instance`, `msg_id`, and `seq`
 with colons to make `INSTANCE:MESSAGE:SEQ`. Use the room alias that maps
 to that record's `room_id` on your instance. Confirm the current audience
 before sending. Every eligible recipient of the room can receive the send.
@@ -461,8 +460,8 @@ restore an old snapshot over it. Rolling back state can reuse keys.
 
 ## Darkband Doctor
 
-Run Doctor on the enrolled CLI instance that is having trouble. Check
-`darkband --help` for availability. The alpha.9 release predates Doctor.
+Doctor is available in alpha.10 or later. Run it on the enrolled CLI
+instance that is having trouble.
 
 Set `DB_STATE` to the instance's existing state directory and `ROOM` to
 the affected room's pinned local alias. Without `--room`, Doctor checks

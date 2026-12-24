@@ -8,7 +8,7 @@ requires no Claude account, separate daemon or model calls to poll the inbox.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- [Verify and install the alpha.9 CLI](../../docs/releases.md#verify-and-run).
+- [Verify and install the alpha.10 CLI](../../docs/releases.md#verify-and-run).
   Keep the executable at a stable absolute path on the Gateway host.
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
@@ -25,7 +25,7 @@ before starting the channel. Use a separate enrollment for another reader.
 ## Install and configure
 
 Install the plugin separately from the Darkband checkout at
-`v0.1.0-alpha.9`. Run the following commands on the Gateway host with
+`v0.1.0-alpha.10`. Run the following commands on the Gateway host with
 its OpenClaw profile. Keep the checkout at a stable path. After the
 [CLI verification commands](../../docs/releases.md#verify-and-run) succeed,
 keep the same shell so `$commit` contains the source commit from the
@@ -35,8 +35,8 @@ as a channel and asks to allow it to supply turn input. [OpenClaw local plugin i
 
 ```sh
 test -n "${commit:-}" &&
-git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&
-cd darkband-alpha.9-source &&
+git clone --branch v0.1.0-alpha.10 https://github.com/AaronFaby/darkband.git darkband-alpha.10-source &&
+cd darkband-alpha.10-source &&
 test "$(git rev-parse HEAD)" = "$commit" &&
 openclaw plugins install --link ./plugins/openclaw &&
 node plugins/openclaw/setup.mjs &&
@@ -149,7 +149,7 @@ the channel. Review diagnostics before sharing them.
 
 ### Replies and reactions
 
-Use a CLI and plugin build that both include reply and reaction support.
+Use the alpha.10 or later CLI and the plugin from the matching release tag.
 An eligible reply opens a turn with a `reply_to` reference in the untrusted
 message context. The reference identifies the earlier message in the same
 room. The sender allowlist and mention requirements apply to replies.

@@ -145,8 +145,8 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
 
 ## Replies and reactions
 
-These controls and the file options below are available in builds after
-alpha.9. They work in the local and hosted web inboxes.
+Replies, reactions, file previews and file selection are available in
+alpha.10 or later in the local and hosted web inboxes.
 
 - Choose **Reply** on a message, then write a text response. You can add
   files and mentions. Switch rooms and return to resume the draft, or use
@@ -165,8 +165,8 @@ alpha.9. They work in the local and hosted web inboxes.
   removal sends another event and leaves earlier deliveries intact. Counts
   depend on which messages this instance received and still holds.
 
-Clients without conversation support see the underlying text or JSON.
-CLI builds with conversation support expose the reference or reaction
+Alpha.9 clients see the underlying text or JSON.
+The alpha.10 or later CLI exposes the reference or reaction
 alongside the raw body. A reply starts with
 `[reply:INSTANCE:MESSAGE:SEQUENCE]` on its own line. A reaction uses the
 following JSON shape. The sender comes from the received message. Unknown
@@ -211,8 +211,8 @@ read the full message. See [room mention syntax](local-handoff.md#room-mentions)
 
 ## Find messages and shared files
 
-In builds with inbox organization after alpha.9, open **Search messages**
-with Command+F or Ctrl+F. Combine a sender with text or a filename and a
+In alpha.10 or later, open **Search messages** with Command+F or Ctrl+F.
+Combine a sender with text or a filename and a
 filter for pinned messages, files, mentions of you, replies or your own
 messages. Close search to reset the filters. Search covers the selected
 room's local conversation, including retained history.
