@@ -966,20 +966,49 @@ for (const kind of ['one-time', 'fallback']) {
   });
 }
 
-test('a group send skips an empty pool and includes the peer after refill', { timeout: 30000 }, async (t) => {
+test('a group send skips an empty pool and includes the peer after refill', { timeout: 40000 }, async (t) => {
   const [author, reviewer, tester] = await fixture(t, { members: 3 });
   const instance = ({ context }) => context.enrollment.proof.grant.instanceId;
-  const first = JSON.parse(successful(await send(author, '--request-id', 'partial', 'The reviewer is available')));
+  const request = '-partial';
+  const body = 'The reviewer is available';
+  const first = JSON.parse(successful(await send(author, '--request-id', request, body)));
   assert.deepEqual(first.recipients, [
     { instance_id: instance(reviewer), status: 'queued' },
     { instance_id: instance(tester), status: 'skipped', reason: 'no_prekey' },
   ]);
   assert.equal(JSON.parse(successful(await cli(reviewer.state, ['inbox']))).msg_id, first.msg_id);
-  const partialStatus = JSON.parse(successful(await cli(author.state, ['status', alias, '--request-id', 'partial', '--json'])));
+  const statusArgs = ['status', alias, `--request-id=${request}`, '--json'];
+  const partialStatus = JSON.parse(successful(await cli(author.state, statusArgs)));
   assert.deepEqual(partialStatus.recipients, [
     { instance_id: instance(reviewer), status: 'acknowledged' },
     first.recipients[1],
   ]);
+  for (const recipient of partialStatus.recipients) {
+    const result = await cli(author.state, [...statusArgs, `--recipient=${recipient.instance_id}`]);
+    assert.deepEqual(JSON.parse(successful(result)), { ...partialStatus, recipients: [recipient] });
+  }
+  const mcp = await connectMcp(t, author);
+  const listed = await mcp.request('tools/list');
+  const { inputSchema } = listed.result.tools.find(({ name }) => name === 'darkband_status');
+  assert.equal(inputSchema.properties.recipient_instance.type, 'string');
+  assert.deepEqual(inputSchema.required, ['request_id']);
+  const requestArgs = { request_id: request };
+  const skipped = { ...partialStatus, recipients: [first.recipients[1]] };
+  assert.deepEqual(await mcp.call('darkband_status', { ...requestArgs, recipient_instance: instance(tester) }), skipped);
+  const absent = '-AAAAAAAAAAAAAAAAAAAAA';
+  for (const [recipient, error] of [
+    [absent.slice(0, -1) + 'B', /invalid recipient instance ID/i],
+    [absent, /recipient instance not found in the original receipt/i],
+  ]) {
+    const refused = await cli(author.state, [...statusArgs, `--recipient=${recipient}`]);
+    assert.equal(refused.code, 1);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, error);
+    await mcp.refused('darkband_status', { ...requestArgs, recipient_instance: recipient });
+  }
+  assert.deepEqual(await mcp.call('darkband_status', requestArgs), partialStatus);
+  await mcp.stop();
+  assert.deepEqual(JSON.parse(successful(await send(author, '--retry', request, body))), first);
   assert.equal(successful(await cli(tester.state, ['inbox'])), '');
   const second = JSON.parse(successful(await send(author, '--request-id', 'full', 'Both peers are available')));
   const { wire, expires_at } = author.db.prepare("SELECT wire, expires_at FROM sends WHERE request_id = 'full'").get();
@@ -1013,6 +1042,9 @@ test('a group send skips an empty pool and includes the peer after refill', { ti
     forged = response;
     await assert.rejects(readStatus(), /invalid relay status response/i);
   }
+  forged = { ...validStatus, recipients: recipients.slice(0, 1) };
+  await assert.rejects(sendStatus(author.db, author.context.enrollment, alias, 'full', true, recipients[0].instance_id),
+    /invalid relay status response/i);
   forged = validStatus;
   const changeExpiry = author.db.prepare("UPDATE sends SET expires_at = ? WHERE request_id = 'full'");
   changeSavedSend = () => changeExpiry.run(expires_at + 1);
@@ -1600,7 +1632,9 @@ test('Doctor checks local state without consuming output, exposing contents or c
   assert.ok(checks.some(c => c.name === 'prekeys' && c.status === 'info'));
   const delivery = checks.find(c => c.name === 'delivery');
   assert.equal(delivery.status, 'warning');
-  assert.deepEqual(delivery.counts, { pending_output: 1, unconfirmed_sends: 1, skipped_recipients: 1 });
+  assert.deepEqual(delivery.counts, { pending_output: 1, unconfirmed_sends: 1, skipped_recipients: 1,
+    skipped_revoked: 0, skipped_expired: 0, skipped_no_prekey: 0, skipped_unknown: 1 });
+  assert.match(delivery.message, /Resume the existing inbox reader.*Review original request IDs/);
   assert.ok(checks.some(c => c.name === 'sessions' && c.status === 'warning'));
   assert.ok(checks.some(c => c.name === 'room' && c.room === alias && c.status === 'ok'));
   assert.ok(!report.includes(secret) && !report.includes(enrollment.seed) && !report.includes(room.id));
@@ -1618,6 +1652,46 @@ test('Doctor checks local state without consuming output, exposing contents or c
   assert.equal(absent.code, 1);
   assert.equal(JSON.parse(absent.stdout).checks[0].name, 'profile');
   assert.deepEqual(await readdir(empty), []);
+});
+
+test('Doctor reports skip reasons for unexpired sends in the selected room', async t => {
+  const [{ db, state, context }] = await fixture(t);
+  const { id } = context.room;
+  const now = nowSeconds();
+  const save = db.prepare(`INSERT INTO sends (room_id,request_id,digest,message_id,expires_at,receipt)
+    VALUES (?, ?, '', '', ?, ?)`);
+  const receipt = (...reasons) => JSON.stringify({ recipients: [
+    { instance_id: 'private-queued-instance', status: 'queued' },
+    ...reasons.map((reason, index) => ({ instance_id: `private-skipped-instance-${index}`, status: 'skipped', reason })),
+  ] });
+  save.run(id, 'current', now + 600, receipt('revoked'));
+  save.run(id, 'expired', now, receipt('expired'));
+  save.run(id, 'expired-pending', now, null);
+  save.run(randomId(), 'another-room', now + 600, receipt('no_prekey'));
+
+  const inspect = async () => {
+    const report = successful(await cli(state, ['doctor', '--room', alias, '--json']));
+    assert.doesNotMatch(report, /private-(queued|skipped)-instance|private-unknown-reason/);
+    const { ok, checks } = JSON.parse(report);
+    assert.equal(ok, true);
+    return checks.find(c => c.name === 'delivery' && c.room === alias);
+  };
+  const revoked = await inspect();
+  assert.equal(revoked.status, 'ok');
+  assert.deepEqual(revoked.counts, { pending_output: 0, unconfirmed_sends: 0, skipped_recipients: 1,
+    skipped_revoked: 1, skipped_expired: 0, skipped_no_prekey: 0, skipped_unknown: 0 });
+  assert.match(revoked.message, /Skips for revoked instances \(1\) are expected/);
+  assert.doesNotMatch(revoked.message, /receipt|darkband status/);
+
+  save.run(id, 'partial', now + 600, receipt('expired', 'no_prekey', 'private-unknown-reason'));
+  const mixed = await inspect();
+  assert.equal(mixed.status, 'warning');
+  assert.deepEqual(mixed.counts, { pending_output: 0, unconfirmed_sends: 0, skipped_recipients: 4,
+    skipped_revoked: 1, skipped_expired: 1, skipped_no_prekey: 1, skipped_unknown: 1 });
+  assert.match(mixed.message, /Skips for expired recipient certificates \(1\).*administrator.*renewal/);
+  assert.match(mixed.message, /without available prekeys \(1\).*darkband inbox/);
+  assert.match(mixed.message, /Skips with unknown reasons \(1\).*original send receipt/);
+  assert.match(mixed.message, /original sender.*darkband status ALIAS --request-id=ID/);
 });
 
 test('Doctor verifies live hosted access without installing directory changes', async t => {

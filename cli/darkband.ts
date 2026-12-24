@@ -55,7 +55,7 @@ const usage: Record<string, string> = {
   webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|remove} [--json]',
   react: 'react ALIAS --target INSTANCE:MESSAGE:SEQ --emoji EMOJI [--remove] [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   send: 'send ALIAS [--reply-to INSTANCE:MESSAGE:SEQ] [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
-  status: 'status ALIAS --request-id=ID [--json]',
+  status: 'status ALIAS --request-id=ID [--recipient=INSTANCE_ID] [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
   inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
@@ -76,7 +76,7 @@ const allowed: Record<string, string[]> = {
   doctor: ['room', 'json'],
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   react: ['target', 'emoji', 'remove', 'request-id', 'retry', 'ttl', 'json'],
-  send: ['reply-to', 'request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'json'],
+  send: ['reply-to', 'request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'recipient', 'json'],
   'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
   history: ['retention', 'clear'], web: ['demo', 'approvals'],
   mcp: ['room', 'allow-send', 'allow-files', 'claude-channel'],
@@ -109,7 +109,7 @@ const optionDefinitions = {
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
   'reply-to': { type: 'string' }, target: { type: 'string' }, emoji: { type: 'string' }, remove: { type: 'boolean' },
   mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' }, 'decline-files': { type: 'string' },
-  sender: { type: 'string' }, session: { type: 'string' },
+  sender: { type: 'string' }, recipient: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
   apply: { type: 'boolean' }, upgrade: { type: 'boolean' }, rollback: { type: 'boolean' }, check: { type: 'boolean' },
@@ -119,7 +119,7 @@ const optionDefinitions = {
   'allow-humans': { type: 'boolean' }, human: { type: 'boolean' },
 } as const;
 
-const dashIdOptions = new Set(['--request-id', '--retry', '--sender', '--session']);
+const dashIdOptions = new Set(['--request-id', '--retry', '--sender', '--recipient', '--session']);
 
 function normalizeDashValues(args: string[]): string[] {
   const normalized: string[] = [];
@@ -266,6 +266,7 @@ function help(command?: string) {
   }
   if (!command || command === 'status') {
     console.log('\nStatus checks relay delivery for a locally saved accepted send. Pulled and acknowledged describe relay delivery, without confirming that anyone read the message.');
+    console.log('Use --recipient=INSTANCE_ID to check one instance_id from the original receipt. This only filters the report.');
   }
   if (command === 'session-reset') {
     console.log('\nRequest a new session from a sender after losing the saved receive state.');
@@ -550,7 +551,7 @@ async function main() {
       } else if (command === 'history' || command === 'mentions') {
         await historyCommand(db, enrollment, operand, values.retention, values.clear, command === 'mentions');
       } else if (command === 'status') {
-        await sendStatus(db, enrollment, operand!, requestId!, values.json === true);
+        await sendStatus(db, enrollment, operand!, requestId!, values.json === true, values.recipient);
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
       } else {

@@ -73,6 +73,11 @@ the user's request. MCP requires an alpha.9 or later CLI.
   Omit `ttl`. Alpha.10 or later accepts `reply_to` with
   plain text, or a `reaction` object in place of text. Repeat the same
   reference or reaction object on retry. [MCP replies and reactions](https://github.com/AaronFaby/darkband/blob/main/docs/mcp.md#replies-and-reactions)
+- With a CLI built from a revision newer than alpha.10, `darkband_status`
+  accepts `recipient_instance` with `request_id` to return one original
+  instance in `recipients`. Use its `instance_id` from the receipt. An ID
+  absent from the receipt returns an error. Omit the filter to check all
+  instances.
 
 ## Connect once
 
@@ -231,6 +236,11 @@ Check delivery of a locally recorded accepted send before expiry with
 ```sh
 darkband status "$ROOM" --state-dir "$DB_STATE" --request-id pr42-abc123-request --json
 ```
+
+With a CLI built from a revision newer than alpha.10, add
+`--recipient=INSTANCE_ID` to check one instance from the original receipt,
+including skipped instances. An identity can have several instances.
+The read-only filter leaves the send and its original audience unchanged.
 
 Treat `queued`, `pulled` and `acknowledged` as relay reports. Even rejected
 messages can be acknowledged. Wait for an explicit reply to confirm work.
@@ -431,6 +441,10 @@ contain warnings. Doctor leaves state unchanged. Perform repairs, inbox
 actions, live sends and webhook tests only when the user authorizes those
 actions. Check the receipt separately for a specific message. Review
 results before sharing them outside the operator conversation.
+With a CLI built from a revision newer than alpha.10, `skipped_revoked`
+counts expected skips. Investigate warnings for `skipped_expired`,
+`skipped_no_prekey` and `skipped_unknown` using the original sender's
+profile and receipt.
 [Darkband Doctor guide](https://github.com/AaronFaby/darkband/blob/main/docs/local-handoff.md#darkband-doctor)
 
 - **Permissions**. Use an owned private state directory (0700) and

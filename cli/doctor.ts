@@ -59,21 +59,33 @@ function localChecks(db: DatabaseSync, { id, alias: room }: PinnedRoom, checks: 
       + (acks ? ` Resume the inbox reader to post ${acks} pending session acknowledgments.` : '') });
   const pending = count('SELECT count(*) n FROM pending_output WHERE room_id=?');
   const unconfirmed = count('SELECT count(*) n FROM sends WHERE room_id=? AND expires_at>? AND receipt IS NULL', now);
-  let skipped: number;
+  let skipped: Record<string, number>;
   try {
-    skipped = count(`SELECT count(*) n FROM sends, json_each(sends.receipt, '$.recipients') AS recipient
-      WHERE room_id=? AND expires_at>? AND recipient.value ->> 'status'='skipped'`, now);
+    skipped = db.prepare(`SELECT count(*) AS skipped_recipients,
+      count(*) FILTER (WHERE recipient.value ->> 'reason'='revoked') AS skipped_revoked,
+      count(*) FILTER (WHERE recipient.value ->> 'reason'='expired') AS skipped_expired,
+      count(*) FILTER (WHERE recipient.value ->> 'reason'='no_prekey') AS skipped_no_prekey
+      FROM sends, json_each(sends.receipt, '$.recipients') AS recipient
+      WHERE room_id=? AND expires_at>? AND recipient.value ->> 'status'='skipped'`).get(id, now) as Record<string, number>;
   } catch {
     checks.push({ name: 'delivery', room, status: 'error',
       message: 'Could not read saved delivery receipts. Review local send records before retrying.' });
     return;
   }
-  checks.push({ name: 'delivery', room, status: pending || unconfirmed || skipped ? 'warning' : 'ok',
-    counts: { pending_output: pending, unconfirmed_sends: unconfirmed, skipped_recipients: skipped },
-    message: `Local pending output ${pending}, unconfirmed sends ${unconfirmed}, skipped recipients ${skipped} on unexpired sends.`
+  const { skipped_recipients, skipped_revoked, skipped_expired, skipped_no_prekey } = skipped;
+  const unexpectedSkips = skipped_recipients - skipped_revoked;
+  const skipped_unknown = unexpectedSkips - skipped_expired - skipped_no_prekey;
+  checks.push({ name: 'delivery', room,
+    status: pending || unconfirmed || unexpectedSkips ? 'warning' : 'ok',
+    counts: { pending_output: pending, unconfirmed_sends: unconfirmed, ...skipped, skipped_unknown },
+    message: `Local pending output ${pending}, unconfirmed sends ${unconfirmed}, delivery skips ${skipped_recipients} on unexpired sends.`
       + (pending ? ' Resume the existing inbox reader.' : '')
       + (unconfirmed ? ' Review original request IDs before retrying.' : '')
-      + (skipped ? ' Review saved receipts for skip reasons.' : '') });
+      + (skipped_revoked ? ` Skips for revoked instances (${skipped_revoked}) are expected.` : '')
+      + (skipped_expired ? ` Skips for expired recipient certificates (${skipped_expired}). Ask the administrator about renewal.` : '')
+      + (skipped_no_prekey ? ` Skips for recipients without available prekeys (${skipped_no_prekey}). Have them run darkband inbox to refill prekeys for future sends.` : '')
+      + (skipped_unknown ? ` Skips with unknown reasons (${skipped_unknown}). Review the original send receipt.` : '')
+      + (unexpectedSkips ? ' Check an accepted send from the original sender profile with darkband status ALIAS --request-id=ID.' : '') });
 }
 
 function validEnrollment(db: DatabaseSync): Enrollment {

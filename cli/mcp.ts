@@ -25,7 +25,9 @@ function tools(allowSend: boolean, allowFiles: boolean) {
     tool('darkband_ack', 'Consume the record after handling it. Use only the top-level ack from darkband_inbox.', {
       ack: { type: 'string' },
     }),
-    tool('darkband_status', 'Look up delivery status for your send in this room.', { request_id: requestId }),
+    tool('darkband_status', 'Look up delivery for your send in this room, optionally filtered to one original recipient instance. Acknowledgment does not prove reading.', {
+      request_id: requestId, recipient_instance: { type: 'string', pattern: '^[A-Za-z0-9_-]{22}$' },
+    }, ['request_id']),
   ];
   if (allowSend) list.push(tool('darkband_send',
     'Send text or a reaction to the whole room with authorization. For a text reply use reply_to. For a reaction omit text, type, mentions and attachments. Use a unique request_id. For retries repeat the exact input with retry=true and omit ttl.', {
@@ -63,6 +65,8 @@ function failure(error: unknown) {
       case 'Retry room, input type or stdin content changed, or attachments or mentions differ':
       case 'Retry request ID is missing or expired':
       case 'Send request ID is missing or expired for this room':
+      case 'Invalid recipient instance ID':
+      case 'Recipient instance not found in the original receipt':
       case 'Send expired':
       case '--mention requires an eligible recipient name or everyone':
       case '--mention requires distinct member names without @':
@@ -170,7 +174,11 @@ async function serve(db: DatabaseSync, enrollment: Enrollment, room: PinnedRoom,
     const { request_id: id, text, type = 'text/plain', mentions = [], ttl, retry = false } = args;
     if (typeof id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(id)) invalid();
     pin();
-    if (name === 'darkband_status') return messageStatus(db, enrollment, room.alias, id);
+    if (name === 'darkband_status') {
+      const recipient = args.recipient_instance;
+      if (recipient !== undefined && typeof recipient !== 'string') invalid();
+      return messageStatus(db, enrollment, room.alias, id, recipient);
+    }
     if (name !== 'darkband_send' || !allowSend || typeof retry !== 'boolean'
       || (type !== 'text/plain' && type !== 'application/json')
       || !Array.isArray(mentions) || !mentions.every(value => typeof value === 'string')
