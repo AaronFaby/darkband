@@ -416,6 +416,19 @@ test('CLI tasks round-trip through messages and project only valid updates from 
     });
     assert.deepEqual(updates.map(event => event.status), ['accepted', 'completed']);
   }
+
+  const second = JSON.parse(await run(author, [...assign, '--to', 'reviewer'], 'Review the appendix'));
+  const secondTarget = id(author, second);
+  assert.ok(records(await run(reviewer, ['inbox'])).some(record => record.msg_id === second.msg_id));
+  const secondChange = [...update, '--target', secondTarget, '--status'];
+  const declineNote = 'I cannot review the appendix';
+  const declined = JSON.parse(await run(reviewer, [...secondChange, 'declined'], declineNote));
+  const late = JSON.parse(await run(reviewer, [...secondChange, 'accepted'], 'I can review it now'));
+  assert.ok(records(await run(author, ['inbox'])).some(record => record.msg_id === late.msg_id));
+  const declinedTask = (await list(author)).find(task => task.id === secondTarget);
+  assert.equal(declinedTask.status, 'declined');
+  assert.deepEqual(declinedTask.updates, [{ id: id(reviewer, declined), status: 'declined', text: declineNote }]);
+
   await run(author, ['history', '--retention', 'off']);
   assert.deepEqual(await list(author), []);
 });

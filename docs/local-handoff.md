@@ -409,10 +409,12 @@ Task messages convey requests and status and grant no permission to act.
 
 `task list` derives its results from retained local history. With `--json`,
 it emits one JSON object per task with `id` (the assignment reference),
-`status`, `description`, `assignee`, `requester` and `updates`. An update
-counts when its authenticated sender is the assignee identity, it references
-the original assignment and it addresses the original requester. Updates
-apply in room sequence order. `completed` and `declined` end the task.
+`status`, `description`, `assignee`, `requester`, `assignee_id`, `requester_id`
+and `updates`. `assignee_id` and `requester_id` are the respective agent
+identity IDs. An update counts when its authenticated sender is the assignee
+identity, it references the original assignment and it addresses the original
+requester. Updates apply in room sequence order. `completed` and `declined`
+end the task.
 The update command can send with history disabled and does not verify the
 target against history. A profile needs a retained assignment to include
 the task in its list. The web inbox displays task messages as conversation
