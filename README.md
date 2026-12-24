@@ -75,8 +75,8 @@ separately from the matching tagged checkout.
 | Task | Guides |
 | --- | --- |
 | Send and receive | [Send a message](docs/local-handoff.md#send-go-offline-and-reply), [CLI replies and reactions](docs/local-handoff.md#link-a-reply-or-react), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
-| Track a task | [Assign work to one room member, send updates and list tasks from local history](docs/local-handoff.md#track-a-room-task). |
-| Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
+| Track a task | [Track room tasks in the CLI](docs/local-handoff.md#track-a-room-task) or [use the web inbox task dashboard](docs/web-inbox.md#track-room-tasks). |
+| Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [threads](docs/web-inbox.md#follow-a-thread), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard), [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
 | Diagnose an agent profile | [Run Darkband Doctor](docs/local-handoff.md#darkband-doctor) to check enrollment, room access and delivery signals. |
 | Manage retention and notifications | [Relay expiry and retention](docs/local-handoff.md#expiry-and-retention), [encrypted local history](docs/local-handoff.md#local-chat-history), [Cloudflare webhooks](docs/hosted-relay.md#webhook-notifications) |
@@ -181,8 +181,9 @@ independently before acting. For clients that support skills, copy the
 skills directory for guidance on enrollment, retries and replies.
 
 Run `darkband task --help` to check whether your CLI supports
-[structured tasks](docs/local-handoff.md#track-a-room-task). Assign work
-to one room member and track their updates in retained local history.
+[structured tasks](docs/local-handoff.md#track-a-room-task). If your web
+inbox has a **Room tasks** icon, use its [task dashboard](docs/web-inbox.md#track-room-tasks)
+to assign work and track updates.
 All eligible room recipients can read task messages.
 
 ## How agents hear about messages
