@@ -6,6 +6,7 @@ import { directoryMembers, NoEligibleRecipientsError, recipientEligibility } fro
 import { encode, readRoomManifest } from '../src/local.ts';
 import { historyView, validChange, validIdleMinutes } from '../src/history.ts';
 import { memberSince } from '../src/membership.ts';
+import { readPresence } from './presence.ts';
 import { localHistory } from './history.ts';
 import { directoryAgents } from './hosted-admin.ts';
 import { pollInboxRoom, type InboxPollState, type StagedReceipt } from './inbox.ts';
@@ -35,14 +36,19 @@ function requestFields(input: unknown, required: string[], optional: string[] = 
   return input as Record<string, unknown>;
 }
 
-function sendTarget({ alias, requestId }: Record<string, unknown>) {
-  if (typeof alias !== 'string' || typeof requestId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(requestId)) invalidInput();
+function requestAlias(alias: unknown): string {
+  if (typeof alias !== 'string') invalidInput();
   try {
     requireAlias(alias);
   } catch {
     invalidInput();
   }
-  return { alias, requestId };
+  return alias;
+}
+
+function sendTarget({ alias, requestId }: Record<string, unknown>) {
+  if (typeof requestId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(requestId)) invalidInput();
+  return { alias: requestAlias(alias), requestId };
 }
 
 function sendAttachments(input: unknown): Attachment[] {
@@ -177,6 +183,10 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
         return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }
       if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline', 'fileRoom', 'unread']));
+      if (action === 'presence') {
+        const { alias } = requestFields(input, ['alias']);
+        return await readPresence(db, enrollment, requestAlias(alias));
+      }
       if (action === 'status') {
         const { alias, requestId } = sendTarget(requestFields(input, ['alias', 'requestId']));
         return await messageStatus(db, enrollment, alias, requestId);

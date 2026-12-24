@@ -15,6 +15,7 @@ import { certificateMetadata } from '../src/crypto/identity.ts';
 import { directoryCertificate, directoryMembers, reviseDirectory } from '../src/directory.ts';
 import { prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
+import { PRESENCE_SECONDS } from '../src/presence.ts';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
 import { alias, fixture } from './fixtures/send.mjs';
 
@@ -514,6 +515,17 @@ async function hostedBrowser(t, policy) {
   await details.getByText('Identity policy', { exact: true }).waitFor();
   if (policy === 'persistent') {
     await details.getByText('Persistent', { exact: true }).waitFor();
+    const follower = launch([...role('author'), 'inbox', '--follow', '--share-presence', 'review', '--availability', 'busy']);
+    try {
+      await eventually(async () => JSON.parse(await cli([...role('reviewer'), 'presence', 'review', '--json']))
+        .reports.some(report => report.name === 'author' && report.state === 'busy'), 'Missing agent presence');
+      await details.getByRole('button', { name: 'Check presence' }).click();
+      const report = details.locator('.presence-report');
+      await report.getByText('Busy', { exact: true }).waitFor();
+      assert.equal(await report.locator('strong').textContent(), 'author');
+    } finally {
+      await follower.stop();
+    }
     await details.getByText('Valid until revoked', { exact: true }).waitFor();
     await details.getByText('A relay can hide a revocation indefinitely').waitFor();
     assert.equal(await details.getByText('Relay retention', { exact: true }).count(), 1);
@@ -2021,6 +2033,117 @@ test('delivery checks stop after three idle polls and preserve the details butto
   await details.click();
   await assertLocalApiResponse(await manual);
   assert.equal(checks, 4);
+});
+
+test('live inbox checks presence on demand and clears reports when they expire or the room changes', { timeout: 45_000 }, async (t) => {
+  const [author] = await fixture(t);
+  const page = await tab(t);
+  await page.clock.install();
+  const url = await web(t, author.state);
+  const [preview] = await Promise.all([page.waitForResponse('**/api/rooms'), page.goto(url)]);
+  await assertLocalApiResponse(preview);
+  const listing = await preview.json();
+  let epochChange = 0;
+  await page.route('**/api/rooms', async (route) => {
+    const [original] = listing.rooms;
+    const room = { ...original, epoch: original.epoch + epochChange };
+    const other = { ...room, id: Buffer.alloc(16, 6).toString('base64url'), alias: 'other-room' };
+    await route.fulfill({ json: { ...listing, rooms: [room, other] } });
+  });
+  let request = Promise.withResolvers();
+  let checks = 0;
+  await page.route('**/api/presence', (route) => {
+    checks++;
+    request.resolve(route);
+  });
+  await Promise.all([page.waitForResponse('**/api/inbox'), page.locator('#confirm-access').click()]);
+  const refreshRooms = page.getByRole('button', { name: 'Refresh verified rooms and members' });
+  const otherRoom = page.locator('#rooms').getByRole('button', { name: 'other-room' });
+  await refreshRooms.click();
+  await otherRoom.waitFor();
+  const panel = page.locator('.presence');
+  const status = panel.getByRole('status');
+  const check = panel.getByRole('button', { name: 'Check presence' });
+  const refresh = panel.getByRole('button', { name: 'Refresh presence' });
+  const known = author.context.enrollment.proof.grant.instanceId;
+  const unknown = Buffer.alloc(16, 5).toString('base64url');
+  const reports = [
+    { instance_id: known, state: 'listening', age_seconds: 172 },
+    { instance_id: unknown, state: 'available', age_seconds: 171, name: 'author' },
+  ];
+  const result = { room_id: author.context.room.id, reports };
+  const nextCheck = async (control) => {
+    await control.click();
+    const route = await request.promise;
+    request = Promise.withResolvers();
+    assert.deepEqual(route.request().postDataJSON(), { alias });
+    return route;
+  };
+  await check.waitFor();
+  assert.equal(checks, 0);
+  const first = await nextCheck(check);
+  await status.getByText('Checking presence…', { exact: true }).waitFor();
+  await first.fulfill({ json: result });
+  const rows = panel.getByRole('listitem');
+  await rows.filter({ hasText: 'Listening' }).waitFor();
+  assert.match(await rows.nth(0).innerText(), /Listening\s+2 min ago/);
+  assert.equal(await rows.nth(0).locator('strong').getAttribute('title'), known);
+  assert.match(await status.textContent(), /Refresh verified members/);
+  assert.equal(await rows.count(), 1);
+  assert.equal(await panel.locator(`[title="${unknown}"]`).count(), 0);
+  await page.clock.fastForward(9200);
+  await status.getByText('No recent presence reports for verified members.', { exact: true }).waitFor();
+  assert.equal(await rows.count(), 0);
+  assert.equal(checks, 1);
+
+  const slow = await nextCheck(refresh);
+  await page.clock.fastForward(9200);
+  await slow.fulfill({ json: result });
+  await status.getByText('No recent presence reports for verified members.', { exact: true }).waitFor();
+
+  const recent = { ...result, reports: [{ ...reports[0], age_seconds: 5 }] };
+  await (await nextCheck(refresh)).fulfill({ json: recent });
+  await rows.first().waitFor();
+  const failed = await nextCheck(refresh);
+  assert.equal(await rows.count(), 0);
+  await failed.fulfill({ status: 502, json: { error: 'relay unavailable' } });
+  await status.getByText('Could not check presence. Try again.', { exact: true }).waitFor();
+
+  for (const invalid of [
+    [...recent.reports, { ...reports[1], age_seconds: PRESENCE_SECONDS }],
+    [...recent.reports, { ...recent.reports[0], state: 'busy' }],
+  ]) {
+    await (await nextCheck(refresh)).fulfill({ json: { ...result, reports: invalid } });
+    await status.getByText('Could not check presence. Try again.', { exact: true }).waitFor();
+    assert.equal(await rows.count(), 0);
+  }
+
+  const delayed = await nextCheck(refresh);
+  await otherRoom.click();
+  await check.waitFor();
+  await page.locator('#rooms').getByRole('button', { name: alias }).click();
+  await check.waitFor();
+  await delayed.fulfill({ json: recent });
+  await Promise.all([page.waitForResponse('**/api/rooms'), refreshRooms.click()]);
+  assert.equal(await status.textContent(), '');
+  assert.equal(await rows.count(), 0);
+  await (await nextCheck(check)).fulfill({ json: recent });
+  await rows.first().waitFor();
+
+  epochChange++;
+  await refreshRooms.click();
+  await check.waitFor();
+  assert.equal(await rows.count(), 0);
+  await (await nextCheck(check)).fulfill({ json: recent });
+  await rows.first().waitFor();
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.locator('#details-toggle').click();
+  await rows.first().waitFor();
+  assert.equal(await panel.evaluate(({ scrollWidth, clientWidth }) => scrollWidth <= clientWidth + 2), true);
+  await page.locator('#close-details').click();
+  await page.locator('#show-rooms').click();
+  await page.locator('#lock-app').click();
+  assert.equal(await panel.count(), 0);
 });
 
 test('desktop alert filters respect mentions, room overrides and lock', { timeout: 60_000 }, async t => {

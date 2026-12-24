@@ -126,6 +126,64 @@ test('CLI self-test checks the bundled X-Wing vectors without local state', (t) 
   assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
 });
 
+test('presence and inbox validate room scope and availability before opening state', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'darkband-presence-cli-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { cli } = localCli(cwd);
+  function reject(args, failure) {
+    cli([...args, '--state-dir', join(cwd, 'unused')], { failure });
+  }
+  reject(['presence'], /Usage: darkband presence/);
+  reject(['presence', 'one', 'two'], /Usage: darkband presence/);
+  reject(['presence', 'not an alias'], /Invalid room alias/);
+  reject(['presence', 'one', '--availability', 'away'], /Unexpected or repeated option --availability/);
+  reject(['inbox', '--share-presence', 'one'], /--share-presence requires --follow/);
+  reject(['inbox', '--follow', '--availability', 'away'], /--availability requires --share-presence/);
+  reject(['inbox', '--follow', '--share-presence', 'one', '--share-presence', 'two'], /Unexpected or repeated option --share-presence/);
+  reject(['inbox', '--follow', '--share-presence', 'one,two'], /Invalid room alias/);
+  reject(['inbox', '--follow', '--share-presence', 'one', '--availability', 'offline'], /--availability requires listening, available, busy or away/);
+  assert.deepEqual(readdirSync(cwd), process.env.DARKBAND_BIN ? ['darkband'] : []);
+});
+
+test('presence reads a room-specific inbox follower report', { timeout: 30000 }, async (t) => {
+  const [author, reviewer] = await localRoom(t);
+  const roomId = author.context.room.id;
+  const { instanceId } = author.context.enrollment.proof.grant;
+  const read = async (...args) => successful(await fixtureCli(reviewer.state, ['presence', fixtureAlias, ...args]));
+  assert.deepEqual(JSON.parse(await read('--json')), { room_id: roomId, reports: [] });
+  const missing = await fixtureCli(author.state, ['inbox', '--follow', '--share-presence', 'missing']);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /No room is pinned under that alias/);
+  const { command, prefix, options } = localCli(join(author.state, '..'));
+  const follower = launch(command, [...prefix, 'inbox', '--follow', '--share-presence', fixtureAlias,
+    '--availability', 'busy', '--state-dir', author.state], options);
+  void follower.line.catch(() => {});
+  try {
+    const deadline = Date.now() + 10000;
+    let report;
+    while (Date.now() < deadline) {
+      const result = JSON.parse(await read('--json'));
+      assert.equal(result.room_id, roomId);
+      assert.ok(result.reports.length <= 1);
+      [report] = result.reports;
+      if (report) break;
+      await sleep(50);
+    }
+    assert.ok(report, `No presence report. Follower stderr:\n${follower.logs[1]}`);
+    assert.equal(report.name, 'author');
+    assert.equal(report.instance_id, instanceId);
+    assert.equal(report.state, 'busy');
+    assert.ok(Number.isInteger(report.age_seconds) && report.age_seconds >= 0 && report.age_seconds < 30);
+    const readable = await read();
+    assert.ok(readable.includes(`author (${instanceId})`));
+    assert.match(readable, /busy  \d+s ago/);
+    assert.match(readable, /unknown availability/);
+    assert.equal(follower.logs[0], '');
+  } finally {
+    await follower.stop();
+  }
+});
+
 test('packaged CLI previews deployment without external tools', { skip: !process.env.DARKBAND_BIN }, (t) => {
   const workerBundle = process.env.DARKBAND_WORKER_BUNDLE;
   assert.ok(workerBundle, 'DARKBAND_WORKER_BUNDLE is required when DARKBAND_BIN is set');

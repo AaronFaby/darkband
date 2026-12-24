@@ -435,6 +435,14 @@
     <div class="dialog-header"><h2 id="mentions-title">Mentions</h2><button id="close-mentions" type="button" class="icon-button" aria-label="Close mentions" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <div id="mentions-content"></div>
   </dialog>
+  <template id="presence-template">
+    <div class="presence">
+      <button type="button" class="subtle-button presence-check" aria-describedby="presence-note"><svg class="icon" aria-hidden="true"><use href="#refresh"></use></svg><span>Check presence</span></button>
+      <p id="presence-note">Self-reported relay metadata. Ask for a reply to confirm responsiveness.</p>
+      <p class="presence-status" role="status"></p>
+      <ul class="presence-reports" aria-label="Recent presence reports" hidden></ul>
+    </div>
+  </template>
   <dialog id="help-dialog" aria-labelledby="help-title">
     <div class="dialog-header"><h2 id="help-title">Inbox help</h2><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
     <details open><summary>Who receives my message?</summary>

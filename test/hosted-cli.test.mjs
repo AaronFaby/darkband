@@ -2405,8 +2405,19 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   await followed(secondProject, project, secondBody);
   assert.equal(JSON.parse(await cli(inbox(states[2]), { clock })).msg_id, secondProject.msg_id);
 
+  const presence = async (alias) => JSON.parse(await cli([...author, 'presence', alias, '--json'], { clock }));
+  const sharing = launch([...inbox(states[2]), '--follow', '--share-presence', 'project'], { clock });
+  try {
+    await eventually(async () => (await presence('project')).reports.some(report =>
+      report.instance_id === instances[2] && report.state === 'listening'), 'Missing project presence');
+    assert.deepEqual((await presence('review')).reports, []);
+  } finally {
+    await sharing.stop();
+  }
   const historical = await projectSend('before-removal', 'Queued by the tester before removal', states[2]);
   await membership('remove');
+  assert.deepEqual((await presence('project')).reports, []);
+  await cli([...states[2], 'presence', 'project', '--json'], { clock, failure: /unavailable|not a member|membership/i });
   assert.ok(!(await list(states[2])).some(({ id }) => id === project));
   const older = JSON.parse(await cli(inbox(author), { clock }));
   assert.equal(older.msg_id, historical.msg_id);
@@ -2430,6 +2441,7 @@ test('hosted four-member CLI fans out, follows room wakes and recovers project a
   await membership('add');
   assert.equal(await cli(inbox(states[2]), { clock }), '');
   assert.equal(query('tester', 'SELECT cursor FROM rooms WHERE id = ?', project).cursor, 0);
+  assert.deepEqual((await presence('project')).reports, []);
   const afterRejoin = await projectSend('after-rejoin', 'The tester receives only the new membership interval');
   const rejoined = JSON.parse(await cli(inbox(states[2]), { clock }));
   assert.equal(rejoined.msg_id, afterRejoin.msg_id);

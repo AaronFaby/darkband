@@ -17,6 +17,7 @@ import { envelopeSignatureInput, MAX_SESSION_MESSAGES, parseEnvelope, parseEnvel
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { XWING_SUITE, generateKeyPair } from "../src/crypto/xwing.ts";
 import { authenticate, decode, encode, issue, prove, verifyRoom } from "../src/local.ts";
+import { presenceSnapshot } from "../src/presence.ts";
 import { makeControl } from "../src/session-control.ts";
 import { refill } from "../cli/relay.ts";
 import { openState } from "../cli/state.ts";
@@ -729,6 +730,49 @@ function workerCall(worker, origin, { path, prepare }) {
     return [status, result];
   };
 }
+
+test("room presence is caller-bound, replaceable and expires even before the alarm runs", async (t) => {
+  let clock = now();
+  t.mock.method(Date, "now", () => clock * 1000);
+  const origin = "http://127.0.0.1:8787";
+  const fixture = await enrolled(origin, 2);
+  const { manifest, room, prekey, prepare, path } = fixture;
+  const { db, context, room: worker, restart } = await sqliteRoom(t);
+  const call = workerCall(worker, origin, fixture);
+  const instance_id = encode(room.peers[0].instanceId);
+  const empty = { room_id: room.id, reports: [] };
+  assert.equal((await call(1, "publish", { manifest, records: [(await prekey(1)).record] }))[0], 200);
+  assert.deepEqual(await call(1, "presence", {}), [200, empty]);
+  const update = { state: "available", epoch: 1 };
+  for (const invalid of [{ ...update, instance_id }, { ...update, state: "offline" }, { state: "away" }]) {
+    assert.equal((await call(1, "presence", invalid))[0], 400);
+  }
+  assert.equal((await call(0, "presence", { ...update, epoch: 2 }))[0], 409);
+  const signed = await prepare(0, "presence", update);
+  const send = envelope => worker.request(path("presence"), origin, envelope);
+  assert.equal((await send({ ...signed, body: "{}" })).status, 401);
+  assert.equal((await send(signed)).status, 200);
+  assert.equal((await send(signed)).status, 409);
+  assert.equal(context.storage.getAlarm(), (clock + 180) * 1000);
+  clock += 90;
+  assert.deepEqual(await call(0, "presence", { ...update, state: "away" }), [200, { ok: true }]);
+  const reopened = restart();
+  await context.ready();
+  const read = () => workerCall(reopened, origin, fixture)(1, "presence", {});
+  clock += 179;
+  const report = { instance_id, state: "away", age_seconds: 179 };
+  const snapshot = { room_id: room.id, reports: [report] };
+  assert.deepEqual(structuredClone(await read()), [200, snapshot]);
+  assert.deepEqual(await presenceSnapshot(room, 1, snapshot, clock), snapshot);
+  for (const reports of [[report, report], [{ ...report, instance_id: id() }], [{ ...report, age_seconds: 180 }],
+    [{ ...report, age_seconds: -1 }], [{ ...report, state: "offline" }]]) {
+    await assert.rejects(presenceSnapshot(room, 1, { room_id: room.id, reports }, clock), /Invalid room presence/);
+  }
+  clock++;
+  assert.deepEqual(await read(), [200, empty]);
+  await context.runAlarm(reopened);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM presence").get().n, 0);
+});
 
 test("local alarm clears idle ciphertext in expiry order and preserves the recipient gap across restart", async (t) => {
   let clock = now();

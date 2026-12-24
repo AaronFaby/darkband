@@ -428,6 +428,12 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   const quarantined = await reviseDirectory(renewed, authority, "quarantine", 0, now());
   assert.deepEqual(await hosted("publish", { directory: quarantined }), [200, { ok: true, version: 3 }]);
   const blocked = [403, { error: "sender_quarantined" }];
+  const report = { state: "listening", epoch: 1 };
+  assert.deepEqual(await roomCall(author, "presence", report), blocked);
+  assert.deepEqual(await roomCall(reviewer, "presence", report), [200, { ok: true }]);
+  const [presenceStatus, presenceSnapshot] = await roomCall(author, "presence", {});
+  assert.equal(presenceStatus, 200);
+  assert.deepEqual(presenceSnapshot.reports.map(({ instance_id, state }) => [instance_id, state]), [[instance, "listening"]]);
   assert.deepEqual(await roomCall(author, "claim", { id: randomId() }), blocked);
   assert.deepEqual(await roomCall(author, "send", { wire: staged.wire }), blocked);
   assert.deepEqual(await roomCall(author, "send", { wire: continued.wire }), renewedReceipt);

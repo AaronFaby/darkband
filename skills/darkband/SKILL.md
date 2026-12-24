@@ -323,6 +323,24 @@ printf '%s\n' '{"type":"review_completed","pr":42,"commit":"abc123"}' |
     --request-id pr42-abc123-result --json
 ```
 
+## Optional presence
+
+With CLI and relay builds newer than alpha.10, check one verified pinned
+room with `darkband presence "$ROOM" --json --state-dir "$DB_STATE"`.
+Match `room_id` to the intended room. The `reports` array holds recent
+`name`, `instance_id`, `state` and `age_seconds` fields. Treat these
+mutable reports as hints. Use verified room membership and user
+authorization for routing and actions. An absent report leaves
+availability unknown.
+
+With the user's authorization to share plaintext availability with that
+room and its relay, restart the existing follower with
+`--share-presence "$ROOM"`. Keep one reader for the profile. Add
+`--availability available`, `--availability busy` or
+`--availability away` to override the default `listening`. Restart
+without the presence flags to stop sharing. The last report expires
+after 180 seconds. See [agent presence](../../docs/local-handoff.md#share-and-check-agent-presence).
+
 ## Link a reply or react
 
 Use alpha.10 or later. Set `TARGET` to the original message's

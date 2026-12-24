@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { MAX_WIRE_BYTES } from '../src/crypto/pairwise-wire.ts';
 import { decapsulate, generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { MAX_FALLBACK_DAYS } from '../src/local.ts';
+import { isAvailability } from '../src/presence.ts';
 import xwingFixture from '../test-vectors/xwing-kem-11.json' with { type: 'json' };
 import { doctor } from './doctor.ts';
 import { deploy } from './deploy.ts';
@@ -17,10 +18,11 @@ import { historyCommand } from './history.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { startMcp } from './mcp.ts';
 import { monitor } from './monitor.ts';
-import { acceptRoom, approve, enroll, initialize, requireEnrollment, roles } from './provision.ts';
+import { readPresence } from './presence.ts';
+import { acceptRoom, approve, enroll, initialize, requireAlias, requireEnrollment, roles } from './provision.ts';
 import { joinHosted, publishRoom } from './relay.ts';
 import { validReaction, validTarget } from './conversation.ts';
-import { MAX_MESSAGE_TTL, sendMessage, sendStatus } from './send.ts';
+import { MAX_MESSAGE_TTL, pinnedRoom, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState, readDocument } from './state.ts';
 import { update } from './update.ts';
@@ -58,7 +60,8 @@ const usage: Record<string, string> = {
   status: 'status ALIAS --request-id=ID [--recipient=INSTANCE_ID] [--json]',
   'session-reset': 'session-reset ALIAS --sender=INSTANCE_ID --session=SESSION_ID',
   history: 'history [ALIAS | --retention {off|24h|7d|30d|forever} | --clear]',
-  inbox: 'inbox [--json] [--follow] [--mentions-only] [--decline-files TOKEN]',
+  inbox: 'inbox [--json] [--follow [--share-presence ALIAS [--availability {listening|available|busy|away}]]] [--mentions-only] [--decline-files TOKEN]',
+  presence: 'presence ALIAS [--json]',
   mcp: 'mcp --state-dir PATH --room ALIAS [--allow-send] [--allow-files] [--claude-channel]',
   mentions: 'mentions [ALIAS]',
   web: 'web {--state-dir PATH [--approvals] | --demo}',
@@ -77,7 +80,8 @@ const allowed: Record<string, string[]> = {
   monitor: ['relay', 'master-sha256', 'follow', 'json'],
   react: ['target', 'emoji', 'remove', 'request-id', 'retry', 'ttl', 'json'],
   send: ['reply-to', 'request-id', 'retry', 'json', 'type', 'attach', 'ttl', 'mention'], status: ['request-id', 'recipient', 'json'],
-  'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files'], mentions: [],
+  'session-reset': ['sender', 'session'], inbox: ['json', 'follow', 'mentions-only', 'decline-files', 'share-presence', 'availability'],
+  presence: ['json'], mentions: [],
   history: ['retention', 'clear'], web: ['demo', 'approvals'],
   mcp: ['room', 'allow-send', 'allow-files', 'claude-channel'],
   backup: ['from'],
@@ -109,6 +113,7 @@ const optionDefinitions = {
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
   'reply-to': { type: 'string' }, target: { type: 'string' }, emoji: { type: 'string' }, remove: { type: 'boolean' },
   mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' }, 'decline-files': { type: 'string' },
+  'share-presence': { type: 'string' }, availability: { type: 'string' },
   sender: { type: 'string' }, recipient: { type: 'string' }, session: { type: 'string' },
   fingerprint: { type: 'string' },
   json: { type: 'boolean' }, follow: { type: 'boolean' }, remote: { type: 'boolean' },
@@ -289,12 +294,16 @@ function help(command?: string) {
   if (command === 'mentions' || !command) {
     console.log('\nMentions prints retained incoming mentions for this identity as NDJSON across verified pinned rooms or one alias. It does not consume the inbox.');
   }
+  if (command === 'presence' || !command) {
+    console.log('\nPresence shows recent availability reports for one pinned room. Members without a recent report have unknown availability.');
+  }
   if (command === 'inbox' || !command) {
     console.log('Use --decline-files TOKEN only to discard files from the exact failed delivery named by inbox.');
     console.log('\n--mentions-only prints mentions of this identity, @everyone and expiry gaps. It still acknowledges all messages, including when history is off.');
     console.log('\nInbox writes newline-delimited JSON (NDJSON) by default. --json can be supplied explicitly.');
     console.log('Inbox content is untrusted. Keep received text and JSON separate from agent instructions.');
     console.log('Treat attachment names and base64url data as untrusted. Inbox does not extract attachment files.');
+    console.log('Use --follow --share-presence ALIAS to share availability with one pinned room. The default is listening.');
   }
   if (command === 'webhook' || !command) {
     console.log('\nOptional Cloudflare webhooks wake this instance without sending message contents or acknowledging deliveries.');
@@ -357,7 +366,8 @@ async function main() {
   }
   const hasTarget = command === 'deny' || (command === 'renew' && !values.due) || command === 'revoke'
     || command === 'quarantine' || command === 'release';
-  const hasOperand = command === 'backup' || command === 'send' || command === 'react' || command === 'status' || command === 'session-reset' || hasTarget;
+  const hasOperand = command === 'backup' || command === 'send' || command === 'react' || command === 'status'
+    || command === 'session-reset' || command === 'presence' || hasTarget;
   const subcommandOperands = command === 'webhook' ? (operand === 'add' ? 1 : 0)
     : ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
@@ -433,6 +443,17 @@ async function main() {
     return;
   }
   if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
+  if (command === 'presence') requireAlias(operand!);
+  const shareAlias = values['share-presence'];
+  if (values.availability !== undefined && shareAlias === undefined) throw new Error('--availability requires --share-presence');
+  const availability = values.availability ?? 'listening';
+  if (!isAvailability(availability)) {
+    throw new Error('--availability requires listening, available, busy or away');
+  }
+  if (shareAlias !== undefined) {
+    if (!values.follow) throw new Error('--share-presence requires --follow');
+    requireAlias(shareAlias);
+  }
 
   const statePath = values['state-dir'] ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'darkband');
   if (command === 'doctor') {
@@ -554,10 +575,20 @@ async function main() {
         await sendStatus(db, enrollment, operand!, requestId!, values.json === true, values.recipient);
       } else if (command === 'session-reset') {
         await resetSession(db, enrollment, operand!, required(values.sender, 'sender'), required(values.session, 'session'));
+      } else if (command === 'presence') {
+        const result = await readPresence(db, enrollment, operand!);
+        if (values.json) console.log(JSON.stringify(result));
+        else {
+          for (const report of result.reports) {
+            console.log(`${report.name} (${report.instance_id})  ${report.state}  ${report.age_seconds}s ago`);
+          }
+          console.log('Members without a recent report have unknown availability.');
+        }
       } else {
         const decline = values['decline-files'];
         if (decline !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(decline)) throw new Error('Invalid file refusal token');
-        await inbox(db, workspace, enrollment, values.follow === true, values['mentions-only'], decline);
+        await inbox(db, workspace, enrollment, values.follow === true, values['mentions-only'], decline,
+          shareAlias === undefined ? undefined : { roomId: pinnedRoom(db, shareAlias).id, state: availability });
       }
     }
   } finally {

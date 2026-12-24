@@ -1,4 +1,5 @@
 import { validFileLimit } from "../src/attachment-limits.ts";
+import { isAvailability, PRESENCE_SECONDS } from "../src/presence.ts";
 import { Files } from "./files.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { compatibility, version } from "../cli/version.ts";
@@ -39,7 +40,7 @@ const SENDER_MESSAGE_LIMIT = 1024;
 const SENDER_WIRE_BYTES = 8 * 1024 * 1024;
 const RECIPIENT_MESSAGE_LIMIT = 2048;
 const RECIPIENT_WIRE_BYTES = 16 * 1024 * 1024;
-const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook|files)$/;
+const routes = /^\/v1\/([A-Za-z0-9_-]{43})\/(publish|claim|send|status|pull|ack|session-ack|session-reset|rooms|membership|webhook|presence|files)$/;
 const eventRoutes = /^\/v1\/([A-Za-z0-9_-]{43})\/events$/;
 const hostedRoutes = /^\/v1\/hosted\/(enroll|pending|publish|claim-rotation|rotation-base|recovery|directory|deny|monitor)$/;
 const EVENTS_PROTOCOL = "darkband.v1";
@@ -143,6 +144,10 @@ export class Room extends DurableObject {
     }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS room (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), manifest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS presence (
+        instance TEXT PRIMARY KEY, state TEXT NOT NULL, seen INTEGER NOT NULL, expires INTEGER NOT NULL,
+        revision INTEGER NOT NULL, epoch INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS nonces (
         caller INTEGER NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (caller, nonce)
       );
@@ -384,7 +389,8 @@ export class Room extends DurableObject {
   #nextAlarm() {
     const expires = first(this.sql, "SELECT expires FROM messages WHERE wire IS NOT NULL ORDER BY expires LIMIT 1")?.expires;
     const notice = first(this.sql, "SELECT MIN(due) AS due FROM project_notices").due;
-    return Math.min(this.#files.deadline(), (expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline(), this.#hooks?.nextDeadline() ?? Infinity);
+    const presence = first(this.sql, "SELECT MIN(expires) AS expires FROM presence").expires;
+    return Math.min((presence ?? Infinity) * 1000, this.#files.deadline(), (expires ?? Infinity) * 1000, notice ?? Infinity, this.#inbox.nextDeadline(), this.#hooks?.nextDeadline() ?? Infinity);
   }
 
   #scheduleAlarm() {
@@ -442,7 +448,11 @@ export class Room extends DurableObject {
   }
 
   async alarm() {
-    this.ctx.storage.transactionSync(() => this.#expireWires(nowSeconds()));
+    this.ctx.storage.transactionSync(() => {
+      const now = nowSeconds();
+      this.#expireWires(now);
+      this.sql.exec("DELETE FROM presence WHERE expires <= ?", now);
+    });
     const project = this.#projectState();
     if (project) {
       await this.#drainProjectNotices(project);
@@ -995,6 +1005,30 @@ export class Room extends DurableObject {
 
       let result;
       switch (operation) {
+        case "presence": {
+          const now = nowSeconds();
+          checkAccess(now);
+          if (Object.hasOwn(input ?? {}, "state")) {
+            this.#checkSender(room, caller);
+            const { state, epoch } = fields(input, ["state", "epoch"]);
+            require(isAvailability(state), 400, "invalid_request");
+            require(epoch === roomEpoch(room), 409, "membership_changed");
+            const { expiresAt } = certificateMetadata(room.peers[caller].chain.instance);
+            const expires = Math.min(now + PRESENCE_SECONDS, expiresAt, room.cutoff);
+            this.sql.exec("INSERT OR REPLACE INTO presence VALUES (?,?,?,?,?,?)",
+              auth.instance, state, now, expires, room.trust.sequence, epoch);
+            await this.#scheduleAlarm();
+            result = { ok: true };
+          } else {
+            fields(input, []);
+            // Any directory or project membership change invalidates the previous audience.
+            const reports = this.sql.exec("SELECT instance AS instance_id,state,? - seen AS age_seconds FROM presence " +
+              "WHERE seen <= ? AND expires > ? AND revision = ? AND epoch = ? ORDER BY instance",
+              now, now, now, room.trust.sequence, roomEpoch(room)).toArray();
+            result = { room_id: room.id, reports };
+          }
+          break;
+        }
         case "files": {
           if (input?.action === "get") {
             result = this.#files.get(room, caller, fields(input, ["action", "seq", "index"]), authenticatedAt);

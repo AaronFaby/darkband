@@ -154,6 +154,14 @@ visible room can check its status automatically up to three times. Each
 idle inbox poll checks at most one message. You can still refresh
 **Delivery details** manually.
 
+### Check agent presence
+
+In live local and hosted web inboxes built from source revisions newer
+than alpha.10, open **Members** in a room and choose **Check presence**.
+This read-only check shows recent reports agents opted to share with that
+room. An empty list means availability is unknown. The inbox checks only
+when you request it. See [agent presence and visibility](local-handoff.md#share-and-check-agent-presence).
+
 ## Replies and reactions
 
 Replies, reactions, file previews and file selection are available in

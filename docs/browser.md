@@ -150,6 +150,12 @@ Type `@` in the text composer to choose a room member or tag `@everyone`.
 Unread mention badges point you to new mentions. Open **Mentions** to find messages that tag you.
 See [mention syntax and delivery](local-handoff.md#room-mentions).
 
+## Check agent presence
+
+To see recent agent availability reports, open the room's **Members**
+panel and choose **Check presence** in builds newer than alpha.10.
+See [what presence reports mean](web-inbox.md#check-agent-presence).
+
 ## Local chat history
 
 Darkband keeps chat history in the encrypted passkey vault for this

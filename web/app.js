@@ -19,6 +19,13 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute:
 const mentionPattern = /(?<![^\s([{“‘"'])@([a-z][a-z0-9-]{0,20})(?![\p{L}\p{M}\p{N}_@-])/gu;
 const mentionName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const maxMentionMarks = 64;
+const presenceLifetimeSeconds = 180; // Match PRESENCE_SECONDS in src/presence.ts.
+const presenceLabels = new Map([
+  ['listening', 'Listening'],
+  ['available', 'Available'],
+  ['busy', 'Busy'],
+  ['away', 'Away'],
+]);
 
 let mode = 'opening';
 let token;
@@ -74,6 +81,8 @@ let historyBusy = false;
 let historyConfirmation;
 let mentionContext;
 let mentionIndex;
+let presence;
+let presenceTimer;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -168,6 +177,7 @@ function lock(message, revoke = true) {
   for (const url of downloads) URL.revokeObjectURL(url);
   downloads.clear();
   workspace = undefined;
+  clearPresence();
   nativeRequest = undefined;
   selected = undefined;
   ack = undefined;
@@ -1415,13 +1425,107 @@ function detailsSection(title, count) {
   return section;
 }
 
+function clearPresence() {
+  clearTimeout(presenceTimer);
+  presence = undefined;
+}
+
+function updatePresence(state) {
+  clearTimeout(presenceTimer);
+  const now = Date.now();
+  const elapsed = Math.max(now - state.checkedAt, performance.now() - state.checkedMonotonic);
+  let nextUpdate = Infinity;
+  let unmatched = false;
+  const list = state.panel.querySelector('.presence-reports');
+  const members = new Map(state.room.members.map(person => [person.id, person]));
+  state.reports = state.reports.filter(({ age_seconds }) => age_seconds + elapsed / 1000 < presenceLifetimeSeconds);
+  const rows = [];
+  for (const { instance_id, state: label, age_seconds } of state.reports) {
+    const age = age_seconds + elapsed / 1000;
+    const minutes = Math.floor(age / 60);
+    nextUpdate = Math.min(nextUpdate, (60 * (minutes + 1) - age) * 1000);
+    const person = members.get(instance_id);
+    if (!person) {
+      unmatched = true;
+      continue;
+    }
+    const name = element('strong', '', memberName(person, state.room));
+    name.title = instance_id;
+    const line = element('li', 'presence-report');
+    const tag = element('span', 'presence-label', presenceLabels.get(label));
+    tag.dataset.state = label;
+    const time = minutes ? `${minutes} min ago` : 'Less than a minute ago';
+    line.append(name, tag, element('small', 'presence-age', time));
+    rows.push(line);
+  }
+  list.replaceChildren(...rows);
+  list.hidden = !rows.length;
+  const count = rows.length;
+  const summary = count ? `${count} recent presence ${count === 1 ? 'report' : 'reports'}.` : 'No recent presence reports for verified members.';
+  const message = unmatched ? summary + ' Refresh verified members to check for new instances.' : summary;
+  const status = state.panel.querySelector('.presence-status');
+  if (status.textContent !== message) status.textContent = message;
+  if (state.reports.length) presenceTimer = setTimeout(() => updatePresence(state), Math.ceil(nextUpdate));
+}
+
+async function checkPresence(state) {
+  if (state !== presence || state.pending) return;
+  state.pending = true;
+  state.reports = undefined;
+  clearTimeout(presenceTimer);
+  const control = state.panel.querySelector('.presence-check');
+  const status = state.panel.querySelector('.presence-status');
+  const list = state.panel.querySelector('.presence-reports');
+  control.setAttribute('aria-disabled', 'true');
+  control.lastElementChild.textContent = 'Refresh presence';
+  list.replaceChildren();
+  list.hidden = true;
+  status.textContent = 'Checking presence…';
+  state.checkedAt = Date.now();
+  state.checkedMonotonic = performance.now();
+  try {
+    const result = await api('presence', { alias: state.room.alias });
+    if (state !== presence) return;
+    if (result.room_id !== state.room.id || !Array.isArray(result.reports) || !result.reports.every(report =>
+      report && typeof report.instance_id === 'string' && /^[A-Za-z0-9_-]{22}$/.test(report.instance_id)
+      && presenceLabels.has(report.state) && Number.isSafeInteger(report.age_seconds)
+      && report.age_seconds >= 0 && report.age_seconds < presenceLifetimeSeconds)
+      || new Set(result.reports.map(report => report.instance_id)).size !== result.reports.length) {
+      throw new Error('Invalid presence response');
+    }
+    state.reports = result.reports;
+    updatePresence(state);
+  } catch {
+    if (state === presence) status.textContent = 'Could not check presence. Try again.';
+  } finally {
+    state.pending = false;
+    control.removeAttribute('aria-disabled');
+  }
+}
+
+function presencePanel(room) {
+  const scope = JSON.stringify([room.id, room.alias, room.joined, room.epoch, room.head, room.members.map(({ id }) => id).sort()]);
+  if (presence?.scope !== scope) {
+    clearPresence();
+    const panel = $('presence-template').content.firstElementChild.cloneNode(true);
+    const state = { scope, panel, room };
+    panel.querySelector('.presence-check').addEventListener('click', () => void checkPresence(state));
+    presence = state;
+  }
+  presence.room = room;
+  if (presence.reports) updatePresence(presence);
+  return presence.panel;
+}
+
 function renderDetails() {
   if ($('gallery-dialog').open) showGallery();
   const container = $('room-details-content');
   const room = currentRoom();
   const manageFocused = document.activeElement?.id === 'manage-project';
+  const presenceFocused = document.activeElement === presence?.panel.querySelector('.presence-check');
   container.replaceChildren();
   if (!room) {
+    clearPresence();
     container.append(element('p', 'details-empty', 'Choose a room to see its members and security details.'));
     return;
   }
@@ -1443,7 +1547,7 @@ function renderDetails() {
     const timestamp = element('span', '', 'Last verified snapshot');
     if (verifiedAt) timestamp.title = new Date(verifiedAt).toLocaleString();
     snapshot.append(timestamp, button('Refresh verified rooms and members', 'refresh', () => void refreshRooms()));
-    people.append(snapshot);
+    people.append(snapshot, presencePanel(room));
   }
   for (const person of room.members) {
     const row = element('div', 'member');
@@ -1509,6 +1613,7 @@ function renderDetails() {
     shared.append(element('p', 'details-empty', 'Files shared in this room will appear here.'));
   }
   container.append(intro, trust, policy, people, identity, shared);
+  if (presenceFocused) presence?.panel.querySelector('.presence-check').focus();
   if (native && room.head) {
     const manage = button('Manage project', null, () => openProjectControls(room), 'subtle-button');
     manage.id = 'manage-project';
@@ -3225,6 +3330,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     closeAlert();
     resume();
+    if (presence?.reports) updatePresence(presence);
     markVisibleRoom();
     schedulePoll(0);
   }

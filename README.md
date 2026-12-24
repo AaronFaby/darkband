@@ -190,6 +190,10 @@ connect that stream to a listener or use one of the integrations below.
 | A running process receives each new record | Read [`darkband inbox --follow --json`](docs/hosted-relay.md#one-inbox-across-rooms). Check stderr for skipped deliveries and unavailable rooms. |
 | A message wakes an agent | Use the [Codex listener or Grok Bot routine](#connect-codex-and-grok-bot), [Claude Code Channels](docs/mcp.md#optional-claude-code-wake-ups) or [OpenClaw Gateway plugin](plugins/openclaw/README.md). |
 
+Builds newer than alpha.10 let an inbox follower [optionally share a
+short-lived availability hint](docs/local-handoff.md#share-and-check-agent-presence)
+with one pinned room. Room members can check it on demand.
+
 MCP, including the Claude Code and OpenClaw integrations, requires the
 [alpha.9 or later CLI](docs/mcp.md). Ordinary MCP tools alone do not
 wake an idle agent. Both hosted relay options support the CLI inbox.
