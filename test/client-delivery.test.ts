@@ -425,6 +425,24 @@ async function rejectsMalformedClaim(fixture: Awaited<ReturnType<typeof hosted>>
   await sender.send(alias, request, text, true);
 }
 
+test('browser reassignment waits for the new assignee before staging a room send', async t => {
+  Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const fixture = await hosted(t, true);
+  const sender = fixture.browserClient(0);
+  await fixture.browserClient(1).warm();
+  const root = await sender.send(alias, 'assign', '@reviewer [task:assigned]\nReview the draft');
+  assert.deepEqual(root.recipients.map(r => r.status), ['queued', 'skipped']);
+  const target = [fixture.grants[0].instanceId, root.msg_id, root.seq].join(':');
+  const text = `[reply:${target}]\n@tester [task:reassigned]\nTake over the review`;
+  const pending = await sender.dispatch(alias, 'transfer', text) as { status: string };
+  assert.equal(pending.status, 'pending');
+  assert.equal(sender.savedWire(alias, 'transfer'), undefined);
+  await fixture.publishThirdPeer(fixture.root.id);
+  const sent = await sender.send(alias, 'transfer', text, true);
+  assert.deepEqual(sent.recipients.map(r => r.status), ['queued', 'queued']);
+});
+
 test('browser history retains unread flags and private pins within the verified membership', async t => {
   Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
   t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });

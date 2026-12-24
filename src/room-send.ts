@@ -3,6 +3,7 @@ import { decodeField, MAX_RECIPIENTS, MAX_SESSION_MESSAGES, parseEnvelopes,
   SESSION_AGE, utf8, type Payload } from './crypto/pairwise-wire.ts';
 import { sealSessions, type SendState } from './crypto/pairwise.ts';
 import { recipientEligibility } from './directory.ts';
+import { taskRecipientReady, type MentionContext } from './mentions.ts';
 import { decode, encode, fields, roomPair, type Room } from './local.ts';
 import { MAX_SESSION_OFFERS, verifyControl } from './session-control.ts';
 
@@ -77,8 +78,9 @@ export async function claimSend(message: Message, epoch: number | undefined, ins
   }
 }
 
-export async function sealClaimedSend(room: Room, own: number, { eligible, skipped }: Recipients,
+export async function sealClaimedSend(context: MentionContext, { eligible, skipped }: Recipients,
   sessions: ReadonlyMap<string, SavedSession>, { at, active, records, id, exp }: Claim, payload: Payload, seed: Uint8Array) {
+  const { room, own } = context;
   if (!Array.isArray(records) || records.length === 0 || records.length > MAX_RECIPIENTS) {
     throw new Error('Invalid claimed prekey recipients');
   }
@@ -123,6 +125,7 @@ export async function sealClaimedSend(room: Room, own: number, { eligible, skipp
     return [{ pair, state: saved.state, acknowledged }];
   });
   if (!targets.length) throw new Error('Invalid claimed prekey recipients');
+  if (!taskRecipientReady(context, payload, eligible, pending)) return;
   const recipients = members.flatMap<Recipient>((instance_id, index) => {
     if (index === own || (room.membership && !room.membership.members.includes(index))) return [];
     const reason = skipped.find((entry) => entry.index === index)?.reason ?? (pending.has(index) ? 'no_prekey' : undefined);

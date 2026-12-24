@@ -292,6 +292,10 @@ the retained assignment. Upgrade room participants before using assignment
 options or reassignment, as older clients can show stale task state.
 [Task commands and record format](../../docs/local-handoff.md#track-a-room-task)
 
+If assignment or reassignment returns `pending`, keep the same request ID
+and input. Retry after the assignee refills keys. At least one assignee
+instance must be able to receive the handoff before anyone is sent it.
+
 ## Check delivery or retry
 
 An `accepted` receipt confirms queuing. Check for `skipped` recipients.

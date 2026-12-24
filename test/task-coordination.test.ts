@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { conversationFields } from '../cli/conversation.ts';
 import { roomTasks } from '../cli/tasks.ts';
 import type { HistoryEntry } from '../src/history.ts';
+import type { Room } from '../src/local.ts';
+import { taskRecipientReady } from '../src/mentions.ts';
 import { deadline, validTaskOptions } from '../web/task-format.js';
 
 test('deadlines use inclusive UTC dates, including a leap day', () => {
@@ -24,6 +26,24 @@ test('malformed task fields remain ordinary conversation, including in replies',
   }
   const body = '[reply:' + target + ']\n@new [task:reassigned priority=high]\nReview';
   assert.deepEqual(conversationFields({ type: 'text/plain', body }), { reply_to: target });
+});
+
+test('assignments and reassignments wait for the named recipient', () => {
+  const room = { peers: [1, 2, 3].map(value => ({ agentId: Buffer.alloc(16, value) })) } as unknown as Room;
+  const target = `${'A'.repeat(22)}:${'A'.repeat(22)}:1`;
+  const reply = `[reply:${target}]\n`;
+  const assignment = '@reviewer [task:assigned]\nReview the report';
+  const reassignment = '@reviewer [task:reassigned]\nReview the report';
+  const ready = (body: string, pending: number) =>
+    taskRecipientReady({ room, own: 0 }, { type: 'text/plain', body }, [1, 2], new Set([pending]));
+
+  for (const body of [assignment, reply + reassignment]) {
+    assert.equal(ready(body, 1), false);
+    assert.equal(ready(body, 2), true);
+  }
+  assert.equal(ready('[reply:invalid]\n' + reassignment, 1), true);
+  assert.equal(ready(reply + assignment, 1), true);
+  assert.equal(ready(reassignment, 1), true);
 });
 
 test('a future dependency keeps the task visible and cannot become a prerequisite', () => {

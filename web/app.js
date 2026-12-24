@@ -479,9 +479,11 @@ function notifyArrival(entry, body = 'New message') {
   }
 }
 
+const threadVisible = () => !document.hidden && !settingsOpen && !$('tasks-dialog').open;
+
 async function markVisibleRoom() {
   const room = currentRoom();
-  if (!room || document.hidden || settingsOpen || $('tasks-dialog').open || mode !== 'live') return;
+  if (!room || !threadVisible() || mode !== 'live') return;
   const visible = (focusedThread ? displayedThread : entries).filter(entry =>
     entry.unread && entry.room_id === room.id && entry.joined === room.joined
     && !(focusedThread && entry === pendingReceived && retainingHistory()));
@@ -910,7 +912,9 @@ function clearTaskReminder() {
 
 function refreshTaskReminder(tasks) {
   clearTaskReminder();
-  const mine = [...tasks.values()].filter(task => task.due && !closedTask(task) && task.assignee === identity(currentMember()));
+  const dated = [...tasks.values()].filter(task => task.due && !closedTask(task));
+  const self = identity(currentMember());
+  const mine = dated.filter(task => task.assignee === self);
   const now = Date.now();
   const count = mine.filter(task => deadline(task.due, now)).length;
   if (count) {
@@ -918,7 +922,7 @@ function refreshTaskReminder(tasks) {
     $('task-reminder').hidden = false;
     $('open-tasks').title = 'Room tasks · ' + count + ' due soon or overdue';
   }
-  if (mode !== 'live' || !mine.length) return;
+  if (mode !== 'live' || !dated.length) return;
   // Recompute locally at UTC midnight. Ordinary assignment alerts already cover new arrivals.
   taskTimer = setTimeout(() => {
     checkIdle();
@@ -1708,6 +1712,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   let target;
   let searchTarget;
   const now = new Date().toDateString();
+  const previouslyDisplayed = displayedThread;
   displayedThread = records.slice(-limit);
   for (const record of displayedThread) {
     const recordDate = new Date(record.at);
@@ -1761,6 +1766,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   else if (!filtering && !preserve && (scrollDown || nearBottom)) stayAtBottom();
   else thread.scrollTop = scrollTop;
   updateJumpToLatest(arrival);
+  if (root && displayedThread.some(record => record.unread && !previouslyDisplayed.includes(record))) markVisibleRoom();
 }
 
 function detailsSection(title, count) {
@@ -3226,9 +3232,7 @@ async function poll() {
           const arrival = entry.record_type === 'message' && !reactionOf(entry);
           const selectedRoom = selected === record.room_id;
           if (selectedRoom) renderThread(false, false, { arrival });
-          const inView = selectedRoom && !document.hidden && (focusedThread
-            ? displayedThread.includes(entry)
-            : !settingsOpen && !$('tasks-dialog').open);
+          const inView = selectedRoom && threadVisible() && (!focusedThread || displayedThread.includes(entry));
           if (arrival && !inView) {
             entry.unread = true;
             if (entry.mentioned_me) entry.mentionUnread = true;
