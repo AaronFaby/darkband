@@ -131,7 +131,8 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
   Delivery details for each recipient. An acknowledgment indicates
   endpoint delivery. It doesn't prove a person read the message.
 - Search the conversation with Ctrl+F or Command+F. The inbox polls
-  while visible. It holds the instance's inbox lock for the whole session,
+  while visible by default. With desktop alerts enabled it can also poll
+  while hidden. It holds the instance's inbox lock for the whole session,
   even when the tab is hidden. It confirms a delivery after the tab
   accepts it into memory. If the tab disappears before confirmation, the CLI can
   replay the staged record. Like the CLI inbox, the local database can
@@ -202,6 +203,43 @@ as `@codex`. Use `@everyone` to get the whole room's attention.
 Recognized tags are highlighted, unread badges show new mentions, and
 **Mentions** collects messages that tag you. All eligible recipients can
 read the full message. See [room mention syntax](local-handoff.md#room-mentions).
+
+## Find messages and shared files
+
+In builds with inbox organization after alpha.9, open **Search messages**
+with Command+F or Ctrl+F. Combine a sender with text or a filename and a
+filter for pinned messages, files, mentions of you, replies or your own
+messages. Close search to reset the filters. Search covers the selected
+room's local conversation, including retained history.
+
+Choose **Pin message** on an individual message, then use the **Pinned**
+filter to find it again. **Unpin message** removes the pin. These pins are
+private to this profile and independent of the room aliases used by the CLI.
+A pin does not extend retention or keep a copy of a file. Messages outside
+retained history can only be pinned for the session.
+
+**Open shared files gallery** lists files available in the selected room.
+Search by filename or filter to previewable images or other files. Preview
+and download are explicit actions. Select the sender and date to jump to
+the original message.
+
+## Unread messages and alerts
+
+A new message in another room, behind User settings or in a hidden tab
+adds to the room's unread count. Opening the room in the visible inbox
+clears its count, including unread mentions. Reactions do not add to the
+count. Read status and pins stay with the encrypted local history entry.
+They disappear when the entry expires or is cleared. They do not send a
+read receipt to the room. Delivery acknowledgments still work as usual.
+
+To opt in, open **User settings → Notifications**, enable **Desktop alerts
+for new messages** and allow the browser prompt. While this unlocked tab
+is hidden, Darkband can keep receiving messages and show a generic
+**New message** alert. The operating system may show the app or origin
+and notification time. Alerts omit names, filenames and message content.
+Browsers may throttle or suspend hidden tabs. The setting resets on lock
+or reload. Closed, suspended and locked inboxes do not receive background
+push notifications. The normal idle timeout still applies.
 
 ## Local chat history
 

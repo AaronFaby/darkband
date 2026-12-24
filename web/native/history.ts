@@ -1,4 +1,4 @@
-import { cutoff, defaultRetention, historyBytes, historyLimit, type HistoryChange, type HistoryEntry, type Retention } from '../../src/history.ts';
+import { markEntry, cutoff, defaultRetention, historyBytes, historyLimit, type HistoryChange, type HistoryEntry, type Retention } from '../../src/history.ts';
 import type { Access } from './access.ts';
 import type { MessageState } from './room-state.ts';
 
@@ -43,6 +43,19 @@ export function changeHistory(state: State, change: HistoryChange, rooms: Messag
   const now = Date.now();
   // Apply the previous window before extending it.
   let changed = pruneHistory(state, now);
+  if (change.mark) {
+    const entries = saved.entries.map(entry => {
+      const updated = { ...entry };
+      if (!markEntry(updated, change.mark!)) return entry;
+      changed = true;
+      return updated;
+    });
+    if (changed) {
+      const encoder = new TextEncoder();
+      if (entries.reduce((n, e) => n + encoder.encode(JSON.stringify(e)).length, 0) > historyBytes) throw new Error('Local history full');
+      saved.entries = entries;
+    }
+  }
   if (change.clear || change.retention === 'off' || (saved.retention === 'off' && change.retention)) {
     saved.entries = [];
     for (const room of rooms) if (room.pending) room.pending.omitHistory = true;

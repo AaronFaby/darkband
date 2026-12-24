@@ -676,25 +676,28 @@ async function hostedBrowser(t, policy) {
   const projectReply = 'Private project message from the browser';
   await toCLI(projectReply, projectId);
 
+  await roomList.getByRole('button', { name: 'main' }).click();
+  const projectIncoming = '@alice Private project message saved while another room is open';
+  const projectDelivery = await fromCLI('project-while-in-main', projectIncoming, 'planning');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const projectLink = roomList.getByRole('button', { name: /^ops-planning/ });
+  await projectLink.locator('.mention-unread').waitFor();
+  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
+    && seq === projectDelivery.seq), 'The browser did not acknowledge the project delivery');
+
   await page.reload();
   await unlock();
   await page.locator('#confirm-access').waitFor();
   assert.equal(await page.locator('#thread-content').textContent(), '');
   await confirm();
   await page.locator('#thread-content').getByText(incoming, { exact: true }).waitFor();
-  await roomList.getByRole('button', { name: 'ops-planning' }).click();
-  await page.locator('#thread-content').getByText(projectReply, { exact: true }).waitFor();
-  await roomList.getByRole('button', { name: 'main' }).click();
-  const projectIncoming = '@alice Private project message for the reloaded browser';
-  const projectDelivery = await fromCLI('project-after-reload', projectIncoming, 'planning');
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-  await page.locator('#rooms .mention-unread').waitFor();
+  await projectLink.locator('.mention-unread').waitFor();
+  assert.equal(await projectLink.locator('.unread').textContent(), '1');
   await page.locator('#mentions-toggle').click();
   await page.locator('#mentions-dialog .mention-result').filter({ hasText: projectIncoming }).click();
   await page.locator('#thread-content .mention-jump mark.mention').filter({ hasText: '@alice' }).waitFor();
-  assert.equal(await page.locator('#rooms .mention-unread').count(), 0);
-  await eventually(() => acknowledgments.some(({ path, seq }) => path === `/v1/${projectId}/ack`
-    && seq === projectDelivery.seq), 'The browser did not acknowledge the project delivery');
+  await page.locator('#thread-content').getByText(projectReply, { exact: true }).waitFor();
+  assert.equal(await projectLink.locator('.unread, .mention-unread').count(), 0);
   assert.ok(posts.every((request) => !request.postData()?.includes(projectReply)
     && !request.postData()?.includes(projectIncoming) && !request.postData()?.includes(signature)));
 
@@ -1432,6 +1435,52 @@ test('demo preserves a quoted reply across room switches and toggles a reaction'
   assert.equal(await thread.locator('.message').count(), messageCount);
 });
 
+test('demo filters pins by sender and jumps from the shared files gallery', { timeout: 45_000 }, async t => {
+  const page = await tab(t);
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const thread = page.locator('#thread-content');
+  const message = thread.locator('.message').filter({ hasText: 'I’ve pulled the first pass into the handoff.' });
+  const pin = { name: 'Pin message', exact: true };
+  const unpin = { name: 'Unpin message', exact: true };
+  await message.getByRole('button', pin).click();
+  await message.getByRole('button', unpin).waitFor();
+
+  await page.getByRole('button', { name: 'Search messages', exact: true }).click();
+  const filter = page.locator('#message-filter');
+  const sender = page.locator('#sender-filter');
+  const query = page.locator('#message-query');
+  await filter.selectOption('pinned');
+  await sender.selectOption({ label: 'Jules Park' });
+  await query.fill('north-ridge-handoff.md');
+  assert.equal(await thread.locator('.message').count(), 1);
+  assert.equal(await message.count(), 1);
+  await sender.selectOption({ label: 'Inés Vale' });
+  assert.equal(await thread.locator('.message').count(), 0);
+  await sender.selectOption({ label: 'Jules Park' });
+  await message.getByRole('button', unpin).click();
+  assert.equal(await thread.locator('.message').count(), 0);
+  await filter.selectOption('files');
+  assert.equal(await message.count(), 1);
+
+  await page.locator('#open-gallery').click();
+  const gallery = page.locator('#gallery-dialog');
+  const items = gallery.locator('.gallery-item');
+  await gallery.waitFor();
+  assert.equal(await items.count(), 1);
+  await gallery.locator('#gallery-filter').selectOption('images');
+  assert.equal(await items.count(), 0);
+  await gallery.locator('#gallery-filter').selectOption('other');
+  await gallery.locator('#gallery-query').fill('no such attachment');
+  assert.equal(await items.count(), 0);
+  await gallery.locator('#gallery-query').fill('handoff');
+  await items.getByRole('button', { name: 'Download north-ridge-handoff.md', exact: true }).waitFor();
+  await items.locator('.gallery-caption').click();
+  await gallery.waitFor({ state: 'hidden' });
+  await message.waitFor();
+  assert.equal(await message.evaluate(node => node === document.activeElement), true);
+});
+
 test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   await page.goto(await web(t));
@@ -1780,6 +1829,96 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await decline.getByText(/^Inbox locked\./).waitFor();
   assert.equal(await decline.locator('#access-instance').textContent(), '');
   assert.equal(await decline.locator('#app').isVisible(), false);
+});
+
+test('live inbox keeps private pins in local history and sends content-free desktop alerts', { timeout: 60_000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const page = await tab(t);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    window.alerts = [];
+    window.Notification = class {
+      static permission = 'default';
+      static async requestPermission() {
+        return this.permission = 'granted';
+      }
+      constructor(title, options) {
+        this.alert = { title, options, closed: false };
+        window.alerts.push(this.alert);
+      }
+      close() { this.alert.closed = true; }
+    };
+  });
+  await page.goto(await web(t, reviewer.state));
+  await Promise.all([
+    page.waitForResponse('**/api/inbox'),
+    page.getByRole('button', { name: 'Continue to inbox' }).click(),
+  ]);
+  await page.locator('#open-settings').click();
+  await page.locator('#notify-inbox').check();
+  await page.locator('#close-settings').click();
+
+  const body = 'A private attachment for a future local pin';
+  const filename = 'private-inbox-attachment.txt';
+  const send = createWebClient(author.db, author.context.enrollment);
+  assert.equal((await send('send', {
+    alias, requestId: 'private-organization', type: 'text/plain', text: body,
+    attachments: [{ name: filename, data: Buffer.from('private fixture').toString('base64url') }],
+  })).status, 'accepted');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.fastForward('00:11');
+  await page.waitForFunction(() => window.alerts.length === 1);
+  const [alert] = await page.evaluate(() => window.alerts);
+  assert.equal(alert.title, 'Darkband');
+  assert.equal(alert.options.body, 'New message');
+  assert.ok(!JSON.stringify(alert).includes(body));
+  assert.ok(!JSON.stringify(alert).includes(filename));
+  const acknowledgment = page.waitForResponse(response => response.url().endsWith('/api/inbox')
+    && response.request().postDataJSON()?.ack);
+  await page.clock.fastForward(500);
+  await assertLocalApiResponse(await acknowledgment);
+  const markedRead = page.waitForResponse(response => response.url().endsWith('/api/history')
+    && response.request().postDataJSON()?.mark?.through);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await assertLocalApiResponse(await markedRead);
+  const message = page.locator('#thread-content .message').filter({ hasText: body });
+  const pinSaved = page.waitForResponse(response => response.url().endsWith('/api/history')
+    && response.request().postDataJSON()?.mark?.pinned);
+  await message.getByRole('button', { name: 'Pin message', exact: true }).click();
+  assert.equal((await (await pinSaved).json()).entries.find(entry => entry.body === body)?.pinned, true);
+  await message.getByRole('button', { name: 'Unpin message', exact: true }).waitFor();
+  await page.locator('#lock-app').click();
+  await page.locator('#app').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#thread-content').textContent(), '');
+  assert.equal(await page.locator('#notify-inbox').isChecked(), false);
+  assert.ok(await page.evaluate(() => window.alerts.every(alert => alert.closed)));
+
+  const url = await eventually(async () => {
+    try { return await web(t, reviewer.state); }
+    catch (error) {
+      if (error.message === 'Another inbox is already running for this state directory') return false;
+      throw error;
+    }
+  }, 'The profile stayed locked after closing the browser inbox');
+  const reopened = await tab(t);
+  await reopened.goto(url);
+  await reopened.getByRole('button', { name: 'Continue to inbox' }).click();
+  await reopened.getByRole('button', { name: 'Search messages', exact: true }).click();
+  await reopened.locator('#message-filter').selectOption('pinned');
+  const restored = reopened.locator('#thread-content .message').filter({ hasText: body });
+  await restored.getByRole('button', { name: 'Unpin message', exact: true }).waitFor();
+  assert.equal(await reopened.locator('#thread-content .message').count(), 1);
+  await reopened.locator('#open-settings').click();
+  await reopened.locator('#clear-history').click();
+  await reopened.locator('#confirm-clear-history').click();
+  await reopened.locator('#clear-history-dialog').waitFor({ state: 'hidden' });
+  assert.equal(await restored.count(), 0);
 });
 
 test('live inbox refreshes the room list once for a newly seen sender', { timeout: 45_000 }, async (t) => {

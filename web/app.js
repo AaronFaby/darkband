@@ -169,6 +169,13 @@ function lock(message, revoke = true) {
   ack = undefined;
   declinedFile = undefined;
   clearFileChoice();
+  closeAlert();
+  clearGallery();
+  $('notification-setting').hidden = true;
+  $('notify-inbox').checked = false;
+  $('notification-status').textContent = '';
+  $('message-filter').value = 'all';
+  $('sender-filter').replaceChildren(new Option('All senders', 'all'));
   clearPreview();
   $('review-files').checked = false;
   $('review-files-setting').hidden = true;
@@ -337,6 +344,7 @@ function showLayout(focus) {
 function openSettings(open) {
   if (!active()) return;
   settingsOpen = open;
+  if (!open) markVisibleRoom();
   roomsOpen = false;
   if (open) $('open-settings').setAttribute('aria-current', 'page');
   else $('open-settings').removeAttribute('aria-current');
@@ -370,16 +378,189 @@ function toggleDetails(open, focus) {
   showLayout(focus);
 }
 
+let desktopAlert;
+let galleryLimit = 24;
+
+function closeAlert() {
+  desktopAlert?.close();
+  desktopAlert = undefined;
+}
+
+const alertsEnabled = () => mode === 'live' && $('notify-inbox').checked && window.Notification?.permission === 'granted';
+
+$('notify-inbox').onchange = async () => {
+  const control = $('notify-inbox');
+  const signal = apiAbort.signal;
+  closeAlert();
+  $('notification-status').textContent = '';
+  if (!control.checked || mode !== 'live') return;
+  try {
+    if (Notification.permission !== 'granted') await Notification.requestPermission();
+    checkSession(signal);
+    if (!control.checked) return;
+    if (!alertsEnabled()) throw new Error();
+    $('notification-status').textContent = 'Enabled in this session while the tab is in the background.';
+    schedulePoll(0);
+  } catch {
+    if (!signal.aborted) {
+      control.checked = false;
+      $('notification-status').textContent = 'Allow desktop notifications in your browser to enable alerts.';
+    }
+  }
+};
+
+function notifyArrival() {
+  if (!document.hidden || !alertsEnabled()) return;
+  try {
+    closeAlert();
+    desktopAlert = new Notification('Darkband', { body: 'New message', tag: 'darkband-inbox' });
+    desktopAlert.onclick = () => window.focus();
+  } catch {
+    $('notify-inbox').checked = false;
+    $('notification-status').textContent = 'Desktop alerts are unavailable in this browser.';
+  }
+}
+
+function markVisibleRoom() {
+  const room = currentRoom();
+  if (!room || document.hidden || settingsOpen || mode !== 'live') return;
+  let through = 0;
+  for (const entry of entries) {
+    if (entry.room_id !== room.id || !entry.unread || entry.joined !== room.joined) continue;
+    delete entry.unread;
+    delete entry.mentionUnread;
+    through = Math.max(through, entry.seq);
+  }
+  if (!through) return;
+  unread.delete(room.id);
+  renderRooms();
+  if (retainingHistory()) {
+    const signal = apiAbort.signal;
+    void api('history', { mark: { room_id: room.id, joined: room.joined, through } }).catch(() => {
+      if (!signal.aborted) toast('Could not save read status. Unread indicators may return.');
+    });
+  }
+}
+
+async function togglePin(record) {
+  checkIdle();
+  if (!active() || !entries.includes(record) || record.room_id !== selected || record.savingPin) return;
+  const signal = apiAbort.signal;
+  const pinned = !record.pinned;
+  record.savingPin = true;
+  try {
+    if (mode === 'live' && retainingHistory() && record.retained) {
+      const { room_id, joined, seq } = record;
+      const saved = await api('history', { mark: { room_id, joined, seq, pinned } });
+      checkSession(signal);
+      if (pinned && !saved.entries.some(item => messageKey(item) === messageKey(record) && item.pinned)) {
+        toast('This message is outside local history. Pinned for this session only.');
+      }
+    } else if (mode === 'live' && pinned) toast('Pinned for this session only.');
+    if (pinned) record.pinned = true;
+    else delete record.pinned;
+  } catch {
+    if (!signal.aborted) toast('Could not update this pin. Try again.');
+  } finally {
+    delete record.savingPin;
+    if (!signal.aborted && record.room_id === selected) {
+      const restoreFocus = document.activeElement?.dataset.pin === reference(record);
+      renderThread(false, true);
+      if (restoreFocus) {
+        const pin = $('thread').querySelector('[data-pin="' + CSS.escape(reference(record)) + '"]');
+        (pin ?? $('message-filter')).focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+function clearGallery() {
+  $('gallery-dialog').close();
+  $('gallery-grid').replaceChildren();
+  $('gallery-count').textContent = $('gallery-query').value = '';
+  $('gallery-filter').value = 'all';
+  galleryLimit = 24;
+}
+
+function showGallery() {
+  const room = currentRoom();
+  if (!room || !active()) return clearGallery();
+  const query = $('gallery-query').value.trim().toLowerCase();
+  const filter = $('gallery-filter').value;
+  const files = roomEntries().reverse().flatMap(record => (record.attachments || [])
+    .filter(file => validAttachment(file) && file.name.toLowerCase().includes(query)
+      && (filter === 'all' || Boolean(previewType(file)) === (filter === 'images')))
+    .map(file => ({ record, file })));
+  const grid = $('gallery-grid');
+  grid.replaceChildren();
+  for (const { record, file } of files.slice(0, galleryLimit)) {
+    const item = element('div', 'gallery-item');
+    const caption = memberName(recordAuthor(record, room), room) + ' · ' + dateFormat.format(record.at);
+    const jump = button(caption + ' →', null, () => {
+      clearGallery();
+      selectRoom(room.id, record);
+    }, 'gallery-caption');
+    jump.setAttribute('aria-label', 'Go to message from ' + caption);
+    item.append(fileCard(file), jump);
+    grid.append(item);
+  }
+  if (!files.length) grid.append(element('p', 'gallery-empty', 'No files match this view.'));
+  $('gallery-count').textContent = files.length + (files.length === 1 ? ' file' : ' files');
+  $('gallery-more').hidden = files.length <= galleryLimit;
+}
+
+$('open-gallery').onclick = () => {
+  checkIdle();
+  if (!currentRoom()) return;
+  showGallery();
+  $('gallery-dialog').showModal();
+};
+$('close-gallery').onclick = clearGallery;
+$('gallery-dialog').onclose = () => { if (!$('gallery-dialog').open) clearGallery(); };
+$('gallery-filter').onchange = $('gallery-query').oninput = () => {
+  galleryLimit = 24;
+  showGallery();
+};
+$('gallery-more').onclick = () => {
+  galleryLimit += 24;
+  showGallery();
+};
+
+function refreshSenders(room) {
+  const filter = $('sender-filter');
+  const selectedSender = filter.value;
+  const senders = new Map(room.members.map(member => [member.id, memberName(member, room)]));
+  for (const entry of roomEntries()) {
+    if (entry.sender_instance && !senders.has(entry.sender_instance)) {
+      senders.set(entry.sender_instance, memberName(recordAuthor(entry, room), room));
+    }
+  }
+  filter.replaceChildren(new Option('All senders', 'all'));
+  for (const [id, name] of senders) filter.append(new Option(name, id));
+  filter.value = senders.has(selectedSender) ? selectedSender : 'all';
+}
+
+$('sender-filter').onchange = $('message-filter').onchange = () => renderThread(true);
+
 function openSearch(open, focus = true) {
   searchOpen = open;
   $('message-search').hidden = !open;
   $('message-search-toggle').setAttribute('aria-expanded', String(open));
-  if (!open) $('message-query').value = '';
+  if (!open) {
+    $('message-query').value = '';
+    $('message-filter').value = $('sender-filter').value = 'all';
+  }
   renderThread();
   if (focus) $(open ? 'message-query' : 'message-search-toggle').focus();
 }
 
 function renderRooms() {
+  if (mode === 'live') {
+    unread.clear();
+    for (const entry of entries) {
+      if (entry.unread) unread.set(entry.room_id, (unread.get(entry.room_id) || 0) + 1);
+    }
+  }
   const query = $('room-query').value.toLowerCase().trim();
   const list = $('rooms');
   const focused = document.activeElement?.dataset.room;
@@ -430,14 +611,17 @@ function selectRoom(id, jumpTo) {
   if (!workspace.rooms.some((room) => room.id === id)) return;
   const previous = selected;
   selected = id;
-  unread.delete(id);
-  for (const record of entries) {
-    if (record.room_id === id) delete record.mentionUnread;
+  if (mode === 'demo') {
+    unread.delete(id);
+    for (const record of entries) if (record.room_id === id) delete record.mentionUnread;
   }
   roomsOpen = false;
   settingsOpen = false;
   $('open-settings').removeAttribute('aria-current');
+  markVisibleRoom();
   if (previous !== id) {
+    $('sender-filter').replaceChildren(new Option('All senders', 'all'));
+    clearGallery();
     clearPreview();
     messageLimit = pageSize;
     sharedFileLimit = filesPerPage;
@@ -471,6 +655,7 @@ function renderRoom(jumpTo) {
   $('room-security').hidden = !room;
   $('room-security').lastElementChild.textContent = mode === 'demo' ? 'Demo room' : 'End-to-end encrypted';
   $('message-search-toggle').disabled = !room;
+  $('open-gallery').disabled = !room;
   $('details-toggle').disabled = mode !== 'live' && !room;
   $('composer-area').hidden = !room;
   const stack = $('member-stack');
@@ -602,6 +787,12 @@ function messageActions(message, record, states) {
     loadDraft();
     $('message-input').focus();
   }), react);
+  const pin = button(record.pinned ? 'Unpin message' : 'Pin message', 'pin-icon', () => togglePin(record));
+  pin.setAttribute('aria-pressed', String(Boolean(record.pinned)));
+  pin.dataset.pin = target;
+  // The history row is created only when the staged delivery is confirmed.
+  pin.disabled = record === pendingReceived && retainingHistory();
+  actions.append(pin);
   const list = element('div', 'reaction-list');
   for (const emoji of reactionOptions) {
     const votes = [...(states?.values() || [])].filter(({ body }) => body.emoji === emoji && body.active);
@@ -995,17 +1186,25 @@ function renderThread(scrollDown = false, preserve = false, jumpTo) {
     content.append(empty);
     return;
   }
-  const query = $('message-query').value.trim().toLowerCase();
+  if (searchOpen) refreshSenders(room);
+  const sender = searchOpen ? $('sender-filter').value : 'all';
+  const filter = searchOpen ? $('message-filter').value : 'all';
+  const query = searchOpen ? $('message-query').value.trim().toLowerCase() : '';
+  const filtering = query || sender !== 'all' || filter !== 'all';
   renderReply();
   const view = conversation();
   const records = view.messages.filter((record) => {
+    if (sender !== 'all' && record.sender_instance !== sender) return false;
+    if ((filter === 'files' && !record.attachments?.length) || (filter === 'mentions' && !record.mentioned_me)
+      || (filter === 'replies' && !replyOf(record)) || (filter === 'mine' && record.sender_instance !== workspace.self)
+      || (filter === 'pinned' && !record.pinned)) return false;
     if (!query) return true;
     return record.record_type === 'message' && [textFor(record), memberName(recordAuthor(record, room), room),
       ...(record.attachments || []).map(({ name }) => name)].some((value) => value?.toLowerCase().includes(query));
   });
-  if (searchOpen) $('search-count').textContent = query ? `${records.length} ${records.length === 1 ? 'match' : 'matches'}` : '';
+  if (searchOpen) $('search-count').textContent = filtering ? `${records.length} ${records.length === 1 ? 'match' : 'matches'}` : '';
   if (!records.length) {
-    content.append(query ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
+    content.append(filtering ? emptyState('No matching messages', 'Search message text, senders, or attachment names.')
       : emptyState('No messages yet', 'New messages will appear here while this inbox is open.'));
     return;
   }
@@ -1079,6 +1278,7 @@ function detailsSection(title, count) {
 }
 
 function renderDetails() {
+  if ($('gallery-dialog').open) showGallery();
   const container = $('room-details-content');
   const room = currentRoom();
   const manageFocused = document.activeElement?.id === 'manage-project';
@@ -1426,6 +1626,7 @@ function applyHistory(records) {
   const restoredEntries = [];
   for (const record of retained.values()) {
     const restored = { ...record, retained: true };
+    if (record.unread && record.mentioned_me) restored.mentionUnread = true;
     if (record.outgoing && record.receipt?.request_id) {
       const { alias } = workspace.rooms.find(({ id }) => id === record.room_id);
       restored.input = { alias, requestId: record.receipt.request_id };
@@ -1435,6 +1636,7 @@ function applyHistory(records) {
   restoredEntries.sort((a, b) => a.at - b.at);
   entries = [...restoredEntries, ...entries];
   trimEntries();
+  markVisibleRoom();
   scheduleHistoryExpiry();
   renderRooms();
   renderThread();
@@ -1734,7 +1936,11 @@ function applyRooms(data, initial = false) {
   workspace = data;
   verifiedAt = Date.now();
   const lostSelection = selected !== undefined && !currentRoom();
-  if (lostSelection) clearPreview();
+  if (lostSelection) {
+    $('sender-filter').replaceChildren(new Option('All senders', 'all'));
+    clearPreview();
+    clearGallery();
+  }
   if (changed && $('file-choices').dataset.room && !memberships.has($('file-choices').dataset.room)) {
     clearFileChoice();
     declinedFile = undefined;
@@ -2230,7 +2436,7 @@ async function refreshRooms() {
 
 function schedulePoll(delay = 10000) {
   clearTimeout(pollTimer);
-  if (mode === 'live' && !document.hidden) pollTimer = setTimeout(poll, delay);
+  if (mode === 'live' && (!document.hidden || alertsEnabled())) pollTimer = setTimeout(poll, delay);
 }
 
 const unavailableKey = (ids = []) => JSON.stringify(ids);
@@ -2289,7 +2495,7 @@ function offerFiles({ token, names, room, seq, review }) {
 }
 
 async function poll() {
-  if (mode !== 'live' || document.hidden || polling) return;
+  if (mode !== 'live' || (document.hidden && !alertsEnabled()) || polling) return;
   checkIdle();
   if (mode !== 'live') return;
   const signal = apiAbort.signal;
@@ -2299,12 +2505,16 @@ async function poll() {
   try {
     const review = $('review-files').checked;
     const { record, ack: next, joined, blockedFile, unavailableProjects = [] } =
-      await api('inbox', { ...(ack && { ack }), ...(choice || (review && { decline: 'review' })) });
+      await api('inbox', { ...(ack && { ack }), ...(ack && pendingReceived?.unread && { unread: true }), ...(choice || (review && { decline: 'review' })) });
     if (signal.aborted || mode !== 'live') return;
     if (ack && ack !== next && pendingReceived) {
       if (retainingHistory()) {
         pendingReceived.at = Date.now();
         pendingReceived.retained = true;
+        if (pendingReceived.room_id === selected) {
+          const pin = $('thread').querySelector('[data-pin="' + CSS.escape(reference(pendingReceived)) + '"]');
+          if (pin) pin.disabled = false;
+        }
         scheduleHistoryExpiry();
       }
       pendingReceived = undefined;
@@ -2337,14 +2547,16 @@ async function poll() {
       const key = messageKey(entry);
       if (!messagesSeen.has(key)) {
         if (!entries.some((existing) => messageKey(existing) === key)) {
-          if (entry.mentioned_me === true && selected !== record.room_id) entry.mentionUnread = true;
+          if (entry.record_type === 'message' && !reactionOf(entry) && (document.hidden || settingsOpen || selected !== record.room_id)) {
+            entry.unread = true;
+            if (entry.mentioned_me) entry.mentionUnread = true;
+            notifyArrival();
+          }
           remember(entry);
           if (entry.record_type === 'message') pendingReceived = entry;
           if (selected === record.room_id) {
             renderThread();
             renderDetails();
-          } else {
-            unread.set(record.room_id, (unread.get(record.room_id) || 0) + (record.record_type === 'message' ? 1 : 0));
           }
           renderRooms();
         }
@@ -2451,6 +2663,7 @@ function startApp(data) {
   $('settings-profile-details').hidden = mode !== 'live';
   $('inbox-doctor').hidden = mode !== 'live';
   $('review-files-setting').hidden = mode !== 'live';
+  $('notification-setting').hidden = mode !== 'live' || !window.Notification;
   $('settings-demo-note').hidden = mode !== 'demo';
   $('composer-privacy').textContent = mode === 'demo' ? 'Demo · Stays in this tab' : native ? 'Sealed in your browser' : 'Sealed by your local Darkband CLI';
   $('room-guide').textContent = native ? 'Create a project or use a signed invitation to join one.'
@@ -2805,9 +3018,11 @@ function resume() {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     checkIdle();
-    clearTimeout(pollTimer);
+    if (!alertsEnabled()) clearTimeout(pollTimer);
   } else {
+    closeAlert();
     resume();
+    markVisibleRoom();
     schedulePoll(0);
   }
 });

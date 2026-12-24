@@ -106,7 +106,7 @@ async function verifiedPending(db: DatabaseSync, context: PreparedRoom, refresh:
   return { context, pending, cursor };
 }
 
-function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pending: PendingOutput): void {
+function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pending: PendingOutput, unread = false): void {
   transaction(db, () => {
     requireOperational(context);
     const roomId = context.room.id;
@@ -119,7 +119,7 @@ function checkpoint(db: DatabaseSync, context: PreparedRoom, cursor: number, pen
     const joined = joinedAt(context);
     if (!omitted.changes && joined && message.record_type === 'message' && message.room_id === roomId
       && message.seq === pending.seq && typeof message.msg_id === 'string') {
-      remember(db, context.enrollment, { ...message, at: Date.now(), joined });
+      remember(db, context.enrollment, { ...message, at: Date.now(), joined, ...(unread && { unread: true }) });
     }
     advance(db, roomId, cursor, pending.seq);
   });
@@ -329,7 +329,7 @@ function stagedReceipt(context: PreparedRoom, pending: PendingOutput): StagedRec
 }
 
 export async function pollInboxRoom(db: DatabaseSync, enrollment: Enrollment, room: PinnedRoom, cache: RoomCache,
-  state: InboxPollState, confirmation?: StagedReceipt, decline?: string) {
+  state: InboxPollState, confirmation?: StagedReceipt, decline?: string, unread = false) {
   const { refresh } = roomResolution(db, room, enrollment, cache);
   let { context, pending, cursor } = await verifiedPending(db, await resolveRoom(db, room, enrollment, cache), refresh);
   if (state.joined !== joinedAt(context)) {
@@ -341,7 +341,7 @@ export async function pollInboxRoom(db: DatabaseSync, enrollment: Enrollment, ro
     const receipt = stagedReceipt(context, pending);
     if (receipt.seq === confirmation.seq && receipt.joined === confirmation.joined && receipt.digest === confirmation.digest) {
       await postSessionAcks(db, context);
-      checkpoint(db, context, cursor, pending);
+      checkpoint(db, context, cursor, pending, unread);
       cursor = pending.seq;
       pending = undefined;
     }

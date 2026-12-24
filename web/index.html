@@ -37,6 +37,8 @@
     <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
     <symbol id="reply-icon" viewBox="0 0 24 24"><path d="m8 5-5 5 5 5m-5-5h10a7 7 0 0 1 7 7v2"/></symbol>
     <symbol id="react-icon" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-8.5-8.5m5.5 1V10M14.7 7.3h5.6M8 14a4.5 4.5 0 0 0 8 0M8.7 9.7v.1m2.9-.1v.1"/></symbol>
+    <symbol id="pin-icon" viewBox="0 0 24 24"><path d="m15 3 6 6-3 1-3 4v3l-1 1-8-8 1-1h3l4-3 1-3ZM10 14l-6 6"/></symbol>
+    <symbol id="gallery-icon" viewBox="0 0 24 24"><rect x="7" y="3.5" width="13.5" height="13.5" rx="2"/><path d="M3.5 8v10.5a2 2 0 0 0 2 2H16m-9-7 3.5-3.5 3 3 2-2 5 5"/><circle cx="16.8" cy="7.2" r=".7"/></symbol>
     <symbol id="preview-icon" viewBox="0 0 24 24"><path d="M3 12s3.2-5.5 9-5.5 9 5.5 9 5.5-3.2 5.5-9 5.5S3 12 3 12Z"/><circle cx="12" cy="12" r="2.4"/></symbol>
     <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 4 4L19 5"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
@@ -153,13 +155,31 @@
           <button id="member-stack" type="button" class="member-stack" title="Room members" aria-label="Room members"></button>
           <span class="header-divider"></span>
           <button id="message-search-toggle" class="icon-button" type="button" aria-label="Search messages" aria-controls="message-search" aria-expanded="false" title="Search messages (Control or Command + F)"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg></button>
+          <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg></button>
           <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="true" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
         </div>
       </header>
       <div id="message-search" class="message-search" hidden>
-        <label class="search-field"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="message-query" type="search" aria-label="Search messages in this room" placeholder="Search this room" autocomplete="off"></label>
-        <span id="search-count" role="status"></span>
-        <button id="close-search" class="icon-button" type="button" aria-label="Close message search"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+        <div class="search-toolbar">
+          <label class="search-field"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="message-query" type="search" aria-label="Search messages in this room" placeholder="Search this room" autocomplete="off"></label>
+          <span id="search-count" role="status"></span>
+          <button id="close-search" class="icon-button" type="button" aria-label="Close message search"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+        </div>
+        <div class="message-filters">
+          <label class="inbox-filter">Filter messages
+            <select id="message-filter">
+              <option value="all">All messages</option>
+              <option value="pinned">Pinned</option>
+              <option value="files">With files</option>
+              <option value="mentions">Mentions of me</option>
+              <option value="replies">Replies</option>
+              <option value="mine">My messages</option>
+            </select>
+          </label>
+          <label class="inbox-filter">Sender
+            <select id="sender-filter"><option value="all">All senders</option></select>
+          </label>
+        </div>
       </div>
       <div id="thread" class="thread" tabindex="0" aria-label="Messages">
         <div id="thread-content" class="thread-content"></div>
@@ -242,6 +262,12 @@
           </select>
           <p id="idle-limit" class="settings-note">Applies to all rooms on this profile. Sessions end after one hour.</p>
           <p id="idle-status" class="settings-note" role="status"></p>
+        </section>
+        <section id="notification-setting" class="settings-card" aria-labelledby="notification-heading" hidden>
+          <h2 id="notification-heading">Notifications</h2>
+          <label class="notification-choice"><input id="notify-inbox" type="checkbox" autocomplete="off" aria-describedby="notification-note notification-status"> Desktop alerts for new messages</label>
+          <p id="notification-note" class="settings-note">Receive a generic “New message” alert while this session is unlocked. Your browser may pause background tabs.</p>
+          <p id="notification-status" class="settings-note" role="status"></p>
         </section>
         <section id="history-settings" class="settings-card" aria-labelledby="history-heading" hidden>
           <h2 id="history-heading">Local history</h2>
@@ -352,6 +378,25 @@
     <p id="project-controls-error" class="guide-error" role="alert"></p>
     <p id="project-controls-status" class="project-status" role="status"></p>
   </dialog>
+  <dialog id="gallery-dialog" aria-labelledby="gallery-title">
+    <div class="dialog-header">
+      <h2 id="gallery-title">Shared files gallery</h2>
+      <button id="close-gallery" type="button" class="icon-button" aria-label="Close shared files gallery" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+    </div>
+    <div class="gallery-tools">
+      <label class="search-field"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="gallery-query" type="search" aria-label="Find a shared file" placeholder="Search by filename" autocomplete="off"></label>
+      <label class="inbox-filter">File type
+        <select id="gallery-filter">
+          <option value="all">All files</option>
+          <option value="images">Previewable images</option>
+          <option value="other">Other files</option>
+        </select>
+      </label>
+    </div>
+    <div id="gallery-count" class="gallery-count" role="status"></div>
+    <div id="gallery-grid" class="gallery-grid"></div>
+    <div class="dialog-actions"><button id="gallery-more" class="subtle-button" type="button" hidden>Show more files</button></div>
+  </dialog>
   <dialog id="preview-dialog" aria-labelledby="preview-title">
     <div class="dialog-header">
       <h2 id="preview-title"></h2>
@@ -385,6 +430,13 @@
     <details><summary>How do I mention someone?</summary>
       <p>In a plain-text message, type <code>@</code> and choose a room member, or use <code>@everyone</code> to mention the whole room. Use the arrow keys and Enter to pick a suggestion. Press Escape to close the suggestions and keep typing.</p>
       <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
+    </details>
+    <details><summary>How do I find messages and files?</summary>
+      <p>Pin a message for this profile. Open Search and choose Pinned to find it again. Combine a sender with a word, filename, or message filter. The gallery lists shared files in the room. Select the sender and date to jump back to a message.</p>
+      <p>Opening a room clears its unread count here. Pins and unread indicators expire with local history. Other members cannot see them.</p>
+    </details>
+    <details><summary>How do desktop alerts work?</summary>
+      <p>Enable alerts in User settings for this unlocked session. Darkband checks for messages while the tab is in the background. Alerts hide message details. Locking or closing the inbox stops alerts.</p>
     </details>
     <details><summary>Where did my messages go?</summary>
       <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>

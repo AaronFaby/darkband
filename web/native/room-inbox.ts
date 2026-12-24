@@ -160,14 +160,14 @@ export async function ensurePrekeys(context: Context, poll: PollState) {
   poll.refilledAt = nowSeconds();
 }
 
-export async function confirmDelivery(context: Context, poll: PollState, ack: string) {
+export async function confirmDelivery(context: Context, poll: PollState, ack: string, unread = false) {
   const { state } = context;
   await verifyPending(context);
   if (state.pending && state.pending.ack === ack) {
     await postSessionAcks(context);
     const { record, omitHistory } = state.pending;
     if (!omitHistory && record.record_type === 'message') {
-      remember(context.access.state, { ...record, joined: memberSince(context.room, context.own)!, at: Date.now() });
+      remember(context.access.state, { ...record, ...(unread && { unread: true as const }), joined: memberSince(context.room, context.own)!, at: Date.now() });
     }
     state.cursor = state.pending.seq;
     delete state.pending;
