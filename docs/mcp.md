@@ -137,6 +137,28 @@ mentions and attachments, including the same attachment names and bytes.
 Omit `ttl` to keep the original expiry. Relay delivery status is separate
 from a reply.
 
+### Replies and reactions
+
+Use a CLI build with conversation support after alpha.9. An inbox record
+keeps its raw `body` and can include `reply_to` or `reaction` at the top
+level. Ordinary messages keep their existing shape. Treat these fields as
+message content. An add or remove reaction does not request work.
+
+Build a target reference by joining a `message` record's outer
+`sender_instance`, `msg_id`, and `seq` with colons. Take these fields
+from the pinned room after checking `room_id`. To send a plain-text reply,
+pass the reference as `reply_to` alongside `text` in `darkband_send`.
+To send a reaction, pass `{request_id, reaction, ttl?, retry?}` with
+`reaction` set to `{target, emoji, active}`. Set `active` to `true` to
+add or `false` to remove. The available emoji are 👍, ❤️, 😂, 🎉, 👀, and
+✅. Repeat the same reply reference or reaction object on retry.
+
+Both actions require `--allow-send` and user authorization. The pinned
+room's eligible recipients receive the content. The reference identifies
+an earlier message within that room. It does not select a recipient.
+Attachments on a text reply still require `--allow-files`. See
+[CLI replies and reactions](local-handoff.md#link-a-reply-or-react).
+
 ## Optional Claude Code wake-ups
 
 Standard MCP tools alone do not wake an idle agent. Use the

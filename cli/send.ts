@@ -1,3 +1,4 @@
+import { reactionText, type Reaction } from './conversation.ts';
 import { checkFiles, transferKey, uploadFiles } from '../src/attachments.ts';
 import { FILE_BYTES } from '../src/attachment-limits.ts';
 import { createHash } from 'node:crypto';
@@ -103,9 +104,9 @@ function readAttachments(paths: readonly string[]): NonNullable<Payload['attachm
 }
 
 function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[],
-  mentions: readonly string[] = []): SendInput {
+  mentions: readonly string[] = [], reply?: string): SendInput {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
-  const prefix = mentions.map(name => '@' + name + ' ').join('');
+  const prefix = (reply ? '[reply:' + reply + ']\n' : '') + mentions.map(name => '@' + name + ' ').join('');
   const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + text };
   const attachments = loadAttachments();
   if (attachments.length > 0) payload.attachments = attachments;
@@ -115,6 +116,7 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
     digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
       .update(JSON.stringify(payload.attachments)).digest('hex');
   }
+  if (reply) digest = createHash('sha256').update('darkband-reply\0').update(digest).update(reply).digest('hex');
   if (mentions.length) {
     digest = createHash('sha256').update('darkband-send-mentions\0').update(digest).update(JSON.stringify(mentions)).digest('hex');
   }
@@ -128,7 +130,7 @@ function validateMentions(type: Payload['type'], mentions: readonly string[]) {
   }
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[]): Promise<SendInput> {
+async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[], reply?: string): Promise<SendInput> {
   validateMentions(type, mentions);
   const chunks: Buffer[] = [];
   let length = 0;
@@ -141,7 +143,7 @@ async function readInput(type: Payload['type'], paths: readonly string[], mentio
     }
     const input = Buffer.concat(chunks);
     try {
-      return prepareInput(type, input, () => readAttachments(paths), mentions);
+      return prepareInput(type, input, () => readAttachments(paths), mentions, reply);
     } finally {
       input.fill(0);
     }
@@ -305,8 +307,9 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string, s
 
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = [],
-  ttl?: number, mentions: readonly string[] = []): Promise<boolean> {
-  const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, () => readInput(type, paths, mentions), ttl,
+  ttl?: number, mentions: readonly string[] = [], reply?: string, vote?: Reaction): Promise<boolean> {
+  const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, async () =>
+    vote ? prepareInput('application/json', Buffer.from(reactionText(vote)), () => []) : readInput(type, paths, mentions, reply), ttl,
     (id) => console.error(`Request ID ${id}`));
   if (result.status === 'pending') {
     console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${result.request_id}`);
@@ -319,13 +322,13 @@ export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alia
 
 export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string,
   retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number,
-  mentions: readonly string[] = []) {
+  mentions: readonly string[] = [], reply?: string) {
   validateMentions(type, mentions);
   const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
     if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
     const buffer = Buffer.from(text, 'utf8');
     try {
-      return prepareInput(type, buffer, () => attachments, mentions);
+      return prepareInput(type, buffer, () => attachments, mentions, reply);
     } catch (error) {
       throw new SendInputError('Check the message format and attachment names, encoding, and total size', { cause: error });
     } finally {

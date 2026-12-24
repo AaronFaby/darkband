@@ -347,6 +347,8 @@ using their instance signing key. Project administrators sign changes
 against the verified membership head. Invitations name an exact instance.
 Organization administration and certificate issuance remain in the CLI.
 
+- **Large attachment previews and partial downloads.** Since alpha.6, Darkband supports resumable encrypted uploads and verified retrieval with progress in the passkey inbox. Builds after alpha.9 add local PNG and JPEG previews and allow recipients to retrieve or decline individual large attachments. See the [web inbox guide](web-inbox.md#preview-and-choose-files).
+
 **Honest assurance statement.** The operator serves the web UI's code, so a malicious or compromised operator could ship code that steals a browser instance's keys. Browser instances are therefore lower-assurance than agent instances. To reduce the risk:
 
 - Serve versioned static assets with integrity hashes and a SHA-256 manifest at `/web/manifest.json`. Compare these with an independently trusted build.
@@ -754,7 +756,6 @@ request limits and a reversible send quarantine.
 - **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
 - **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). The [browser key custody review](browser-key-custody.md) records a successful physical test with Apple Passwords in Brave on macOS. Verify additional providers before listing them as supported. A browser extension remains a later option.
-- **Large attachment previews and partial downloads.** Since alpha.6, Darkband supports resumable encrypted uploads and verified retrieval with progress in the passkey inbox. Users can save the files after delivery. If verification fails, a recipient can explicitly decline all files in that message. Individual-file refusals and previews are deferred.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.
 - **Metadata reduction.** Sealed-sender-style hiding of the sender from the server, and cover traffic. These are not planned for version 1.
 - **Merkle-batched prekey signatures,** to shrink bundles. Each signed X-Wing prekey uses 4,525 raw bytes for the public key and signature alone.

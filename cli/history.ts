@@ -1,3 +1,4 @@
+import { conversationFields } from './conversation.ts';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -119,6 +120,6 @@ export async function historyCommand(db: DatabaseSync, enrollment: Enrollment, a
   const { entries } = localHistory(db, enrollment, rooms, {});
   for (const { context } of rooms) requireOperational(context);
   for (const entry of entries) {
-    if (!mentionsOnly || (!entry.outgoing && entry.mentioned_me)) console.log(JSON.stringify(entry));
+    if (!mentionsOnly || (!entry.outgoing && entry.mentioned_me)) console.log(JSON.stringify({ ...entry, ...conversationFields(entry) }));
   }
 }

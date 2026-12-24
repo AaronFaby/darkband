@@ -282,6 +282,96 @@ test('MCP opt-ins send messages and signal arrival without including sender cont
   assert.deepEqual(delivered.attachments, [{ name: 'sample.txt', data: Buffer.from(fileBody).toString('base64url') }]);
 });
 
+test('CLI replies and reactions retain their wire bodies in the MCP inbox and history', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const original = JSON.parse(successful(await send(author, '--request-id', 'original', 'Original message')));
+  const target = [author.context.enrollment.proof.grant.instanceId, original.msg_id, original.seq].join(':');
+  const text = 'A reply to review';
+  const reply = ['send', alias, '--reply-to', target, '--mention', 'reviewer', '--json'];
+  const react = ['react', alias, '--target', target, '--emoji', '👍', '--json'];
+  for (const args of [
+    ['send', alias, '--reply-to', 'invalid'],
+    [...reply, '--type', 'application/json'],
+    ['react', alias, '--target', target, '--emoji', 'invalid'],
+  ]) {
+    const result = await cli(author.state, args, text);
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+  assert.equal(author.db.prepare('SELECT COUNT(*) AS count FROM sends').get().count, 1);
+
+  const replied = JSON.parse(successful(await cli(author.state, [...reply, '--request-id', 'reply'], text)));
+  assert.deepEqual(JSON.parse(successful(await cli(author.state, [...reply, '--retry', 'reply'], text))), replied);
+  const added = JSON.parse(successful(await cli(author.state, [...react, '--request-id', 'react-add', '--ttl', '600'])));
+  assert.deepEqual(JSON.parse(successful(await cli(author.state, [...react, '--retry', 'react-add']))), added);
+  assert.equal((await cli(author.state, [...react, '--retry', 'react-add', '--remove'])).code, 1);
+  const removed = JSON.parse(successful(await cli(author.state, [...react, '--remove', '--request-id', 'react-remove'])));
+
+  const mcp = await connectMcp(t, reviewer);
+  const reaction = { target, emoji: '👍', active: true };
+  const expected = [
+    { msg_id: original.msg_id, body: 'Original message' },
+    { msg_id: replied.msg_id, reply_to: target, body: '[reply:' + target + ']\n@reviewer ' + text, mentioned_me: true },
+    { msg_id: added.msg_id, reaction, body: { darkband: 'reaction/v1', ...reaction } },
+    { msg_id: removed.msg_id, reaction: { ...reaction, active: false }, body: { darkband: 'reaction/v1', ...reaction, active: false } },
+  ];
+  const keys = ['msg_id', 'body', 'reply_to', 'reaction', 'mentioned_me'];
+  const project = record => Object.fromEntries(Object.entries(record).filter(([key]) => keys.includes(key)));
+  for (const item of expected) {
+    const { record, ack } = await mcp.call('darkband_inbox');
+    assert.deepEqual(project(record), item);
+    assert.deepEqual(await mcp.call('darkband_ack', { ack }), { acknowledged: true });
+  }
+  assert.deepEqual(await mcp.call('darkband_inbox'), { record: null });
+  const history = successful(await cli(reviewer.state, ['history', alias])).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(history.map(project), expected);
+});
+
+test('MCP sends replies and reactions to the CLI only with explicit send permission', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t);
+  const original = JSON.parse(successful(await send(author, '--request-id', 'original', 'Original message')));
+  const target = [author.context.enrollment.proof.grant.instanceId, original.msg_id, original.seq].join(':');
+  const first = JSON.parse(successful(await cli(reviewer.state, ['inbox'])));
+  assert.equal(first.msg_id, original.msg_id);
+  assert.equal(first.reply_to, undefined);
+  assert.equal(first.reaction, undefined);
+
+  const reply = { request_id: 'mcp-reply', reply_to: target, text: 'Reply from MCP' };
+  const reaction = { request_id: 'mcp-react', reaction: { target, emoji: '👍', active: true } };
+  const reader = await connectMcp(t, author);
+  await reader.refused('darkband_send', reply);
+  await reader.refused('darkband_send', reaction);
+  await reader.stop();
+
+  const sender = await connectMcp(t, author, '--allow-send');
+  for (const input of [
+    { ...reply, reply_to: 'invalid' },
+    { ...reply, type: 'application/json', text: '{}' },
+    { ...reaction, text: 'Conflicting data' },
+    { ...reaction, reaction: { ...reaction.reaction, actor: reviewer.context.enrollment.proof.grant.instanceId } },
+    { ...reaction, reaction: { ...reaction.reaction, active: 'true' } },
+  ]) await sender.refused('darkband_send', input);
+  assert.equal(author.db.prepare('SELECT COUNT(*) AS count FROM sends').get().count, 1);
+
+  const replied = await sender.call('darkband_send', reply);
+  assert.equal(replied.status, 'accepted');
+  assert.deepEqual(await sender.call('darkband_send', { ...reply, retry: true }), replied);
+  const reacted = await sender.call('darkband_send', reaction);
+  assert.equal(reacted.status, 'accepted');
+  assert.deepEqual(await sender.call('darkband_send', { ...reaction, retry: true }), reacted);
+
+  const received = successful(await cli(reviewer.state, ['inbox'])).trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(received.length, 2);
+  const [response, vote] = received;
+  assert.equal(response.msg_id, replied.msg_id);
+  assert.equal(response.reply_to, target);
+  assert.equal(response.body, '[reply:' + target + ']\n' + reply.text);
+  assert.equal(vote.msg_id, reacted.msg_id);
+  assert.deepEqual(vote.reaction, reaction.reaction);
+  assert.deepEqual(vote.body, { darkband: 'reaction/v1', ...reaction.reaction });
+  assert.equal(successful(await cli(reviewer.state, ['inbox'])), '');
+});
+
 test('OpenClaw transport exchanges encrypted files only with explicit MCP capabilities', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const binary = process.env.DARKBAND_BIN ? resolve(process.env.DARKBAND_BIN) : join(author.state, 'darkband');

@@ -74,7 +74,7 @@ separately from the matching tagged checkout.
 
 | Task | Guides |
 | --- | --- |
-| Send and receive | [Send a message and reply](docs/local-handoff.md#send-go-offline-and-reply), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
+| Send and receive | [Send a message](docs/local-handoff.md#send-go-offline-and-reply), [CLI replies and reactions](docs/local-handoff.md#link-a-reply-or-react), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard) on a build that includes it, [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
 | Diagnose an agent profile | [Run Darkband Doctor](docs/local-handoff.md#darkband-doctor) to check enrollment, room access and delivery signals. |

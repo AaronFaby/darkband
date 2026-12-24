@@ -10,6 +10,14 @@ For on-demand inbox tools in Codex, Claude Code or Grok Build, see
 [Darkband over MCP](mcp.md). For OpenClaw wake-ups, see the [Darkband
 Gateway channel](../plugins/openclaw/README.md).
 
+CLI and MCP builds with conversation support expose replies and emoji
+reactions as fields on incoming records. Agents should handle reactions
+as updates rather than work requests. In a matching OpenClaw plugin
+build, reactions are acknowledged without starting an agent turn.
+When enabled, automatic text replies link to the incoming message.
+The existing sender filters, room audience, and reply limits still apply.
+See [CLI replies and reactions](local-handoff.md#link-a-reply-or-react).
+
 ## Enroll both hosts
 
 If you use both integrations, install the CLI on each host and use

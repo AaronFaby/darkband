@@ -164,6 +164,7 @@ export async function connectDarkband({ binary, stateDir, room, allowSend = fals
     });
   }
 
+  let supportsReplies = false;
   const permittedTools = allowSend ? [...tools, 'darkband_send'] : tools;
   try {
     const info = await request('initialize', {
@@ -181,6 +182,7 @@ export async function connectDarkband({ binary, stateDir, room, allowSend = fals
       || !permittedTools.every(name => listed.tools.some(tool => tool?.name === name))) {
       throw stop('Unexpected Darkband MCP tools');
     }
+    supportsReplies = Boolean(listed.tools.find(tool => tool?.name === 'darkband_send')?.inputSchema?.properties?.reply_to);
     if (failure) throw failure;
   } catch (error) {
     stop('Darkband MCP initialization failed');
@@ -189,6 +191,7 @@ export async function connectDarkband({ binary, stateDir, room, allowSend = fals
   }
 
   return {
+    supportsReplies,
     async call(name, args = {}) {
       if (failure) throw failure;
       if (!permittedTools.includes(name) || !isObject(args)) throw new Error('Invalid Darkband MCP tool or arguments');

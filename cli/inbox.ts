@@ -1,3 +1,4 @@
+import { conversationFields } from './conversation.ts';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { stdout } from 'node:process';
@@ -132,10 +133,12 @@ async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRo
   await postSessionAcks(db, context);
   if (pending) {
     requireOperational(context);
-    const record = mentionsOnly ? JSON.parse(pending.line) : undefined;
-    if (record?.record_type !== 'message' || record.mentioned_me === true) {
+    const record = JSON.parse(pending.line);
+    if (!mentionsOnly || record.record_type !== 'message' || record.mentioned_me === true) {
+      const fields = conversationFields(record);
+      const line = fields.reply_to || fields.reaction ? JSON.stringify({ ...record, ...fields }) : pending.line;
       await new Promise<void>((resolve, reject) => {
-        stdout.write(pending.line + '\n', (error) => error ? reject(error) : resolve());
+        stdout.write(line + '\n', (error) => error ? reject(error) : resolve());
       });
     }
     checkpoint(db, context, cursor, pending);
