@@ -89,7 +89,8 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
   let handed: { room: string; ack: string; receipt: StagedReceipt } | undefined;
   let nextRoom = '';
 
-  const poll = async ({ ack, decline, fileRoom }: Record<string, unknown>) => {
+  const poll = async ({ ack, decline, fileRoom, unread }: Record<string, unknown>) => {
+    if (unread !== undefined && (unread !== true || !ack)) invalidInput();
     if (decline !== undefined && !validFileChoice(decline)) invalidInput();
     if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) invalidInput();
     pruneSecrets(db, nowSeconds());
@@ -101,7 +102,7 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
     const read = async (room: PinnedRoom, confirmation?: StagedReceipt) => {
       const state = pollState.get(room.id) ?? {};
       pollState.set(room.id, state);
-      const pending = await pollInboxRoom(db, enrollment, room, cache, state, confirmation, decline);
+      const pending = await pollInboxRoom(db, enrollment, room, cache, state, confirmation, decline, unread === true);
       if (!pending) return;
       const { receipt, record } = pending;
       const previous = handed?.room === room.id ? handed.receipt : undefined;
@@ -175,7 +176,7 @@ export function createWebClient(db: DatabaseSync, enrollment: Enrollment) {
         const { instanceId, relay } = enrollment.proof.grant;
         return { self: instanceId, relay, idleMinutes: metadata<number>(db, 'web:idleMinutes') ?? 10, hosted: enrollment.hosted === true, rooms: verified };
       }
-      if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline', 'fileRoom']));
+      if (action === 'inbox') return await poll(requestFields(input, [], ['ack', 'decline', 'fileRoom', 'unread']));
       if (action === 'status') {
         const { alias, requestId } = sendTarget(requestFields(input, ['alias', 'requestId']));
         return await messageStatus(db, enrollment, alias, requestId);

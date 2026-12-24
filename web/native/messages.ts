@@ -290,7 +290,9 @@ export function createClient(access: Access) {
       if (action === 'history') {
         if (!validChange(input)) throw new MessageError('Invalid history setting');
         const { rooms } = await workspace();
-        const { retention, entries, changed } = changeHistory(access.state, input,
+        const { mark } = input;
+        const change = mark && !rooms.some(r => r.id === mark.room_id && r.joined === mark.joined) ? {} : input;
+        const { retention, entries, changed } = changeHistory(access.state, change,
           [main.state, ...Object.values(pins).map(pin => pin.messages)]);
         if (changed) await main.save();
         return historyView(retention, entries.filter(e => rooms.some(r => r.id === e.room_id && r.joined === e.joined)));
@@ -419,7 +421,8 @@ export function createClient(access: Access) {
         return await readyProject({ room, log }, pins[id].alias);
       }
       if (action === 'inbox') {
-        const { ack, decline, fileRoom } = request(input, [], ['ack', 'decline', 'fileRoom']);
+        const { ack, decline, fileRoom, unread } = request(input, [], ['ack', 'decline', 'fileRoom', 'unread']);
+        if (unread !== undefined && (unread !== true || !ack)) throw new MessageError('Invalid request');
         if (decline !== undefined && !validFileChoice(decline)) throw new MessageError('Invalid request');
         if (ack !== undefined && (typeof ack !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(ack))) throw new MessageError('Invalid request');
         const failed = new Set<string>();
@@ -430,7 +433,7 @@ export function createClient(access: Access) {
             const poll = pollState(id);
             const receive = async () => {
               if (confirmation !== undefined) {
-                await confirmDelivery(context, poll, confirmation);
+                await confirmDelivery(context, poll, confirmation, unread === true);
                 return;
               }
               const result = await inbox(context, poll, decline);

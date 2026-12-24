@@ -20,6 +20,7 @@ import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { createDirectory, directoryCertificate, reviseDirectory, verifyDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
+import type { HistoryEntry } from '../src/history.ts';
 import { authenticate, encode, issue, prove, readRoomManifest, type Grant } from '../src/local.ts';
 import { changeRoom, createRoom, createRoomInvite, membershipId, verifyMembership, verifyRoomInvite, type RoomLog } from '../src/membership.ts';
 import { createClient } from '../web/native/messages.ts';
@@ -152,7 +153,8 @@ async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
     let action = open();
     const stateFor = (room: string) => room === alias ? saved.messages :
       Object.values(saved.projects ?? {}).find((project) => project.alias === room)?.messages;
-    const inbox = async (ack?: string) => await action('inbox', { ack }) as Delivery;
+    const inbox = async (ack?: string, unread?: boolean) =>
+      await action('inbox', { ack, ...(unread !== undefined && { unread }) }) as Delivery;
     const dispatch = (room: string, requestId: string, text: string, retry?: true,
       options: { joined?: unknown; attachments?: { name: string; data: string }[] } = room === alias ? {} : { joined: 1 }) =>
       action('send', { alias: room, requestId, type: textType, text, retry, ...options });
@@ -185,7 +187,9 @@ async function hosted(t: TestContext, browser: boolean, enrollHuman = false) {
       createProject: async (input: unknown) => await action('createProject', input) as Workspace,
       changeProject: async (input: unknown) => await action('changeProject', input) as Workspace,
       inviteProject: (input: unknown) => action('inviteProject', input) as Promise<{ id: string; invite: unknown }>,
-      history: async (input: object = {}) => await action('history', input) as { entries: InboxRecord[] },
+      history: async (input: object = {}) => await action('history', input) as {
+        entries: HistoryEntry[];
+      },
       dispatch, inbox, stateFor,
     } satisfies Client & Record<string, unknown>;
   }
@@ -420,6 +424,48 @@ async function rejectsMalformedClaim(fixture: Awaited<ReturnType<typeof hosted>>
   assert.equal(sender.savedWire(alias, request), undefined);
   await sender.send(alias, request, text, true);
 }
+
+test('browser history retains unread flags and private pins within the verified membership', async t => {
+  Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const fixture = await hosted(t, true);
+  const sender = fixture.browserClient(0);
+  const reviewer = fixture.browserClient(1);
+  await reviewer.warm();
+
+  const first = await sender.send(alias, 'unread-first', 'First unread message');
+  const second = await sender.send(alias, 'unread-second', 'Second unread message');
+  let delivery = await reviewer.inbox();
+  for (const seq of [first.seq, second.seq]) {
+    assert.ok(delivery.record);
+    assert.equal(delivery.record.record_type, 'message');
+    assert.equal(delivery.record.seq, seq);
+    delivery = await reviewer.inbox(delivery.ack, true);
+    if (!delivery.record && seq === first.seq) delivery = await reviewer.inbox();
+  }
+  assert.equal(delivery.record, null);
+
+  reviewer.reopen();
+  const before = (await reviewer.history()).entries;
+  assert.deepEqual(before.map(e => e.unread), [true, true]);
+  const { room_id, joined, seq } = before[0];
+  await assert.rejects(reviewer.history({ mark: { room_id, joined, seq, through: seq, pinned: true } }), MessageError);
+  const wrongMembership = await reviewer.history({ mark: { room_id, joined: joined + 1, through: seq } });
+  assert.deepEqual(wrongMembership.entries, before);
+  await reviewer.history({ mark: { room_id, joined, seq, pinned: true } });
+  await reviewer.history({ mark: { room_id, joined, through: seq } });
+
+  reviewer.reopen();
+  const after = (await reviewer.history()).entries;
+  assert.deepEqual(after.map(e => [e.seq, e.unread, e.pinned]), [
+    [first.seq, undefined, true],
+    [second.seq, true, undefined],
+  ]);
+  assert.ok((await sender.history()).entries.every(e => !e.pinned && !e.unread));
+  assert.deepEqual((await reviewer.history({ clear: true })).entries, []);
+  reviewer.reopen();
+  assert.deepEqual((await reviewer.history()).entries, []);
+});
 
 test('clearing or disabling browser history excludes a pending delivery even after reopen', async t => {
   Object.defineProperty(globalThis, 'location', { value: { origin: relay }, configurable: true });

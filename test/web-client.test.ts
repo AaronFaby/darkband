@@ -11,6 +11,7 @@ import { createWebClient, WebClientError } from '../cli/web-client.ts';
 import { generateSigningKeyPair } from '../src/crypto/mldsa.ts';
 import { createDirectory, directoryCertificate, reviseDirectory } from '../src/directory.ts';
 import { invite, signHostedRequest } from '../src/enrollment.ts';
+import type { HistoryEntry } from '../src/history.ts';
 import { encode, issue, prove, readRoomManifest, type Grant } from '../src/local.ts';
 import { createRoom, verifyMembership } from '../src/membership.ts';
 // @ts-expect-error Reuse the untyped hosted relay fixture.
@@ -51,7 +52,9 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
   await assert.rejects(send('send', { ...draft, text: '{"answer":0}', retry: true }), WebClientError);
   assert.ok((await status()).expires_at >= beforeSend + 300);
 
-  const history = async () => await receive()('history', {}) as { entries: Delivery['record'][] };
+  const history = async (input = {}) => await receive()('history', input) as {
+    entries: HistoryEntry[];
+  };
   const sent = await send('history', {}) as { entries: { outgoing: boolean; attachments: unknown }[] };
   assert.equal(sent.entries.length, 1);
   assert.equal(sent.entries[0].outgoing, true);
@@ -89,14 +92,26 @@ test('web inbox replays staged records until confirmed and recovers a lost relay
     return Response.json({}, { status: 503 });
   });
   try {
-    await assert.rejects(reopened('inbox', { ack: replayed.ack }), { status: 503 });
+    await assert.rejects(reopened('inbox', { ack: replayed.ack, unread: true }), { status: 503 });
   } finally {
     lose.mock.restore();
   }
   assert.equal(staged(), undefined);
   assert.equal(cursor(), 1);
 
-  assert.deepEqual((await history()).entries.map(e => e?.attachments), [draft.attachments]);
+  const { entries: [saved] } = await history();
+  assert.deepEqual(saved.attachments, draft.attachments);
+  assert.equal(saved.unread, true);
+  const { room_id, joined, seq } = saved;
+  await assert.rejects(history({ mark: { room_id, joined, seq, pinned: 'yes' } }), WebClientError);
+  const wrongMembership = await history({ mark: { room_id, joined: joined + 1, seq, pinned: true } });
+  assert.deepEqual(wrongMembership.entries, [saved]);
+  await history({ mark: { room_id, joined, seq, pinned: true } });
+  assert.equal((await history()).entries[0].pinned, true);
+  await history({ mark: { room_id, joined, through: seq } });
+  const { entries: [read] } = await history();
+  assert.equal(read.unread, undefined);
+  assert.equal(read.pinned, true);
   const second = await send('send', { ...draft, requestId: 'next-browser-message' }) as { msg_id: string };
   const next = await reopened('inbox', { ack: replayed.ack }) as Delivery;
   assert.ok(next.ack);

@@ -2,7 +2,7 @@ import { conversationFields } from './conversation.ts';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { historyBytes, historyLimit, validRetention,
+import { markEntry, historyBytes, historyLimit, validRetention,
   type HistoryChange, type HistoryEntry } from '../src/history.ts';
 import { decode, encode } from '../src/local.ts';
 import { memberSince } from '../src/membership.ts';
@@ -39,10 +39,7 @@ export function remember(db: DatabaseSync, enrollment: Enrollment, entry: Histor
   if (plaintext.length + 28 > historyBytes) { plaintext.fill(0); return; }
   const key = keyFor(db, true);
   try {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(aad(enrollment, entry));
-    const sealed = Buffer.concat([iv, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+    const sealed = encrypt(key, enrollment, entry, plaintext);
     db.prepare('INSERT INTO history(room_id,joined,at,sealed) VALUES (?,?,?,?)')
       .run(entry.room_id, entry.joined, entry.at, sealed);
     db.prepare(`DELETE FROM history WHERE rowid IN (
@@ -52,6 +49,13 @@ export function remember(db: DatabaseSync, enrollment: Enrollment, entry: Histor
     plaintext.fill(0);
     key.fill(0);
   }
+}
+
+function encrypt(key: Uint8Array, enrollment: Enrollment, entry: Header, plaintext: Buffer) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(aad(enrollment, entry));
+  return Buffer.concat([iv, cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
 }
 
 function decrypt(key: Uint8Array, enrollment: Enrollment, row: Header & { sealed: Uint8Array }) {
@@ -80,10 +84,26 @@ export function localHistory(db: DatabaseSync, enrollment: Enrollment, rooms: { 
     const entries: HistoryEntry[] = [];
     let key;
     try {
-      for (const row of db.prepare('SELECT * FROM history ORDER BY rowid').iterate()) {
+      const updates = [];
+      for (const row of db.prepare('SELECT rowid, * FROM history ORDER BY rowid').iterate()) {
         if (!rooms.some(room => room.id === row.room_id && room.joined === row.joined)) continue;
         key ??= keyFor(db, false);
-        entries.push(decrypt(key, enrollment, row as Header & { sealed: Uint8Array }));
+        const entry = decrypt(key, enrollment, row as Header & { sealed: Uint8Array });
+        entries.push(entry);
+        if (change.mark && markEntry(entry, change.mark)) {
+          const bytes = Buffer.from(JSON.stringify(entry));
+          try {
+            updates.push({ rowid: row.rowid, sealed: encrypt(key, enrollment, entry, bytes) });
+          } finally {
+            bytes.fill(0);
+          }
+        }
+      }
+      if (updates.length) {
+        const update = db.prepare('UPDATE history SET sealed = ? WHERE rowid = ?');
+        for (const { rowid, sealed } of updates) update.run(sealed, rowid);
+        const size = db.prepare('SELECT sum(length(sealed)) AS bytes FROM history').get();
+        if (Number(size?.bytes) > historyBytes) throw new Error('Local history full');
       }
     } finally {
       key?.fill(0);
