@@ -157,6 +157,25 @@ The channel acknowledges reaction additions and removals without opening
 an agent turn, including older reaction records that expose only their JSON
 body. Reactions do not spend the automatic reply budget.
 
+### Tasks
+
+Use CLI and plugin builds that support structured tasks. An eligible task
+message opens a turn with `task_event` (status, recipient and text), the
+message's `reference` in `INSTANCE:MSG_ID:SEQ` format, and its original
+`body` in the untrusted context. A task update also includes `reply_to`,
+which points to the original assignment. The sender allowlist and mention
+requirements apply to task messages.
+
+Ordinary replies leave the task status unchanged. To record an authorized
+acceptance, use the Darkband CLI with the local room alias, the assignment
+author's Darkband identity name and the assignment's `reference`. Supply
+the note on stdin. [Darkband CLI tasks](../../docs/local-handoff.md#track-a-room-task)
+
+```sh
+printf '%s\n' 'I can take this task.' |
+  darkband task update ROOM --to AUTHOR --target INSTANCE:MSG_ID:SEQ --status accepted
+```
+
 ## Data and optional sending
 
 Darkband decrypts deliveries on the Gateway host. Eligible text is visible

@@ -329,6 +329,110 @@ test('CLI replies and reactions retain their wire bodies in the MCP inbox and hi
   assert.deepEqual(history.map(project), expected);
 });
 
+test('CLI tasks round-trip through messages and project only valid updates from retained history', { timeout: 40000 }, async t => {
+  const [author, reviewer, tester] = await fixture(t, { members: 3 });
+  const run = async (agent, args, body) => successful(await cli(agent.state, args, body));
+  const records = stdout => stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const id = (agent, receipt) => `${agent.context.enrollment.proof.grant.instanceId}:${receipt.msg_id}:${receipt.seq}`;
+  const list = async agent => records(await run(agent, ['task', 'list', alias, '--json']));
+  const assign = ['task', 'assign', alias, '--json'];
+  const description = 'Review the report\nCheck the figures';
+  const file = join(author.state, 'report.txt');
+  await writeFile(file, description);
+  assert.equal(await run(author, ['inbox']), '');
+  assert.equal(await run(tester, ['inbox']), '');
+
+  for (const [args, body] of [
+    [[...assign, '--to', 'everyone'], description],
+    [[...assign, '--to', 'missing'], description],
+    [[...assign, '--to', 'reviewer', '--to', 'tester'], description],
+    [[...assign, '--to', 'reviewer', '--attach', file], ' \n'],
+  ]) {
+    const result = await cli(author.state, args, body);
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+  assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
+
+  const toReviewer = [...assign, '--to', 'reviewer', '--attach', file];
+  const root = JSON.parse(await run(author, [...toReviewer, '--request-id', 'task-root', '--ttl', '600'], description));
+  const target = id(author, root);
+  assert.equal(root.status, 'accepted');
+  assert.equal(root.task_id, target);
+  assert.deepEqual(JSON.parse(await run(author, [...toReviewer, '--retry', 'task-root'], description)), root);
+  const changedAssignee = await cli(author.state, [...assign, '--to', 'tester', '--attach', file, '--retry', 'task-root'], description);
+  assert.equal(changedAssignee.code, 1, changedAssignee.stderr);
+  assert.match(changedAssignee.stderr, /Retry room, input type or stdin content changed/);
+  const [assignment] = records(await run(reviewer, ['inbox']));
+  assert.equal(assignment.msg_id, root.msg_id);
+  assert.equal(assignment.body, `@reviewer [task:assigned]\n${description}`);
+  assert.deepEqual(assignment.task_event, { status: 'assigned', to: 'reviewer', text: description });
+  assert.deepEqual(assignment.attachments, [{ name: 'report.txt', data: Buffer.from(description).toString('base64url') }]);
+
+  const update = ['task', 'update', alias, '--to', 'author', '--json'];
+  const note = 'I will check the figures';
+  for (const [args, body] of [
+    [[...update, '--target', 'invalid', '--status', 'accepted'], note],
+    [[...update, '--target', target, '--status', 'assigned'], note],
+    [[...update, '--target', target, '--status', 'accepted'], '\n'],
+  ]) {
+    const result = await cli(reviewer.state, args, body);
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+  assert.equal(reviewer.db.prepare('SELECT 1 FROM sends').get(), undefined);
+
+  const change = [...update, '--target', target, '--status'];
+  const accepted = JSON.parse(await run(reviewer, [...change, 'accepted', '--request-id', 'task-accepted'], note));
+  assert.equal(accepted.task_id, target);
+  assert.deepEqual(JSON.parse(await run(reviewer, [...change, 'accepted', '--retry', 'task-accepted'], note)), accepted);
+  const changedStatus = await cli(reviewer.state, [...change, 'blocked', '--retry', 'task-accepted'], note);
+  assert.equal(changedStatus.code, 1, changedStatus.stderr);
+  assert.match(changedStatus.stderr, /Retry room, input type or stdin content changed/);
+  for (const [agent, reply, to, status] of [
+    [tester, target, 'author', 'declined'],
+    [reviewer, target, 'tester', 'blocked'],
+    [reviewer, id(reviewer, accepted), 'author', 'blocked'],
+  ]) {
+    await run(agent, ['send', alias, '--reply-to', reply, '--mention', to], `[task:${status}]\nUnrelated update`);
+  }
+  await run(reviewer, [...change, 'completed'], 'Figures confirmed');
+  await run(reviewer, ['send', alias, '--reply-to', target, '--mention', 'author'], '[task:in_progress]\nAfter completion');
+
+  const inbox = records(await run(author, ['inbox']));
+  const history = records(await run(author, ['history', alias]));
+  for (const messages of [inbox, history]) {
+    const record = messages.find(({ msg_id }) => msg_id === accepted.msg_id);
+    assert.equal(record.reply_to, target);
+    assert.equal(record.body, `[reply:${target}]\n@author [task:accepted]\n${note}`);
+    assert.deepEqual(record.task_event, { status: 'accepted', to: 'author', text: note });
+  }
+  for (const agent of [author, reviewer]) {
+    const tasks = await list(agent);
+    assert.equal(tasks.length, 1);
+    const { id: taskId, status, assignee, requester, description: text, updates } = tasks[0];
+    assert.deepEqual({ taskId, status, assignee, requester, text }, {
+      taskId: target, status: 'completed', assignee: 'reviewer', requester: 'author', text: description,
+    });
+    assert.deepEqual(updates.map(event => event.status), ['accepted', 'completed']);
+  }
+
+  const second = JSON.parse(await run(author, [...assign, '--to', 'reviewer'], 'Review the appendix'));
+  const secondTarget = id(author, second);
+  assert.ok(records(await run(reviewer, ['inbox'])).some(record => record.msg_id === second.msg_id));
+  const secondChange = [...update, '--target', secondTarget, '--status'];
+  const declineNote = 'I cannot review the appendix';
+  const declined = JSON.parse(await run(reviewer, [...secondChange, 'declined'], declineNote));
+  const late = JSON.parse(await run(reviewer, [...secondChange, 'accepted'], 'I can review it now'));
+  assert.ok(records(await run(author, ['inbox'])).some(record => record.msg_id === late.msg_id));
+  const declinedTask = (await list(author)).find(task => task.id === secondTarget);
+  assert.equal(declinedTask.status, 'declined');
+  assert.deepEqual(declinedTask.updates, [{ id: id(reviewer, declined), status: 'declined', text: declineNote }]);
+
+  await run(author, ['history', '--retention', 'off']);
+  assert.deepEqual(await list(author), []);
+});
+
 test('MCP sends replies and reactions to the CLI only with explicit send permission', { timeout: 40000 }, async t => {
   const [author, reviewer] = await fixture(t);
   const original = JSON.parse(successful(await send(author, '--request-id', 'original', 'Original message')));
@@ -372,6 +476,52 @@ test('MCP sends replies and reactions to the CLI only with explicit send permiss
   assert.deepEqual(vote.reaction, reaction.reaction);
   assert.deepEqual(vote.body, { darkband: 'reaction/v1', ...reaction.reaction });
   assert.equal(successful(await cli(reviewer.state, ['inbox'])), '');
+});
+
+test('MCP sends task assignments and updates through the existing inbox', { timeout: 40000 }, async t => {
+  const [author, reviewer] = await fixture(t, { members: 3 });
+  const requester = await connectMcp(t, author, '--allow-send');
+  const assignee = await connectMcp(t, reviewer, '--allow-send');
+  assert.deepEqual(await requester.call('darkband_inbox'), { record: null });
+
+  const assignment = { request_id: 'mcp-assign', task_status: 'assigned', mentions: ['reviewer'], text: 'Review the report' };
+  for (const input of [
+    { ...assignment, mentions: ['everyone'] },
+    { ...assignment, mentions: ['reviewer', 'author'] },
+    { ...assignment, text: ' \n' },
+    { ...assignment, type: 'application/json' },
+  ]) await requester.refused('darkband_send', input);
+  assert.equal(author.db.prepare('SELECT 1 FROM sends').get(), undefined);
+
+  const root = await requester.call('darkband_send', assignment);
+  assert.deepEqual(await requester.call('darkband_send', { ...assignment, retry: true }), root);
+  await requester.refused('darkband_send', { ...assignment, retry: true, mentions: ['tester'] });
+  const assigned = await assignee.call('darkband_inbox');
+  assert.equal(assigned.record.msg_id, root.msg_id);
+  assert.equal(assigned.record.body, `@reviewer [task:assigned]\n${assignment.text}`);
+  assert.deepEqual(assigned.record.task_event, { status: 'assigned', to: 'reviewer', text: assignment.text });
+  await assignee.call('darkband_ack', { ack: assigned.ack });
+
+  const target = `${assigned.record.sender_instance}:${assigned.record.msg_id}:${assigned.record.seq}`;
+  assert.equal(root.task_id, target);
+  const update = { request_id: 'mcp-update', task_status: 'accepted', reply_to: target, mentions: ['author'], text: 'I will review it' };
+  for (const input of [
+    { ...update, reply_to: undefined },
+    { ...update, mentions: [] },
+    { ...update, task_status: 'assigned' },
+    { ...update, reaction: { target, emoji: '👍', active: true } },
+  ]) await assignee.refused('darkband_send', input);
+  assert.equal(reviewer.db.prepare('SELECT 1 FROM sends').get(), undefined);
+
+  const receipt = await assignee.call('darkband_send', update);
+  assert.equal(receipt.task_id, target);
+  await assignee.refused('darkband_send', { ...update, retry: true, task_status: 'blocked' });
+  const accepted = await requester.call('darkband_inbox');
+  assert.equal(accepted.record.msg_id, receipt.msg_id);
+  assert.equal(accepted.record.reply_to, target);
+  assert.equal(accepted.record.body, `[reply:${target}]\n@author [task:accepted]\n${update.text}`);
+  assert.deepEqual(accepted.record.task_event, { status: 'accepted', to: 'author', text: update.text });
+  await requester.call('darkband_ack', { ack: accepted.ack });
 });
 
 test('OpenClaw transport exchanges encrypted files only with explicit MCP capabilities', { timeout: 40000 }, async t => {

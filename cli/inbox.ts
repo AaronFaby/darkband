@@ -137,7 +137,7 @@ async function flush(db: DatabaseSync, context: PreparedRoom, refresh: RefreshRo
     const record = JSON.parse(pending.line);
     if (!mentionsOnly || record.record_type !== 'message' || record.mentioned_me === true) {
       const fields = conversationFields(record);
-      const line = fields.reply_to || fields.reaction ? JSON.stringify({ ...record, ...fields }) : pending.line;
+      const line = Object.keys(fields).length ? JSON.stringify({ ...record, ...fields }) : pending.line;
       await new Promise<void>((resolve, reject) => {
         stdout.write(line + '\n', (error) => error ? reject(error) : resolve());
       });

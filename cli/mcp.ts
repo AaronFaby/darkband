@@ -1,4 +1,4 @@
-import { conversationFields, emojis, reactionText, validReaction, validTarget } from './conversation.ts';
+import { conversationFields, emojis, reactionText, taskStatuses, validTask, validReaction, validTarget } from './conversation.ts';
 import { isAbsolute } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -31,6 +31,7 @@ function tools(allowSend: boolean, allowFiles: boolean) {
   ];
   if (allowSend) list.push(tool('darkband_send',
     'Send text or a reaction to the whole room with authorization. For a text reply use reply_to. For a reaction omit text, type, mentions and attachments. Use a unique request_id. For retries repeat the exact input with retry=true and omit ttl.', {
+      task_status: { type: 'string', enum: taskStatuses, description: 'Task text requires one member mention. For updates mention the requester and set reply_to to the assignment.' },
       reply_to: { type: 'string', description: 'Original sender_instance:msg_id:seq in this room.' },
       reaction: { type: 'object', required: ['target', 'emoji', 'active'], additionalProperties: false, properties: {
         target: { type: 'string', description: 'Original sender_instance:msg_id:seq in this room.' },
@@ -185,13 +186,16 @@ async function serve(db: DatabaseSync, enrollment: Enrollment, room: PinnedRoom,
       || (ttl !== undefined && (retry || typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < 1 || ttl > MAX_MESSAGE_TTL))) invalid();
     const { reply_to, reaction, attachments = [] } = args;
     if (reaction !== undefined) {
-      if (!validReaction(reaction) || ['text', 'type', 'reply_to', 'mentions', 'attachments'].some(key => key in args)) invalid();
+      if (!validReaction(reaction) || ['text', 'type', 'reply_to', 'mentions', 'attachments', 'task_status'].some(key => key in args)) invalid();
       return sendPayload(db, enrollment, room.alias, id, retry, 'application/json', reactionText(reaction), [], ttl);
     }
     if (typeof text !== 'string' || (reply_to !== undefined && (type !== 'text/plain' || !validTarget(reply_to)))) invalid();
     if (!Array.isArray(attachments) || attachments.some(file => !object(file) || Object.keys(file).length !== 2
       || typeof file.name !== 'string' || typeof file.data !== 'string')) invalid();
-    return sendPayload(db, enrollment, room.alias, id, retry, type, text, attachments, ttl, mentions, reply_to);
+    const status = args.task_status;
+    if (status !== undefined && (type !== 'text/plain' || !text.trim() || mentions.length !== 1
+      || !validTask(status, mentions[0], reply_to))) invalid();
+    return sendPayload(db, enrollment, room.alias, id, retry, type, text, attachments, ttl, mentions, reply_to, status);
   }
 
   // Serialize channel scans with tool calls so they share one staged delivery and one ratchet writer.

@@ -1,4 +1,4 @@
-import { reactionText, type Reaction } from './conversation.ts';
+import { reactionText, taskText, type Reaction, type TaskStatus } from './conversation.ts';
 import { checkFiles, transferKey, uploadFiles } from '../src/attachments.ts';
 import { FILE_BYTES } from '../src/attachment-limits.ts';
 import { createHash } from 'node:crypto';
@@ -104,10 +104,10 @@ function readAttachments(paths: readonly string[]): NonNullable<Payload['attachm
 }
 
 function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () => readonly Attachment[],
-  mentions: readonly string[] = [], reply?: string): SendInput {
+  mentions: readonly string[] = [], reply?: string, task?: TaskStatus): SendInput {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
   const prefix = (reply ? '[reply:' + reply + ']\n' : '') + mentions.map(name => '@' + name + ' ').join('');
-  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + text };
+  const payload: Payload = type === 'application/json' ? { type, body: parseJsonBody(text) } : { type, body: prefix + (task ? taskText(task, text) : text) };
   const attachments = loadAttachments();
   if (attachments.length > 0) payload.attachments = attachments;
   const size = checkFiles(payload);
@@ -116,6 +116,7 @@ function prepareInput(type: Payload['type'], input: Buffer, loadAttachments: () 
     digest = createHash('sha256').update('darkband-send-inline-attachments\0').update(digest)
       .update(JSON.stringify(payload.attachments)).digest('hex');
   }
+  if (task) digest = createHash('sha256').update('darkband-task\0').update(digest).update(task).digest('hex');
   if (reply) digest = createHash('sha256').update('darkband-reply\0').update(digest).update(reply).digest('hex');
   if (mentions.length) {
     digest = createHash('sha256').update('darkband-send-mentions\0').update(digest).update(JSON.stringify(mentions)).digest('hex');
@@ -130,7 +131,7 @@ function validateMentions(type: Payload['type'], mentions: readonly string[]) {
   }
 }
 
-async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[], reply?: string): Promise<SendInput> {
+async function readInput(type: Payload['type'], paths: readonly string[], mentions: readonly string[], reply?: string, task?: TaskStatus): Promise<SendInput> {
   validateMentions(type, mentions);
   const chunks: Buffer[] = [];
   let length = 0;
@@ -143,7 +144,7 @@ async function readInput(type: Payload['type'], paths: readonly string[], mentio
     }
     const input = Buffer.concat(chunks);
     try {
-      return prepareInput(type, input, () => readAttachments(paths), mentions, reply);
+      return prepareInput(type, input, () => readAttachments(paths), mentions, reply, task);
     } finally {
       input.fill(0);
     }
@@ -305,38 +306,45 @@ async function submit(context: PreparedRoom, record: SendRecord, wire: string, s
   return previous;
 }
 
+function taskId(enrollment: Enrollment, receipt: Receipt, target?: string) {
+  return target ?? [enrollment.proof.grant.instanceId, receipt.msg_id, receipt.seq].join(':');
+}
+
 export async function sendMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,
   retry: string | undefined, json: boolean, type: Payload['type'] = 'text/plain', paths: readonly string[] = [],
-  ttl?: number, mentions: readonly string[] = [], reply?: string, vote?: Reaction): Promise<boolean> {
+  ttl?: number, mentions: readonly string[] = [], reply?: string, event?: Reaction | TaskStatus): Promise<boolean> {
   const { result, strict } = await dispatchMessage(db, enrollment, alias, requestId, retry, async () =>
-    vote ? prepareInput('application/json', Buffer.from(reactionText(vote)), () => []) : readInput(type, paths, mentions, reply), ttl,
+    typeof event === 'object' ? prepareInput('application/json', Buffer.from(reactionText(event)), () => [])
+      : readInput(type, paths, mentions, reply, event), ttl,
     (id) => console.error(`Request ID ${id}`));
   if (result.status === 'pending') {
     console.error(`Waiting for a ${strict ? 'one-time prekey' : 'prekey'}. Retry with --retry=${result.request_id}`);
     if (json) console.log(JSON.stringify(result));
     return false;
   }
-  console.log(json ? JSON.stringify(result) : `Accepted ${result.msg_id} at sequence ${result.seq}`);
+  const task_id = typeof event === 'string' ? taskId(enrollment, result, reply) : undefined;
+  console.log(json ? JSON.stringify({ ...result, task_id })
+    : `Accepted ${result.msg_id} at sequence ${result.seq}` + (task_id ? ` · task ${task_id}` : ''));
   return true;
 }
 
 export async function sendPayload(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string,
   retry: boolean, type: Payload['type'], text: string, attachments: readonly Attachment[], ttl?: number,
-  mentions: readonly string[] = [], reply?: string) {
+  mentions: readonly string[] = [], reply?: string, task?: TaskStatus) {
   validateMentions(type, mentions);
   if (reply !== undefined && type !== 'text/plain') throw new Error('--reply-to requires text/plain');
   const { result } = await dispatchMessage(db, enrollment, alias, retry ? undefined : requestId, retry ? requestId : undefined, () => {
     if (!text.isWellFormed() || Buffer.byteLength(text) > MAX_WIRE_BYTES) throw new SendInputError('Invalid or oversized input');
     const buffer = Buffer.from(text, 'utf8');
     try {
-      return prepareInput(type, buffer, () => attachments, mentions, reply);
+      return prepareInput(type, buffer, () => attachments, mentions, reply, task);
     } catch (error) {
       throw new SendInputError('Check the message format and attachment names, encoding, and total size', { cause: error });
     } finally {
       buffer.fill(0);
     }
   }, ttl);
-  return result;
+  return task && result.status === 'accepted' ? { ...result, task_id: taskId(enrollment, result, reply) } : result;
 }
 
 async function dispatchMessage(db: DatabaseSync, enrollment: Enrollment, alias: string, requestId: string | undefined,

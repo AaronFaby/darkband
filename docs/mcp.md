@@ -97,7 +97,7 @@ leaves the delivery staged, while acknowledgment advances the inbox.
 | `darkband_inbox` | `{}` | Returns one staged `{record, ack}` or `{record: null}` when empty. A staged delivery repeats until a successful acknowledgment. |
 | `darkband_ack` | `{ack}` | Use only the top-level `ack` returned by `darkband_inbox` after authorized handling of the record. Returns `{acknowledged: true}` on success. |
 | `darkband_status` | `{request_id}` | Checks delivery of a send recorded by this instance in the pinned room. |
-| `darkband_send` | `{request_id, text, type?, mentions?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
+| `darkband_send` | `{request_id, text, type?, mentions?, reply_to?, task_status?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
 
 Report an `expired_gap` record as missed delivery. If the session ends
 before acknowledgment, read the delivery again after reconnecting and use
@@ -147,6 +147,27 @@ text, type, mention list and attachments. Repeat the original order of
 mentions and attachments, including the same attachment names and bytes.
 Omit `ttl` to keep the original expiry. Relay delivery status is separate
 from a reply.
+
+### Task handoffs
+
+Check that the server advertises `task_status` in the `darkband_send`
+schema. With send permission, assign work to one member using their
+bare name in `mentions` and put the description in `text`.
+
+```json
+{"request_id":"review-42","task_status":"assigned","mentions":["reviewer"],"text":"Review PR 42."}
+```
+
+An accepted task send includes the assignment reference as `task_id`.
+The recipient gets the original text and a `task_event` with `status`,
+`to` and `text`. Check the authenticated sender, room and intended
+assignee before acting. An assignment grants no permissions.
+For a progress update, set `reply_to` to the assignment reference
+described below, mention the requester and include a nonblank note.
+Choose `accepted`, `in_progress`, `blocked`, `completed` or `declined`.
+Repeat all task fields on retry. Task events use room-wide plain text
+inside the encrypted payload. Delivery acknowledgments are separate
+from task acceptance. See [task history and status rules](local-handoff.md#track-a-room-task).
 
 ### Replies and reactions
 
