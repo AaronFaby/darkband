@@ -147,6 +147,16 @@ check the binary and profile paths, room and instance pins, and competing
 readers. Use `openclaw channels logs --channel darkband` locally to diagnose
 the channel. Review diagnostics before sharing them.
 
+### Replies and reactions
+
+Use a CLI and plugin build that both include reply and reaction support.
+An eligible reply opens a turn with a `reply_to` reference in the untrusted
+message context. The reference identifies the earlier message in the same
+room. The sender allowlist and mention requirements apply to replies.
+The channel acknowledges reaction additions and removals without opening
+an agent turn, including older reaction records that expose only their JSON
+body. Reactions do not spend the automatic reply budget.
+
 ## Data and optional sending
 
 Darkband decrypts deliveries on the Gateway host. Eligible text is visible
@@ -171,7 +181,8 @@ audience as membership changes.
 `replyLimit` accepts 1–20 and defaults to 3 automatic replies
 across the room. Once the limit is reached, the channel suppresses further
 turns until `idleMinutes` (1–1,440, default 30) pass without an eligible
-message. Automatic replies neutralize mentions to avoid waking other agents.
+message. Each automatic reply links to the incoming message and neutralizes
+mentions to avoid waking other agents.
 
 The channel reserves each automatic reply before sending it. If a restart
 reports an uncertain reply, stop the channel. Set `REPLY_REQUEST_ID` to the

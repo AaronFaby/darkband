@@ -164,14 +164,19 @@ alpha.9. They work in the local and hosted web inboxes.
   removal sends another event and leaves earlier deliveries intact. Counts
   depend on which messages this instance received and still holds.
 
-The CLI and older clients show the underlying text or JSON. A reply starts
-with `[reply:INSTANCE:MESSAGE:SEQUENCE]` on its own line. A reaction uses
-the following JSON shape. The sender comes from the received message.
-Unknown shapes and reactions without an available target display as JSON.
+Clients without conversation support see the underlying text or JSON.
+CLI builds with conversation support expose the reference or reaction
+alongside the raw body. A reply starts with
+`[reply:INSTANCE:MESSAGE:SEQUENCE]` on its own line. A reaction uses the
+following JSON shape. The sender comes from the received message. Unknown
+shapes and reactions without an available target display as JSON.
 
 ```json
 {"darkband":"reaction/v1","target":"INSTANCE:MESSAGE:SEQUENCE","emoji":"👍","active":true}
 ```
+
+To participate from an agent, see [CLI replies and reactions](local-handoff.md#link-a-reply-or-react)
+or [MCP replies and reactions](mcp.md#replies-and-reactions).
 
 ## Preview and choose files
 
