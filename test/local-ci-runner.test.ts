@@ -5,6 +5,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
+const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
+
+function assertTimed(output: string, message: string) {
+  assert.ok(output.split('\n').some((line) =>
+    line.startsWith(`Darkband CI: ${message} in `) && / \d+s$/.test(line)), output);
+}
+
 test('documentation CI runs only the docs and reference tests and propagates failure', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'db-docs-ci-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -19,7 +26,6 @@ if [[ $2 == "$EMPTY_FILE" ]]; then echo '# tests 0'; else echo '# tests 1'; fi
 exit "$DOCS_TEST_STATUS"
 `, { mode: 0o755 });
 
-  const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
   const files = ['test/docs.test.ts', 'test/wire-freeze.test.ts'];
   for (const [status, empty] of [[0, ''], [19, ''], [0, files[0]], [0, files[1]]] as const) {
     writeFileSync(join(cwd, 'calls'), '');
@@ -33,6 +39,103 @@ exit "$DOCS_TEST_STATUS"
     assert.deepEqual(readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n'),
       status || empty === files[0] ? files.slice(0, 1) : files);
     assert.equal(result.stdout.includes('documentation checks passed'), !empty && status === 0);
+    const output = result.stdout + result.stderr;
+    assertTimed(output, 'docs finished');
+    const failedFile = empty || (status ? files[0] : '');
+    if (failedFile) assertTimed(output, `${failedFile} failed (${result.status})`);
+    else for (const file of files) assertTimed(output, `${file} passed`);
+  }
+});
+
+test('reduced CI installs, typechecks, and runs distinct selected tests in order', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'db-ci-reduced-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const scratch = join(cwd, 'tmp');
+  mkdirSync(scratch);
+  function script(name: string, contents: string) {
+    const path = join(cwd, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `#!/bin/bash\nset -eu\n${contents}\n`, { mode: 0o755 });
+  }
+  script('node26/bin/node', '[[ $1 == -p ]] && echo 26');
+  script('node26/bin/npm', `
+[[ "$npm_config_cache" == "$PWD/npm-cache" ]]
+case "$*" in
+  'ci --prefer-offline --no-audit --no-fund') step=install ;;
+  'run typecheck') step=typecheck ;;
+  *) exit 2 ;;
+esac
+printf '%s\t%s\t%s\n' "$step" "$HOME" "$TMPDIR" >> calls
+if [[ $step == "$FAIL_STEP" ]]; then exit 19; fi
+`);
+  script('node24/bin/node', `
+if [[ $1 == -p ]]; then echo 24; exit; fi
+[[ $# == 2 && $1 == --test-reporter=tap ]]
+[[ -d "$HOME" && -d "$TMPDIR" && "$HOME" != "$TMPDIR" ]]
+printf '%s\t%s\t%s\n' "$2" "$HOME" "$TMPDIR" >> calls
+if [[ $2 == "$EMPTY_FILE" ]]; then echo '# tests 0'; exit; fi
+echo '# tests 2'
+if [[ $2 == "$FAIL_STEP" ]]; then
+  echo '# pass 1'
+  echo '# fail 1'
+  exit 19
+fi
+echo '# pass 2'
+`);
+
+  function run(args: string[], failStep = '', emptyFile = '') {
+    writeFileSync(join(cwd, 'calls'), '');
+    const result = spawnSync('/bin/bash', [runner, ...args], {
+      cwd, encoding: 'utf8', timeout: 10_000,
+      // Python and the packaged build tools are deliberately absent.
+      env: {
+        PATH: '/usr/bin:/bin', HOME: cwd, TMPDIR: scratch, DARKBAND_CI_HOME: cwd,
+        npm_config_cache: join(cwd, 'npm-cache'), FAIL_STEP: failStep, EMPTY_FILE: emptyFile,
+      },
+    });
+    assert.ifError(result.error);
+    const events = readFileSync(join(cwd, 'calls'), 'utf8').split('\n').filter(Boolean).map((line) => line.split('\t'));
+    return { status: result.status, output: result.stdout + result.stderr, events };
+  }
+
+  const docs = 'test/docs.test.ts';
+  const wire = 'test/wire-freeze.test.ts';
+  const ts = 'test/client-delivery.test.ts';
+  const mjs = 'test/cli.test.mjs';
+  const plugin = 'plugins/openclaw/test/entry.test.mjs';
+  for (const suite of ['quick', 'standard']) {
+    const result = run([suite, docs, ts, mjs, docs, plugin, ts]);
+    assert.equal(result.status, 0, result.output);
+    const stages = ['install', 'typecheck', docs, ts, mjs, plugin, wire];
+    assert.deepEqual(result.events.map(([stage]) => stage), stages);
+    const directories = result.events.slice(1).flatMap(([, home, temp]) => [home, temp]);
+    assert.equal(new Set(directories).size, directories.length);
+    for (const directory of directories) assert.ok(directory?.startsWith(`${scratch}/`), directory);
+    for (const stage of stages) assertTimed(result.output, `${stage} passed`);
+    assertTimed(result.output, `${suite} finished`);
+  }
+
+  for (const [failStep, emptyFile, stages] of [
+    ['install', '', ['install']],
+    ['typecheck', '', ['install', 'typecheck']],
+    [mjs, '', ['install', 'typecheck', mjs]],
+    ['', mjs, ['install', 'typecheck', mjs]],
+  ] as const) {
+    const result = run(['quick', mjs, plugin], failStep, emptyFile);
+    assert.equal(result.status, emptyFile ? 1 : 19, result.output);
+    assert.deepEqual(result.events.map(([stage]) => stage), stages);
+    assertTimed(result.output, `${failStep || emptyFile} failed (${result.status})`);
+    assertTimed(result.output, 'quick finished');
+    if (emptyFile) assert.match(result.output, /ran no tests/);
+  }
+
+  for (const args of [
+    ['quick'], ['standard', '--test'], ['quick', 'test/../bad.test.ts'],
+    ['standard', 'plugins/openclaw/test/bad.test.ts'], ['full', ts], ['unknown'],
+  ]) {
+    const result = run(args);
+    assert.equal(result.status, 1, result.output);
+    assert.deepEqual(result.events, []);
   }
 });
 
@@ -61,11 +164,15 @@ test('local CI isolates source workers and waits for them before packaging', (t)
   packaged:
 `);
   write('test/hosted-cli.test.mjs', '');
+  write('test/hosted-connect.test.mjs', '');
+  write('test/hosted-lifecycle.test.mjs', '');
   // Record actual waits so a fast source stub cannot hide a missing wait.
   write('stub-functions', `
 wait() {
-  builtin wait "$@" || return
+  local status=0
+  builtin wait "$@" || status=$?
   echo wait >> "$CI_TEST_ROOT/events"
+  return "$status"
 }
 source_done() {
   [[ -d "$HOME" && -d "$TMPDIR" && "$HOME" != "$TMPDIR" ]]
@@ -74,26 +181,40 @@ source_done() {
   printf 'source\\t%s\\t%s\\t%s\\n' "$1" "$HOME" "$TMPDIR" >> "$CI_TEST_ROOT/events"
 }
 `);
-  script('tools/python/bin/python', 'exit 0');
+  script('tools/python/bin/python', `
+if [[ $1 != -I ]]; then
+  [[ $PYTHONPATH == python && "$*" == '-m unittest discover -s python/tests -v' ]]
+  printf 'unit-step\tpython\n' >> "$CI_TEST_ROOT/events"
+fi
+`);
   script('tools/node24/bin/node', `
 if [[ $1 == -p ]]; then echo 24; exit; fi
+[[ $1 == --test && $2 == --test-reporter=tap ]]
+if [[ $3 == --test-concurrency=3 ]]; then
+  [[ "$*" == '--test --test-reporter=tap --test-concurrency=3 test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-connect.test.mjs test/hosted-lifecycle.test.mjs' ]]
+else
+  [[ $# == 4 && $4 == test/hosted-cli.test.mjs ]]
+fi
 source_done "$3"
 echo '# tests 1'
+if [[ $3 == "$FAIL_SOURCE" ]]; then exit 19; fi
 `);
   script('tools/node26/bin/node', `
 if [[ $1 == -p ]]; then echo 26; exit; fi
 [[ -x "$DARKBAND_BIN" && -f "$DARKBAND_WORKER_BUNDLE" ]]
-[[ " $* " == *" test/hosted-connect.test.mjs "* ]]
+[[ "$*" == '--test --test-reporter=tap test/cli.test.mjs test/hosted-cli.test.mjs test/hosted-connect.test.mjs test/cli-interop.test.mjs' ]]
 echo test >> "$CI_TEST_ROOT/events"
 echo '# tests 1'
 `);
   script('tools/node26/bin/npm', `
 case "$*" in
-  'run test:interop') source_done unit ;;
   'run build:cli')
     mkdir dist
     printf '#!/bin/bash\\nexit 0\\n' > dist/darkband
     chmod +x dist/darkband ;;
+  *)
+    printf 'unit-step\t%s\n' "$*" >> "$CI_TEST_ROOT/events"
+    if [[ $* == 'run test:interop' ]]; then source_done unit; fi ;;
 esac
 `);
   script('node_modules/.bin/vite', `
@@ -103,30 +224,49 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
 `);
   script('node_modules/.bin/cf', 'exit 0');
 
-  const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
-  const result = spawnSync('/bin/bash', [runner], {
-    // The nested runner starts multiple processes while the full suite is busy.
-    cwd, encoding: 'utf8', timeout: 60_000,
-    env: {
-      PATH: '/usr/bin:/bin', HOME: cwd, TMPDIR: scratch,
-      BASH_ENV: join(cwd, 'stub-functions'), CI_TEST_ROOT: cwd,
-      DARKBAND_CI_HOME: join(cwd, 'tools'),
-      npm_config_cache: join(cwd, 'npm-cache'),
-      PLAYWRIGHT_BROWSERS_PATH: join(cwd, 'browsers'),
-    },
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  const events = readFileSync(join(cwd, 'events'), 'utf8').trim().split('\n').map((line) => line.split('\t'));
+  function run(failSource = '') {
+    writeFileSync(join(cwd, 'events'), '');
+    const result = spawnSync('/bin/bash', [runner], {
+      // The nested runner starts multiple processes while the full suite is busy.
+      cwd, encoding: 'utf8', timeout: 60_000,
+      env: {
+        PATH: '/usr/bin:/bin', HOME: cwd, TMPDIR: scratch,
+        BASH_ENV: join(cwd, 'stub-functions'), CI_TEST_ROOT: cwd, FAIL_SOURCE: failSource,
+        DARKBAND_CI_HOME: join(cwd, 'tools'),
+        npm_config_cache: join(cwd, 'npm-cache'),
+        PLAYWRIGHT_BROWSERS_PATH: join(cwd, 'browsers'),
+      },
+    });
+    assert.ifError(result.error);
+    const events = readFileSync(join(cwd, 'events'), 'utf8').trim().split('\n').map((line) => line.split('\t'));
+    return { status: result.status, output: result.stdout + result.stderr, events };
+  }
+  const failure = run('--test-name-pattern=second');
+  assert.equal(failure.status, 1, failure.output);
+  assert.equal(failure.events.filter(([event]) => event === 'wait').length, 4);
+  assert.ok(!failure.events.some(([event]) => event === 'build' || event === 'test'));
+  assertTimed(failure.output, 'hosted-cli-1 failed (19)');
+  assertTimed(failure.output, 'full finished');
+
+  const { status, output, events } = run();
+  assert.equal(status, 0, output);
   assert.deepEqual(events.slice(-2), [['build'], ['test']]);
   const sourcePhase = events.slice(0, -2);
-  assert.deepEqual(sourcePhase[0]?.slice(0, 2), ['source', 'unit']);
+  assert.deepEqual(sourcePhase.filter(([event]) => event === 'unit-step').map(([, step]) => step), [
+    'ci --prefer-offline --no-audit --no-fund', 'run typecheck', 'test', 'run test:web', 'run demo', 'python', 'run test:interop',
+  ]);
   assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 4);
   const sources = sourcePhase.filter(([event]) => event === 'source');
+  assert.deepEqual(sources[0]?.slice(0, 2), ['source', 'unit']);
   assert.deepEqual(sources.map(([, name]) => name).sort(), [
-    '--test-name-pattern=first', '--test-name-pattern=second', '--test-name-pattern=third', 'test/relay.test.mjs', 'unit',
+    '--test-concurrency=3', '--test-name-pattern=first', '--test-name-pattern=second', '--test-name-pattern=third', 'unit',
   ]);
   const directories = sources.flatMap(([, , home, temp]) => [home, temp]);
   assert.equal(new Set(directories).size, 10);
   for (const directory of directories) assert.ok(directory.startsWith(`${scratch}/`), directory);
+  for (const stage of [
+    'install', 'typecheck', 'unit', 'browser', 'demo', 'python', 'interop', 'local',
+    'hosted-cli-0', 'hosted-cli-1', 'hosted-cli-2', 'packaged-build', 'packaged-cli',
+  ]) assertTimed(output, `${stage} passed`);
+  assertTimed(output, 'full finished');
 });

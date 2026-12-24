@@ -18,20 +18,85 @@ export PYTHON="$DARKBAND_CI_HOME/python/bin/python"
 export PATH="$node24:$node26:$PATH" CI=true
 unset DARKBAND_BIN DARKBAND_WORKER_BUNDLE
 [[ $("$node24/node" -p 'process.versions.node.split(".")[0]') == 24 ]] || fail 'Node.js 24 is required'
+
 require_tests() {
   awk '{ print } /^# tests / { count = $3 } END { exit !(count > 0) }' ||
     fail "$1 ran no tests"
 }
 
-if [[ ${1:-full} == docs ]]; then
+suite=${1:-full}
+if [[ $# -gt 0 ]]; then shift; fi
+case $suite in
+  docs|full) [[ $# -eq 0 ]] || fail "$suite does not take test paths" ;;
+  quick|standard)
+    [[ $# -gt 0 ]] || fail "$suite requires test paths"
+    for file; do
+      [[ $file =~ ^test/[a-zA-Z0-9_-]+\.test\.(ts|mjs)$ ||
+         $file =~ ^plugins/openclaw/test/[a-zA-Z0-9_-]+\.test\.mjs$ ]] ||
+        fail "Invalid test path: $file"
+    done
+    ;;
+  *) fail "Unknown suite: $suite" ;;
+esac
+
+logs=$(mktemp -d "${TMPDIR:-/tmp}/ci.XXXXXX")
+trap 'rm -rf "$logs"; printf "Darkband CI: %s finished in %ss\n" "$suite" "$SECONDS"' EXIT
+
+run_check() {
+  local label=$1 status=0 check_started=$SECONDS log
+  shift
+  log="$logs/${label//\//_}.log"
+  printf 'Darkband CI: %s started\n' "$label"
+  "$@" >"$log" 2>&1 || status=$?
+  if [[ $status -ne 0 ]]; then
+    printf 'Darkband CI: %s failed (%s) in %ss\n' "$label" "$status" "$((SECONDS - check_started))" >&2
+    cat "$log" >&2
+  else
+    printf 'Darkband CI: %s passed in %ss\n' "$label" "$((SECONDS - check_started))"
+  fi
+  return "$status"
+}
+
+run_source_check() (
+  local worker=$1
+  shift
+  # Keep paths short for macOS Unix sockets.
+  export HOME="$logs/h$worker" TMPDIR="$logs/t$worker"
+  mkdir "$HOME" "$TMPDIR" || return
+  "$@"
+)
+
+test_file() {
   # Direct execution avoids Node counting a file with no tests as one passing test.
-  for file in test/docs.test.ts test/wire-freeze.test.ts; do
-    "$node24/node" --test-reporter=tap "$file" | require_tests "$file"
+  "$node24/node" --test-reporter=tap "$1" | require_tests "$1"
+}
+
+run_test_files() {
+  local worker=1 seen=' ' file
+  for file; do
+    if [[ $seen == *" $file "* ]]; then continue; fi
+    seen+="$file "
+    run_source_check "$worker" run_check "$file" test_file "$file"
+    worker=$((worker + 1))
   done
+}
+
+if [[ $suite == docs ]]; then
+  run_test_files test/docs.test.ts test/wire-freeze.test.ts
   printf 'Darkband CI: documentation checks passed\n'
   exit 0
 fi
+
 [[ $("$node26/node" -p 'process.versions.node.split(".")[0]') == 26 ]] || fail 'Node.js 26 is required'
+
+if [[ $suite == quick || $suite == standard ]]; then
+  run_check install "$npm" ci --prefer-offline --no-audit --no-fund
+  run_source_check 0 run_check typecheck "$npm" run typecheck
+  run_test_files "$@" test/docs.test.ts test/wire-freeze.test.ts
+  printf 'Darkband CI: %s checks passed\n' "$suite"
+  exit 0
+fi
+
 "$PYTHON" -I - <<'PY'
 import sys
 from importlib.metadata import PackageNotFoundError, version
@@ -54,32 +119,6 @@ for line in Path("python/requirements.txt").read_text().splitlines():
         sys.exit(f"Darkband CI requires {requirement}, found {package}=={installed}")
 PY
 
-logs=$(mktemp -d "${TMPDIR:-/tmp}/ci.XXXXXX")
-trap 'rm -rf "$logs"' EXIT
-
-run_check() {
-  local label=$1 status=0
-  shift
-  printf 'Darkband CI: %s started\n' "$label"
-  "$@" >"$logs/$label.log" 2>&1 || status=$?
-  if [[ $status -ne 0 ]]; then
-    printf 'Darkband CI: %s failed (%s)\n' "$label" "$status" >&2
-    cat "$logs/$label.log" >&2
-  else
-    printf 'Darkband CI: %s passed\n' "$label"
-  fi
-  return "$status"
-}
-
-run_source_check() (
-  local worker=$1
-  shift
-  # Keep paths short for macOS Unix sockets.
-  export HOME="$logs/h$worker" TMPDIR="$logs/t$worker"
-  mkdir "$HOME" "$TMPDIR"
-  run_check "$@"
-)
-
 test_shard() {
   local label=$1
   shift
@@ -87,12 +126,12 @@ test_shard() {
 }
 
 unit_checks() {
-  "$npm" run typecheck &&
-    "$npm" test &&
-    "$npm" run test:web &&
-    "$npm" run demo &&
-    PYTHONPATH=python "$PYTHON" -m unittest discover -s python/tests -v &&
-    "$npm" run test:interop
+  run_check typecheck "$npm" run typecheck &&
+    run_check unit "$npm" test &&
+    run_check browser "$npm" run test:web &&
+    run_check demo "$npm" run demo &&
+    PYTHONPATH=python run_check python "$PYTHON" -m unittest discover -s python/tests -v &&
+    run_check interop "$npm" run test:interop
 }
 
 packaged_build() (
@@ -125,27 +164,22 @@ for file in test/hosted-*.test.mjs; do
   if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
 done
 
-# Eight concurrent unit files caused both listener and hosted CLI timeouts.
-# If contention returns, measure the remaining parallel CLI groups first.
-run_source_check 0 unit unit_checks
-run_source_check 1 local test_shard local "${local_files[@]}" &
+# Bound file concurrency while running the local and hosted CLI shards together.
+run_source_check 0 unit_checks
+run_source_check 1 run_check local test_shard local --test-concurrency=3 "${local_files[@]}" &
 workers=("$!")
 for i in "${!patterns[@]}"; do
-  run_source_check "$((i + 2))" "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
+  run_source_check "$((i + 2))" run_check "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
 done
 
 status=0
 # Packaged CLI previews have a short deadline and can time out under source test load.
 for pid in "${workers[@]}"; do wait "$pid" || status=1; done
+[[ $status -eq 0 ]] || fail 'One or more source checks failed'
 export PATH="$node26:$PATH" CF_SEND_TELEMETRY=false
-if run_check packaged-build packaged_build; then
-  export DARKBAND_BIN="$PWD/dist/darkband"
-  export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
-  run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/hosted-connect.test.mjs test/cli-interop.test.mjs || status=1
-else
-  status=1
-fi
-
-[[ $status -eq 0 ]] || fail 'One or more checks failed'
+run_check packaged-build packaged_build
+export DARKBAND_BIN="$PWD/dist/darkband"
+export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
+run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/hosted-connect.test.mjs test/cli-interop.test.mjs
 printf 'Darkband CI: all checks passed\n'

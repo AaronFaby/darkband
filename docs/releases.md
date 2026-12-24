@@ -367,8 +367,18 @@ Private repositories require GitHub Enterprise Cloud.
 
 Use a [tag ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 to restrict creation, updates, and deletion of version tags to release
-maintainers. Run [local CI](local-ci.md) on the reviewed commit on `main`
-before tagging it. The manual release workflow runs on GitHub-hosted
+maintainers. Run [full local CI](local-ci.md#verify-a-published-commit-or-retry-reporting)
+on the reviewed commit on `main` before tagging it. With the current
+hooks installed, run the following from that checkout.
+
+```sh
+git fetch origin main
+helper="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/darkband-ci"
+"$helper" verify-full origin main "$(git rev-parse HEAD)"
+```
+
+Confirm the full check passed for the commit you intend to tag.
+The manual release workflow runs on GitHub-hosted
 runners and can incur charges. From a checkout of the reviewed commit, set
 `tag` to an unused version and run the following commands.
 

@@ -71,7 +71,12 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   mock('gh-log', '');
   mock('status-log', '');
   mock('local-ci.sh', `set -eu
-[[ $# == 1 && ( $1 == docs || $1 == full ) ]]
+case $1 in
+  docs|full) [[ $# == 1 ]] ;;
+  quick|standard) [[ $# -gt 1 ]] ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$@" > "$DARKBAND_CI_HOME/arguments"
 [[ ! -d .git && -z \${GH_TOKEN:-} && -z \${GIT_CONFIG_GLOBAL:-} ]] || exit 1
 [[ $HOME != "$DARKBAND_CI_HOME" && -d $HOME && -d $TMPDIR ]]
 if read -r unexpected; then exit 1; fi
@@ -244,4 +249,62 @@ fi
   git('commit', '-qm', 'Make a docs path executable');
   pushCandidate(git('rev-parse', 'HEAD'), 'executable');
   assert.equal(log('suite-log').at(-1), 'full second');
+
+  git('restore', 'README.md');
+  git('switch', '--detach', docs);
+  const quick = commitFiles({ 'test/task-coordination.test.ts': '// fixture' });
+  pushCandidate(quick, 'tests');
+  assert.deepEqual(log('arguments'), ['quick', 'test/task-coordination.test.ts']);
+  const ui = commitFiles({ 'web/app.js': '// UI' });
+  pushCandidate(ui, 'ui');
+  assert.deepEqual(log('arguments'), ['standard', 'test/task-coordination.test.ts',
+    'test/web-client.test.ts', 'test/web-server.test.ts', 'test/web-browser.test.mjs']);
+  mock('tip', ui);
+  run(helper, ['verify-full', 'origin', 'ui', ui]);
+  assert.deepEqual(log('arguments'), ['full']);
+  const release = `HEAD ${ui} refs/tags/v1.0.0 ${zero}\n`;
+  mock('fail-suite', '');
+  run(prePush, ['origin', url], release, false);
+  rmSync(join(env.MOCK_CI, 'fail-suite'));
+  run(helper, ['verify', 'origin', 'main', ui]);
+  assert.deepEqual(log('arguments'), ['full']);
+  const checked = log('suite-log');
+  git('tag', '-a', 'v1.0.0', '-m', 'Fixture');
+  run(prePush, ['origin', url], release.replace(ui, git('rev-parse', 'v1.0.0')));
+  assert.deepEqual(log('suite-log'), checked);
+
+  const sensitive = commitFiles({ 'src/mentions.ts': '// shared delivery' });
+  const followup = commitFiles({ 'test/task-coordination.test.ts': '// more coverage' });
+  const pushUpdate = (branch: string, old: string, next: string) =>
+    run(prePush, ['origin', url], `HEAD ${next} refs/heads/${branch} ${old}\n`);
+  pushCandidate(sensitive, 'delivery');
+  assert.deepEqual(log('arguments'), ['full']);
+  // A pre-push pass alone cannot authorize a smaller follow-up.
+  pushUpdate('delivery', sensitive, followup);
+  assert.deepEqual(log('arguments'), ['full']);
+  mock('tip', sensitive);
+  git('update-ref', 'refs/remotes/origin/delivery', sensitive);
+  pushUpdate('other', sensitive, followup);
+  assert.deepEqual(log('arguments'), ['full']);
+  pushUpdate('delivery', ui, followup);
+  assert.deepEqual(log('arguments'), ['full']);
+  pushUpdate('delivery', sensitive, followup);
+  assert.deepEqual(log('arguments'), ['quick', 'test/task-coordination.test.ts']);
+  mock('tip', followup);
+  git('update-ref', 'refs/remotes/origin/delivery', followup);
+  assert.equal(log('status-log').at(-1), 'description=Passed local macOS CI (quick-incremental)');
+
+  const notes = commitFiles({ 'README.md': '# New docs\n' });
+  pushUpdate('delivery', followup, notes);
+  assert.deepEqual(log('arguments'), ['docs']);
+  const code = commitFiles({ 'web/app.js': '// changed UI' });
+  pushUpdate('delivery', followup, code);
+  assert.deepEqual(log('arguments'), ['full']);
+  git('update-ref', 'refs/remotes/origin/main', docs);
+  pushUpdate('delivery', followup, notes);
+  assert.deepEqual(log('arguments'), ['full']);
+  git('update-ref', 'refs/remotes/origin/main', second);
+  mock('local-ci.sh', readFileSync(join(env.MOCK_CI, 'local-ci.sh'), 'utf8') + '\n# updated runner\n');
+  pushUpdate('delivery', followup, notes);
+  assert.deepEqual(log('arguments'), ['full']);
 });
