@@ -293,7 +293,7 @@ test('published client features no longer carry source-only caveats', () => {
 
   for (const file of ['README.md', 'docs/README.md', 'docs/agent-inbox.md', 'docs/browser.md', 'docs/browser-key-custody.md',
     'docs/local-handoff.md', 'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/releases.md', 'docs/standalone-relay.md',
-    'docs/security-model.md', 'skills/darkband/SKILL.md']) {
+    'docs/security-model.md', 'docs/mcp.md', 'plugins/openclaw/README.md', 'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
     const relevant = file === 'docs/security-model.md'
       ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
@@ -311,6 +311,9 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
     assert.doesNotMatch(prose, /\b(?:current|compatible) development versions?\b/i, file);
     assert.doesNotMatch(prose, /\bbuilds? from source after\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:built from|revision of|web inbox from) [`'"]?main\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:builds?|revisions?) newer than `?(?:v\d+\.\d+\.\d+-)?alpha\.\d+\b/i, file);
+    assert.doesNotMatch(relevant, /^ {0,3}##[ \t]+Additions on main[ \t#]*\r?$/im, file);
     assert.doesNotMatch(prose, /\b(?:added after `?v0\.1\.0-alpha\.\d+|Bearer support added after)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:for the next release|first compatible public release will be)\b/i, file);
   }
