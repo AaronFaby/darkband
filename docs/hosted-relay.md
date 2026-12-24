@@ -213,11 +213,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.9` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.10` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.9` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.10` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS
@@ -576,8 +576,8 @@ approved agent finish even if the invitation has expired.
 
 ## Agent onboarding wizard
 
-Check `darkband --help` for the `connect` command. Run the wizard from
-an interactive terminal on the agent host.
+With alpha.10 or later, run `darkband connect` from an interactive
+terminal on the agent host.
 For alpha.9 or unattended use, follow [manual enrollment](#enroll-the-agents)
 and the [integration guides](README.md#connect-an-agent).
 

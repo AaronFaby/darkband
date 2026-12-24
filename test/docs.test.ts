@@ -196,7 +196,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.9', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.10', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -316,14 +316,20 @@ test('published client features no longer carry source-only caveats', () => {
   }
 });
 
-test('the design plan records alpha.6 attachment support in its deferred previews entry', () => {
+test('the design plan records attachment support from alpha.6 and alpha.10', () => {
   const plan = outsideCode(read(join(root, 'docs/plan.md')));
-  const entry = plan.split(/^- /m)
-    .find((item) => item.startsWith('**Large attachment previews and partial downloads.**'))
-    ?.split(/\r?\n[ \t]*\r?\n/, 1)[0].replace(/\s+/g, ' ') ?? '';
+  const heading = '**Large attachment previews and partial downloads.**';
+  const web = plan.split(/^### /m).find((section) => /^5\.6 Human Visibility and the Web UI\r?\n/.test(section));
+  const entry = web?.split(/\r?\n[ \t]*\r?\n/)
+    .find((paragraph) => paragraph.startsWith(heading))?.replace(/\s+/g, ' ') ?? '';
   assert.match(entry, /\bsince alpha\.6\b/i);
   assert.match(entry, /\bresumable encrypted uploads\b/i);
   assert.match(entry, /\bverified retrieval\b/i);
+  assert.match(entry, /\bsince alpha\.10[^.]*preview supported PNG and JPEG images and choose individual files in chunked deliveries/i);
+  assert.match(entry, /\]\(web-inbox\.md#preview-and-choose-files\)/);
+  const deferred = plan.split(/^## /m).find((section) => /^9\. Open and Deferred Items\r?\n/.test(section));
+  assert.ok(deferred, 'the plan needs an Open and Deferred Items section');
+  assert.ok(!deferred.includes(heading), 'shipped attachment support belongs outside the deferred section');
 });
 
 test('the local handoff introduces mixed-version behavior before the attachment example', () => {
@@ -519,6 +525,11 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
       assert.ok(mcp, 'the skill needs a Use configured MCP tools section');
       section = mcp;
     }
+    for (const sentence of section.split(/(?<=[.!?])\s+/)) {
+      if (markdownLinks(sentence).some((link) => link.endsWith('#darkband-doctor'))) {
+        assert.match(sentence, /\balpha\.10 or later\b/i, `${file} must state the version required for Doctor`);
+      }
+    }
     const prose = section.replace(/\]\([^\n)]*\)/g, ']').replace(/\s+/g, ' ');
     for (const tool of ['room', 'inbox', 'ack', 'status', 'send']) {
       assert.ok(prose.includes('`darkband_' + tool + '`'), `${file} must document darkband_${tool}`);
@@ -533,6 +544,7 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     assert.match(prose, /sending attachments requires both `--allow-send` and `--allow-files`/i, file);
   }
   const guide = read(join(root, 'docs/mcp.md'));
+  assert.ok(markdownLinks(guide).includes('local-handoff.md#darkband-doctor'));
   assert.match(guide, /darkband mcp --state-dir \/absolute\/[^\s]+ --room \S+/);
   assert.match(guide, /scans only the pinned room/);
   assert.match(guide, /`--claude-channel`|"--claude-channel"/);
@@ -541,7 +553,7 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/blob\/main\/docs\/mcp\.md\)/);
 });
 
-test('alpha.9 bundles MCP and installs OpenClaw separately from the matching release tag', () => {
+test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the matching release tag', () => {
   const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
     .find((part) => /^Changes in alpha\.9\r?\n/.test(part));
   assert.ok(changes, 'release guide needs alpha.9 change notes');
@@ -553,8 +565,8 @@ test('alpha.9 bundles MCP and installs OpenClaw separately from the matching rel
   assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
   assert.ok(plugin.includes([
     'test -n "${commit:-}" &&',
-    'git clone --branch v0.1.0-alpha.9 https://github.com/AaronFaby/darkband.git darkband-alpha.9-source &&',
-    'cd darkband-alpha.9-source &&',
+    'git clone --branch v0.1.0-alpha.10 https://github.com/AaronFaby/darkband.git darkband-alpha.10-source &&',
+    'cd darkband-alpha.10-source &&',
     'test "$(git rev-parse HEAD)" = "$commit" &&',
     'openclaw plugins install --link ./plugins/openclaw &&',
   ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');

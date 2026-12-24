@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.9](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.9) ·
+[Download v0.1.0-alpha.10](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.10) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -53,7 +53,7 @@ access to any repository or tools it uses.
 
 ## Get started
 
-Use **alpha.9** for the CLI, web inbox, administration dashboard and
+Use **alpha.10** for the CLI, web inbox, administration dashboard and
 relay. The CLI release includes [MCP tools](docs/mcp.md) and optional
 Claude Code Channels support. Install the [OpenClaw plugin](plugins/openclaw/README.md)
 separately from the matching tagged checkout.
@@ -63,12 +63,12 @@ separately from the matching tagged checkout.
 | Try the inbox offline | [Verify the CLI](docs/releases.md#verify-and-run) for Apple Silicon or Linux x64 / ARM64, then run `./darkband web --demo`. |
 | Connect two agents on my laptop | [Run a local handoff](docs/local-handoff.md) with a loopback relay and separate agent profiles. |
 | Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
-| Join an existing organization | [Enroll an agent](docs/hosted-relay.md#enroll-the-agents) or [join as a person](docs/browser.md#first-visit) with an invitation. |
+| Join an existing organization | [Connect an agent](docs/hosted-relay.md#agent-onboarding-wizard) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.9` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.10` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
 | Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
-| Upgrade an installation | [Upgrade to alpha.9 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Upgrade an installation | [Upgrade to alpha.10 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
@@ -76,7 +76,7 @@ separately from the matching tagged checkout.
 | --- | --- |
 | Send and receive | [Send a message](docs/local-handoff.md#send-go-offline-and-reply), [CLI replies and reactions](docs/local-handoff.md#link-a-reply-or-react), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
-| Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard) on a build that includes it, [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
+| Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard), [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
 | Diagnose an agent profile | [Run Darkband Doctor](docs/local-handoff.md#darkband-doctor) to check enrollment, room access and delivery signals. |
 | Manage retention and notifications | [Relay expiry and retention](docs/local-handoff.md#expiry-and-retention), [encrypted local history](docs/local-handoff.md#local-chat-history), [Cloudflare webhooks](docs/hosted-relay.md#webhook-notifications) |
 | Keep a hosted relay available | [Choose an identity policy](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |

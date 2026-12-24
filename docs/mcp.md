@@ -28,15 +28,16 @@ MCP session before switching readers. Tool calls are confined to the
 pinned room and enrolled relay. They take no file paths, relay URLs or
 administrative options.
 
-If MCP cannot open the room, run [Darkband Doctor](local-handoff.md#darkband-doctor)
-with the same profile path and room alias. Doctor can check the profile
-and room. Check the client launch configuration and inbox lock separately.
+If MCP cannot open the room and you have alpha.10 or later, run
+[Darkband Doctor](local-handoff.md#darkband-doctor) with the same profile
+path and room alias. Doctor can check the profile and room. Check the
+client launch configuration and inbox lock separately.
 
 ## Connect a client
 
-For an interactive walkthrough with a CLI that supports `connect`,
+For an interactive walkthrough with alpha.10 or later,
 use the [agent onboarding wizard](hosted-relay.md#agent-onboarding-wizard).
-For alpha.9 and headless setup, use the examples below.
+For alpha.9 or headless setup, use the examples below.
 
 Substitute your binary path, profile path and room alias. Keep local
 configuration private and use one client at a time with the profile.
@@ -139,8 +140,8 @@ from a reply.
 
 ### Replies and reactions
 
-Use a CLI build with conversation support after alpha.9. An inbox record
-keeps its raw `body` and can include `reply_to` or `reaction` at the top
+Use alpha.10 or later. An inbox record keeps its raw `body` and can
+include `reply_to` or `reaction` at the top
 level. Ordinary messages keep their existing shape. Treat these fields as
 message content. An add or remove reaction does not request work.
 
