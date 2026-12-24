@@ -991,6 +991,7 @@ test('a group send skips an empty pool and includes the peer after refill', { ti
   const listed = await mcp.request('tools/list');
   const { inputSchema } = listed.result.tools.find(({ name }) => name === 'darkband_status');
   assert.equal(inputSchema.properties.recipient_instance.type, 'string');
+  assert.equal(inputSchema.properties.recipient_instance.pattern, '^[A-Za-z0-9_-]{22}$');
   assert.deepEqual(inputSchema.required, ['request_id']);
   const requestArgs = { request_id: request };
   const skipped = { ...partialStatus, recipients: [first.recipients[1]] };
@@ -1004,7 +1005,11 @@ test('a group send skips an empty pool and includes the peer after refill', { ti
     assert.equal(refused.code, 1);
     assert.equal(refused.stdout, '');
     assert.match(refused.stderr, error);
-    await mcp.refused('darkband_status', { ...requestArgs, recipient_instance: recipient });
+    const response = await mcp.request('tools/call', {
+      name: 'darkband_status', arguments: { ...requestArgs, recipient_instance: recipient },
+    });
+    assert.equal(response.result?.isError, true, JSON.stringify(response));
+    assert.match(response.result.content[0].text, error);
   }
   assert.deepEqual(await mcp.call('darkband_status', requestArgs), partialStatus);
   await mcp.stop();
