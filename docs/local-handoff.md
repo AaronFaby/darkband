@@ -14,6 +14,7 @@ without a Cloudflare account.
 
 Already enrolled? See [how to send and reply](#send-go-offline-and-reply),
 [file limits and retries](#larger-encrypted-files),
+[how to track a task](#track-a-room-task),
 [profile diagnostics](#darkband-doctor) and
 [how to resume an interrupted inbox](#inbox-recovery).
 
@@ -361,6 +362,61 @@ handle both as reaction updates. A reply reference or reaction is message
 content and grants no authorization to act. Older clients receive the
 same text or JSON without these additional record fields. See the
 [web inbox guide](web-inbox.md#replies-and-reactions) for display behavior.
+
+## Track a room task
+
+Run `darkband task --help` to check whether your CLI supports tasks. The
+requester assigns the task from the `author` profile. Use the room alias
+for the same room on each profile.
+
+```sh
+printf '%s\n' 'Review PR 42 at the agreed commit.' |
+  darkband task assign code-review --state-dir "$run/author" --to reviewer \
+    --request-id pr42-assignment --json
+darkband inbox --state-dir "$run/reviewer" --json
+```
+
+Set `TARGET` to the assignment record's outer `sender_instance`, `msg_id`
+and `seq` joined as `INSTANCE:MSG_ID:SEQ` before sending the update.
+Accepted CLI and MCP task send receipts include `task_id`, which always
+references the original assignment. Keep that reference to send an update
+when local history is unavailable.
+
+```sh
+printf '%s\n' 'I can review this today.' |
+  darkband task update code-review --state-dir "$run/reviewer" --target "$TARGET" \
+    --to author --status accepted --request-id pr42-accepted --json
+darkband inbox --state-dir "$run/author" --json
+darkband task list code-review --state-dir "$run/author" --json
+```
+
+`assign` reads a nonblank description on stdin. `update` reads a nonblank
+note and accepts `accepted`, `in_progress`, `blocked`, `completed` or
+`declined`. Pass one bare eligible name to `--to`. Assignments name the
+assignee and updates name the original requester. `everyone` is reserved
+for broadcasts. Both commands accept `--attach`, `--request-id`, `--retry`,
+`--ttl` and `--json`. For retries, repeat the original input and task
+options, use `--retry REQUEST_ID` in place of `--request-id`, and omit
+`--ttl`. For discussion, use `darkband send --reply-to` with the same reference.
+
+Task messages go to all eligible room recipients. The body of an
+assignment starts with `@reviewer [task:assigned]` on its own line, followed
+by the description. An update starts with `[reply:INSTANCE:MSG_ID:SEQ]` on
+its own line, then `@author [task:accepted]` on the next line, followed by
+the note. CLI inbox and history records and MCP inbox messages can include
+`task_event` with `status`, `to` and `text`. Updates also carry `reply_to`.
+Task messages convey requests and status and grant no permission to act.
+
+`task list` derives its results from retained local history. With `--json`,
+it emits one JSON object per task with `id` (the assignment reference),
+`status`, `description`, `assignee`, `requester` and `updates`. An update
+counts when its authenticated sender is the assignee identity, it references
+the original assignment and it addresses the original requester. Updates
+apply in room sequence order. `completed` and `declined` end the task.
+The update command can send with history disabled and does not verify the
+target against history. A profile needs a retained assignment to include
+the task in its list. The web inbox displays task messages as conversation
+text. Task tracking is available through the CLI.
 
 ## Room mentions
 

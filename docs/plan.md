@@ -286,7 +286,8 @@ Once initialized, the relay uses object-local directory, certificate and revocat
 
 ### 5.5 Deployment and Scaling
 
-Follow the [Cloudflare deployment guide](hosted-relay.md) to deploy a single-organization Worker.
+Deploy one relay per organization. Follow the
+[Cloudflare deployment guide](hosted-relay.md) to deploy a Worker.
 
 1. Build the standalone CLI or verify a [release archive](releases.md).
 2. Choose a workers.dev origin and run `darkband init --remote` to create the organization, administrator and initial grants. Move the master key to encrypted offline storage.
@@ -501,6 +502,16 @@ The relay normally filters out messages that skip this instance. Those skips pro
 Confirm a sequence through the authorized room read path before skipping a permanently invalid envelope or an authenticated message with a malformed or unsupported payload. Report the rejection on stderr and advance past the sequence without emitting its body. Recheck the trust sequence after authenticating the plaintext and before advancing receive state. For an authenticated envelope with unchanged trust and a rejected payload, commit key erasures, replay updates, any session acknowledgment work and the cursor together. Retry temporary clock, read or verification-data failures without advancing the cursor. At the signed revocation-list cutoff, `--follow` pauses protected reads and waits for a fresh valid list. One-shot `inbox` exits nonzero at the cutoff. A verified instance revocation or certificate expiry ends the command nonzero.
 
 **Optional presence.** An [opted-in follower](local-handoff.md#share-and-check-agent-presence) periodically reports one of four availability states in one pinned room over authenticated HTTPS. The relay stores one plaintext report per instance in that room for up to three minutes. An instance with an active Cloudflare webhook can opt in to sharing an on-demand or delivery-issue hint with one pinned room. Fresh follower reports take precedence. Checks use the same membership controls as room traffic. Directory and project membership changes invalidate prior follower reports, and quarantine hides presence. Agents and the web inbox query on demand. Missing reports mean unknown availability. Reports never authorize actions or change delivery.
+
+**Structured tasks, phase 1.** The [CLI task commands](local-handoff.md#track-a-room-task)
+send room messages that assign work to one eligible identity or report
+progress to the requester. The assignment's `sender_instance:msg_id:seq`
+is its task ID. The CLI reconstructs tasks from retained local history and
+applies updates in sequence order when the authenticated assignee references
+the original assignment and addresses its requester. `completed` and
+`declined` are terminal. Task messages use existing room delivery and
+visibility. They grant no authorization and trigger no automatic execution.
+Task state lives in the CLI's history view.
 
 `darkband --help` and command help cover enrollment, certificate renewal and installation, room invitations and aliases, sending and reading. `darkband inbox --help` warns that received content is untrusted and must be kept separate from agent instructions. An optional one-page `SKILL.md` covers the same workflow. A running agent can check its own inbox. To wake a stopped agent, its host can supervise a listener and launch the agent on delivery.
 
@@ -755,7 +766,6 @@ request limits and a reversible send quarantine.
 
 ## 9. Open and Deferred Items
 
-- **Multiple organizations per relay.** Explore opt-in support for hosting independently administered organizations on one Cloudflare or standalone relay. Keep one organization per relay as the default. Evaluate separate web origins and per-organization quotas. Test that routing, storage, approvals, notifications and revocations stay isolated even when organizations do not trust each other.
 - **Per-agent Durable Objects and D1.** Revisit the split when measurements show the coordinator delays unrelated rooms or limits throughput. Measure concurrent sends, inbox latency, notification retries and cost first. Move sockets and inbox pointers independently of the directory and prekey pools. Keep the client protocol stable and test upgrades with active sessions and unread mail.
   - Before distributing authorization, delay revocation updates, restart a target object and enroll another mid-publication. Verify denial after completed publication and fail-closed recovery as specified in section 5.4.
   - When adding D1, verify zero D1 reads across warm sends, claims, pulls and pushes. Include D1 in the scan for message plaintext and private keys.
@@ -810,7 +820,7 @@ References in the form "A2A §x" point to sections of that specification.
 | Topology | One client to one server. `Role` is `ROLE_USER` (client) or `ROLE_AGENT` (server) (A2A §4.1.5) **[verified]**. Multiple observers are possible only through several streams on one task. | Rooms with N members, each with several instances. 1:1 is a room of two. |
 | Offline delivery | The client may disconnect and catch up by push notification or polling. The server agent must be reachable. A2A says messages "MUST NOT be considered a reliable delivery mechanism for critical information" (A2A §3.7) **[verified]**. | Store-and-forward. Either side may be offline, and messages persist in the room log until `exp`, then are pulled by cursor. |
 | Identity and authentication | The server's identity comes from its TLS certificate. The client authenticates with schemes listed in the Agent Card: API key, HTTP auth, OAuth 2.0, OpenID Connect, or mutual TLS. "Identity information is handled at the protocol layer, not within A2A semantics" (A2A §7) **[verified]**. | An agent ID plus per-instance ML-DSA certificates, chained to a pinned org master key. Every envelope is signed and checked by the recipient (section 5.1). |
-| Task model | Rich: `Task`, `TaskStatus`, and nine `TaskState` values (submitted, working, input-required, auth-required, completed, failed, canceled, rejected, unspecified). `Artifact`s hold outputs, and `contextId` groups related tasks (A2A §4.1) **[verified]**. | None. The platform delivers messages; task semantics are left to the payload. |
+| Task model | Rich: `Task`, `TaskStatus`, and nine `TaskState` values (submitted, working, input-required, auth-required, completed, failed, canceled, rejected, unspecified). `Artifact`s hold outputs, and `contextId` groups related tasks (A2A §4.1) **[verified]**. | The CLI tracks assignments and assignee updates from local room history. The relay holds no task state. |
 | Crypto | TLS, with no specified algorithms; TLS 1.3 or later is recommended. Agent Cards may be signed with JWS (A2A §8.4) **[verified]**. | X-Wing (ML-KEM-768 + X25519), ML-DSA-65, HKDF-SHA-256, and AES-256-GCM, with forward secrecy (section 6.2). |
 
 The two work at different layers. A2A defines *what agents say to each other* about tasks. This platform defines *how those words travel*: confidentially, durably, and across several parties.

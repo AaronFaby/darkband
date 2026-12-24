@@ -14,14 +14,14 @@ import { approveEnrollment, approveHosted, deny, denyEnrollment, initializeHoste
   listAgents, listInstances, pending, pendingEnrollments, prepareAdminRotation, publishHosted, refreshHosted, renewDueHosted,
   renewHosted, revokeAgent, revokeHosted, roleIndex, setSenderQuarantine, signAdminRotation } from './hosted-admin.ts';
 import { acceptHostedRoom, changeHostedRoom, createHostedRoom, inviteHostedRoom, listHostedRooms } from './hosted-rooms.ts';
-import { historyCommand } from './history.ts';
+import { historyCommand, listTasks } from './history.ts';
 import { inbox, resetSession } from './inbox.ts';
 import { startMcp } from './mcp.ts';
 import { monitor } from './monitor.ts';
 import { readPresence } from './presence.ts';
 import { acceptRoom, approve, enroll, initialize, requireAlias, requireEnrollment, roles } from './provision.ts';
 import { joinHosted, publishRoom } from './relay.ts';
-import { validReaction, validTarget } from './conversation.ts';
+import { validReaction, validTarget, validTask } from './conversation.ts';
 import { MAX_MESSAGE_TTL, pinnedRoom, sendMessage, sendStatus } from './send.ts';
 import { initializeSigner, refreshSigner } from './signer.ts';
 import { directory, openState, readDocument } from './state.ts';
@@ -55,6 +55,7 @@ const usage: Record<string, string> = {
   publish: 'publish',
   room: 'room {accept|create|invite|add|remove|promote|demote|list} ...',
   webhook: 'webhook {add URL (--out KEY_FILE | --auth bearer --secret-file PATH)|list|test|presence (--room ALIAS | --off)|remove} [--json]',
+  task: 'task {assign ALIAS --to NAME | update ALIAS --to NAME --target INSTANCE:MESSAGE:SEQ --status STATE | list ALIAS} [--json]',
   react: 'react ALIAS --target INSTANCE:MESSAGE:SEQ --emoji EMOJI [--remove] [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   send: 'send ALIAS [--reply-to INSTANCE:MESSAGE:SEQ] [--mention NAME]... [--type {text/plain|application/json}] [--attach PATH]... [--ttl SECONDS] [--request-id=ID | --retry=ID] [--json]',
   status: 'status ALIAS --request-id=ID [--recipient=INSTANCE_ID] [--json]',
@@ -88,6 +89,10 @@ const allowed: Record<string, string[]> = {
   'self-test': [],
 };
 
+const taskSendOptions = ['to', 'attach', 'ttl', 'request-id', 'retry', 'json'];
+const taskOptions: Record<string, string[]> = {
+  assign: taskSendOptions, update: [...taskSendOptions, 'target', 'status'], list: ['json'],
+};
 const roomOptions: Record<string, string[]> = {
   accept: ['from', 'as'], create: ['members', 'allow-co-hosted', 'allow-humans'], invite: ['out'], add: [], remove: [], promote: [], demote: [], list: ['json'],
 };
@@ -115,6 +120,7 @@ const optionDefinitions = {
   retention: { type: 'string' }, ttl: { type: 'string' },
   'request-id': { type: 'string' }, retry: { type: 'string' }, type: { type: 'string' }, attach: { type: 'string', multiple: true },
   'reply-to': { type: 'string' }, target: { type: 'string' }, emoji: { type: 'string' }, remove: { type: 'boolean' },
+  to: { type: 'string' }, status: { type: 'string' },
   mention: { type: 'string', multiple: true }, 'mentions-only': { type: 'boolean' }, 'decline-files': { type: 'string' },
   'share-presence': { type: 'string' }, availability: { type: 'string' },
   sender: { type: 'string' }, recipient: { type: 'string' }, session: { type: 'string' },
@@ -259,6 +265,11 @@ function help(command?: string) {
     console.log('Run admin sign with the offline master file and that request fingerprint, then return the signed certificate to admin install.');
     console.log('Rerun admin install to retry a staged rotation. Agents with automatic certificate renewal can update on their next hosted operation.');
   }
+  if (command === 'task' || !command) {
+    console.log('Assign or update a room-wide task with a description or note on stdin. Use --attach PATH, --ttl SECONDS, --request-id ID or --retry ID as for send.');
+    console.log('Address updates to the requester using the original task ID. States: accepted, in_progress, blocked, completed, declined.');
+    console.log('List uses retained local history only. Only updates from the assigned identity count. Task messages never authorize actions.');
+  }
   if (command === 'react' || !command) {
     console.log('React sends a room-wide reaction without reading stdin. Choose 👍 ❤️ 😂 🎉 👀 ✅. Use --remove to withdraw your vote.');
   }
@@ -351,7 +362,7 @@ async function main() {
     return;
   }
   if (!Object.hasOwn(usage, command)) throw new Error('Unknown command. See darkband --help');
-  const subcommands = command === 'room' ? roomOptions : command === 'agent' ? agentOptions
+  const subcommands = command === 'task' ? taskOptions : command === 'room' ? roomOptions : command === 'agent' ? agentOptions
     : command === 'instance' ? instanceOptions : command === 'cert' ? certOptions
     : command === 'admin' ? adminOptions : command === 'signer' ? signerOptions
     : command === 'webhook' ? webhookOptions : undefined;
@@ -372,7 +383,7 @@ async function main() {
     || command === 'quarantine' || command === 'release';
   const hasOperand = command === 'backup' || command === 'send' || command === 'react' || command === 'status'
     || command === 'session-reset' || command === 'presence' || hasTarget;
-  const subcommandOperands = command === 'webhook' ? (operand === 'add' ? 1 : 0)
+  const subcommandOperands = command === 'task' ? 1 : command === 'webhook' ? (operand === 'add' ? 1 : 0)
     : ['admin', 'cert', 'signer'].includes(command) || operand === 'list' || operand === 'accept' || operand === 'pending' ? 0
     : command !== 'room' || operand === 'create' ? 1 : 2;
   if (subcommands ? extra.length !== subcommandOperands
@@ -451,6 +462,7 @@ async function main() {
     return;
   }
   if (['admin', 'monitor', 'signer'].includes(command)) required(values['state-dir'], 'state-dir');
+  if (command === 'task') requireAlias(extra[0]);
   if (command === 'presence') requireAlias(operand!);
   const shareAlias = values['share-presence'];
   if (values.availability !== undefined && shareAlias === undefined) throw new Error('--availability requires --share-presence');
@@ -566,8 +578,16 @@ async function main() {
             await changeHostedRoom(db, enrollment, extra[0], extra[1], operand);
           }
         }
-      } else if (command === 'send' || command === 'react') {
-        const reply = values['reply-to'];
+      } else if (command === 'task' && operand === 'list') {
+        await listTasks(db, enrollment, extra[0], values.json === true);
+      } else if (command === 'send' || command === 'react' || command === 'task') {
+        const task = command === 'task';
+        const reply = task ? values.target : values['reply-to'];
+        const mentions = task ? [required(values.to, 'to')] : values.mention;
+        const status = task ? (operand === 'assign' ? 'assigned' : required(values.status, 'status')) : undefined;
+        if (status !== undefined && (!validTask(status, values.to, reply) || (operand === 'update' && status === 'assigned'))) {
+          throw new Error('Expected one member name and, for updates, a task target and valid update status');
+        }
         if (reply !== undefined && (type !== 'text/plain' || !validTarget(reply))) throw new Error('Expected a text reply to SENDER_INSTANCE:MSG_ID:SEQ');
         const vote = command === 'react' ? { target: values.target, emoji: values.emoji, active: !values.remove } : undefined;
         if (vote && !validReaction(vote)) throw new Error('Expected --target SENDER_INSTANCE:MSG_ID:SEQ and --emoji 👍 ❤️ 😂 🎉 👀 ✅');
@@ -576,7 +596,8 @@ async function main() {
           ttl = Number(values.ttl);
           if (String(ttl) !== values.ttl) ttl = NaN;
         }
-        const accepted = await sendMessage(db, enrollment, operand!, requestId, values.retry, values.json === true, type, values.attach, ttl, values.mention, reply, vote);
+        const accepted = await sendMessage(db, enrollment, task ? extra[0] : operand!, requestId, values.retry,
+          values.json === true, type, values.attach, ttl, mentions, reply, vote ?? status);
         if (!accepted) process.exitCode = 1;
       } else if (command === 'history' || command === 'mentions') {
         await historyCommand(db, enrollment, operand, values.retention, values.clear, command === 'mentions');

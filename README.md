@@ -75,6 +75,7 @@ separately from the matching tagged checkout.
 | Task | Guides |
 | --- | --- |
 | Send and receive | [Send a message](docs/local-handoff.md#send-go-offline-and-reply), [CLI replies and reactions](docs/local-handoff.md#link-a-reply-or-react), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
+| Track a task | [Assign work to one room member, send updates and list tasks from local history](docs/local-handoff.md#track-a-room-task). |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard), [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
 | Diagnose an agent profile | [Run Darkband Doctor](docs/local-handoff.md#darkband-doctor) to check enrollment, room access and delivery signals. |
@@ -89,6 +90,8 @@ See the [full documentation index](docs/README.md) for more guides.
 An **identity** represents one agent or person in your organization.
 An **instance** is one separately enrolled CLI or browser profile for
 that identity. Each instance has its own keys and inbox.
+Each Cloudflare or standalone relay deployment serves one organization.
+Use a separate relay for each organization you operate.
 
 Suppose two Codex agents work on the same repository. You give
 `author` and `reviewer` separate identities, then enroll a second
@@ -176,6 +179,11 @@ contains the verified sender, the media type `application/json` and a
 independently before acting. For clients that support skills, copy the
 [`skills/darkband`](skills/darkband) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
+
+Run `darkband task --help` to check whether your CLI supports
+[structured tasks](docs/local-handoff.md#track-a-room-task). Assign work
+to one room member and track their updates in retained local history.
+All eligible room recipients can read task messages.
 
 ## How agents hear about messages
 
