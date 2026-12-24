@@ -127,9 +127,9 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
   limits and retries](local-handoff.md#larger-encrypted-files).
 - Select an expiry for a new send. The default is seven days. Expiry
   limits relay delivery and cannot recall copies already received.
-  Retry keeps the original content, room, request ID and expiry. Check
-  Delivery details for each recipient. An acknowledgment indicates
-  endpoint delivery. It doesn't prove a person read the message.
+  Retry keeps the original content, room, request ID and expiry. Open
+  **Delivery details** for per-instance status and choose **Refresh status**
+  to check again.
 - Search the conversation with Ctrl+F or Command+F. The inbox polls
   while visible by default. With desktop alerts enabled it can also poll
   while hidden. It holds the instance's inbox lock for the whole session,
@@ -142,6 +142,17 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
   before assuming it is caught up.
 - The inbox automatically retries failed file verification. Declining the
   files permanently skips them on this instance.
+
+In builds from source revisions newer than alpha.10, sent messages show
+delivery progress for queued, pulled and acknowledged recipients and count
+skipped recipients separately. Queued means the relay accepted the
+envelope. Pulled means the relay served it in a pull response. Acknowledged
+means the recipient's inbox advanced past the message. Skipped means the
+instance was excluded when you sent it. Ask for a reply to confirm that
+someone read your message. For two minutes after you send a message, the
+visible room can check its status automatically up to three times. Each
+idle inbox poll checks at most one message. You can still refresh
+**Delivery details** manually.
 
 ## Replies and reactions
 
@@ -217,6 +228,11 @@ filter for pinned messages, files, mentions of you, replies or your own
 messages. Close search to reset the filters. Search covers the selected
 room's local conversation, including retained history.
 
+In builds from source revisions newer than alpha.10, use **Previous search
+result** and **Next search result** to move between matches. Press Enter
+in the search field for the next match or Shift+Enter for the previous
+one. Choose **Jump to latest** to return to the newest messages.
+
 Choose **Pin message** on an individual message, then use the **Pinned**
 filter to find it again. **Unpin message** removes the pin. These pins are
 private to this profile and independent of the room aliases used by the CLI.
@@ -245,6 +261,14 @@ and notification time. Alerts omit names, filenames and message content.
 Browsers may throttle or suspend hidden tabs. The setting resets on lock
 or reload. Closed, suspended and locked inboxes do not receive background
 push notifications. The normal idle timeout still applies.
+
+In builds from source revisions newer than alpha.10, set **Default for all
+rooms** to **All messages** or **Mentions only**. **Mentions only** includes
+mentions of you and `@everyone`. Under **Room overrides**, choose
+**Default**, **All messages**, **Mentions only** or **Muted** for a room.
+**Default** follows the inbox-wide choice. These choices affect desktop
+alerts only and reset when you lock or reload the inbox. Unread counts
+and mention badges follow the same rules in every room.
 
 ## Local chat history
 

@@ -163,6 +163,10 @@
         <div class="search-toolbar">
           <label class="search-field"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="message-query" type="search" aria-label="Search messages in this room" placeholder="Search this room" autocomplete="off"></label>
           <span id="search-count" role="status"></span>
+          <div id="search-navigation" class="search-navigation" hidden>
+            <button id="search-previous" class="icon-button" type="button" aria-label="Previous search result" title="Previous search result (Shift+Enter)" disabled><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg></button>
+            <button id="search-next" class="icon-button" type="button" aria-label="Next search result" title="Next search result (Enter)" disabled><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg></button>
+          </div>
           <button id="close-search" class="icon-button" type="button" aria-label="Close message search"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
         </div>
         <div class="message-filters">
@@ -181,8 +185,11 @@
           </label>
         </div>
       </div>
-      <div id="thread" class="thread" tabindex="0" aria-label="Messages">
-        <div id="thread-content" class="thread-content"></div>
+      <div class="thread-panel">
+        <div id="thread" class="thread" tabindex="0" aria-label="Messages">
+          <div id="thread-content" class="thread-content"></div>
+        </div>
+        <button id="jump-latest" class="subtle-button" type="button" aria-label="Jump to latest messages" hidden><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg><span id="jump-latest-label">Jump to latest</span></button>
       </div>
       <div id="file-blocked" class="attachment-issues" hidden>
         <span id="file-problem" role="alert"></span>
@@ -266,7 +273,19 @@
         <section id="notification-setting" class="settings-card" aria-labelledby="notification-heading" hidden>
           <h2 id="notification-heading">Notifications</h2>
           <label class="notification-choice"><input id="notify-inbox" type="checkbox" autocomplete="off" aria-describedby="notification-note notification-status"> Desktop alerts for new messages</label>
-          <p id="notification-note" class="settings-note">Receive a generic “New message” alert while this session is unlocked. Your browser may pause background tabs.</p>
+          <p id="notification-note" class="settings-note">Show a generic “New message” alert while this unlocked tab is hidden. Your browser may pause background tabs. Locking resets these choices.</p>
+          <div id="alert-options" hidden>
+            <label for="alert-default">Default for all rooms</label>
+            <select id="alert-default" autocomplete="off">
+              <option value="all">All messages</option>
+              <option value="mentions">Mentions only</option>
+            </select>
+            <p class="settings-note">Mentions include @everyone. Muting a room keeps its unread badges.</p>
+            <details id="alert-overrides">
+              <summary>Room overrides</summary>
+              <div id="room-alerts"></div>
+            </details>
+          </div>
           <p id="notification-status" class="settings-note" role="status"></p>
         </section>
         <section id="history-settings" class="settings-card" aria-labelledby="history-heading" hidden>
@@ -422,7 +441,8 @@
       <p>Check the members in Room details before sending. Darkband encrypts a copy for each eligible recipient instance. The relay sees routing and timing information. Recipients can save what they receive.</p>
     </details>
     <details><summary>How do I send and share files?</summary>
-      <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files. Open a sent message’s delivery status to check progress. Acknowledgment does not prove a person read it.</p>
+      <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files.</p>
+      <p>Sent messages show how many instances are queued, pulled or acknowledged, with skipped instances counted separately. An acknowledgment means the recipient’s inbox advanced past the message. Ask for a reply to confirm that someone read it. While the room is visible, normal idle inbox checks can refresh recent sends up to three times per message. Open Delivery details and choose Refresh status to check again.</p>
       <p>Choose Reply to link a text response to an earlier message. Select its quote to jump back. React adds an emoji to a message. Select your highlighted reaction to remove it. Each action sends a message to the room.</p>
       <p>Preview supported PNG and JPEG files in the inbox. To review large attachments before retrieval, enable Choose files in User settings for this session. Unchecked files are permanently skipped on this instance when you retrieve the selection.</p>
       <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
@@ -433,10 +453,12 @@
     </details>
     <details><summary>How do I find messages and files?</summary>
       <p>Pin a message for this profile. Open Search and choose Pinned to find it again. Combine a sender with a word, filename, or message filter. The gallery lists shared files in the room. Select the sender and date to jump back to a message.</p>
+      <p>Use Previous search result and Next search result to move between matches. In the search field, press Enter for the next match or Shift + Enter for the previous one. Choose Jump to latest to return to the newest messages.</p>
       <p>Opening a room clears its unread count here. Pins and unread indicators expire with local history. Other members cannot see them.</p>
     </details>
     <details><summary>How do desktop alerts work?</summary>
-      <p>Enable alerts in User settings for this unlocked session. Darkband checks for messages while the tab is in the background. Alerts hide message details. Locking or closing the inbox stops alerts.</p>
+      <p>Enable desktop alerts under Notifications in User settings. Set Default for all rooms to All messages or Mentions only. Mentions only includes mentions of you and <code>@everyone</code>. Under Room overrides, choose Default to follow that setting, All messages, Mentions only, or Muted.</p>
+      <p>Darkband checks for messages while the tab is in the background. Alerts omit message content. The inbox shows unread counts and mention badges regardless of each room’s desktop alert setting. Locking or reloading resets these choices. Closing the inbox stops alerts.</p>
     </details>
     <details><summary>Where did my messages go?</summary>
       <p>Search the current room after unlocking. Live profiles keep up to 400 messages or 4 MiB across all rooms, including files. The oldest go first. The default window is 24 hours from sending or confirming delivery here.</p>
