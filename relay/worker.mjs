@@ -972,7 +972,7 @@ export class Room extends DurableObject {
     const gapRecipients = [];
     for (const [index, { instanceId }] of room.peers.entries()) {
       if (denied.has(encode(instanceId))) {
-        this.#prekeys.pruneDeniedOwner(index, now);
+        this.#prekeys.pruneDenied(index, now);
         this.sql.exec("DELETE FROM sessions WHERE sender = ? OR recipient = ?", index, index);
       } else if (!room.membership || room.membership.members.includes(index)) {
         gapRecipients.push(index);

@@ -1,9 +1,12 @@
 import { CLOCK_SKEW } from "../src/crypto/identity.ts";
+import { MAX_RECIPIENTS } from "../src/crypto/pairwise-wire.ts";
 import { require } from "./http.mjs";
 import { first } from "./sql.mjs";
 
 export const MAX_PREKEYS = 100;
 export const MAX_OUTSTANDING_CLAIMS = 10;
+// Reserve one outstanding quota for every directed pair in the largest supported room.
+export const MAX_ROOM_FALLBACK_CLAIMS = MAX_OUTSTANDING_CLAIMS * MAX_RECIPIENTS * (MAX_RECIPIENTS + 1);
 const REFILL_PREKEYS = 20;
 const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
   owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,
@@ -29,6 +32,7 @@ export class PrekeyPool {
       );
       CREATE TABLE IF NOT EXISTS prekey_refill_notices (owner INTEGER PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS fallback_claim_key ON fallback_claims (owner,key_id);
+      CREATE INDEX IF NOT EXISTS fallback_claim_sender_owner ON fallback_claims (sender,owner,expires);
       CREATE INDEX IF NOT EXISTS fallback_claim_expiry ON fallback_claims (expires);
       CREATE INDEX IF NOT EXISTS prekey_expiry ON prekeys (expires) WHERE record <> '';
       CREATE INDEX IF NOT EXISTS prekey_claim_expiry ON prekeys (expires) WHERE claimant IS NOT NULL;
@@ -117,6 +121,16 @@ export class PrekeyPool {
     ).one();
     require(count <= 120, 429, "claim_rate_limited");
     if (key.fallback) {
+      const { count: outstanding } = first(this.#sql, `SELECT COUNT(*) AS count FROM fallback_claims
+        WHERE sender = ? AND owner = ? AND expires > ? AND NOT EXISTS (SELECT 1 FROM messages
+          WHERE messages.sender = fallback_claims.sender AND messages.msg_id = fallback_claims.message_id)`,
+      caller, recipient, now);
+      require(outstanding < MAX_OUTSTANDING_CLAIMS, 429, "claim_rate_limited");
+      const { count: total } = first(this.#sql, `SELECT COUNT(*) AS count FROM (
+        SELECT 1 FROM fallback_claims WHERE NOT EXISTS (SELECT 1 FROM messages
+          WHERE messages.sender = fallback_claims.sender AND messages.msg_id = fallback_claims.message_id)
+        LIMIT ?)`, MAX_ROOM_FALLBACK_CLAIMS);
+      require(total < MAX_ROOM_FALLBACK_CLAIMS, 429, "claim_rate_limited");
       this.#sql.exec("INSERT INTO fallback_claims VALUES (?,?,?,?,?)", caller, id, recipient, key.key_id, key.expires);
       return false;
     }
@@ -158,7 +172,10 @@ export class PrekeyPool {
     this.#sql.exec("DELETE FROM fallback_claims WHERE expires <= ?", claimCutoff);
   }
 
-  pruneDeniedOwner(index, now) {
+  pruneDenied(index, now) {
+    this.#sql.exec(`DELETE FROM fallback_claims WHERE sender = ?
+      AND NOT EXISTS (SELECT 1 FROM messages
+        WHERE messages.sender = fallback_claims.sender AND messages.msg_id = fallback_claims.message_id)`, index);
     this.#sql.exec(`DELETE FROM prekeys WHERE owner = ? AND (expires <= ? OR
       (claimant IS NULL AND NOT EXISTS (SELECT 1 FROM fallback_claims
         WHERE owner = prekeys.owner AND key_id = prekeys.key_id)))`, index, now);
