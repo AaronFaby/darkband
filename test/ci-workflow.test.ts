@@ -46,12 +46,20 @@ test('GitHub Actions workflows run only on manual dispatch', () => {
 });
 
 test('release packaging includes the standalone relay only on Linux', { skip: process.platform === 'win32' }, (t) => {
-  const script = release.split('  build:\n')[1]?.split('        run: |\n')[1]?.split('          cd "$extracted"')[0];
+  const build = release.split('  build:\n')[1]?.split('  draft:\n')[0];
+  assert.ok(build);
+  const script = build.split('        run: |\n')[1]?.split('          cd "$extracted"')[0];
   const inventory = release.split('      - name: Check platform archive inventory\n')[1]
     ?.split('        run: |\n')[1]?.split('      - uses: actions/attest@')[0];
   assert.ok(script);
   assert.ok(inventory);
-  assert.match(release, /^ +ARCHIVE_SUFFIX: \$\{\{ github.ref_name \}\}-\$\{\{ matrix.platform \}\}\.tar\.gz$/m);
+  const suffixTemplate = '${{ github.ref_name }}-${{ matrix.platform }}.tar.gz';
+  const archiveEnv = build.split('    env:\n')[1]?.split('    steps:\n')[0];
+  assert.ok(archiveEnv);
+  const cliTemplate = archiveEnv.match(/^      CLI_ARCHIVE: (.+)$/m)?.[1];
+  const relayTemplate = archiveEnv.match(/^      RELAY_ARCHIVE: (.+)$/m)?.[1];
+  assert.equal(cliTemplate, `dist/release/darkband-${suffixTemplate}`);
+  assert.equal(relayTemplate, `dist/release/darkband-relay-${suffixTemplate}`);
   assert.doesNotMatch(release, /dist\/release\/\*\.tar\.gz/);
   assert.match(release, /^ +subject-path: \$\{\{ env\.CLI_ARCHIVE \}\}$/m);
   assert.match(release, /^ +subject-path: \$\{\{ env\.RELAY_ARCHIVE \}\}$/m);
@@ -91,10 +99,11 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const cwd = mkdtempSync(join(tmpdir(), 'darkband-package-'));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const linux = platform.startsWith('linux-');
+    assert.ok(build.includes(`platform: ${platform}\n            relay: ${linux}\n`), platform);
     const suffix = `v1.2.3-${platform}.tar.gz`;
-    const env = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
-      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_TAP: tap.join('\n'), ARCHIVE_SUFFIX: suffix,
-      CLI_ARCHIVE: `dist/release/darkband-${suffix}`, RELAY_ARCHIVE: `dist/release/darkband-relay-${suffix}` };
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
+      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_TAP: tap.join('\n'),
+      CLI_ARCHIVE: cliTemplate.replace(suffixTemplate, suffix), RELAY_ARCHIVE: relayTemplate.replace(suffixTemplate, suffix) };
     const args = ['-eo', 'pipefail', '-c', setup + script];
     execFileSync('bash', args, { cwd, env });
     assert.ok(readdirSync(cwd).includes('integrations-ran'), platform);
