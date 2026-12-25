@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
-import { MAX_OUTSTANDING_CLAIMS } from "../relay/prekey-pool.mjs";
+import { MAX_OUTSTANDING_CLAIMS, MAX_ROOM_FALLBACK_CLAIMS, PrekeyPool } from "../relay/prekey-pool.mjs";
 import { deliveryUsage } from "../relay/sql.mjs";
 import { certificateMetadata, CLOCK_SKEW, MAX_HISTORICAL_AGE, signAdmin } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair } from "../src/crypto/mldsa.ts";
@@ -1096,6 +1096,65 @@ test("one sender cannot reserve a recipient's one-time pool without accepted sen
   assert.notEqual(replacement[1].records[1].record, committed.record);
   const committedKey = keys.find(({ record }) => record === committed.record).keyId;
   assert.equal(db.prepare("SELECT claimant FROM prekeys WHERE owner = 2 AND key_id = ?").get(committedKey).claimant, 0);
+});
+
+test("fallback claims are bounded while retries and accepted sends remain available", async (t) => {
+  const { advance, call, db, directory, peers, room } = await hostedAlarmRoom(t, { memberCount: 3, fallbackDays: 1 });
+  const { publicKey } = generateKeyPair(XWING_SUITE);
+  const expires = now() + 900;
+  const record = encode(await signPrekey(publicKey, "fallback", now(), expires, peers[1].privateSeed));
+  const keyId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)));
+  assert.deepEqual(await call(1, "publish", { manifest: directory.manifest, records: [record] }),
+    [200, { ok: true, available: 0 }]);
+  const claim = (caller, id) => call(caller, "claim", { id, sessions: [] });
+  const ids = Array.from({ length: MAX_OUTSTANDING_CLAIMS }, randomId);
+  for (const id of ids) assert.equal((await claim(0, id))[0], 200);
+  assert.equal((await claim(0, ids[0]))[0], 200);
+  assert.deepEqual(await claim(0, randomId()), [429, { error: "claim_rate_limited" }]);
+
+  const pair = { room: decode(room.id), epoch: 1, strict: false, sender: room.peers[0],
+    recipient: room.peers[1], prekey: decode(record) };
+  const { wire } = await sealSessions(room.trust, [{ pair, acknowledged: false }], peers[0].privateSeed,
+    "accepted fallback", now(), now() + 120, decode(ids[0]));
+  assert.equal((await call(0, "send", { wire }))[0], 200);
+  assert.equal((await claim(0, randomId()))[0], 200);
+  const unsent = `NOT EXISTS (SELECT 1 FROM messages
+    WHERE messages.sender = fallback_claims.sender AND messages.msg_id = fallback_claims.message_id)`;
+  const count = db.prepare(`SELECT COUNT(*) AS count FROM fallback_claims WHERE ${unsent}`).get().count;
+  assert.equal(count, MAX_OUTSTANDING_CLAIMS);
+
+  // Expired claims free the pair quota but count toward the room cap until pruned.
+  advance(expires);
+  const next = encode(await signPrekey(generateKeyPair(XWING_SUITE).publicKey, "fallback", now(), now() + 900, peers[1].privateSeed));
+  assert.equal((await call(1, "publish", { manifest: directory.manifest, records: [next] }))[0], 200);
+  assert.equal((await claim(0, randomId()))[0], 200);
+
+  const insert = db.prepare("INSERT INTO fallback_claims VALUES (?,?,?,?,?)");
+  db.exec("BEGIN");
+  try {
+    for (let i = count + 1; i < MAX_ROOM_FALLBACK_CLAIMS; i++) insert.run(99, `room-cap-${i}`, 1, keyId, expires);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  assert.equal(db.prepare(`SELECT COUNT(*) AS count FROM fallback_claims WHERE ${unsent}`).get().count,
+    MAX_ROOM_FALLBACK_CLAIMS);
+  assert.deepEqual(await claim(2, randomId()), [429, { error: "claim_rate_limited" }]);
+});
+
+test("revoked senders retain only fallback claims backed by accepted messages", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const context = sqliteRoomContext(db);
+  const pool = new PrekeyPool(context.storage);
+  db.exec(`CREATE TABLE messages (sender INTEGER NOT NULL, msg_id TEXT NOT NULL, UNIQUE (sender,msg_id));
+    INSERT INTO prekeys (owner,key_id,record,valid_from,expires,fallback) VALUES (1,'fallback','record',0,100,1);
+    INSERT INTO fallback_claims VALUES (0,'pending',1,'fallback',100), (0,'accepted',1,'fallback',100);
+    INSERT INTO messages VALUES (0,'accepted')`);
+  pool.pruneDenied(0, 1);
+  const claims = db.prepare("SELECT message_id FROM fallback_claims ORDER BY message_id").all();
+  assert.deepEqual(claims.map(({ message_id }) => message_id), ["accepted"]);
 });
 
 test("a hosted room reuses a 25-hour session through exhaustion, rekeys on refill, and enforces the age cutoff", async (t) => {
