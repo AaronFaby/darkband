@@ -481,7 +481,7 @@ Add `--attach PATH` once per file. Bind each file's basename and contents in ord
 
 **Delivery status.** Before expiry, the sender can run `darkband status ALIAS --request-id ID --json` for a locally accepted send. The signed request binds the message ID and envelope digest. The relay looks up only that sender's delivery rows and reports `queued`, `pulled` or `acknowledged` per addressed instance. The CLI adds the original skip reasons. The immutable send receipt remains separate. Acknowledgment can include a rejected message and gives no assurance that the agent acted on the content.
 
-With a CLI built from a revision newer than alpha.10, `status --recipient=INSTANCE_ID` and MCP `darkband_status` with `recipient_instance` filter the `recipients` array to a single entry from the original receipt. The lookup uses existing relay delivery state and the original receipt.
+With the alpha.11 or later CLI, `status --recipient=INSTANCE_ID` and MCP `darkband_status` with `recipient_instance` filter the `recipients` array to a single entry from the original receipt. The lookup uses existing relay delivery state and the original receipt.
 
 Use a fresh `--request-id` per new logical send in automation. Otherwise, the CLI generates one and prints it to stderr before network I/O. Each instance scopes request IDs to the [selected room](hosted-relay.md#one-inbox-across-rooms). Before sending, durably bind the room ID and request ID to the input type and digest, random `msg_id` and expiry. A new send with a retained ID in that room fails. Different rooms can use the same ID independently.
 

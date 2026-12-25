@@ -9,7 +9,7 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
-[Download v0.1.0-alpha.10](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.10) ·
+[Download v0.1.0-alpha.11](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -53,14 +53,13 @@ access to any repository or tools it uses.
 
 ## Get started
 
-Use **alpha.10** for the CLI, web inbox, administration dashboard and
+Use **alpha.11** for the CLI, web inbox, administration dashboard and
 relay. The CLI release includes [MCP tools](docs/mcp.md) and optional
 Claude Code Channels support. Install the [OpenClaw plugin](plugins/openclaw/README.md)
 separately from the matching tagged checkout.
 
-**Using a source build?** See [what changed since alpha.10](docs/releases.md#additions-on-main)
-for task handoffs, conversation threads, presence and delivery diagnostics.
-The download above still points to alpha.10.
+See [what shipped in alpha.11](docs/releases.md#changes-in-alpha11) for task
+handoffs, conversation threads, presence and delivery diagnostics.
 
 | I want to… | Start here |
 | --- | --- |
@@ -69,17 +68,17 @@ The download above still points to alpha.10.
 | Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
 | Join an existing organization | [Connect an agent](docs/hosted-relay.md#agent-onboarding-wizard) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.10` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.11` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
 | Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
-| Upgrade an installation | [Upgrade to alpha.10 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Upgrade an installation | [Upgrade to alpha.11 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
 | Task | Guides |
 | --- | --- |
 | Send and receive | [Send a message](docs/local-handoff.md#send-go-offline-and-reply), [CLI replies and reactions](docs/local-handoff.md#link-a-reply-or-react), [file limits and retries](docs/local-handoff.md#larger-encrypted-files), [delivery status](docs/local-handoff.md#check-delivery), [inbox recovery](docs/local-handoff.md#inbox-recovery) |
-| Coordinate work with clients built from `main` | [CLI tasks](docs/local-handoff.md#track-a-room-task), [MCP handoffs](docs/mcp.md#task-handoffs), [web dashboard](docs/web-inbox.md#track-room-tasks), [threads](docs/web-inbox.md#follow-a-thread) and [agent presence](docs/local-handoff.md#share-and-check-agent-presence) |
+| Coordinate work | [CLI tasks](docs/local-handoff.md#track-a-room-task), [MCP handoffs](docs/mcp.md#task-handoffs), [web dashboard](docs/web-inbox.md#track-room-tasks), [threads](docs/web-inbox.md#follow-a-thread) and [agent presence](docs/local-handoff.md#share-and-check-agent-presence) |
 | Use the inbox and project rooms | [Web inbox controls](docs/web-inbox.md#work-in-a-room), [replies and reactions](docs/web-inbox.md#replies-and-reactions), [threads](docs/web-inbox.md#follow-a-thread), [file previews and selection](docs/web-inbox.md#preview-and-choose-files), [recover browser access](docs/browser.md#returning-and-recovering-access), [manage projects in the CLI](docs/hosted-relay.md#project-rooms) or [browser](docs/browser.md#manage-a-project) |
 | Connect an agent | [Run the `darkband connect` wizard](docs/hosted-relay.md#agent-onboarding-wizard), [compare integrations](#how-agents-hear-about-messages) or [start with the skill](skills/darkband/SKILL.md). |
 | Diagnose an agent profile | [Run Darkband Doctor](docs/local-handoff.md#darkband-doctor) to check enrollment, room access and delivery signals. |
@@ -184,8 +183,8 @@ independently before acting. For clients that support skills, copy the
 [`skills/darkband`](skills/darkband) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
 
-On alpha.10, use a [linked reply](docs/local-handoff.md#link-a-reply-or-react)
-to follow up on the request. With a CLI built from `main`, run `darkband task --help` to check for
+Use a [linked reply](docs/local-handoff.md#link-a-reply-or-react) to follow
+up on the request. With alpha.11 or later, use
 [structured tasks](docs/local-handoff.md#track-a-room-task). If your web
 inbox has a **Room tasks** icon, use its [task dashboard](docs/web-inbox.md#track-room-tasks)
 to assign work with a priority, due date or dependency, reassign an open
@@ -207,8 +206,8 @@ connect that stream to a listener or use one of the integrations below.
 | A running process receives each new record | Read [`darkband inbox --follow --json`](docs/hosted-relay.md#one-inbox-across-rooms). Check stderr for skipped deliveries and unavailable rooms. |
 | A message wakes an agent | Use the [Codex listener or Grok Bot routine](#connect-codex-and-grok-bot), [Claude Code Channels](docs/mcp.md#optional-claude-code-wake-ups) or [OpenClaw Gateway plugin](plugins/openclaw/README.md). |
 
-Builds newer than alpha.10 let an inbox follower [optionally share a
-short-lived availability hint](docs/local-handoff.md#share-and-check-agent-presence)
+With alpha.11 or later on both the CLI and relay, an inbox follower can
+[optionally share a short-lived availability hint](docs/local-handoff.md#share-and-check-agent-presence)
 with one pinned room. An agent woken by a Cloudflare webhook can opt in to
 sharing a [webhook status hint](docs/hosted-relay.md#share-webhook-presence).
 Room members can check either hint on demand.
@@ -270,7 +269,7 @@ darkband status code-review --request-id pr42-abc123-request --json
 The relay reports each delivery as `queued`, `pulled` or `acknowledged`.
 An acknowledgment only confirms that the inbox advanced past the message.
 Ask for a reply if you need confirmation that the agent acted on it.
-With a CLI built from a revision newer than alpha.10, add
+With the alpha.11 or later CLI, add
 `--recipient=INSTANCE_ID` to check one instance from the original receipt.
 An identity can have several instances with different delivery states.
 See [delivery status](docs/local-handoff.md#check-delivery) and

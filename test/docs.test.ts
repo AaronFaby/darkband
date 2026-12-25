@@ -196,7 +196,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.10', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.11', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -293,7 +293,7 @@ test('published client features no longer carry source-only caveats', () => {
 
   for (const file of ['README.md', 'docs/README.md', 'docs/agent-inbox.md', 'docs/browser.md', 'docs/browser-key-custody.md',
     'docs/local-handoff.md', 'docs/web-inbox.md', 'docs/hosted-relay.md', 'docs/releases.md', 'docs/standalone-relay.md',
-    'docs/security-model.md', 'skills/darkband/SKILL.md']) {
+    'docs/security-model.md', 'docs/mcp.md', 'plugins/openclaw/README.md', 'skills/darkband/SKILL.md']) {
     const guide = outsideCode(read(join(root, file)));
     const relevant = file === 'docs/security-model.md'
       ? guide.split(/\r?\n/).filter((line) => /^\| \[(Standalone CLI|Hosted passkey inbox)\]/.test(line)).join(' ')
@@ -311,6 +311,9 @@ test('published client features no longer carry source-only caveats', () => {
     assert.doesNotMatch(prose, /\b(?:built|builds) from this checkout\b/i, file);
     assert.doesNotMatch(prose, /\b(?:current|compatible) development versions?\b/i, file);
     assert.doesNotMatch(prose, /\bbuilds? from source after\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:built from|revision of|web inbox from) [`'"]?main\b/i, file);
+    assert.doesNotMatch(prose, /\b(?:builds?|revisions?) newer than `?(?:v\d+\.\d+\.\d+-)?alpha\.\d+\b/i, file);
+    assert.doesNotMatch(relevant, /^ {0,3}##[ \t]+Additions on main[ \t#]*\r?$/im, file);
     assert.doesNotMatch(prose, /\b(?:added after `?v0\.1\.0-alpha\.\d+|Bearer support added after)\b/i, file);
     assert.doesNotMatch(prose, /\b(?:for the next release|first compatible public release will be)\b/i, file);
   }
@@ -565,8 +568,8 @@ test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the m
   assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
   assert.ok(plugin.includes([
     'test -n "${commit:-}" &&',
-    'git clone --branch v0.1.0-alpha.10 https://github.com/AaronFaby/darkband.git darkband-alpha.10-source &&',
-    'cd darkband-alpha.10-source &&',
+    'git clone --branch v0.1.0-alpha.11 https://github.com/AaronFaby/darkband.git darkband-alpha.11-source &&',
+    'cd darkband-alpha.11-source &&',
     'test "$(git rev-parse HEAD)" = "$commit" &&',
     'openclaw plugins install --link ./plugins/openclaw &&',
   ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');

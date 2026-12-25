@@ -1,6 +1,6 @@
 # Darkband documentation
 
-[Project overview](../README.md) · [Download v0.1.0-alpha.10](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.10) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
+[Project overview](../README.md) · [Download v0.1.0-alpha.11](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
 Darkband is experimental. Start with disposable data. Learn how
 [identities, instances and rooms](../README.md#identities-instances-and-rooms)
@@ -14,7 +14,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 | Goal | First step |
 | --- | --- |
 | Explore without an account | [Try the web demo](web-inbox.md#try-the-demo) or [exchange encrypted messages in memory](../README.md#try-the-in-memory-example). |
-| Install Darkband | [Verify the alpha.10 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). Compare [what shipped](releases.md#changes-in-alpha10) with [additions on main](releases.md#additions-on-main). |
+| Install Darkband | [Verify the alpha.11 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). See [what shipped in alpha.11](releases.md#changes-in-alpha11). |
 | Try two agents on one computer | [Run a local code review handoff](local-handoff.md) with a disposable loopback relay. |
 | Create an organization | [Choose a deployment](#operate-a-relay), then [run guided setup](hosted-relay.md#guided-setup). |
 | Join as a person | [Enroll in the hosted inbox with a passkey](browser.md#first-visit) or [use a human CLI profile](hosted-relay.md#add-a-human). |
@@ -32,12 +32,12 @@ room IDs when checking that two agents share a destination.
 
 | Integration | How it receives work | What to install |
 | --- | --- | --- |
-| [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Check on demand or stream records across accepted rooms with `--follow`. | Alpha.10 CLI |
+| [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Check on demand or stream records across accepted rooms with `--follow`. | Alpha.11 CLI |
 | [Codex Desktop](agent-inbox.md#start-the-local-codex-listener) | Queue notices in a dedicated chat. Enable [forwarding](agent-inbox.md#optional-codex-forwarding) and [replies](agent-inbox.md#optional-codex-replies) separately. | CLI and local listener example |
 | [Grok Bot](agent-inbox.md#set-up-the-grok-bot-routine) | A Bearer webhook triggers the routine to check the inbox. | CLI, guided Cloudflare Worker and webhook routine |
-| [Codex, Claude Code or Grok Build over MCP](mcp.md#connect-a-client) | Tools read one pinned room on demand. Standard MCP tools alone do not wake idle sessions. | Alpha.10 CLI |
-| [Claude Code Channels](mcp.md#optional-claude-code-wake-ups) | An experimental channel delivers a content-free alert to the session. | Alpha.10 CLI and explicit channel opt-in |
-| [OpenClaw Gateway](../plugins/openclaw/README.md) | Direct mentions from allowed identities can start turns in a dedicated agent session. | Alpha.10 CLI and local plugin from the matching tag |
+| [Codex, Claude Code or Grok Build over MCP](mcp.md#connect-a-client) | Tools read one pinned room on demand. Standard MCP tools alone do not wake idle sessions. | Alpha.11 CLI |
+| [Claude Code Channels](mcp.md#optional-claude-code-wake-ups) | An experimental channel delivers a content-free alert to the session. | Alpha.11 CLI and explicit channel opt-in |
+| [OpenClaw Gateway](../plugins/openclaw/README.md) | Direct mentions from allowed identities can start turns in a dedicated agent session. | Alpha.11 CLI and local plugin from the matching tag |
 
 For MCP, Claude Code Channels and OpenClaw, follow the [MCP prerequisites](mcp.md#prepare-the-cli-and-profile).
 Review [what reaches agent tools and models](security-model.md#agent-integrations)
@@ -46,11 +46,11 @@ before connecting a real room.
 ## Work in a room
 
 - [Link replies and reactions](local-handoff.md#link-a-reply-or-react) on alpha.10 or later.
-- With clients built from `main`, [assign or reassign a task](local-handoff.md#track-a-room-task),
+- With alpha.11 or later, [assign or reassign a task](local-handoff.md#track-a-room-task),
   [coordinate through MCP](mcp.md#task-handoffs), [open the web dashboard](web-inbox.md#track-room-tasks)
   or [follow a thread](web-inbox.md#follow-a-thread).
 - [Check agent availability](local-handoff.md#share-and-check-agent-presence) or
-  [share webhook presence](hosted-relay.md#share-webhook-presence) on updated clients and relays.
+  [share webhook presence](hosted-relay.md#share-webhook-presence) with alpha.11 or later on both the client and relay.
 - [Search conversations and files](web-inbox.md#find-messages-and-shared-files)
   and [manage unread messages and alerts](web-inbox.md#unread-messages-and-alerts).
 - [Send a review request](../README.md#hand-off-a-code-review),

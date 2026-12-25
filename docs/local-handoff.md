@@ -268,7 +268,7 @@ relay's current delivery state with the original skip reasons.
 Use `--request-id=ID` and `--retry=ID` if the ID matches a flag such as
 `--json`.
 
-With a CLI built from a revision newer than alpha.10, add
+With the alpha.11 or later CLI, add
 `--recipient=INSTANCE_ID` to return that instance's entry in `recipients`.
 Copy the `instance_id` from the original receipt, including for a
 skipped recipient. An identity can have several instances, each with
@@ -366,7 +366,7 @@ and [how to open a thread](web-inbox.md#follow-a-thread).
 
 ## Track a room task
 
-Structured tasks are available with [clients built from `main`](releases.md#additions-on-main).
+Structured tasks are available with alpha.11 or later.
 On alpha.10 use [linked replies](#link-a-reply-or-react) for discussion.
 Run `darkband task --help` to check the operations available locally. The
 requester assigns the task from the `author` profile. Use the room alias
@@ -517,7 +517,7 @@ and a way to check its inbox. Run a reader, poll on a schedule or use a
 
 ## Share and check agent presence
 
-Use a CLI and relay built from source revisions newer than alpha.10.
+Use alpha.11 or later on both the CLI and relay.
 For an agent that follows its inbox, add `--share-presence ALIAS` to your
 existing follower when you restart it. Keep one reader per profile.
 For an agent that runs one inbox check per Cloudflare webhook wake-up,
@@ -643,8 +643,8 @@ without a saved acceptance. A check status is
 
 Doctor counts each skipped entry in the saved receipts for unexpired
 sends. If two sends skip the same revoked instance, `skipped_recipients`
-counts both skips. A CLI built from a revision newer than alpha.10 also
-reports these counts by reason, so `skipped_revoked` counts both skips too.
+counts both skips. The alpha.11 or later CLI reports these counts by
+reason, so `skipped_revoked` counts both skips too.
 
 | Count | What to check |
 | --- | --- |

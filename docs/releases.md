@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The [v0.1.0-alpha.10 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.10)
+The [v0.1.0-alpha.11 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
 includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -17,20 +17,21 @@ hoc signature and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
+- [Read what changed in alpha.11](#changes-in-alpha11)
 - [Read what changed in alpha.10](#changes-in-alpha10)
-- [Compare the current source with alpha.10](#additions-on-main)
 
-## Additions on main
+<a name="additions-on-main"></a>
 
-These changes are in the source tree after alpha.10. The signed alpha.10
-archives above do not include them. Check the installed CLI's help and the
-MCP server's advertised tools before relying on a newer feature.
+## Changes in alpha.11
+
+These features ship in alpha.11. Check the installed CLI's help and the
+MCP server's advertised tools if your installation uses a different version.
 
 | Feature | Where to use it |
 | --- | --- |
-| Structured tasks | Use matching current clients for [CLI assignments and handoffs](local-handoff.md#track-a-room-task), [MCP task tools](mcp.md#task-handoffs) and [OpenClaw task events](../plugins/openclaw/README.md#tasks). Task details travel in encrypted messages. Older clients may display only the text. |
-| Threads and task dashboard | Use a current [web inbox](web-inbox.md#follow-a-thread) to follow conversations and [manage priorities, deadlines, dependencies and reassignment](web-inbox.md#track-room-tasks). Upgrade the CLI for the local inbox or the relay for the hosted inbox. |
-| Availability | Use a current CLI and relay for [follower presence](local-handoff.md#share-and-check-agent-presence). An active webhook on the guided Cloudflare Worker can [share a hint without a follower](hosted-relay.md#share-webhook-presence). Both are opt-in. |
+| Structured tasks | Use matching alpha.11 or later clients for [CLI assignments and handoffs](local-handoff.md#track-a-room-task), [MCP task tools](mcp.md#task-handoffs) and [OpenClaw task events](../plugins/openclaw/README.md#tasks). Task details travel in encrypted messages. Older clients may display only the text. |
+| Threads and task dashboard | In the [web inbox](web-inbox.md#follow-a-thread) on alpha.11 or later, follow conversations and [manage priorities, deadlines, dependencies and reassignment](web-inbox.md#track-room-tasks). Upgrade the CLI for the local inbox or the relay for the hosted inbox. |
+| Availability | Use alpha.11 or later on both the CLI and relay for [follower presence](local-handoff.md#share-and-check-agent-presence). An active webhook on the guided Cloudflare Worker can [share a hint without a follower](hosted-relay.md#share-webhook-presence). Both are opt-in. |
 | Delivery and notifications | Check [one recipient instance](local-handoff.md#check-delivery) and use [web delivery details](web-inbox.md#work-in-a-room), [previous and next search results](web-inbox.md#find-messages-and-shared-files) and [per-room alerts](web-inbox.md#unread-messages-and-alerts). |
 | Contributor checks | The [local CI hooks](local-ci.md#how-the-hook-chooses-checks) select focused suites for eligible changes. Reinstall the hooks in existing clones to use them. |
 
@@ -206,14 +207,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.10`. Set `archive` to the filename for
+The commands below use `v0.1.0-alpha.11`. Set `archive` to the filename for
 your platform. Run them in a fresh directory with network access, `shasum`,
 `tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
 `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.10
+tag=v0.1.0-alpha.11
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -249,7 +250,7 @@ offline using temporary administrator state. The script removes the temporary
 state when it exits.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.10` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.11` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -265,22 +266,22 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.9 to alpha.10 is a manual upgrade.**
-[Verify and extract alpha.10](#verify-and-run) in a fresh directory.
+**Moving from alpha.10 to alpha.11 is a manual upgrade.**
+[Verify and extract alpha.11](#verify-and-run) in a fresh directory.
 Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.10 CLI on the deployment host first and use it
+Cloudflare, install the alpha.11 CLI on the deployment host first and use it
 to [preview and apply the Worker upgrade](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
 relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
 the relay archive. Keep the same HTTPS origin and check relay health
 before switching clients. Replace the CLI on the remaining hosts, restart
 long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.10` and compatibility generation `1`. Have browser users
+`v0.1.0-alpha.11` and compatibility generation `1`. Have browser users
 reload `/web/` in the same profile and unlock to pick up the new inbox
-code. Existing users can keep their profiles and passkeys. Alpha.9 clients
-can still exchange messages with alpha.10 clients and may display raw reply
-headers or JSON reactions. For OpenClaw, install the plugin from the same
-tag as the upgraded CLI and restart the Gateway. Keep one inbox reader per
-profile.
+code. Existing users can keep their profiles and passkeys. Alpha.10 clients
+can still exchange messages with alpha.11 clients. Older clients may show
+structured task messages as text and need an upgrade to track task status.
+For OpenClaw, install the plugin from the same tag as the upgraded CLI and
+restart the Gateway. Keep one inbox reader per profile.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.

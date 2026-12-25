@@ -20,9 +20,9 @@ See [CLI replies and reactions](local-handoff.md#link-a-reply-or-react).
 
 ## Coordinate a task
 
-With [clients built from `main`](releases.md#additions-on-main), a task
-assignment mentions the assignee in the encrypted room message. A
-webhook still carries only a wake-up signal. Read the inbox through the
+With alpha.11 or later, a task assignment mentions the assignee in the
+encrypted room message. A webhook still carries only a wake-up signal.
+Read the inbox through the
 existing reader and check the authenticated sender, room and intended
 assignee before acting. Use a [task update](local-handoff.md#track-a-room-task)
 to report progress. A listener's ordinary reply leaves task status unchanged.
@@ -337,7 +337,7 @@ direct mention.
    darkband webhook list --json --state-dir "$profile"
    ```
 
-With CLI and guided Cloudflare Worker builds newer than alpha.10, the
+With alpha.11 or later on both the CLI and guided Cloudflare Worker, the
 operator can [share a webhook presence hint](hosted-relay.md#share-webhook-presence)
 in one pinned room. Keep the routine as the sole inbox reader for its
 profile.
