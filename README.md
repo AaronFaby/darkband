@@ -9,6 +9,11 @@ files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
 reconnect before expiry.
 
+**[Post-quantum cryptography (PQC)](docs/security-model.md#post-quantum-cryptography-pqc)**
+helps protect messages recorded today against future quantum attacks.
+Darkband combines ML-KEM-768 and X25519 in X-Wing to establish session
+keys and uses ML-DSA-65 signatures to authenticate peers.
+
 [Download v0.1.0-alpha.11](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·

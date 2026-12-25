@@ -188,6 +188,35 @@ the relay's delivery status.
 See the [wire parser](../src/crypto/pairwise-wire.ts), [session and key
 derivation](pairwise.md#encoding-and-derivation) and [identity checks](identity.md).
 
+## Post-quantum cryptography (PQC)
+
+**What if someone records encrypted traffic today?** An observer could
+save the session setup and encrypted messages in the hope that a future
+quantum computer could recover the keys. This is called *harvest now,
+decrypt later*.
+
+Darkband uses [X-Wing](pairwise.md#key-exchange) to combine two ways of
+establishing a shared secret. X25519 provides the classical component and
+[ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final) provides the
+post-quantum component. As long as ML-KEM-768 remains secure, recovering
+the X25519 secret alone would not reveal the session keys from a recording.
+Clients use those session keys to protect each message's
+content key. AES-256-GCM encrypts the message itself.
+
+**How do you know whose key you received?** Darkband v1 relies on
+[ML-DSA-65](https://csrc.nist.gov/pubs/fips/204/final) signatures alone
+for peer authentication. There is no second signature scheme. A relay
+that could forge those signatures could substitute its own prekey during
+setup and read messages in the resulting session. The
+[cryptographic review](cryptographic-review.md#3-signatures-have-no-classical-fallback)
+explains this distinction.
+
+**What remains exposed?** The relay still sees [routing metadata](#who-can-see-what).
+Someone who controls an unlocked client can read its messages directly.
+In the hosted inbox, that includes anyone who can change the JavaScript
+served to the browser. Stolen fallback private keys can also expose
+recorded sessions that used them.
+
 ## Choose where to keep keys
 
 | Client | Trust and storage |
