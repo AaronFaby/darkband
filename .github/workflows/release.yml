@@ -44,16 +44,20 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x64
+            relay: true
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
+            relay: true
           - runner: macos-15
             platform: macos-arm64
+            relay: false
     permissions:
       contents: read
       attestations: write
       id-token: write
     env:
-      ARCHIVE_SUFFIX: ${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+      CLI_ARCHIVE: dist/release/darkband-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
+      RELAY_ARCHIVE: dist/release/darkband-relay-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +82,7 @@ jobs:
             npm run build:relay -- "$GITHUB_REF_NAME"
             printf 'Cloudflare workerd %s is distributed under the Apache License 2.0 terms in the LICENSE file included in this archive.\nhttps://github.com/cloudflare/workerd\n' \
               "$(node -p "require('workerd').version")" > "$staging/WORKERD-NOTICE.txt"
-            relay_archive="dist/release/darkband-relay-$ARCHIVE_SUFFIX"
+            relay_archive="$RELAY_ARCHIVE"
             tar -czf "$relay_archive" dist/darkband-relay relay/darkband-relay.service LICENSE \
               -C "$staging" licenses WORKERD-NOTICE.txt
             relay_dir=$(mktemp -d)
@@ -89,7 +93,7 @@ jobs:
           cp "$(dirname "$(node -p 'process.execPath')")/../LICENSE" "$staging/licenses/nodejs.txt"
           cp test-vectors/NOTICE "$staging/licenses/xwing.txt"
           cp scripts/verify-release.sh "$staging/"
-          archive="dist/release/darkband-$ARCHIVE_SUFFIX"
+          archive="$CLI_ARCHIVE"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C "$staging" darkband LICENSE licenses verify-release.sh
 
           extracted=$(mktemp -d)
@@ -120,13 +124,48 @@ jobs:
             assert.ok(Number.isSafeInteger(compatibility) && compatibility > 0);
           '
           sh ./verify-release.sh
+      - name: Check platform archive inventory
+        shell: bash
+        run: |
+          expected=("$CLI_ARCHIVE")
+          if [[ "${{ matrix.relay }}" == true ]]; then
+            expected+=("$RELAY_ARCHIVE")
+          fi
+          actual=()
+          while IFS= read -r -d '' entry; do
+            actual+=("$entry")
+          done < <(find dist/release -mindepth 1 -maxdepth 1 -print0)
+          if [[ ${#actual[@]} -ne ${#expected[@]} ]]; then
+            echo "::error::The ${{ matrix.platform }} producer created an unexpected release archive inventory"
+            exit 1
+          fi
+          for archive in "${expected[@]}"; do
+            if [[ ! -f "$archive" || -L "$archive" ]]; then
+              echo "::error::Expected a regular release archive at $archive"
+              exit 1
+            fi
+          done
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/release/*.tar.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          subject-path: ${{ env.CLI_ARCHIVE }}
+      - if: matrix.relay
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.RELAY_ARCHIVE }}
+      - if: matrix.relay
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
-          path: dist/release/*.tar.gz
+          path: |
+            ${{ env.CLI_ARCHIVE }}
+            ${{ env.RELAY_ARCHIVE }}
+          compression-level: 0
+          if-no-files-found: error
+      - if: matrix.relay == false
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ env.CLI_ARCHIVE }}
           compression-level: 0
           if-no-files-found: error
 
@@ -139,15 +178,57 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          merge-multiple: true
+          name: release-linux-arm64
+          path: artifacts/linux-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x64
+          path: artifacts/linux-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-arm64
+          path: artifacts/macos-arm64
       - name: Verify archives and create draft
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir release
+          platforms=(linux-arm64 linux-x64 macos-arm64)
+          for platform in "${platforms[@]}"; do
+            artifact_dir="artifacts/$platform"
+            if [[ ! -d "$artifact_dir" || -L "$artifact_dir" ]]; then
+              echo "::error::Expected a directory for the $platform release artifact"
+              exit 1
+            fi
+            expected=("darkband-$GITHUB_REF_NAME-$platform.tar.gz")
+            if [[ "$platform" == linux-* ]]; then
+              expected+=("darkband-relay-$GITHUB_REF_NAME-$platform.tar.gz")
+            fi
+            entries=()
+            while IFS= read -r -d '' entry; do
+              entries+=("$entry")
+            done < <(find "$artifact_dir" -mindepth 1 -maxdepth 1 -print0)
+            if [[ ${#entries[@]} -ne ${#expected[@]} ]]; then
+              echo "::error::The $platform release artifact has an unexpected inventory"
+              exit 1
+            fi
+            for archive in "${expected[@]}"; do
+              source="$artifact_dir/$archive"
+              if [[ ! -f "$source" || -L "$source" ]]; then
+                echo "::error::Expected a regular $platform archive at $source"
+                exit 1
+              fi
+              if [[ -e "release/$archive" || -L "release/$archive" ]]; then
+                echo "::error::Duplicate release archive $archive"
+                exit 1
+              fi
+              cp -- "$source" "release/$archive"
+            done
+          done
           archives=(darkband-"$GITHUB_REF_NAME"-{linux-arm64,linux-x64,macos-arm64}.tar.gz)
           archives+=(darkband-relay-"$GITHUB_REF_NAME"-{linux-arm64,linux-x64}.tar.gz)
+          cd release
           for archive in "${archives[@]}"; do
             gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \

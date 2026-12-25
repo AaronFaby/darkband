@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -46,11 +46,25 @@ test('GitHub Actions workflows run only on manual dispatch', () => {
 });
 
 test('release packaging includes the standalone relay only on Linux', { skip: process.platform === 'win32' }, (t) => {
-  const script = release.split('  build:\n')[1]?.split('        run: |\n')[1]?.split('          cd "$extracted"')[0];
+  const build = release.split('  build:\n')[1]?.split('  draft:\n')[0];
+  assert.ok(build);
+  const script = build.split('        run: |\n')[1]?.split('          cd "$extracted"')[0];
+  const inventory = release.split('      - name: Check platform archive inventory\n')[1]
+    ?.split('        run: |\n')[1]?.split('      - uses: actions/attest@')[0];
   assert.ok(script);
-  assert.match(release, /^ +ARCHIVE_SUFFIX: \$\{\{ github.ref_name \}\}-\$\{\{ matrix.platform \}\}\.tar\.gz$/m);
-  assert.match(release, /^ +subject-path: dist\/release\/\*\.tar\.gz$/m);
-  assert.match(release, /^ +path: dist\/release\/\*\.tar\.gz$/m);
+  assert.ok(inventory);
+  const suffixTemplate = '${{ github.ref_name }}-${{ matrix.platform }}.tar.gz';
+  const archiveEnv = build.split('    env:\n')[1]?.split('    steps:\n')[0];
+  assert.ok(archiveEnv);
+  const cliTemplate = archiveEnv.match(/^      CLI_ARCHIVE: (.+)$/m)?.[1];
+  const relayTemplate = archiveEnv.match(/^      RELAY_ARCHIVE: (.+)$/m)?.[1];
+  assert.equal(cliTemplate, `dist/release/darkband-${suffixTemplate}`);
+  assert.equal(relayTemplate, `dist/release/darkband-relay-${suffixTemplate}`);
+  assert.doesNotMatch(release, /dist\/release\/\*\.tar\.gz/);
+  assert.match(release, /^ +subject-path: \$\{\{ env\.CLI_ARCHIVE \}\}$/m);
+  assert.match(release, /^ +subject-path: \$\{\{ env\.RELAY_ARCHIVE \}\}$/m);
+  assert.match(release, /^ +path: \|\n +\$\{\{ env\.CLI_ARCHIVE \}\}\n +\$\{\{ env\.RELAY_ARCHIVE \}\}$/m);
+  assert.match(release, /^ +path: \$\{\{ env\.CLI_ARCHIVE \}\}$/m);
   const integrations = topLevelNames('test/send.test.mjs').filter(name => /^(MCP |OpenClaw )/.test(name));
   const tap = integrations.map((name, i) => `ok ${i + 1} - ${name}`);
   const missing = integrations.find(name => name.startsWith('OpenClaw '));
@@ -85,9 +99,11 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const cwd = mkdtempSync(join(tmpdir(), 'darkband-package-'));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
     const linux = platform.startsWith('linux-');
+    assert.ok(build.includes(`platform: ${platform}\n            relay: ${linux}\n`), platform);
     const suffix = `v1.2.3-${platform}.tar.gz`;
-    const env = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
-      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_TAP: tap.join('\n'), ARCHIVE_SUFFIX: suffix };
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', TMPDIR: cwd, COPYFILE_DISABLE: '1', RUNNER_OS: linux ? 'Linux' : 'macOS',
+      GITHUB_REF_NAME: 'v1.2.3', INTEGRATION_TAP: tap.join('\n'),
+      CLI_ARCHIVE: cliTemplate.replace(suffixTemplate, suffix), RELAY_ARCHIVE: relayTemplate.replace(suffixTemplate, suffix) };
     const args = ['-eo', 'pipefail', '-c', setup + script];
     execFileSync('bash', args, { cwd, env });
     assert.ok(readdirSync(cwd).includes('integrations-ran'), platform);
@@ -95,6 +111,14 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const cli = `darkband-${suffix}`;
     const relay = `darkband-relay-${suffix}`;
     assert.deepEqual(readdirSync(dir).sort(), linux ? [relay, cli] : [cli]);
+    const inventoryScript = inventory.replace('${{ matrix.relay }}', String(linux))
+      .replace('${{ matrix.platform }}', platform);
+    const inventoryArgs = ['-eo', 'pipefail', '-c', inventoryScript];
+    execFileSync('bash', inventoryArgs, { cwd, env });
+    writeFileSync(join(dir, `darkband-v1.2.3-${linux ? 'macos-arm64' : 'linux-x64'}.tar.gz`), 'foreign');
+    const unexpected = spawnSync('bash', inventoryArgs, { cwd, encoding: 'utf8', env });
+    assert.equal(unexpected.status, 1, platform);
+    assert.match(unexpected.stdout, /created an unexpected release archive inventory/, platform);
     // Keep the pass count unchanged while replacing the OpenClaw case.
     const incomplete = mkdtempSync(join(cwd, 'incomplete-'));
     const result = spawnSync('bash', args, { cwd: incomplete, encoding: 'utf8',
@@ -115,6 +139,10 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
 test('release draft requires verified CLI and relay archives', { skip: process.platform === 'win32' }, (t) => {
   const script = release.split('  draft:\n')[1]?.split('        run: |\n')[1];
   assert.ok(script);
+  assert.doesNotMatch(release, /pattern: release-|merge-multiple:/);
+  for (const platform of ['linux-arm64', 'linux-x64', 'macos-arm64']) {
+    assert.match(release, new RegExp(`name: release-${platform}\\n +path: artifacts/${platform}`));
+  }
   const cwd = mkdtempSync(join(tmpdir(), 'darkband-draft-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const tag = 'v1.2.3';
@@ -122,6 +150,14 @@ test('release draft requires verified CLI and relay archives', { skip: process.p
     ...['linux-arm64', 'linux-x64', 'macos-arm64'].map(platform => `darkband-${tag}-${platform}.tar.gz`),
     ...['linux-arm64', 'linux-x64'].map(platform => `darkband-relay-${tag}-${platform}.tar.gz`),
   ];
+  for (const platform of ['linux-arm64', 'linux-x64', 'macos-arm64']) {
+    const artifact = join(cwd, 'artifacts', platform);
+    mkdirSync(artifact, { recursive: true });
+    writeFileSync(join(artifact, `darkband-${tag}-${platform}.tar.gz`), platform);
+    if (platform.startsWith('linux-')) {
+      writeFileSync(join(artifact, `darkband-relay-${tag}-${platform}.tar.gz`), platform);
+    }
+  }
   const stubs = `
     gh() {
       case "$1 $2" in
@@ -135,12 +171,23 @@ test('release draft requires verified CLI and relay archives', { skip: process.p
     sha256sum() { printf '%s\\n' "$@"; }
   `;
   function draft(reject: string) {
+    rmSync(join(cwd, 'release'), { recursive: true, force: true });
     return spawnSync('bash', ['-eo', 'pipefail', '-c', stubs + script], {
       cwd, encoding: 'utf8',
       env: { PATH: '/usr/bin:/bin', GITHUB_REPOSITORY: 'example/darkband', GITHUB_REF_NAME: tag,
         GITHUB_REF: `refs/tags/${tag}`, GITHUB_SHA: 'a'.repeat(40), reject },
     });
   }
+  const macos = join(cwd, 'artifacts/macos-arm64');
+  const macosArchive = join(macos, `darkband-${tag}-macos-arm64.tar.gz`);
+  const substitutedArchive = join(macos, `darkband-${tag}-linux-x64.tar.gz`);
+  rmSync(macosArchive);
+  writeFileSync(substitutedArchive, 'foreign');
+  const substituted = draft('');
+  assert.equal(substituted.status, 1);
+  assert.doesNotMatch(substituted.stdout, /release create/);
+  rmSync(substitutedArchive);
+  writeFileSync(macosArchive, 'macos-arm64');
   const failed = draft(archives.at(-1)!);
   assert.equal(failed.status, 1);
   assert.doesNotMatch(failed.stdout, /release create/);
@@ -152,7 +199,7 @@ test('release draft requires verified CLI and relay archives', { skip: process.p
     '--signer-workflow', 'example/darkband/.github/workflows/release.yml',
     '--source-ref', `refs/tags/${tag}`, '--source-digest', 'a'.repeat(40), '--deny-self-hosted-runners',
   ]));
-  assert.deepEqual(readFileSync(join(cwd, 'SHA256SUMS'), 'utf8').trim().split('\n'), archives);
+  assert.deepEqual(readFileSync(join(cwd, 'release/SHA256SUMS'), 'utf8').trim().split('\n'), archives);
   assert.ok(result.stdout.includes(`release create ${tag} ${archives.join(' ')} SHA256SUMS `));
   assert.match(result.stdout, / --draft /);
 });
