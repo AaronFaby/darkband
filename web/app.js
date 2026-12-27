@@ -3789,6 +3789,7 @@ $('close-search').addEventListener('click', () => openSearch(false));
 if (window.visualViewport) {
   const fitKeyboard = () => {
     const { height, offsetTop, pageTop, scale } = window.visualViewport;
+    if (height <= 0) return; // Safari can report a negative height mid-rotation.
     const style = document.documentElement.style;
     const clipped = scale === 1 && (height < window.innerHeight - 1 || offsetTop > 0);
     style.setProperty('--inbox-height', clipped ? height + 'px' : '');

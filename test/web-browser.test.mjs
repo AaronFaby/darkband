@@ -1986,6 +1986,10 @@ async function checkMobileKeyboard(t, page) {
   assert.ok(await input.evaluate(fits));
   await resize(220, 0, 1);
   assert.ok(await input.evaluate(fits));
+  for (const height of [-20, 0]) {
+    await resize(height, 20, 1);
+    assert.equal((await page.locator('#app').boundingBox()).height, 220);
+  }
   await resize(380, 20, 1);
 
   await page.evaluate(() => {
@@ -2061,6 +2065,9 @@ async function checkLandscapeTask(t, page) {
     assert.ok(x >= 0 && x + width <= 844 && y >= 0 && y + height <= 326, `${control} should fit in landscape`);
   }
   const thread = page.locator('#thread');
+  const detailBox = await detail.boundingBox();
+  const threadBox = await thread.boundingBox();
+  assert.ok(detailBox.x + detailBox.width <= threadBox.x, 'Task details should sit beside the thread in landscape');
   const message = thread.getByText(description, { exact: true });
   assert.ok(await message.evaluate(node => {
     const viewport = node.closest('#thread').getBoundingClientRect();
@@ -3716,7 +3723,19 @@ test('touch message actions sheet preserves message state and restores focus', {
   await action('Reply').tap();
   assert.equal(await draft.evaluate(node => node === document.activeElement), true);
   await draft.fill('A reply from the touch inbox');
-  await page.locator('#send').tap();
+  await page.setViewportSize({ width: 375, height: 360 });
+  const send = page.locator('#send');
+  const quote = page.locator('#reply-draft .reply-quote');
+  await quote.getByText(original, { exact: true }).waitFor();
+  assert.equal(await page.locator('#send-label').isVisible(), false);
+  for (const control of [quote, page.locator('#composer'), draft, send]) {
+    const { x, y, width, height } = await control.boundingBox();
+    assert.ok(x >= 0 && x + width <= 375 && y >= 0 && y + height <= 360, `${control} should fit in the short touch inbox`);
+  }
+  const sendBox = await send.boundingBox();
+  assert.ok(sendBox.width >= 44 && sendBox.height >= 44);
+  await send.tap();
+  await page.setViewportSize({ width: 320, height: 760 });
   await message.getByRole('button', { name: '1 reply', exact: true }).waitFor();
   assert.equal(await controls.isVisible(), false);
   await toggle.tap();
