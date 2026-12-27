@@ -289,9 +289,9 @@ can interrupt connections. Keep other deployers paused until the version,
 health and web inbox fingerprint checks pass.
 
 After an upgrade or rollback, a Cloudflare edge can briefly serve the
-previous version. Starting in alpha.12, the CLI checks immediately,
-then waits 1, 2, 4, 4 and 4 seconds between checks, followed by up to five
-more checks 15 seconds apart. Requests add to the 90 seconds of scheduled
+previous version. In alpha.11, the CLI checked immediately, then waited
+1, 2, 4, 4 and 4 seconds between checks. Alpha.12 adds up to five more
+checks 15 seconds apart. Requests add to the 90 seconds of scheduled
 waits. A wrong inbox fingerprint stops verification immediately. On a
 timeout, check the active deployment and `/health` before retrying.
 The switch may already have succeeded.

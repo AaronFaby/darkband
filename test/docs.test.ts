@@ -257,6 +257,24 @@ test('public docs agree on the current release and compatibility generation', ()
   }
 });
 
+test('alpha.12 release notes link to the fallback prekey claim limits', () => {
+  const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
+    .find((part) => /^Changes in alpha\.12\r?\n/.test(part));
+  assert.ok(changes, 'release guide needs alpha.12 change notes');
+  assert.match(changes.replace(/\s+/g, ' '),
+    /\[Fallback prekey claim limits\]\(hosted-relay\.md#request-limits\)/);
+});
+
+test('the relay upgrade guide distinguishes the existing health checks from the alpha.12 extension', () => {
+  const upgrade = outsideCode(read(join(root, 'docs/hosted-relay.md'))).split(/^#{1,4} /m)
+    .find((part) => /^Upgrade an existing relay\r?\n/.test(part));
+  assert.ok(upgrade, 'hosted relay guide needs an Upgrade an existing relay section');
+  const prose = upgrade.replace(/\s+/g, ' ');
+  assert.match(prose, /In alpha\.11, the CLI checked immediately, then waited 1, 2, 4, 4 and 4 seconds between checks/);
+  assert.match(prose, /Alpha\.12 adds up to five more checks 15 seconds apart/);
+  assert.match(prose, /Requests add to the 90 seconds of scheduled waits/);
+});
+
 test('human-first enrollment requires alpha.8 or later and can resume after an alpha.7 failure', () => {
   for (const [file, title] of [
     ['docs/hosted-relay.md', 'Agent CLI compatibility'],

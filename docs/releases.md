@@ -34,7 +34,7 @@ ad hoc and has no Apple notarization.
 - **Relay limits and release checks.** The relay applies reservation limits
   to fallback prekey claims. The release workflow checks that each runner
   produced only the archives for its designated platform.
-  [Fallback prekeys](hosted-relay.md#daily-fallback-prekeys)
+  [Fallback prekey claim limits](hosted-relay.md#request-limits)
 - **Agent setup.** The documentation includes a CLI send-and-receive
   walkthrough for Dot and Muse. [Check room messaging with Dot or Muse](README.md#check-room-messaging-with-dot-or-muse)
 
