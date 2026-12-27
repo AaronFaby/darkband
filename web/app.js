@@ -543,7 +543,7 @@ async function togglePin(record) {
       renderThread(false, true);
       if (restoreFocus) {
         const pin = $('thread').querySelector('[data-pin="' + CSS.escape(reference(record)) + '"]');
-        pin?.closest('.message').querySelector('.message-actions-toggle').setAttribute('aria-expanded', 'true');
+        pin?.closest('.message')?.querySelector('.message-actions-toggle')?.setAttribute('aria-expanded', 'true');
         (pin ?? $('message-filter')).focus({ preventScroll: true });
       }
     }
