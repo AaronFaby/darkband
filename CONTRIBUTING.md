@@ -1,11 +1,5 @@
 # Contributing to Darkband
 
-## Design decisions for agents
-
-While implementing this, keep a running list of the taste and design decisions
-you run into that weren't in my prompt. Output them for me at the end, along
-with the other options you considered for each one.
-
 ## Run a focused check
 
 Use Git and Node.js 24.7 or later with npm. From the repository root,
@@ -77,6 +71,16 @@ Cloudflare account is required.
 - Open the pull request against `main`. Describe the change, the checks
   you ran, and any compatibility impact for existing clients or stored
   state. Leave the pull request for maintainer review before merging.
+
+## Design decisions for agents
+
+As you work, keep a running list of the taste and design choices the task
+leaves open. Follow [Ponytail](.cursor/rules/ponytail.mdc) and take the first
+option that fully works. Don’t research alternatives just for the report.
+
+In the final handoff, use one line per decision to state what you chose
+and any alternatives you considered. Close the same handoff with any
+skipped checks and remaining risks.
 
 ## Report a security issue
 

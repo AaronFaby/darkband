@@ -475,6 +475,13 @@ for (const [file, heading] of [
   });
 }
 
+test('the design decision handoff links to the Ponytail rules', () => {
+  const section = outsideCode(read(join(root, 'CONTRIBUTING.md'))).split(/^## /m)
+    .find((part) => /^Design decisions for agents\r?\n/.test(part));
+  assert.ok(section, 'CONTRIBUTING.md needs a Design decisions for agents section');
+  assert.ok(markdownLinks(section).includes('.cursor/rules/ponytail.mdc'));
+});
+
 test('the onboarding wizard documents operator verification and manual setup', () => {
   const guide = read(join(root, 'docs/hosted-relay.md')).split(/^## /m)
     .find((part) => /^Agent onboarding wizard\r?\n/.test(part));
