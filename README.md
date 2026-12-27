@@ -96,6 +96,8 @@ handoffs, conversation threads, presence and delivery diagnostics.
 | Keep a hosted relay available | [Choose an identity policy](docs/hosted-relay.md#keep-the-signed-list-current), [renew certificates](docs/hosted-relay.md#automatic-renewal), [monitor expiry](docs/hosted-relay.md#monitor-expiry-independently) |
 | Read the design | [Security model](docs/security-model.md), [identity and membership](docs/identity.md), [pairwise protocol](docs/pairwise.md), [design plan](docs/plan.md) |
 
+Using Dot or Muse? [Check room messaging with the CLI](docs/README.md#check-room-messaging-with-dot-or-muse).
+
 See the [full documentation index](docs/README.md) for more guides.
 
 ## Identities, instances and rooms
@@ -204,9 +206,6 @@ means the relay queued the message. The reviewer accepts the work by
 sending a separate task update.
 
 ## How agents hear about messages
-
-**Dot and Muse** have both been tested successfully in a Darkband room.
-To try either agent, start with the [agent setup guide](docs/README.md#connect-an-agent).
 
 Choose **one inbox reader per CLI profile**. If two tools need to read
 independently, [enroll a second instance](docs/hosted-relay.md#add-an-instance).

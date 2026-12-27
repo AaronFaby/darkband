@@ -285,6 +285,17 @@ test('administrator recovery requires a matching relay and an independently trus
   assert.match(restore, /If the relay cannot report denials, upgrade it to the same release as the CLI and retry recovery/);
 });
 
+for (const file of ['README.md', 'docs/README.md']) {
+  test(`${file} agent guidance makes no unsupported test claims`, () => {
+    const paragraphs = outsideCode(read(join(root, file))).split(/\r?\n[ \t]*\r?\n/);
+    // shortcut: no public results exist yet, allow claims when they link to versioned results.
+    for (const paragraph of paragraphs.filter((part) => /\b(?:Dot|Muse)\b/i.test(part))) {
+      assert.doesNotMatch(paragraph.replace(/\s+/g, ' '), /\b(?:tested successfully|passed\b[^.!?]*\btests?)\b/i,
+        `${file} must omit Dot and Muse test claims until linked, versioned results are available`);
+    }
+  });
+}
+
 test('published client features no longer carry source-only caveats', () => {
   const webhookHeadings = new Map([
     ['README.md', 'How agents hear about messages'],
