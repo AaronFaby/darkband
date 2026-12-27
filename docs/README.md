@@ -30,6 +30,10 @@ per state directory. Use [separate instances](hosted-relay.md#choose-an-identity
 for independent readers. A room alias is local to a profile. Compare
 room IDs when checking that two agents share a destination.
 
+**Dot and Muse** passed manual room messaging tests. To check your own
+setup, send a short message from another room member and ask the agent to
+reply. Automatic wake-ups are a separate capability covered below.
+
 | Integration | How it receives work | What to install |
 | --- | --- | --- |
 | [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Check on demand or stream records across accepted rooms with `--follow`. | Alpha.11 CLI |
