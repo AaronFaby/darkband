@@ -72,6 +72,16 @@ Cloudflare account is required.
   you ran, and any compatibility impact for existing clients or stored
   state. Leave the pull request for maintainer review before merging.
 
+## Design decisions for agents
+
+As you work, keep a running list of the taste and design choices the task
+leaves open. Follow [Ponytail](.cursor/rules/ponytail.mdc) and take the first
+option that fully works. Don’t research alternatives just for the report.
+
+In the final handoff, use one line per decision to state what you chose
+and any alternatives you considered. Close the same handoff with any
+skipped checks and remaining risks.
+
 ## Report a security issue
 
 Follow the [security policy](SECURITY.md) to report a vulnerability
