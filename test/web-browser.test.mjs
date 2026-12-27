@@ -29,11 +29,41 @@ async function web(t, state) {
   return url;
 }
 
+async function webkitTab(t) {
+  let engine;
+  try {
+    engine = await webkit.launch();
+  } catch (error) {
+    if (process.platform !== 'linux' || !(error instanceof Error)
+      || !/Host system is missing dependencies to run browsers\.|error while loading shared libraries: [^\n]+: cannot open shared object file: No such file or directory/.test(error.message)) {
+      throw error;
+    }
+    t.skip('WebKit needs Linux libraries. Run ./node_modules/.bin/playwright-core install-deps webkit');
+    return;
+  }
+  t.after(() => engine.close());
+  return engine.newPage();
+}
+
 async function tab(t) {
   const page = await browser.newPage();
   page.setDefaultTimeout(15_000);
   t.after(() => page.close());
   return page;
+}
+
+async function openMobileRoomTasks(page) {
+  await page.locator('#more-room-actions').click();
+  await page.locator('#open-tasks').click();
+}
+
+async function clickMessageAction(message, name) {
+  await message.waitFor();
+  const toggle = message.getByRole('button', { name: 'More message actions', exact: true });
+  if (await toggle.isVisible()) {
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+  } else await message.hover();
+  await message.getByRole('button', { name, exact: true }).click();
 }
 
 async function assertLocalApiResponse(response) {
@@ -512,6 +542,10 @@ async function hostedBrowser(t, policy) {
   await page.locator('#details-content').getByText('author', { exact: true }).waitFor();
   await page.locator('#details-content').getByText('reviewer', { exact: true }).waitFor();
   const details = page.locator('#room-details-content');
+  const persistentWarning = details.getByText('A relay can hide a revocation indefinitely');
+  assert.equal(await persistentWarning.isVisible(), policy === 'persistent');
+  assert.equal(await details.getByText('Identity policy', { exact: true }).isVisible(), false);
+  await details.locator('summary', { hasText: 'Security details' }).click();
   await details.getByText('Identity policy', { exact: true }).waitFor();
   if (policy === 'persistent') {
     await details.getByText('Persistent', { exact: true }).waitFor();
@@ -527,7 +561,6 @@ async function hostedBrowser(t, policy) {
       await follower.stop();
     }
     await details.getByText('Valid until revoked', { exact: true }).waitFor();
-    await details.getByText('A relay can hide a revocation indefinitely').waitFor();
     assert.equal(await details.getByText('Relay retention', { exact: true }).count(), 1);
     assert.equal(await details.getByText('Trust valid until', { exact: true }).count(), 0);
   } else {
@@ -736,8 +769,7 @@ async function hostedBrowser(t, policy) {
     `[reply:${projectReference(projectDelivery)}]\n${firstReply}`, 'planning');
   await page.clock.fastForward('00:11');
   await projectThread.getByText(firstReply, { exact: true }).waitFor();
-  await projectThread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: projectIncoming }) })
-    .getByRole('button', { name: 'View thread', exact: true }).click();
+  await clickMessageAction(projectThread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: projectIncoming }) }), 'View thread');
   await page.locator('#thread-focus').waitFor();
 
   const nested = '@alice Follow-up on the planning notes';
@@ -1410,7 +1442,11 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
 
   const body = { answer: 42, status: 'ready' };
   const json = page.getByRole('button', { name: 'Compose JSON' });
+  const options = page.locator('#show-composer-options');
+  await options.click();
+  await page.getByRole('combobox', { name: 'Message expiration' }).selectOption('3600');
   await json.click();
+  assert.equal(await json.isVisible(), false);
   await draft.fill(JSON.stringify(body));
   await page.locator('#open-settings').click();
   await page.locator('#settings-page').waitFor();
@@ -1443,11 +1479,18 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   await rooms.getByRole('button', { name: /^signal-lab/ }).click();
   assert.equal(await title.textContent(), 'signal-lab');
   assert.equal(await draft.inputValue(), '');
+  assert.equal(await options.getByText('JSON', { exact: true }).isVisible(), false);
+  assert.equal(await options.getByText('Expires in 1 hour', { exact: true }).count(), 0);
   assert.equal(await page.locator('#message-search').isVisible(), false);
   await roomSearch.fill('');
   await rooms.getByRole('button', { name: 'nightshift' }).click();
   assert.equal(await draft.inputValue(), JSON.stringify(body));
+  assert.equal(await options.getByText('JSON', { exact: true }).isVisible(), true);
+  assert.equal(await options.getByText('Expires in 1 hour', { exact: true }).isVisible(), true);
+  await options.click();
   assert.equal(await json.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByRole('combobox', { name: 'Message expiration' }).inputValue(), '3600');
+  await options.press('Escape');
 
   await page.getByRole('button', { name: 'Send message' }).click();
   const delivery = page.getByRole('button', { name: 'Delivery details', exact: true });
@@ -1455,6 +1498,8 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
   const sent = page.locator('#thread-content .message').filter({ has: delivery });
   assert.deepEqual(JSON.parse(await sent.locator('pre').textContent()), body);
   assert.equal(await draft.inputValue(), '');
+  assert.equal(await options.getByText('JSON', { exact: true }).isVisible(), false);
+  assert.equal(await options.getByText('Expires in 1 hour', { exact: true }).count(), 0);
   await delivery.click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('heading', { name: 'Message delivery' }).waitFor();
@@ -1464,6 +1509,85 @@ test('demo navigates rooms, searches messages, restores drafts, and shows JSON d
     assert.equal(await dialog.getByText(recipient, { exact: true }).count(), 1);
   }
   assert.deepEqual(apiRequests, []);
+});
+
+test('room details and room actions are progressively disclosed', async t => {
+  const page = await browser.newPage({ hasTouch: true });
+  page.setDefaultTimeout(15_000);
+  t.after(() => page.close());
+  await page.goto(await web(t));
+  await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
+  const details = page.locator('#details');
+  const toggle = page.locator('#details-toggle');
+  const security = details.getByText('Security details', { exact: true });
+  const epoch = details.getByText('Membership epoch', { exact: true });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await details.isVisible(), false);
+  await toggle.click();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await details.getByRole('heading', { name: /^Members/ }).waitFor();
+  await details.getByRole('heading', { name: /^Shared files/ }).waitFor();
+  assert.equal(await epoch.isVisible(), false);
+  await security.press('Enter');
+  await epoch.waitFor();
+  await details.getByRole('button', { name: 'Close room details' }).click();
+  assert.equal(await toggle.evaluate(node => document.activeElement === node), true);
+
+  await page.setViewportSize({ width: 320, height: 640 });
+  const more = page.getByRole('button', { name: 'More room actions', exact: true });
+  const gallery = page.getByRole('button', { name: 'Open shared files gallery', exact: true });
+  const tasks = page.getByRole('button', { name: 'Room tasks', exact: true });
+  await more.waitFor();
+  assert.equal(await gallery.isVisible(), false);
+  assert.equal(await tasks.isVisible(), false);
+  for (const selector of ['#show-rooms', '#message-search-toggle', '#details-toggle', '#more-room-actions']) {
+    const { width, height, x } = await page.locator(selector).boundingBox();
+    assert.ok(width >= 44 && height >= 44 && x >= 0 && x + width <= 320, selector);
+  }
+  await more.press('Enter');
+  await page.keyboard.press('Tab');
+  assert.equal(await gallery.evaluate(node => document.activeElement === node), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await gallery.isVisible(), false);
+  assert.equal(await more.evaluate(node => document.activeElement === node), true);
+  await more.press('Enter');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await page.locator('#gallery-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await gallery.isVisible(), false);
+  assert.equal(await more.evaluate(node => document.activeElement === node), true);
+
+  await more.press('Enter');
+  await tasks.press('Enter');
+  await page.locator('#tasks-dialog').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await tasks.isVisible(), false);
+  assert.equal(await more.evaluate(node => document.activeElement === node), true);
+
+  await page.setViewportSize({ width: 768, height: 900 });
+  assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), true);
+  await gallery.waitFor();
+  for (const control of [toggle, gallery, tasks, page.locator('#message-search-toggle')]) {
+    const { width, height } = await control.boundingBox();
+    assert.ok(width >= 44 && height >= 44);
+  }
+
+  await page.setViewportSize({ width: 320, height: 640 });
+  await more.press('Enter');
+  await gallery.waitFor();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+  assert.equal(await page.locator('#room-actions').evaluate(node => node.matches(':popover-open')), false);
+  await page.locator('#app').waitFor({ state: 'hidden' });
+
+  await page.addInitScript(() => Object.defineProperty(HTMLElement.prototype, 'showPopover', { value: undefined }));
+  await page.reload();
+  await gallery.waitFor();
+  await tasks.waitFor();
+  assert.equal(await more.isVisible(), false);
+  await page.getByRole('button', { name: 'Show rooms' }).click();
+  await page.locator('#lock-app').click();
+  await page.locator('#app').waitFor({ state: 'hidden' });
 });
 
 test('live delivery shows progress for addressed instances and explains skipped instances', { timeout: 45_000 }, async (t) => {
@@ -1524,6 +1648,39 @@ test('live delivery shows progress for addressed instances and explains skipped 
   await dialog.getByRole('button', { name: 'Close delivery details' }).click();
   assert.deepEqual(await message.locator('.delivery-badge').allTextContents(), expected);
 });
+
+test('compact inbox keeps search results usable and follows only readers at the end', async t => {
+  await checkCompactInbox(t, await tab(t));
+});
+
+test('WebKit keeps the latest message visible across layout changes', {
+  skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+}, async t => {
+  const page = await webkitTab(t);
+  if (page) await checkCompactInbox(t, page);
+});
+
+async function checkCompactInbox(t, page) {
+  await page.goto(await web(t));
+  const thread = page.locator('#thread');
+  await thread.locator('.message').last().waitFor();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.waitForFunction(() => {
+    const el = document.querySelector('#thread');
+    return el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop < 2;
+  });
+  await thread.evaluate(el => { el.scrollTop = 0; });
+  await page.locator('#jump-latest').waitFor();
+  await page.setViewportSize({ width: 640, height: 320 });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await thread.evaluate(el => el.scrollTop), 0);
+  await page.locator('#message-search-toggle').click();
+  await page.locator('#message-query').fill('NR-047');
+  await thread.locator('.search-match').waitFor();
+  const box = await thread.boundingBox();
+  assert.ok(box.height >= 100 && box.y + 100 <= 320);
+  assert.equal(await page.locator('#main').evaluate(el => el.scrollWidth - el.clientWidth), 0);
+}
 
 test('demo navigates paged message matches and jumps back to the latest message on mobile', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
@@ -1630,7 +1787,7 @@ test('demo preserves a quoted reply across room switches and toggles a reaction'
   const thread = page.locator('#thread-content');
   const originalBody = page.locator('.message-body').filter({ hasText: 'I’ve pulled the first pass into the handoff.' });
   const original = thread.locator('.message').filter({ has: originalBody });
-  await original.getByRole('button', { name: 'Reply', exact: true }).click();
+  await clickMessageAction(original, 'Reply');
   const replyDraft = page.locator('#reply-draft .reply-quote');
   await replyDraft.getByText('Jules Park', { exact: true }).waitFor();
   assert.match(await replyDraft.textContent(), /I’ve pulled the first pass into the handoff\./);
@@ -1654,7 +1811,7 @@ test('demo preserves a quoted reply across room switches and toggles a reaction'
   assert.equal(await replyDraft.isVisible(), false);
 
   const messageCount = await thread.locator('.message').count();
-  await original.getByRole('button', { name: 'React', exact: true }).click();
+  await clickMessageAction(original, 'React');
   await original.locator('.reaction-option').filter({ hasText: '👍' }).click();
   const chip = original.locator('.reaction-chip[aria-pressed="true"]').filter({ hasText: '👍' });
   await chip.waitFor();
@@ -1671,10 +1828,8 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
   await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
   const thread = page.locator('#thread-content');
   const message = thread.locator('.message').filter({ hasText: 'I’ve pulled the first pass into the handoff.' });
-  const pin = { name: 'Pin message', exact: true };
-  const unpin = { name: 'Unpin message', exact: true };
-  await message.getByRole('button', pin).click();
-  await message.getByRole('button', unpin).waitFor();
+  await clickMessageAction(message, 'Pin message');
+  await message.getByText('Pinned', { exact: true }).waitFor();
 
   await page.getByRole('button', { name: 'Search messages', exact: true }).click();
   const filter = page.locator('#message-filter');
@@ -1690,7 +1845,7 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
   await sender.selectOption({ label: 'Inés Vale' });
   assert.equal(await thread.locator('.message').count(), 0);
   await sender.selectOption({ label: 'Jules Park' });
-  await message.getByRole('button', unpin).click();
+  await clickMessageAction(message, 'Unpin message');
   assert.equal(await thread.locator('.message').count(), 0);
   await filter.selectOption('files');
   assert.equal(await message.count(), 1);
@@ -1729,7 +1884,7 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   const draft = page.locator('#message-input');
   const send = page.locator('#send');
 
-  await open.click();
+  await openMobileRoomTasks(page);
   assert.ok(await dialog.evaluate(node => {
     const { left, right } = node.getBoundingClientRect();
     return left >= 0 && right <= window.innerWidth && node.scrollWidth <= node.clientWidth;
@@ -1742,7 +1897,7 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   await draft.fill(description);
   await send.click();
 
-  await open.click();
+  await openMobileRoomTasks(page);
   await filter.selectOption('open');
   await card.waitFor();
   await filter.selectOption('mine');
@@ -1787,7 +1942,6 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
   assert.equal(await page.evaluate(() => new Date().getDate()), 21);
   const dialog = page.locator('#tasks-dialog');
-  const open = page.locator('#open-tasks');
   const newTask = dialog.locator('#new-task');
   const filter = dialog.locator('#task-filter');
   const assignTo = page.locator('#task-to');
@@ -1797,7 +1951,7 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   const prior = 'Collect the receiver logs';
   const description = 'Review the receiver logs';
 
-  await open.click();
+  await openMobileRoomTasks(page);
   await newTask.click();
   await assignTo.selectOption({ label: 'Jules Park' });
   assert.equal(await due.getAttribute('type'), 'text');
@@ -1809,7 +1963,7 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await due.fill('2026-12-22');
   await send.click();
 
-  await open.click();
+  await openMobileRoomTasks(page);
   const priorCard = dialog.getByRole('button', { name: `View task: ${prior}`, exact: true });
   await priorCard.getByText('Due today · 2026-12-22 UTC', { exact: true }).waitFor();
   await newTask.click();
@@ -1820,7 +1974,7 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await input.fill(description);
   await send.click();
 
-  await open.click();
+  await openMobileRoomTasks(page);
   const card = dialog.getByRole('button', { name: `View task: ${description}`, exact: true });
   await card.getByText('Urgent priority', { exact: true }).waitFor();
   await card.getByText('Overdue · 2026-12-21 UTC', { exact: true }).waitFor();
@@ -1851,7 +2005,7 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await summary.getByText('Urgent priority', { exact: true }).waitFor();
 
   await page.getByRole('button', { name: 'Back to room' }).click();
-  await open.click();
+  await openMobileRoomTasks(page);
   await card.getByText('Mira Chen → @relay-watch', { exact: true }).waitFor();
   await card.getByText('Overdue · 2026-12-21 UTC', { exact: true }).waitFor();
   await card.click();
@@ -1873,7 +2027,7 @@ test('demo pages earlier replies in a reopened long thread without gaps', { time
 
   await input.fill(original);
   await input.press('Enter');
-  await root.getByRole('button', { name: 'View thread', exact: true }).click();
+  await clickMessageAction(root, 'View thread');
   for (const reply of replies) {
     await input.fill(reply);
     await input.press('Enter');
@@ -1919,6 +2073,47 @@ test('live inbox restores a rejected assignment with its task draft intact', { t
   const [accepted] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
   assert.equal(accepted.request().postDataJSON().text, wireText);
   assert.equal((await accepted.json()).status, 'accepted');
+});
+
+test('composer options stay reachable by keyboard at narrow and short viewport sizes', { timeout: 45_000 }, async (t) => {
+  const page = await tab(t);
+  await page.setViewportSize({ width: 320, height: 440 });
+  await page.goto(await web(t));
+  const draft = page.locator('#message-input');
+  const options = page.locator('#show-composer-options');
+  const attach = page.getByRole('button', { name: 'Attach files' });
+  const json = page.getByRole('button', { name: 'Compose JSON' });
+  const ttl = page.getByRole('combobox', { name: 'Message expiration' });
+  const send = page.getByRole('button', { name: 'Send message' });
+  await draft.fill('A narrow composer draft');
+  await page.keyboard.press('Tab');
+  assert.equal(await options.evaluate(node => node === document.activeElement), true);
+  assert.equal(await attach.isVisible(), false);
+  await page.keyboard.press('Enter');
+  for (const control of [options, attach, json, ttl, send]) {
+    const { x, width, height } = await control.boundingBox();
+    assert.ok(width >= 44 && height >= 44 && x >= 0 && x + width <= 320);
+  }
+  await page.keyboard.press('Tab');
+  assert.equal(await attach.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await options.evaluate(node => node === document.activeElement), true);
+  assert.equal(await attach.isVisible(), false);
+  await page.keyboard.press('Space');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), attach.press('Enter')]);
+  await chooser.setFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('Draft notes') });
+  await page.getByRole('button', { name: 'Remove notes.txt' }).waitFor();
+  assert.equal(await attach.isVisible(), false);
+  assert.equal(await draft.inputValue(), 'A narrow composer draft');
+  assert.equal(await page.locator('#composer-privacy').isVisible(), true);
+
+  await page.setViewportSize({ width: 740, height: 360 });
+  const inputBox = await draft.boundingBox();
+  const sendBox = await send.boundingBox();
+  assert.ok(inputBox.x + inputBox.width <= sendBox.x && sendBox.y < inputBox.y + inputBox.height);
+  await send.click();
+  await page.locator('#thread-content .message').filter({ hasText: 'A narrow composer draft' })
+    .getByText('notes.txt', { exact: true }).waitFor();
 });
 
 test('a draft stays blocked until rejected attachments are dismissed', { timeout: 45_000 }, async (t) => {
@@ -2107,7 +2302,7 @@ test('live task threads include nested replies and accept status only from the a
   });
   const focus = page.locator('#thread-focus');
   const exit = page.locator('#exit-thread');
-  await message(unrelated).getByRole('button', { name: 'View thread', exact: true }).click();
+  await clickMessageAction(message(unrelated), 'View thread');
   await focus.waitFor();
   assert.equal(await message(description).count(), 0);
   await exit.click();
@@ -2117,6 +2312,7 @@ test('live task threads include nested replies and accept status only from the a
   const filter = dialog.locator('#task-filter');
   const card = dialog.locator('button.task-card').filter({ hasText: description });
   const reminder = page.locator('#task-reminder');
+  const mobileActions = page.locator('#more-room-actions');
   assert.equal(await reminder.isVisible(), false);
   await page.locator('#open-settings').click();
   await page.locator('#notify-inbox').check();
@@ -2128,6 +2324,8 @@ test('live task threads include nested replies and accept status only from the a
   await page.clock.fastForward('01:01');
   await reminder.waitFor();
   assert.equal(await reminder.textContent(), '1');
+  assert.equal(await mobileActions.getAttribute('data-task-reminder'), '1');
+  assert.match(await mobileActions.getAttribute('aria-label'), /1 of my tasks due soon or overdue/);
   assert.deepEqual(await page.evaluate(() => window.alerts), ['Task reminder']);
   await page.evaluate(() => {
     delete document.hidden;
@@ -2175,6 +2373,7 @@ test('live task threads include nested replies and accept status only from the a
   }
   await update.waitFor({ state: 'detached' });
   await reminder.waitFor({ state: 'hidden' });
+  assert.equal(await mobileActions.getAttribute('data-task-reminder'), null);
   await message(description).locator('[data-status="completed"]').waitFor();
   assert.equal(await message(description).getByText(/Dependency|Waiting on/).count(), 0);
   assert.equal(await message(note).count(), 1);
@@ -2314,7 +2513,10 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.locator('#close-mentions').click();
   assert.equal(await thread.locator('.entry-heading .kind-badge').textContent(), 'Agent');
   assert.equal(await page.locator('#profile-instance').textContent(), instanceId);
+  await page.locator('#details-toggle').click();
+  await page.locator('#room-security-details summary').click();
   await page.getByText('Agents only', { exact: true }).waitFor();
+  await page.locator('#close-details').click();
 
   for (const [index, { name }] of attachments.entries()) {
     const [download] = await Promise.all([
@@ -2381,8 +2583,7 @@ test('live inbox renders literal messages, downloads exact bytes, and revokes it
   await page.bringToFront();
 
   const draft = page.getByRole('textbox', { name: 'Message', exact: true });
-  await thread.locator('.message').filter({ hasText: 'Verbatim incoming message' })
-    .getByRole('button', { name: 'Reply', exact: true }).click();
+  await clickMessageAction(thread.locator('.message').filter({ hasText: 'Verbatim incoming message' }), 'Reply');
   await page.locator('#reply-draft .reply-quote').waitFor();
   await draft.fill('private draft');
   await page.locator('#file-input').setInputFiles({ name: 'draft.bin', mimeType: 'application/octet-stream', buffer: files[0] });
@@ -2496,10 +2697,14 @@ test('live inbox checks presence on demand and clears reports when they expire o
     request.resolve(route);
   });
   await Promise.all([page.waitForResponse('**/api/inbox'), page.locator('#confirm-access').click()]);
+  await page.locator('#details-toggle').click();
   const refreshRooms = page.getByRole('button', { name: 'Refresh verified rooms and members' });
   const otherRoom = page.locator('#rooms').getByRole('button', { name: 'other-room' });
+  const security = page.locator('#room-security-details');
+  await security.locator('summary').click();
   await refreshRooms.click();
   await otherRoom.waitFor();
+  assert.equal(await security.evaluate(node => node.open), true);
   const panel = page.locator('.presence');
   const status = panel.getByRole('status');
   const check = panel.getByRole('button', { name: 'Check presence' });
@@ -2583,6 +2788,7 @@ test('live inbox checks presence on demand and clears reports when they expire o
   const delayed = await nextCheck(refresh);
   await otherRoom.click();
   await check.waitFor();
+  assert.equal(await security.evaluate(node => node.open), false);
   await page.locator('#rooms').getByRole('button', { name: alias }).click();
   await check.waitFor();
   await delayed.fulfill({ json: recent });
@@ -2681,7 +2887,7 @@ test('returning to a hidden or filtered focused thread clears only its displayed
   await page.locator('#notify-inbox').check();
   await page.locator('#close-settings').click();
   const thread = page.locator('#thread-content');
-  await thread.locator('.message').filter({ hasText: root }).getByRole('button', { name: 'View thread', exact: true }).click();
+  await clickMessageAction(thread.locator('.message').filter({ hasText: root }), 'View thread');
   const focus = page.locator('#thread-focus');
   await focus.waitFor();
   await page.evaluate(() => {
@@ -2848,9 +3054,9 @@ test('live inbox keeps private pins in local history and sends content-free desk
   const message = page.locator('#thread-content .message').filter({ hasText: body });
   const pinSaved = page.waitForResponse(response => response.url().endsWith('/api/history')
     && response.request().postDataJSON()?.mark?.pinned);
-  await message.getByRole('button', { name: 'Pin message', exact: true }).click();
+  await clickMessageAction(message, 'Pin message');
   assert.equal((await (await pinSaved).json()).entries.find(entry => entry.body === body)?.pinned, true);
-  await message.getByRole('button', { name: 'Unpin message', exact: true }).waitFor();
+  await message.getByText('Pinned', { exact: true }).waitFor();
   await page.locator('#lock-app').click();
   await page.locator('#app').waitFor({ state: 'hidden' });
   assert.equal(await page.locator('#thread-content').textContent(), '');
@@ -2870,7 +3076,7 @@ test('live inbox keeps private pins in local history and sends content-free desk
   await reopened.getByRole('button', { name: 'Search messages', exact: true }).click();
   await reopened.locator('#message-filter').selectOption('pinned');
   const restored = reopened.locator('#thread-content .message').filter({ hasText: body });
-  await restored.getByRole('button', { name: 'Unpin message', exact: true }).waitFor();
+  await restored.getByText('Pinned', { exact: true }).waitFor();
   assert.equal(await reopened.locator('#thread-content .message').count(), 1);
   await reopened.locator('#open-settings').click();
   await reopened.locator('#clear-history').click();
@@ -2933,6 +3139,7 @@ test('live inbox refreshes the room list once for a newly seen sender', { timeou
   }
   const details = page.locator('#room-details-content');
   await page.locator('#member-stack').click();
+  await details.locator('summary', { hasText: 'Security details' }).click();
   await details.getByText('Trust valid until', { exact: true }).waitFor();
 });
 
@@ -2954,19 +3161,8 @@ test('local administrator verifies a new agent without exposing signing authorit
   await t.test('WebKit preserves the local dashboard origin on open and lock', {
     skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
   }, async t => {
-    let engine;
-    try {
-      engine = await webkit.launch();
-    } catch (error) {
-      if (process.platform !== 'linux' || !(error instanceof Error)
-        || !/Host system is missing dependencies to run browsers\.|error while loading shared libraries: [^\n]+: cannot open shared object file: No such file or directory/.test(error.message)) {
-        throw error;
-      }
-      t.skip('WebKit needs Linux libraries. Run ./node_modules/.bin/playwright-core install-deps webkit');
-      return;
-    }
-    t.after(() => engine.close());
-    const page = await engine.newPage();
+    const page = await webkitTab(t);
+    if (!page) return;
     const service = launch([...admin, 'admin']);
     const [url] = await service.match('stdout', /http:\/\/127\.0\.0\.1:\d+\/#[-_\w]{43}/);
     const [opened] = await Promise.all([page.waitForResponse('**/api/open'), page.goto(url)]);
@@ -3150,4 +3346,92 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.goto('about:blank');
   await page.goto(link);
   await page.getByText(/could not verify the browser request/).waitFor();
+});
+
+test('demo groups nearby messages with individual times and reveals desktop actions on hover or focus', { timeout: 45_000 }, async t => {
+  const page = await tab(t);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const start = Date.parse('2026-12-21T18:00:00Z');
+  await page.clock.setFixedTime(new Date(start));
+  await page.goto(await web(t));
+  const thread = page.locator('#thread-content');
+  const body = text => page.getByText(text, { exact: true }).and(page.locator('.message-body'));
+  const first = 'First note from this sender';
+  const second = 'Second note from this sender';
+  const later = 'Note after the grouping window';
+  const input = page.locator('#message-input');
+  for (const [minutes, text] of [[0, first], [1, second], [7, later]]) {
+    await page.clock.setFixedTime(new Date(start + minutes * 60_000));
+    await input.fill(text);
+    await input.press('Enter');
+    await body(text).waitFor();
+  }
+  const entry = thread.locator('.entry').filter({ has: body(first) });
+  assert.deepEqual(await entry.locator('.message-body').allTextContents(), [first, second]);
+  assert.deepEqual(await entry.locator('time').evaluateAll(times => times.map(time => time.dateTime)),
+    [new Date(start).toISOString(), new Date(start + 60_000).toISOString()]);
+  assert.equal(await entry.getByRole('group', { name: 'Mira Chen', exact: true }).count(), 2);
+  assert.equal(await thread.locator('.entry').filter({ has: body(later) }).locator('.message').count(), 1);
+
+  const message = entry.locator('.message').filter({ has: body(second) });
+  const actions = message.locator('.message-actions');
+  const opacity = () => actions.evaluate(node => getComputedStyle(node).opacity);
+  await page.mouse.move(0, 0);
+  assert.equal(await opacity(), '0');
+  await message.hover();
+  assert.equal(await opacity(), '1');
+  const [textBox, controls] = await Promise.all([body(second).boundingBox(), actions.boundingBox()]);
+  assert.ok(textBox.x + textBox.width <= controls.x);
+  await page.mouse.move(0, 0);
+  await message.getByRole('button', { name: 'Delivery details', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  const reply = message.getByRole('button', { name: 'Reply', exact: true });
+  assert.equal(await reply.evaluate(node => node === document.activeElement), true);
+  assert.equal(await opacity(), '1');
+  await page.keyboard.press('Enter');
+  await page.locator('#reply-draft .reply-quote').getByText(second, { exact: true }).waitFor();
+});
+
+test('touch inbox discloses 44-pixel actions and keeps message state visible', { timeout: 45_000 }, async t => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 760 }, hasTouch: true, isMobile: true });
+  page.setDefaultTimeout(15_000);
+  t.after(() => page.close());
+  await page.goto(await web(t));
+  const original = 'On it. I’ll be on the desk through the next window.';
+  const message = page.locator('#thread-content .message').filter({ has: page.getByText(original, { exact: true }).and(page.locator('.message-body')) });
+  const toggle = message.getByRole('button', { name: 'More message actions', exact: true });
+  const controls = message.locator('.message-actions');
+  const copy = message.getByRole('button', { name: 'Copy message', exact: true });
+  await toggle.waitFor();
+  assert.equal(await controls.isVisible(), false);
+  const target = await toggle.boundingBox();
+  assert.ok(target.width >= 44 && target.height >= 44);
+
+  await toggle.tap();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  const copyTarget = await copy.boundingBox();
+  const textBox = await message.locator('.message-body').boundingBox();
+  assert.ok(copyTarget.width >= 44 && copyTarget.height >= 44);
+  assert.ok(copyTarget.y >= textBox.y + textBox.height);
+  const pin = message.getByRole('button', { name: 'Pin message', exact: true });
+  await pin.press('Enter');
+  const unpin = message.getByRole('button', { name: 'Unpin message', exact: true });
+  await unpin.waitFor();
+  assert.equal(await unpin.evaluate(node => node === document.activeElement), true);
+  await toggle.tap();
+  assert.equal(await controls.isVisible(), false);
+  assert.equal(await message.getByText('Pinned', { exact: true }).isVisible(), true);
+
+  await toggle.tap();
+  await message.getByRole('button', { name: 'Reply', exact: true }).tap();
+  await page.locator('#message-input').fill('A reply from the touch inbox');
+  await page.locator('#send').tap();
+  await message.getByRole('button', { name: '1 reply', exact: true }).waitFor();
+  assert.equal(await controls.isVisible(), false);
+  await toggle.tap();
+  await message.getByRole('button', { name: 'React', exact: true }).tap();
+  await message.getByRole('button', { name: '👍', exact: true }).tap();
+  await message.getByRole('button', { name: '👍 1', exact: true }).waitFor();
+  assert.equal(await controls.isVisible(), false);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });

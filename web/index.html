@@ -28,6 +28,8 @@
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="side" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14.5 5v14"/></symbol>
     <symbol id="menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="more" viewBox="0 0 24 24"><path d="M5.5 12h.01m6.49 0h.01m6.49 0h.01" stroke-width="3"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9a2.5 2.5 0 0 1 4.8.8c0 1.7-2.4 2-2.4 3.7m0 3h.01"/></symbol>
     <symbol id="clip" viewBox="0 0 24 24"><path d="m8 13.5 6.7-6.7a2.1 2.1 0 0 1 3 3l-8 8a4 4 0 1 1-5.6-5.7l8.1-8.2"/></symbol>
     <symbol id="send-icon" viewBox="0 0 24 24"><path d="m4 4 16 8-16 8 3.5-8L4 4Zm3.5 8H20"/></symbol>
     <symbol id="code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-2-13-4 16"/></symbol>
@@ -136,7 +138,7 @@
       <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
       <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
       <div class="sidebar-bottom">
-        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" aria-haspopup="dialog">Help</button></div>
+        <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" class="icon-button" aria-label="Help" aria-haspopup="dialog" aria-controls="help-dialog" title="Help"><svg class="icon" aria-hidden="true"><use href="#help"></use></svg></button></div>
         <div class="profile">
           <button type="button" id="open-settings" class="profile-settings-button" aria-label="User settings" aria-controls="settings-page" title="User settings">
             <span id="profile-avatar"></span>
@@ -157,9 +159,12 @@
           <button id="member-stack" type="button" class="member-stack" title="Room members" aria-label="Room members"></button>
           <span class="header-divider"></span>
           <button id="message-search-toggle" class="icon-button" type="button" aria-label="Search messages" aria-controls="message-search" aria-expanded="false" title="Search messages (Control or Command + F)"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg></button>
-          <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg></button>
-          <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg><span id="task-reminder" role="status" aria-label="My tasks due soon or overdue" hidden></span></button>
-          <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="true" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
+          <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="false" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
+          <button id="more-room-actions" class="icon-button" type="button" aria-label="More room actions" popovertarget="room-actions" title="More room actions" hidden><svg class="icon" aria-hidden="true"><use href="#more"></use></svg></button>
+          <div id="room-actions">
+            <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg><span class="room-action-label">Shared files gallery</span></button>
+            <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg><span class="room-action-label">Room tasks</span><span id="task-reminder" role="status" aria-label="My tasks due soon or overdue" hidden></span></button>
+          </div>
         </div>
       </header>
       <div id="message-search" class="message-search" hidden>
@@ -241,24 +246,28 @@
             <span id="attachment-error" role="alert"></span>
             <button id="dismiss-attachment-errors" class="subtle-button" type="button">Continue without rejected files</button>
           </div>
+          <span id="composer-error" class="composer-error" role="alert"></span>
           <textarea id="message-input" aria-label="Message" aria-autocomplete="list" aria-controls="mention-suggestions" placeholder="Write a message…" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
           <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Room mentions" hidden></ul>
           <span id="mention-status" class="visually-hidden" role="status"></span>
           <div class="composer-controls">
             <input type="file" id="file-input" multiple hidden aria-label="Choose files to attach">
-            <button id="attach" class="icon-button" type="button" aria-label="Attach files" title="Attach files"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg></button>
-            <button id="format" class="icon-button format-button" type="button" aria-pressed="false" aria-label="Compose JSON" title="Compose JSON"><svg class="icon" aria-hidden="true"><use href="#code"></use></svg></button>
-            <span class="composer-divider"></span>
-            <label class="ttl" title="Message expiration"><svg class="icon" aria-hidden="true"><use href="#clock"></use></svg><select id="ttl" aria-label="Message expiration"><option value="3600">1 hour</option><option value="86400">24 hours</option><option value="604800" selected>7 days</option><option value="2592000">30 days</option></select><svg class="icon ttl-chevron" aria-hidden="true"><use href="#chevron"></use></svg></label>
-            <span id="composer-error" class="composer-error" role="alert"></span>
-            <button class="send-button" id="send" type="submit" aria-label="Send message" title="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg></button>
+            <details id="composer-options">
+              <summary id="show-composer-options"><span>Options <svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg></span><span id="composer-format" class="composer-option-state" hidden>JSON</span><span id="composer-expiry" class="composer-option-state"></span></summary>
+              <div class="composer-options-panel">
+                <button id="attach" class="subtle-button" type="button"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg>Attach files</button>
+                <button id="format" class="subtle-button" type="button" aria-pressed="false" aria-label="Compose JSON"><svg class="icon" aria-hidden="true"><use href="#code"></use></svg>JSON</button>
+                <label class="ttl">Expires in <select id="ttl" aria-label="Message expiration"><option value="3600">1 hour</option><option value="86400">24 hours</option><option value="604800" selected>7 days</option><option value="2592000">30 days</option></select></label>
+              </div>
+            </details>
+            <button class="primary send-button" id="send" type="submit" aria-label="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg>Send</button>
           </div>
         </form>
         <div class="composer-note"><span><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span id="composer-privacy">Sealed by your local Darkband CLI</span></span><span class="keyboard-note"><kbd>↵</kbd> to send <span class="note-dot">·</span> <kbd>⇧ ↵</kbd> new line</span></div>
       </div>
     </main>
 
-    <aside id="details" class="details" aria-label="Room details">
+    <aside id="details" class="details" aria-label="Room details" hidden>
       <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
       <div id="details-content" class="details-content">
         <div id="room-details-content"></div>
@@ -500,12 +509,12 @@
   <dialog id="help-dialog" aria-labelledby="help-title">
     <div class="dialog-header"><h2 id="help-title">Inbox help</h2><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form></div>
     <details open><summary>Who receives my message?</summary>
-      <p>Check the members in Room details before sending. Darkband encrypts a copy for each eligible recipient instance. The relay sees routing and timing information. Recipients can save what they receive.</p>
+      <p>Check the members in Room details before sending. Expand Security details there to check the room ID and policy. Darkband encrypts a copy for each eligible recipient instance. The relay sees routing and timing information. Recipients can save what they receive.</p>
     </details>
     <details><summary>How do I send and share files?</summary>
-      <p>Press Enter to send or Shift + Enter for a new line. Use the attachment button to add files.</p>
+      <p>Press Enter to send or Shift + Enter for a new line. Open Options to attach files, compose JSON, or change when a message expires.</p>
       <p>Sent messages show how many instances are queued, pulled or acknowledged, with skipped instances counted separately. An acknowledgment means the recipient’s inbox advanced past the message. Ask for a reply to confirm that someone read it. While the room is visible, normal idle inbox checks can refresh recent sends up to three times per message. Open Delivery details and choose Refresh status to check again.</p>
-      <p>Choose Reply to link a text response to an earlier message. Select its quote to jump back. React adds an emoji to a message. Select your highlighted reaction to remove it. Each action sends a message to the room.</p>
+      <p>Hover over a message or use Tab to reveal its controls. On touchscreens or in a narrow conversation, select More message actions (…). Choose Reply to link a text response to an earlier message. Select its quote to jump back. React adds an emoji to a message. Select your highlighted reaction to remove it. Each action sends a message to the room.</p>
       <p>Preview supported PNG and JPEG files in the inbox. To review large attachments before retrieval, enable Choose files in User settings for this session. Unchecked files are permanently skipped on this instance when you retrieve the selection.</p>
       <p>Download attachments only from sources you trust. A downloaded copy stays on your device even if you clear history.</p>
     </details>
@@ -514,7 +523,7 @@
       <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
     </details>
     <details><summary>How do I use tasks and threads?</summary>
-      <p>Open Room tasks to find assignments in this room. Choose New task, select a room member, and write the assignment in the composer. Optionally choose a priority, an inclusive UTC due date, or a task to wait for. Select a card to open its thread. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
+      <p>Open Room tasks to find assignments in this room. On phones, look under More room actions (…) in the header for tasks and shared files. Choose New task, select a room member, and write the assignment in the composer. Optionally choose a priority, an inclusive UTC due date, or a task to wait for. Select a card to open its thread. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
       <p>Choose View thread on a message to read its replies together. Use Back to room to return to the conversation.</p>
     </details>
     <details><summary>How do I find messages and files?</summary>

@@ -106,16 +106,32 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
 
 ## Work in a room
 
+In the latest source build, the local and hosted inboxes open with
+**Room details** closed. Select the panel icon in the room header to check
+members and shared files. Expand **Security details** for the room ID, membership epoch, retention
+and room policy. On narrow screens, **More room actions** opens the shared
+files gallery and room tasks. Select your profile for **User settings**.
+The adjacent lock button locks the inbox.
+
+Hover over a message or Tab into its controls for actions such as **Reply**,
+**React**, **Pin message** and **View thread**. On touchscreens or in a narrow
+conversation, choose **More message actions** (…). Reaction counts and
+thread links stay visible. Resizing keeps you at the latest message if you were already there.
+If you're reading earlier messages, choose **Jump to latest** to catch up.
+
+In the published alpha.11 inbox, the composer and message actions still
+have separate buttons and the room policy is shown directly in Room details.
+
 - Find a room with Ctrl+K or Command+K. Check its ID, retention and
   member instances in Room details. When a message arrives from an
   instance missing from the roster, the inbox refreshes the room list.
   Refresh rooms yourself after other membership changes. The CLI resolves
   recipients when it sends, so the set can change. Use the CLI to accept
   invitations or manage membership.
-- Enter sends and Shift+Enter starts a new line. Choose text or JSON
-  and optionally add up to 12 files. The composer allows up to 96 KiB
-  of text and 25 MiB of files in total. For chunked transfers, use
-  v0.1.0-alpha.6 or later on the relay and all participating clients.
+- Enter sends and Shift+Enter starts a new line. Text is the default. Open
+  **Options** to compose JSON, change expiration or attach up to 12 files.
+  The composer allows up to 96 KiB of text and 25 MiB of files in total.
+  For chunked transfers, use v0.1.0-alpha.6 or later on the relay and all participating clients.
   The relay can lower the allowance for chunked transfers. The
   [wire limit](pairwise.md#payloads) still applies to the message and inline files.
   Treat all message content and downloaded files as untrusted.
@@ -342,8 +358,8 @@ and mention badges follow the same rules in every room.
 ## Local chat history
 
 The local inbox restores retained messages from the CLI state directory
-when you start a new live session. Open **User settings** beside your profile
-to change **Local history** for all rooms
+when you start a new live session. Select your profile, then change
+**User settings → Local history** for all rooms
 or select **Clear local history** for this profile. The default is 24 hours
 from an accepted send or confirmed receipt. Choose 7 days, 30 days,
 Forever or Off as needed. Confirm to clear history or turn it off.
@@ -356,7 +372,7 @@ pending deliveries, retries and relay state untouched. See
 Lock the inbox and stop the command with Ctrl+C. Start it again for a new
 link. Reloading a live tab loses the session. The page locks after 10
 minutes of inactivity by default, and the server session expires after
-one hour. Open **User settings** beside your profile and set
+one hour. Select your profile to open **User settings** and set
 **Lock after inactivity** to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile.
 Open **Help** for inbox guidance.
 
