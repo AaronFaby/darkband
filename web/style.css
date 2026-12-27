@@ -370,11 +370,14 @@ button.reply-quote:hover { background: #2d2242; }
   @keyframes draft-in { from { opacity: 0; transform: translateY(3px); } }
 }
 
-@media (min-width: 601px) and (max-height: 500px) {
+@media (min-width: 601px) and (max-height: 500px), (max-height: 400px) and (pointer: coarse) {
   .composer:not(:has(#composer-options[open])) { display: grid; grid-template-columns: minmax(10ch, 1fr) minmax(0, max-content); align-items: center; }
   .composer > :is(#reply-draft, #task-draft, #attachment-issues, #chips, #composer-error, #task-options-error) { grid-column: 1 / -1; }
   .composer:not(:has(#composer-options[open])) .composer-controls { padding: 4px 7px 4px 0; }
   .composer textarea { max-height: 100px; }
+}
+@media (max-width: 600px) and (max-height: 400px) and (pointer: coarse) {
+  .composer:not(:has(#composer-options[open])) #send-label { display: none; }
 }
 
 .details { min-height: 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); }
@@ -758,12 +761,31 @@ dialog .guide-error { margin-top: 7px; color: #f5b2c7; }
 #task-context { overflow: auto; max-height: min(16rem, 30dvh); padding-bottom: 10px; overflow-wrap: anywhere; }
 #task-context p { margin: 4px 0; }
 #task-context strong { color: var(--accent); }
-.thread-panel { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 8rem; }
+.thread-panel { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 8rem; }
 #jump-latest { position: absolute; inset-inline-end: var(--gutter); bottom: 10px; display: flex; align-items: center; gap: 5px; font-size: var(--caption-size); border-color: #514268; box-shadow: 0 4px 16px #0a0912a0; }
 #jump-latest .icon { width: 15px; height: 15px; }
 
 /* Let oversized drafts scroll with the conversation instead of squeezing it away. */
-.main > :not(.thread-panel) { flex-shrink: 0; }
+.main > :not(.conversation), .thread-info, #thread-focus, #task-detail { flex-shrink: 0; }
+.conversation, .thread-info { display: contents; }
+@media (min-width: 601px) and (max-height: 480px) {
+  .conversation:has(#task-detail:not([hidden])) { display: flex; flex: 1; min-height: 100px; }
+  .conversation:has(#task-detail:not([hidden])) .thread-info {
+    display: block;
+    width: min(42%, 18rem);
+    overflow: auto;
+    background: #1b1829;
+    border-inline-end: 1px solid #3b314f;
+  }
+  .thread-info:has(#task-detail:not([hidden])) #thread-focus { flex-wrap: wrap; gap: 4px; }
+  #task-context { max-height: none; }
+}
+@media (max-width: 600px) and (max-height: 480px) {
+  .conversation { display: flex; flex-direction: column; flex: 1; min-height: 60px; }
+  .thread-info { display: block; max-height: 50%; overflow: auto; }
+  .conversation .thread-panel { min-height: 0; }
+  #task-context { max-height: none; }
+}
 .thread:focus-visible { outline-offset: -3px; }
 .thread { scroll-padding-block: 8px 54px; }
 @media (max-height: 480px) {

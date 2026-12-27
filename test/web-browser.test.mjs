@@ -1974,24 +1974,105 @@ async function checkMobileKeyboard(t, page) {
     for (const [key, value] of Object.entries(values)) {
       Object.defineProperty(visualViewport, key, { configurable: true, value });
     }
+    Object.defineProperty(visualViewport, 'pageTop', { configurable: true, get: () => scrollY + visualViewport.offsetTop });
     visualViewport.dispatchEvent(new Event('resize'));
   }, { height, offsetTop, scale });
   await resize(380, 20, 1);
   const fits = node => {
     const { top, bottom } = node.getBoundingClientRect();
-    return top >= 20 && bottom <= 400;
+    const { offsetTop, height } = visualViewport;
+    return top >= offsetTop && bottom <= offsetTop + height;
   };
   assert.ok(await input.evaluate(fits));
   await resize(220, 0, 1);
-  assert.ok(await input.evaluate(node => node.getBoundingClientRect().bottom <= 220));
+  assert.ok(await input.evaluate(fits));
+  await resize(380, 20, 1);
+
+  await page.evaluate(() => {
+    const spacer = document.createElement('div');
+    spacer.id = 'keyboard-scroll-spacer';
+    spacer.style.cssText = 'position: absolute; top: 100vh; width: 1px; height: 100px';
+    document.body.append(spacer);
+    window.scrollTo(0, 70);
+    visualViewport.dispatchEvent(new Event('scroll'));
+  });
+  assert.equal(await page.evaluate(() => visualViewport.pageTop), 90);
+  const header = page.locator('#main .thread-header');
+  for (const control of [header, input, page.locator('#send')]) {
+    assert.ok(await control.evaluate(fits), `${control} should fit after the page scrolls`);
+  }
+  await resize(760, 20, 1);
+  assert.equal(await header.evaluate(node => node.getBoundingClientRect().top), 20);
+  await resize(380, 20, 2);
+  assert.ok(await page.locator('#app').evaluate(node => {
+    const { top, height } = node.getBoundingClientRect();
+    return top + scrollY === 0 && height === 760;
+  }));
+
+  await page.evaluate(() => {
+    document.querySelector('#keyboard-scroll-spacer').remove();
+    window.scrollTo(0, 0);
+  });
   await resize(380, 20, 1);
   await openMobileRoomTasks(page);
   await page.locator('#task-query').focus();
   assert.ok(await page.locator('#tasks-dialog').evaluate(fits));
-  await resize(380, 20, 2);
-  assert.equal((await page.locator('#app').boundingBox()).height, 760);
   await resize(760, 0, 1);
   assert.equal((await page.locator('#app').boundingBox()).y, 0);
+}
+
+test('demo keeps an expanded task thread usable after rotating to landscape', async t => {
+  await checkLandscapeTask(t, await tab(t));
+});
+
+test('WebKit keeps an expanded task thread usable after rotating to landscape', {
+  skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+}, async t => {
+  const page = await webkitTab(t);
+  if (page) await checkLandscapeTask(t, page);
+});
+
+async function checkLandscapeTask(t, page) {
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.goto(await web(t));
+  const draft = page.locator('#message-input');
+  const send = page.locator('#send');
+  const tasks = page.locator('#tasks-dialog');
+  const description = 'Compare the ridge calibration logs';
+  await openMobileRoomTasks(page);
+  await tasks.locator('#new-task').click();
+  await page.locator('#task-to').selectOption({ label: 'Jules Park' });
+  await page.locator('#show-composer-options').click();
+  await page.locator('#task-priority').selectOption('high');
+  await page.locator('#show-composer-options').click();
+  await draft.fill(description);
+  await send.click();
+  await openMobileRoomTasks(page);
+  await tasks.getByRole('button', { name: `View task: ${description}`, exact: true }).click();
+  const detail = page.locator('#task-detail');
+  await detail.locator('summary').click();
+  await detail.locator('#task-context').getByText(description, { exact: true }).waitFor();
+
+  await page.setViewportSize({ width: 844, height: 326 });
+  assert.ok(await detail.evaluate(node => node.open));
+  for (const control of [draft, send]) {
+    const { x, y, width, height } = await control.boundingBox();
+    assert.ok(x >= 0 && x + width <= 844 && y >= 0 && y + height <= 326, `${control} should fit in landscape`);
+  }
+  const thread = page.locator('#thread');
+  const message = thread.getByText(description, { exact: true });
+  assert.ok(await message.evaluate(node => {
+    const viewport = node.closest('#thread').getBoundingClientRect();
+    const { top, bottom } = node.getBoundingClientRect();
+    return viewport.height >= 100 && top >= viewport.top && bottom <= viewport.bottom;
+  }), 'The assignment should be readable in the thread');
+
+  await page.setViewportSize(desktop);
+  assert.ok(await detail.evaluate(node => node.open));
+  const inputBox = await draft.boundingBox();
+  const sendBox = await send.boundingBox();
+  assert.ok(sendBox.y >= inputBox.y + inputBox.height, 'Desktop keeps the controls below the input');
 }
 
 test('demo composes and searches room tasks and clears the task view on lock', { timeout: 45_000 }, async (t) => {

@@ -156,7 +156,7 @@ On relays built from the latest source, select **Options** in the composer
 for attachments, JSON and expiration. On phones, use **More room actions**
 in the header for tasks and files, and **More message actions** on a
 message for replies and reactions. Open a task card and expand **Task
-details** above its replies to see the current assignment and latest update.
+details** to see the current assignment and latest update.
 See [inbox controls](web-inbox.md#work-in-a-room).
 
 On a relay serving the alpha.11 or later web inbox,

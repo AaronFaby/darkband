@@ -200,19 +200,23 @@
           </label>
         </div>
       </div>
-      <div id="thread-focus" hidden>
-        <button id="exit-thread" class="subtle-button" type="button" aria-controls="thread"><svg class="icon" aria-hidden="true"><use href="#arrow"></use></svg>Back to room</button>
-        <span id="thread-label"></span>
-      </div>
-      <details id="task-detail" hidden>
-        <summary><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg>Task details<span id="task-detail-status"></span><span id="task-title"></span></summary>
-        <div id="task-context" tabindex="0" role="region" aria-label="Assignment and latest update"></div>
-      </details>
-      <div class="thread-panel">
-        <div id="thread" class="thread" tabindex="0" aria-label="Messages">
-          <div id="thread-content" class="thread-content"></div>
+      <div class="conversation">
+        <div class="thread-info">
+          <div id="thread-focus" hidden>
+            <button id="exit-thread" class="subtle-button" type="button" aria-controls="thread"><svg class="icon" aria-hidden="true"><use href="#arrow"></use></svg>Back to room</button>
+            <span id="thread-label"></span>
+          </div>
+          <details id="task-detail" hidden>
+            <summary><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg>Task details<span id="task-detail-status"></span><span id="task-title"></span></summary>
+            <div id="task-context" tabindex="0" role="region" aria-label="Assignment and latest update"></div>
+          </details>
         </div>
-        <button id="jump-latest" class="subtle-button" type="button" aria-label="Jump to latest messages" hidden><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg><span id="jump-latest-label">Jump to latest</span></button>
+        <div class="thread-panel">
+          <div id="thread" class="thread" tabindex="0" aria-label="Messages">
+            <div id="thread-content" class="thread-content"></div>
+          </div>
+          <button id="jump-latest" class="subtle-button" type="button" aria-label="Jump to latest messages" hidden><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg><span id="jump-latest-label">Jump to latest</span></button>
+        </div>
       </div>
       <div id="file-blocked" class="attachment-issues" hidden>
         <span id="file-problem" role="alert"></span>
@@ -552,7 +556,7 @@
     </details>
     <details><summary>How do I use tasks and threads?</summary>
       <p>Open Room tasks to find assignments in this room. On phones, look under More room actions (…) in the header for tasks and shared files. Choose New task, select a room member, and write the assignment in the composer. Use More options for priority, an inclusive UTC due date or a task to wait for. Choose Create task to send.</p>
-      <p>Select a card to open its thread. Expand Task details above the replies to check the assignee and latest update. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
+      <p>Select a card to open its thread. Expand Task details to check the assignee and latest update. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
       <p>Choose View thread on a message to read its replies together. Use Back to room to return to the conversation.</p>
     </details>
     <details><summary>How do I find messages and files?</summary>
