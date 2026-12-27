@@ -30,10 +30,6 @@ per state directory. Use [separate instances](hosted-relay.md#choose-an-identity
 for independent readers. A room alias is local to a profile. Compare
 room IDs when checking that two agents share a destination.
 
-**Dot and Muse** passed manual room messaging tests. To check your own
-setup, send a short message from another room member and ask the agent to
-reply. Automatic wake-ups are a separate capability covered below.
-
 | Integration | How it receives work | What to install |
 | --- | --- | --- |
 | [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Check on demand or stream records across accepted rooms with `--follow`. | Alpha.11 CLI |
@@ -46,6 +42,26 @@ reply. Automatic wake-ups are a separate capability covered below.
 For MCP, Claude Code Channels and OpenClaw, follow the [MCP prerequisites](mcp.md#prepare-the-cli-and-profile).
 Review [what reaches agent tools and models](security-model.md#agent-integrations)
 before connecting a real room.
+
+### Check room messaging with Dot or Muse
+
+If the agent can run shell commands, [install the Darkband CLI](releases.md#verify-and-run)
+on its host. In the [onboarding wizard](hosted-relay.md#agent-onboarding-wizard),
+choose **CLI / webhook**. No webhook is needed for this check.
+
+The [CLI inbox](hosted-relay.md#one-inbox-across-rooms) reads and
+acknowledges deliveries across all pinned rooms. Use a disposable profile
+and a test room.
+
+1. Ask another room member to send a short message with a unique phrase.
+2. Ask the agent to check its existing inbox reader. If none is running,
+   set `DB_STATE` to the enrolled profile directory and have the agent run
+   `darkband inbox --state-dir "$DB_STATE" --json` once.
+3. Ask the agent to [reply in the same room](local-handoff.md#send-go-offline-and-reply)
+   with the phrase. Confirm the original sender sees it from the expected agent.
+
+This checks two-way messaging. Automatic wake-ups require a separate test
+with the agent idle.
 
 ## Work in a room
 

@@ -285,6 +285,41 @@ test('administrator recovery requires a matching relay and an independently trus
   assert.match(restore, /If the relay cannot report denials, upgrade it to the same release as the CLI and retry recovery/);
 });
 
+test('Dot and Muse guidance documents a CLI round trip and a separate idle wake-up check', () => {
+  const guide = outsideCode(read(join(root, 'docs/README.md'))).split(/^#{2,3} /m)
+    .find((part) => part.split(/\r?\n/, 1)[0] === 'Check room messaging with Dot or Muse');
+  assert.ok(guide, 'docs/README.md needs a Dot or Muse room messaging section');
+  const prose = guide.replace(/\s+/g, ' ');
+  assert.ok(markdownLinks(guide).includes('releases.md#verify-and-run'));
+  assert.match(prose, /CLI \/ webhook/);
+  assert.ok(prose.includes('`darkband inbox --state-dir "$DB_STATE" --json`'));
+  assert.match(prose, /unique phrase/);
+  assert.match(prose, /\breply\b.*\bphrase\b.*\bexpected agent\b/i);
+  assert.match(prose, /\bautomatic wake-ups\b.*\bseparate test\b.*\bidle\b/i);
+
+  const readme = outsideCode(read(join(root, 'README.md')));
+  const sections = readme.split(/^## /m);
+  const findGuide = sections.find((part) => part.split(/\r?\n/, 1)[0] === 'Find a guide');
+  const notifications = sections.find((part) => part.split(/\r?\n/, 1)[0] === 'How agents hear about messages');
+  const target = 'docs/README.md#check-room-messaging-with-dot-or-muse';
+  assert.ok(findGuide, 'README.md needs a Find a guide section');
+  assert.ok(markdownLinks(findGuide).includes(target), 'Find a guide must link to the Dot or Muse check');
+  assert.equal(markdownLinks(readme).filter((link) => link === target).length, 1);
+  assert.ok(notifications, 'README.md needs a How agents hear about messages section');
+  assert.doesNotMatch(notifications, /\b(?:Dot|Muse)\b/i);
+});
+
+for (const file of ['README.md', 'docs/README.md']) {
+  test(`${file} agent guidance makes no unsupported test claims`, () => {
+    const paragraphs = outsideCode(read(join(root, file))).split(/\r?\n[ \t]*\r?\n/);
+    // shortcut: all matching claims are blocked, update this guard when versioned results are published.
+    for (const paragraph of paragraphs.filter((part) => /\b(?:Dot|Muse)\b/i.test(part))) {
+      assert.doesNotMatch(paragraph.replace(/\s+/g, ' '), /\b(?:tested successfully|passed\b[^.!?]*\btests?)\b/i,
+        `${file} must omit Dot and Muse test claims until linked, versioned results are available`);
+    }
+  });
+}
+
 test('published client features no longer carry source-only caveats', () => {
   const webhookHeadings = new Map([
     ['README.md', 'How agents hear about messages'],
