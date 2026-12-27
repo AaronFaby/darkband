@@ -1943,7 +1943,29 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
 });
 
 test('demo fits the mobile inbox and task sheet above the keyboard without constraining zoom', async t => {
-  const page = await tab(t);
+  await checkMobileKeyboard(t, await tab(t));
+});
+
+test('WebKit fits the mobile keyboard and restores focus after dismissing message actions', {
+  skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+}, async t => {
+  const page = await webkitTab(t);
+  if (!page) return;
+  await checkMobileKeyboard(t, page);
+  await page.locator('#close-tasks').click();
+  const trigger = page.locator('.message-actions-toggle').last();
+  await trigger.click();
+  const sheet = page.locator('#message-actions-dialog');
+  await sheet.waitFor();
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'hidden' });
+  assert.ok(await trigger.evaluate(node => node === document.activeElement));
+  await trigger.click();
+  await sheet.getByRole('button', { name: 'Reply', exact: true }).click();
+  assert.ok(await page.locator('#message-input').evaluate(node => node === document.activeElement));
+});
+
+async function checkMobileKeyboard(t, page) {
   await page.setViewportSize({ width: 375, height: 760 });
   await page.goto(await web(t));
   const input = page.locator('#message-input');
@@ -1970,7 +1992,7 @@ test('demo fits the mobile inbox and task sheet above the keyboard without const
   assert.equal((await page.locator('#app').boundingBox()).height, 760);
   await resize(760, 0, 1);
   assert.equal((await page.locator('#app').boundingBox()).y, 0);
-});
+}
 
 test('demo composes and searches room tasks and clears the task view on lock', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
@@ -2145,6 +2167,26 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await thread.getByText(description, { exact: true }).waitFor();
   await thread.getByText(note, { exact: true }).waitFor();
   await summary.getByText(`Waiting on ${prior}`, { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'Back to room' }).click();
+  const dueField = page.locator('#task-due');
+  const error = page.locator('#task-options-error');
+  for (const action of ['cancel-task', 'lock-app']) {
+    await openMobileRoomTasks(page);
+    await newTask.click();
+    await assignTo.selectOption({ label: 'Jules Park' });
+    await input.fill('Check invalid task option cleanup');
+    await options.click();
+    await dueField.fill('2026-02-30');
+    await options.click();
+    await send.click();
+    assert.equal(await dueField.getAttribute('aria-invalid'), 'true');
+    if (action === 'lock-app') await page.locator('#show-rooms').click();
+    await page.locator('#' + action).click();
+    assert.equal(await error.textContent(), '');
+    assert.equal(await dueField.getAttribute('aria-invalid'), null);
+    if (action === 'cancel-task') await input.fill('');
+  }
 });
 
 test('demo pages earlier replies in a reopened long thread without gaps', { timeout: 45_000 }, async (t) => {
@@ -3653,6 +3695,14 @@ test('phone rooms and room actions open at the bottom and return focus on dismis
   assert.equal(await actions.isVisible(), false);
   assert.equal(await rooms.isVisible(), false);
   await showRooms.press('Enter');
+  const first = rooms.locator('#github-link');
+  const last = rooms.locator('#lock-app');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await first.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await last.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await first.evaluate(button => button === document.activeElement), true);
   await rooms.getByRole('button', { name: /^signal-lab/ }).click();
   await page.getByRole('heading', { name: 'signal-lab', exact: true, level: 1 }).waitFor();
   assert.equal(await rooms.isVisible(), false);

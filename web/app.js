@@ -1101,6 +1101,11 @@ function startTask(task, reassign = false) {
 
 const taskOptionNames = ['priority', 'due', 'after'];
 
+function clearTaskOptionsError() {
+  $('task-options-error').textContent = '';
+  for (const field of taskOptionNames) $('task-' + field).removeAttribute('aria-invalid');
+}
+
 function renderTaskDraft(task, tasks) {
   $('task-draft').hidden = !task;
   const reassign = task?.status === 'reassigned';
@@ -1118,7 +1123,7 @@ function renderTaskDraft(task, tasks) {
   $('task-priority').value = task?.priority ?? '';
   $('task-due').value = task?.due ?? '';
   if (!task) {
-    $('task-options-error').textContent = '';
+    clearTaskOptionsError();
     return;
   }
   const label = $('task-draft-label');
@@ -1324,6 +1329,8 @@ function messageActions(message, metadata, record, view, room, copyMessage) {
     draft.type = 'text/plain';
     draft.reply = target;
     loadDraft();
+    // The modal makes the composer inert until it closes.
+    closeMessageActions();
     $('message-input').focus();
   }), react);
   const pin = button(record.pinned ? 'Unpin message' : 'Pin message', 'pin-icon', () => togglePin(record));
@@ -2333,8 +2340,7 @@ function loadDraft() {
   closeMentionSuggestions();
   $('composer-options').open = false;
   $('composer-error').textContent = '';
-  $('task-options-error').textContent = '';
-  for (const field of taskOptionNames) $('task-' + field).removeAttribute('aria-invalid');
+  clearTaskOptionsError();
   const room = currentRoom();
   if (!room) {
     $('composer').reset();
@@ -3830,16 +3836,20 @@ $('close-rooms').addEventListener('click', () => $('scrim').click());
 $('details-toggle').addEventListener('click', () => toggleDetails(!detailsOpen, detailsOpen ? 'details-toggle' : 'close-details'));
 $('member-stack').addEventListener('click', () => toggleDetails(true, 'close-details'));
 $('close-details').addEventListener('click', () => toggleDetails(false, 'details-toggle'));
-$('details').addEventListener('keydown', (event) => {
-  if (!compact.matches || event.key !== 'Tab') return;
-  const controls = [...$('details').querySelectorAll('button:not(:disabled), input, a[href], summary')].filter(control =>
+function wrapModalFocus(event) {
+  const panel = event.currentTarget;
+  if (panel.getAttribute('aria-modal') !== 'true' || event.key !== 'Tab') return;
+  const controls = [...panel.querySelectorAll('button, input, select, a[href], summary')].filter(control =>
+    !control.matches(':disabled, [tabindex="-1"]') &&
     control.getClientRects().length && !control.closest('details:not([open]) > :not(summary)'));
   const first = controls[0];
   const last = controls.at(-1);
   if (document.activeElement !== (event.shiftKey ? first : last)) return;
   event.preventDefault();
   (event.shiftKey ? last : first).focus();
-});
+}
+$('details').addEventListener('keydown', wrapModalFocus);
+$('sidebar').addEventListener('keydown', wrapModalFocus);
 $('history-retention').addEventListener('change', (event) => {
   const retention = event.target.value;
   if (retention === 'off') {
@@ -3902,7 +3912,7 @@ messageActionsDialog.addEventListener('cancel', (event) => {
 });
 messageActionsDialog.addEventListener('click', (event) => {
   if (clickedBackdrop(event) || event.target.closest('#message-actions-content button:enabled')) closeMessageActions();
-}, { capture: true });
+});
 $('room-create').addEventListener('click', openRoomGuide);
 $('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
 $('rooms-dialog').addEventListener('cancel', (event) => {
