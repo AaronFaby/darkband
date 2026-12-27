@@ -381,17 +381,22 @@ async function hostedBrowser(t, policy) {
   assert.equal(manifest.status(), 200);
   const { files, version } = await manifest.json();
   assert.equal(version, createHash('sha256').update(JSON.stringify(files)).digest('hex'));
-  const assets = await Promise.all(['app', 'style'].map(async (name) => {
-    const extension = name === 'app' ? 'js' : 'css';
+  const assets = await Promise.all([['app', 'js'], ['style', 'css'], ['favicon', 'svg']].map(async ([name, extension]) => {
     const path = Object.keys(files).find((file) => file.startsWith(`/web/${name}.`));
     assert.equal(path, `/web/${name}.${files[path]}.${extension}`);
     const asset = await context.request.get(origin + path);
     assert.equal(asset.status(), 200);
     const hash = createHash('sha256').update(await asset.body()).digest();
     assert.equal(hash.toString('hex'), files[path]);
-    const tag = name === 'app' ? `script[src="${path}"]` : `link[href="${path}"]`;
     const digest = hash.toString('base64');
-    assert.equal(await page.locator(tag).getAttribute('integrity'), 'sha256-' + digest);
+    if (name === 'favicon') {
+      const icon = page.locator(`link[rel="icon"][href="${path}"]`);
+      assert.equal(await icon.getAttribute('type'), 'image/svg+xml');
+      assert.equal(asset.headers()['content-type'], 'image/svg+xml; charset=utf-8');
+    } else {
+      const tag = name === 'app' ? `script[src="${path}"]` : `link[href="${path}"]`;
+      assert.equal(await page.locator(tag).getAttribute('integrity'), 'sha256-' + digest);
+    }
     assert.equal(asset.headers()['content-digest'], `sha-256=:${digest}:`);
     return asset.headers();
   }));
@@ -404,7 +409,7 @@ async function hostedBrowser(t, policy) {
       assert.ok(headers['content-security-policy'].split('; ').includes(rule));
     }
   }
-  for (const path of ['/web', '/web/app.js', '/web/style.css', '/web/?extra=1', '/web/%6danifest.json']) {
+  for (const path of ['/web', '/web/app.js', '/web/style.css', '/web/favicon.svg', '/web/?extra=1', '/web/%6danifest.json']) {
     assert.equal((await context.request.get(origin + path)).status(), 404, path);
   }
   assert.equal((await context.request.post(`${origin}/web/`)).status(), 404);

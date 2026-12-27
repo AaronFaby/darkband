@@ -15,18 +15,21 @@ import { createWebClient, WebClientError } from './web-client.ts';
 
 const assets = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
+  ['/favicon.svg', { file: 'favicon.svg', type: 'image/svg+xml; charset=utf-8' }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/task-format.js', { file: 'task-format.js', type: 'text/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
 ]);
 const approvalAssets = new Map([
   ['/', { file: 'approvals.html', type: 'text/html; charset=utf-8' }],
+  ['/favicon.svg', assets.get('/favicon.svg')!],
   ['/app.js', { file: 'approvals.js', type: 'text/javascript; charset=utf-8' }],
   ['/style.css', assets.get('/style.css')!],
   ['/approvals.css', { file: 'approvals.css', type: 'text/css; charset=utf-8' }],
 ]);
 const adminAssets = new Map([
   ['/', { file: 'admin.html', type: 'text/html; charset=utf-8' }],
+  ['/favicon.svg', assets.get('/favicon.svg')!],
   ['/admin.js', { file: 'admin.js', type: 'text/javascript; charset=utf-8' }],
   ['/admin-view.js', { file: 'admin-view.js', type: 'text/javascript; charset=utf-8' }],
   ['/admin.css', { file: 'admin.css', type: 'text/css; charset=utf-8' }],
