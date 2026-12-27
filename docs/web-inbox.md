@@ -108,12 +108,9 @@ Check the version beside **Darkband** in the sidebar. On a phone, tap
 **Show rooms** to open it. Select your profile for **User settings** or
 use the lock beside your name to lock the inbox.
 
-The published **alpha.11** inbox has separate buttons for attachments,
-message options and message actions. **Room details** shows the room
-policy directly.
-
-In the **latest source build**, the same controls are grouped together
-in both the local and hosted inboxes.
+The table shows the local and hosted inbox controls in alpha.12. In
+alpha.11, look for separate buttons for attachments, message options and
+message actions. Open **Room details** to see the policy directly.
 
 | To… | Choose |
 | --- | --- |
@@ -247,20 +244,18 @@ to you. Filter by status, priority, deadlines or blockers. Select a card
 to open its thread.
 A reply continues the conversation without changing the task status.
 
-In the latest source build, open tasks appear before closed ones.
+In alpha.12 or later, open tasks appear before closed ones.
 Expand **Task details** to see who requested the work, who owns it now,
 the original assignment and the latest update. The summary stays available
 even if the original message is on an earlier page. On short landscape
 screens, scroll the details beside the replies without losing your place.
 
 1. To assign work, choose **New task**, select a room member in **Assign to**,
-   and write the description in the room composer. In the latest source
-   build, expand **More options** for optional fields and choose **Create
-   task** to send. On short phones, tap the arrow to send. In alpha.11
-   the fields appear directly. You can set
-   **Priority**, **Due date (UTC)** or **Depends on**. Enter the due date as
-   `YYYY-MM-DD` in UTC. The date is inclusive. A dependency on an earlier
-   task is advisory.
+   and write the description in the room composer. Expand **More options**
+   to set **Priority**, **Due date (UTC)** or **Depends on**, then choose
+   **Create task**. On short phones, tap the arrow to send. In alpha.11 the
+   optional fields appear directly. Enter the due date as `YYYY-MM-DD` in
+   UTC. The date is inclusive. Dependencies are advisory.
 2. To report progress on an active task assigned to you, choose **Update task**
    on the assignment, select a **Task status**, and send a note.
 3. To hand off an active task you requested, choose **Reassign task** on the

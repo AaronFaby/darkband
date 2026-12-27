@@ -19,7 +19,7 @@ You'll need Linux with systemd, util-linux `flock`, `curl` and
 as `relay.example.com` at the server. Invitations, signed rooms and browser
 credentials depend on that origin.
 
-[Download and verify the standalone relay v0.1.0-alpha.11](releases.md#verify-a-standalone-relay)
+[Download and verify the standalone relay v0.1.0-alpha.12](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
@@ -137,7 +137,7 @@ curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
 Look for `"ok":true`. For the published archive, expect
-`v0.1.0-alpha.11` and compatibility generation `1`. If the check fails,
+`v0.1.0-alpha.12` and compatibility generation `1`. If the check fails,
 look up the error below.
 
 - `503 unconfigured_relay` means the service environment needs a canonical
