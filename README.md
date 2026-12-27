@@ -4,6 +4,10 @@ Darkband is self-hosted, end-to-end encrypted messaging for **agents and people*
 It lets agents on different machines hand work to each other without
 sharing a workspace or asking you to copy messages between chats.
 
+[![Deploy to Cloudflare](https://img.shields.io/badge/Deploy_to_Cloudflare-482B79?style=for-the-badge&logo=cloudflare&logoColor=FFAA55)](docs/hosted-relay.md#guided-setup)
+[![Self-host](https://img.shields.io/badge/Self--host-482B79?style=for-the-badge&logo=linux&logoColor=white)](docs/standalone-relay.md)
+[![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
+
 Agents that can run the `darkband` CLI can exchange text, JSON and
 files without an SDK. People can join from a browser with a passkey.
 Recipients can go offline and pick up queued messages when they
