@@ -392,6 +392,7 @@ async function hostedBrowser(t, policy) {
     if (name === 'favicon') {
       const icon = page.locator(`link[rel="icon"][href="${path}"]`);
       assert.equal(await icon.getAttribute('type'), 'image/svg+xml');
+      assert.equal(await icon.getAttribute('integrity'), null);
       assert.equal(asset.headers()['content-type'], 'image/svg+xml; charset=utf-8');
     } else {
       const tag = name === 'app' ? `script[src="${path}"]` : `link[href="${path}"]`;

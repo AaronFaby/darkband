@@ -449,7 +449,7 @@ function existingRelay(t: TestContext, origin = relay) {
   const posts: string[] = [];
   const scenario = {
     mapping: { ...mapping }, remapAfterUpload: false,
-    healthy: true, stagedNamespace: namespaceId, deployedNamespace: namespaceId,
+    healthy: true, staleHealth: 0, stagedNamespace: namespaceId, deployedNamespace: namespaceId,
     drift: false, webPin: masterHash, deployedWebPin: masterHash, unavailablePages: 0,
     healthOverride: undefined as object | undefined, stagedMigration: undefined as string | undefined,
     recheckedMigration: undefined as string | undefined, deployedMigration: undefined as string | undefined,
@@ -465,8 +465,11 @@ function existingRelay(t: TestContext, origin = relay) {
     if (url.startsWith(origin)) {
       assert.equal(headers.has('authorization'), false);
       if (!scenario.healthy && liveVersion === newVersion) return new Response(null, { status: 503 });
-      if (url === `${origin}/health`) return Response.json(scenario.healthOverride ?? (liveVersion === newVersion
-        ? { ok: true, version, compatibility, workerVersionId: liveVersion } : { ok: true }));
+      if (url === `${origin}/health`) {
+        const served = scenario.staleHealth-- > 0 ? deployments[1].versions[0].version_id : liveVersion;
+        return Response.json(scenario.healthOverride ?? (served === newVersion
+          ? { ok: true, version, compatibility, workerVersionId: served } : { ok: true }));
+      }
       assert.equal(url, `${origin}/web/`);
       if (scenario.unavailablePages-- > 0) return new Response(null, { status: 503 });
       const pin = liveVersion === newVersion ? scenario.deployedWebPin : scenario.webPin;
@@ -606,6 +609,22 @@ test('upgrade and rollback retry an unavailable inbox after switching traffic', 
   assert.deepEqual(delays, [1000, 1000]);
 });
 
+test('upgrade and rollback wait for stale edge health without repeating the traffic switch', async (t) => {
+  const { state, scenario, posts, versionsURL, deploymentsURL } = existingRelay(t, customRelay);
+  t.mock.method(console, 'log', () => {});
+  const delays = recordDelays(t);
+  scenario.switchResponse = (deployment) => {
+    scenario.staleHealth = 8;
+    return deployment;
+  };
+  await deploy(state, true, true);
+  assert.equal(delays.reduce((sum, ms) => sum + ms, 0), 60_000);
+  delays.length = 0;
+  await deploy(state, true, false, true);
+  assert.equal(delays.reduce((sum, ms) => sum + ms, 0), 60_000);
+  assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL, deploymentsURL]);
+});
+
 test('upgrade waits for a newly staged version without uploading it again', async (t) => {
   const { state, scenario, posts, versionsURL, deploymentsURL, deployments } = existingRelay(t, customRelay);
   t.mock.method(console, 'log', () => {});
@@ -677,7 +696,7 @@ for (const [endpoint, failure, message] of [
       assert.ok(error.message.includes(`Previous version ${oldVersion}, requested version ${newVersion}`));
       return true;
     });
-    assert.deepEqual(delays, [1000, 2000, 4000, 4000, 4000]);
+    assert.deepEqual(delays, [1000, 2000, 4000, 4000, 4000, 15000, 15000, 15000, 15000, 15000]);
     assert.equal(deployments[0].versions[0].version_id, newVersion);
     assert.deepEqual(posts, [`${versionsURL}?deploy=false`, deploymentsURL]);
   });

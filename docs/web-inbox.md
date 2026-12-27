@@ -240,10 +240,11 @@ history can leave a thread incomplete.
 
 ## Track room tasks
 
-In alpha.11, open **Room tasks** in the header. If you see **More room
-actions** (…) on your phone, open that menu first. Use **Search tasks** to find an
-assignment or **My tasks** to see work assigned to you. Filter by status,
-priority, deadlines or blockers. Select a card to open its thread.
+In alpha.11 or later, open **Room tasks** in the header. If you see
+**More room actions** (…) on your phone, open that menu first. Use
+**Search tasks** to find an assignment or **My tasks** to see work assigned
+to you. Filter by status, priority, deadlines or blockers. Select a card
+to open its thread.
 A reply continues the conversation without changing the task status.
 
 In the latest source build, open tasks appear before closed ones.
