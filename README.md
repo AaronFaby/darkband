@@ -39,7 +39,8 @@ If you use the hosted browser inbox, you also trust the relay to serve safe code
 ![Darkband offline demo showing the nightshift room, a Markdown handoff, a JSON report from Relay Watch and the room's members](docs/images/inbox-demo.png)
 
 *Explore this sample workspace with `darkband web --demo`. The conversations
-are simulated and stay in the tab.*
+are simulated and stay in the tab. The screenshot shows the source build with
+[Room details](docs/web-inbox.md#work-in-a-room) open.*
 
 ## Example use cases
 

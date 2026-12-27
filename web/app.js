@@ -4,6 +4,9 @@ const $ = (id) => document.getElementById(id);
 const namespace = 'http://www.w3.org/2000/svg';
 const phone = matchMedia('(max-width: 600px)');
 const compact = matchMedia('(max-width: 860px)');
+const roomActions = $('room-actions');
+const roomActionsOpen = () => roomActions.hasAttribute('popover') && roomActions.matches(':popover-open');
+const defaultMessageTtl = 604800;
 const maxBytes = 96 * 1024;
 const maxAttachmentBytes = 25 * 1024 * 1024; // Match FILE_BYTES in src/attachment-limits.ts when serving this script directly.
 const maxInviteBytes = 64 * 1024;
@@ -40,7 +43,7 @@ let token;
 let workspace;
 let selected;
 let roomsOpen = false;
-let detailsOpen = !compact.matches;
+let detailsOpen = false;
 let settingsOpen = false;
 let searchOpen = false;
 let searchMatch;
@@ -189,6 +192,8 @@ function lock(message, revoke = true) {
   clearPresence();
   nativeRequest = undefined;
   selected = undefined;
+  roomsOpen = detailsOpen = false;
+  closeRoomActions();
   ack = undefined;
   declinedFile = undefined;
   clearFileChoice();
@@ -249,9 +254,8 @@ function lock(message, revoke = true) {
   renderTransfer();
   $('send').disabled = true;
   $('message-input').placeholder = 'Write a message…';
-  $('message-input').classList.remove('json-input');
-  $('format').setAttribute('aria-pressed', 'false');
-  $('ttl').value = '604800';
+  $('composer-options').open = false;
+  renderComposerOptions();
   for (const id of ['access-identity', 'access-instance', 'access-relay', 'access-scope', 'profile-avatar', 'rooms', 'room-title', 'profile-name', 'profile-detail', 'profile-instance', 'member-stack', 'thread-content', 'room-details-content', 'chips', 'toast', 'composer-error', 'search-count', 'delivery-content', 'room-guide-error']) $(id).replaceChildren();
   $('profile-instance').removeAttribute('title');
   for (const id of ['settings-profile-name', 'settings-instance', 'settings-relay']) $(id).replaceChildren();
@@ -360,6 +364,7 @@ function showLayout(focus) {
   const overlayRooms = phone.matches && roomsOpen;
   const visibleDetails = !settingsOpen && detailsOpen;
   const overlayDetails = compact.matches && visibleDetails;
+  if (overlayRooms || overlayDetails) closeRoomActions();
   $('app').classList.toggle('rooms-open', overlayRooms);
   $('app').classList.toggle('details-closed', !visibleDetails);
   $('details').hidden = !visibleDetails;
@@ -411,6 +416,10 @@ function toggleDetails(open, focus) {
   detailsOpen = (mode === 'live' || Boolean(currentRoom())) && open;
   if (!settingsOpen && detailsOpen) roomsOpen = false;
   showLayout(focus);
+}
+
+function closeRoomActions() {
+  if (roomActionsOpen()) roomActions.hidePopover();
 }
 
 let desktopAlert;
@@ -534,6 +543,7 @@ async function togglePin(record) {
       renderThread(false, true);
       if (restoreFocus) {
         const pin = $('thread').querySelector('[data-pin="' + CSS.escape(reference(record)) + '"]');
+        pin?.closest('.message').querySelector('.message-actions-toggle').setAttribute('aria-expanded', 'true');
         (pin ?? $('message-filter')).focus({ preventScroll: true });
       }
     }
@@ -578,6 +588,7 @@ function showGallery() {
 $('open-gallery').onclick = () => {
   checkIdle();
   if (!currentRoom()) return;
+  closeRoomActions();
   showGallery();
   $('gallery-dialog').showModal();
 };
@@ -627,6 +638,7 @@ function openSearch(open, focus = true) {
     $('message-filter').value = $('sender-filter').value = 'all';
     resetSearchResults();
   } else {
+    closeRoomActions();
     renderThread();
   }
   if (focus) $(open ? 'message-query' : 'message-search-toggle').focus();
@@ -734,7 +746,8 @@ function renderRoom(jumpTo) {
   $('room-security').hidden = !room;
   $('room-security').lastElementChild.textContent = mode === 'demo' ? 'Demo room' : 'End-to-end encrypted';
   $('message-search-toggle').disabled = !room;
-  $('open-gallery').disabled = $('open-tasks').disabled = !room;
+  $('open-gallery').disabled = $('open-tasks').disabled = $('more-room-actions').disabled = !room;
+  if (!room) closeRoomActions();
   $('details-toggle').disabled = mode !== 'live' && !room;
   $('composer-area').hidden = !room;
   const stack = $('member-stack');
@@ -759,9 +772,12 @@ function nearThreadBottom(thread = $('thread')) {
   return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 55;
 }
 
+// Remember the reading position before a resize changes the scroll range.
+let followingLatest = true;
 function updateJumpToLatest(newArrival = false) {
+  if ($('thread').clientHeight) followingLatest = nearThreadBottom();
   const jump = $('jump-latest');
-  jump.hidden = searchOpen || !currentRoom() || nearThreadBottom();
+  jump.hidden = searchOpen || !currentRoom() || followingLatest;
   if (jump.hidden || newArrival) {
     $('jump-latest-label').textContent = jump.hidden ? 'Jump to latest' : 'New messages';
     jump.ariaLabel = jump.hidden ? 'Jump to latest messages' : 'New messages. Jump to latest messages';
@@ -908,6 +924,8 @@ function clearTaskReminder() {
   $('task-reminder').hidden = true;
   $('task-reminder').textContent = '';
   $('open-tasks').title = 'Room tasks';
+  delete $('more-room-actions').dataset.taskReminder;
+  $('more-room-actions').setAttribute('aria-label', 'More room actions');
 }
 
 function refreshTaskReminder(tasks) {
@@ -921,6 +939,8 @@ function refreshTaskReminder(tasks) {
     $('task-reminder').textContent = String(count);
     $('task-reminder').hidden = false;
     $('open-tasks').title = 'Room tasks · ' + count + ' due soon or overdue';
+    $('more-room-actions').dataset.taskReminder = String(count);
+    $('more-room-actions').setAttribute('aria-label', 'More room actions, ' + count + ' of my tasks due soon or overdue');
   }
   if (mode !== 'live' || !dated.length) return;
   // Recompute locally at UTC midnight. Ordinary assignment alerts already cover new arrivals.
@@ -1062,6 +1082,7 @@ function taskRecipient(room, draft) {
 }
 
 $('open-tasks').onclick = () => {
+  closeRoomActions();
   renderTasks();
   $('tasks-dialog').showModal();
 };
@@ -1095,6 +1116,7 @@ $('task-status').onchange = () => {
 $('cancel-task').onclick = () => {
   delete localDraft().task;
   loadDraft();
+  $('message-input').focus();
 };
 $('exit-thread').onclick = () => selectRoom(selected, conversation().targets.get(focusedThread));
 
@@ -1151,11 +1173,22 @@ function renderReply(tasks) {
   }
 }
 
-function messageActions(message, record, view, room) {
+function messageActions(message, metadata, record, view, room, copyMessage) {
   const states = view.reactions.get(record);
   const target = reference(record);
-  if (!target || reactionOf(record)) return;
+  const hasActions = target && !reactionOf(record);
+  if (!hasActions && !copyMessage) return;
   const actions = element('div', 'message-actions');
+  const toggleActions = button('More message actions', null, () => {
+    toggleActions.setAttribute('aria-expanded', String(toggleActions.getAttribute('aria-expanded') === 'false'));
+  }, 'icon-button message-actions-toggle');
+  toggleActions.textContent = '⋯';
+  toggleActions.setAttribute('aria-expanded', 'false');
+  message.append(toggleActions, actions);
+  if (!hasActions) {
+    actions.append(copyMessage);
+    return;
+  }
   const picker = element('div', 'reaction-picker');
   picker.hidden = true;
   const react = button('React', 'react-icon', () => {
@@ -1182,19 +1215,19 @@ function messageActions(message, record, view, room) {
   if (!focusedThread) {
     actions.append(button('View thread', 'thread-icon', () => openThread(root)));
     const count = view.counts.get(record);
-    if (count) actions.append(button(count + (count === 1 ? ' reply' : ' replies'), null, () => openThread(root), 'thread-count'));
+    if (count) metadata.append(button(count + (count === 1 ? ' reply' : ' replies'), null, () => openThread(root), 'thread-count'));
   }
   const task = view.tasks.get(target);
   if (task && task.assignee === identity(currentMember()) && !closedTask(task)) {
     const update = button('Update task', null, () => startTask(task), 'thread-count');
     update.disabled = Boolean(task.pending);
-    actions.append(update);
+    metadata.append(update);
   }
   if (task && task.requester === identity(currentMember()) && !closedTask(task)
     && [...taskMembers(room).values()].some(member => ![task.requester, task.assignee].includes(identity(member)))) {
     const reassign = button('Reassign task', null, () => startTask(task, true), 'thread-count');
     reassign.disabled = Boolean(task.pending);
-    actions.append(reassign);
+    metadata.append(reassign);
   }
   const list = element('div', 'reaction-list');
   for (const emoji of reactionOptions) {
@@ -1209,8 +1242,9 @@ function messageActions(message, record, view, room) {
       list.append(chip);
     }
   }
-  if (list.childElementCount) actions.append(list);
-  message.append(actions, picker);
+  if (list.childElementCount) metadata.append(list);
+  if (copyMessage) actions.append(copyMessage);
+  message.append(picker);
 }
 
 async function sendReaction(original, emoji, enabled) {
@@ -1563,12 +1597,23 @@ function outgoing(record) {
   return status;
 }
 
-function renderMessage(record, room, view) {
+function renderMessage(record, room, view, author, continuationTime) {
   const message = element('div', 'message');
+  message.setAttribute('role', 'group');
+  message.setAttribute('aria-label', author);
+  const content = element('div', 'message-content');
+  const metadata = element('div', 'message-metadata');
+  if (continuationTime) metadata.append(continuationTime);
+  if (record.pinned) {
+    const pin = element('span', 'message-pinned', 'Pinned');
+    pin.prepend(icon('pin-icon'));
+    metadata.append(pin);
+  }
+  message.append(content);
   const reply = replyOf(record);
   if (reply) {
     const original = view.targets.get(reply);
-    message.append(quote(original && (mode === 'demo' || !record.seq || original.seq < record.seq) ? original : undefined, room));
+    content.append(quote(original && (mode === 'demo' || !record.seq || original.seq < record.seq) ? original : undefined, room));
   }
   const task = view.tasks.get(reference(record));
   const progress = view.updates.get(record);
@@ -1578,19 +1623,20 @@ function renderMessage(record, room, view) {
       : button('View task: ' + task.text.slice(0, 120), null, () => openThread(record), 'task-summary-button');
     summary.replaceChildren(taskBadge(task), element('span', 'task-description', 'Task for @' + task.to));
     appendTaskDetails(summary, task, view.tasks, 'task-message-' + task.id);
-    message.append(summary);
+    content.append(summary);
   } else if (progress) {
-    message.append(taskBadge(progress), element('span', 'task-route', (progress.status === 'reassigned' ? ' · To @' : ' · Update for @') + progress.to));
+    content.append(taskBadge(progress), element('span', 'task-route', (progress.status === 'reassigned' ? ' · To @' : ' · Update for @') + progress.to));
   }
-  if (record.type === 'application/json') message.append(codeBlock(text));
+  let copyMessage;
+  if (record.type === 'application/json') content.append(codeBlock(text));
   else if (text) {
     const body = element('p', 'message-body message-text');
     if (record.type === 'text/plain') appendMentions(body, record, room, false, text);
     else body.textContent = text;
-    message.append(body);
-    message.append(button('Copy message', 'copy', () => copy(text), 'icon-button message-copy'));
+    content.append(body);
+    copyMessage = button('Copy message', 'copy', () => copy(text), 'icon-button message-copy');
   }
-  if (record.files_declined) message.append(element('p', 'details-empty', record.attachments?.length ? 'Some attachments declined on this device.' : 'Attachments declined on this device.'));
+  if (record.files_declined) content.append(element('p', 'details-empty', record.attachments?.length ? 'Some attachments declined on this device.' : 'Attachments declined on this device.'));
   const attachments = record.attachments || [];
   if (attachments.length) {
     const files = attachments.filter(validAttachment);
@@ -1604,13 +1650,14 @@ function renderMessage(record, room, view) {
       }
     }
     appendFiles(0);
-    if (files.length !== attachments.length) message.append(element('p', 'details-empty', 'Some attachment names cannot be downloaded safely.'));
-    message.append(list);
+    if (files.length !== attachments.length) content.append(element('p', 'details-empty', 'Some attachment names cannot be downloaded safely.'));
+    content.append(list);
   }
-  messageActions(message, record, view, room);
+  content.append(metadata);
+  messageActions(message, metadata, record, view, room, copyMessage);
   if (record.outgoing) {
     if (record.receipt) message.dataset.delivery = record.receipt.request_id;
-    message.append(outgoing(record));
+    content.append(outgoing(record));
   }
   return message;
 }
@@ -1729,16 +1776,19 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
       previous = undefined;
       continue;
     }
-    if (!previous || previous.sender_instance !== record.sender_instance || record.at - previous.at > 300000
-      || previous.sender_kind !== record.sender_kind || previous.co_hosted !== record.co_hosted) {
-      const author = recordAuthor(record, room);
+    const offset = record.at - previous?.at;
+    const grouped = previous?.sender_instance && previous.sender_instance === record.sender_instance
+      && offset >= 0 && offset <= 300000 && previous.sender_kind === record.sender_kind && previous.co_hosted === record.co_hosted;
+    const author = recordAuthor(record, room);
+    const name = memberName(author, room);
+    const timestamp = element('time', 'message-time', timeFormat.format(recordDate));
+    timestamp.dateTime = recordDate.toISOString();
+    if (mode === 'live' && !record.outgoing) timestamp.title = 'Received by this inbox';
+    if (!grouped) {
       const article = element('article', 'entry');
       group = element('div', 'entry-content');
       const heading = element('div', 'entry-heading');
-      const timestamp = element('time', '', timeFormat.format(recordDate));
-      timestamp.dateTime = recordDate.toISOString();
-      if (mode === 'live' && !record.outgoing) timestamp.title = 'Received by this inbox';
-      heading.append(element('strong', '', memberName(author, room)));
+      heading.append(element('strong', '', name));
       heading.append(kindBadge(author));
       if (record.sender_instance === workspace.self) heading.append(element('span', 'identity-note', 'You'));
       if (author.coHosted) heading.append(element('span', 'identity-note', 'Co-hosted'));
@@ -1747,7 +1797,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
       article.append(avatar(author.name, author.id, author.tone), group);
       content.append(article);
     }
-    const message = renderMessage(record, room, view);
+    const message = renderMessage(record, room, view, name, grouped ? timestamp : undefined);
     group.append(message);
     if (record === jumpTo) target = message;
     if (record === searchMatch) {
@@ -1880,6 +1930,8 @@ function renderDetails() {
   const room = currentRoom();
   const manageFocused = document.activeElement?.id === 'manage-project';
   const presenceFocused = document.activeElement === presence?.panel.querySelector('.presence-check');
+  const previousSecurity = $('room-security-details');
+  const securityFocused = document.activeElement === previousSecurity?.firstElementChild;
   container.replaceChildren();
   if (!room) {
     clearPresence();
@@ -1899,12 +1951,14 @@ function renderDetails() {
   trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
   trust.append(icon('shield'), trustLabel);
   const people = detailsSection('Members', room.members.length);
+  let presenceView;
   if (mode === 'live') {
     const snapshot = element('div', 'member-snapshot');
     const timestamp = element('span', '', 'Last verified snapshot');
     if (verifiedAt) timestamp.title = new Date(verifiedAt).toLocaleString();
     snapshot.append(timestamp, button('Refresh verified rooms and members', 'refresh', () => void refreshRooms()));
-    people.append(snapshot, presencePanel(room));
+    people.append(snapshot);
+    presenceView = presencePanel(room);
   }
   for (const person of room.members) {
     const row = element('div', 'member');
@@ -1923,6 +1977,13 @@ function renderDetails() {
     people.append(row);
   }
   if (!room.members.length) people.append(element('p', 'details-empty', 'No active members are currently listed.'));
+  if (presenceView) people.append(presenceView);
+  const security = element('details', 'details-section');
+  security.id = 'room-security-details';
+  security.dataset.room = room.id;
+  security.open = previousSecurity?.dataset.room === room.id && previousSecurity.open;
+  const securityLabel = element('summary', 'section-label', 'Security details');
+  securityLabel.append(icon('chevron'));
   const identity = detailsSection('Room identity');
   const fields = element('dl', 'identity');
   fields.append(element('dt', '', 'Membership epoch'), element('dd', '', room.epoch));
@@ -1945,7 +2006,7 @@ function renderDetails() {
   fingerprint.append(roomId, button('Copy room ID', 'copy', () => copy(room.id, 'Room ID copied')));
   identity.append(fields);
   if (mode === 'live' && persistentIdentity) {
-    identity.append(element('p', 'details-empty', 'A compromised key can be used to impersonate its owner. '
+    trustLabel.append(element('p', 'trust-warning', 'A compromised key can be used to impersonate its owner. '
       + 'A relay can hide a revocation indefinitely, so new messages may still go to a revoked device.'));
   }
   identity.append(fingerprint);
@@ -1954,6 +2015,7 @@ function renderDetails() {
   rules.append(element('dt', '', 'Participants'), element('dd', '', room.allowHumans ? 'Humans and agents' : 'Agents only'),
     element('dt', '', 'Co-hosted instances'), element('dd', '', room.allowCoHosted ? 'Allowed' : 'Blocked'));
   policy.append(rules);
+  security.append(securityLabel, identity, policy);
   const files = roomEntries().flatMap(({ attachments }) => (attachments || []).filter(validAttachment)).reverse();
   const shared = detailsSection('Shared files', files.length);
   if (files.length) {
@@ -1969,7 +2031,8 @@ function renderDetails() {
   } else {
     shared.append(element('p', 'details-empty', 'Files shared in this room will appear here.'));
   }
-  container.append(intro, trust, policy, people, identity, shared);
+  container.append(intro, trust, people, shared, security);
+  if (securityFocused) securityLabel.focus({ preventScroll: true });
   if (presenceFocused) presence?.panel.querySelector('.presence-check').focus();
   if (native && room.head) {
     const manage = button('Manage project', null, () => openProjectControls(room), 'subtle-button');
@@ -1981,7 +2044,7 @@ function renderDetails() {
 }
 
 function localDraft() {
-  if (!drafts.has(selected)) drafts.set(selected, { text: '', type: 'text/plain', files: [], attachmentErrors: new Set(), ttl: 604800 });
+  if (!drafts.has(selected)) drafts.set(selected, { text: '', type: 'text/plain', files: [], attachmentErrors: new Set(), ttl: defaultMessageTtl });
   return drafts.get(selected);
 }
 
@@ -2084,16 +2147,27 @@ function renderAttachmentErrors(errors) {
   $('attachment-error').textContent = errors?.size ? ['Some files could not be attached.', ...errors].join(' ') : '';
 }
 
+function renderComposerOptions(draft) {
+  const isJson = draft?.type === 'application/json';
+  $('message-input').classList.toggle('json-input', isJson);
+  $('format').setAttribute('aria-pressed', String(isJson));
+  $('composer-format').hidden = !isJson;
+  const ttl = $('ttl');
+  ttl.value = draft?.ttl ?? defaultMessageTtl;
+  const expiry = ttl.selectedOptions[0];
+  $('composer-expiry').textContent = expiry && Number(expiry.value) !== defaultMessageTtl ? 'Expires in ' + expiry.textContent : '';
+}
+
 function loadDraft() {
   renderReply();
   closeMentionSuggestions();
+  $('composer-options').open = false;
   $('composer-error').textContent = '';
   const room = currentRoom();
   if (!room) {
     $('composer').reset();
     $('message-input').placeholder = 'Write a message…';
-    $('message-input').classList.remove('json-input');
-    $('format').setAttribute('aria-pressed', 'false');
+    renderComposerOptions();
     $('chips').replaceChildren();
     $('chips').hidden = true;
     renderAttachmentErrors();
@@ -2102,11 +2176,9 @@ function loadDraft() {
   }
   const draft = localDraft();
   $('message-input').value = draft.text;
-  $('ttl').value = draft.ttl;
   $('message-input').placeholder = draft.task ? (draft.task.target ? 'Describe the update…' : 'Describe the task…')
     : focusedThread ? 'Reply in this thread…' : draft.type === 'application/json' ? 'Write a JSON value…' : 'Message #' + room.alias;
-  $('message-input').classList.toggle('json-input', draft.type === 'application/json');
-  $('format').setAttribute('aria-pressed', String(draft.type === 'application/json'));
+  renderComposerOptions(draft);
   renderChips();
   renderAttachmentErrors(draft.attachmentErrors);
   updateSendButton();
@@ -3451,8 +3523,7 @@ async function start() {
           mode = 'pending';
           busy = polling = false;
           pollFailures = 0;
-          roomsOpen = searchOpen = false;
-          detailsOpen = !compact.matches;
+          roomsOpen = searchOpen = detailsOpen = false;
           messageLimit = pageSize;
           sharedFileLimit = filesPerPage;
           for (const id of ['confirm-access', 'refresh-rooms', 'refresh-delivery']) $(id).disabled = false;
@@ -3515,7 +3586,19 @@ $('search-previous').onclick = () => renderThread(false, true, { searchStep: -1 
 $('search-next').onclick = () => renderThread(false, true, { searchStep: 1 });
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
 $('close-search').addEventListener('click', () => openSearch(false));
-$('thread').addEventListener('scroll', () => updateJumpToLatest());
+const messageViewport = $('thread');
+let threadWidth, threadHeight;
+messageViewport.addEventListener('scroll', () => {
+  // WebKit can scroll to a layout anchor before delivering a resize.
+  if (messageViewport.clientWidth === threadWidth && messageViewport.clientHeight === threadHeight) updateJumpToLatest();
+});
+new ResizeObserver(() => {
+  threadWidth = messageViewport.clientWidth;
+  threadHeight = messageViewport.clientHeight;
+  if (searchOpen || !threadHeight) return;
+  if (followingLatest) stayAtBottom();
+  updateJumpToLatest();
+}).observe(messageViewport);
 $('jump-latest').onclick = () => {
   $('thread').focus({ preventScroll: true });
   stayAtBottom();
@@ -3563,7 +3646,14 @@ compact.addEventListener('change', () => {
     showLayout();
   }
 });
-phone.addEventListener('change', () => { roomsOpen = false; showLayout(); });
+function updateRoomActionsLayout() {
+  closeRoomActions();
+  const usePopover = phone.matches && typeof roomActions.showPopover === 'function';
+  roomActions.toggleAttribute('popover', usePopover);
+  $('more-room-actions').hidden = !usePopover;
+}
+phone.addEventListener('change', () => { roomsOpen = false; updateRoomActionsLayout(); showLayout(); });
+updateRoomActionsLayout();
 $('room-create').addEventListener('click', openRoomGuide);
 $('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
 $('rooms-dialog').addEventListener('cancel', (event) => {
@@ -3605,7 +3695,12 @@ $('delivery-dialog').addEventListener('close', () => {
   $('delivery-content').replaceChildren();
 });
 $('refresh-delivery').addEventListener('click', () => refreshDelivery(viewingDelivery));
-$('attach').addEventListener('click', () => { if (currentRoom()) $('file-input').click(); });
+$('attach').addEventListener('click', () => {
+  if (!currentRoom()) return;
+  $('composer-options').open = false;
+  $('show-composer-options').focus();
+  $('file-input').click();
+});
 $('file-input').addEventListener('change', addFiles);
 $('dismiss-attachment-errors').addEventListener('click', () => {
   if (!currentRoom()) return;
@@ -3615,7 +3710,12 @@ $('dismiss-attachment-errors').addEventListener('click', () => {
   updateSendButton();
   $('message-input').focus();
 });
-$('ttl').addEventListener('change', () => { if (currentRoom()) localDraft().ttl = Number($('ttl').value); });
+$('ttl').addEventListener('change', () => {
+  if (!currentRoom()) return;
+  const draft = localDraft();
+  draft.ttl = Number($('ttl').value);
+  renderComposerOptions(draft);
+});
 $('format').addEventListener('click', () => {
   if (!currentRoom()) return;
   const draft = localDraft();
@@ -3664,6 +3764,12 @@ $('message-input').addEventListener('keydown', (event) => {
   if (!$('send').disabled) $('composer').requestSubmit();
 });
 $('composer').addEventListener('submit', submitMessage);
+$('composer').addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.key !== 'Escape' || !$('composer-options').open) return;
+  event.preventDefault();
+  $('composer-options').open = false;
+  $('show-composer-options').focus();
+});
 $('lock-app').addEventListener('click', () => {
   const message = mode === 'demo' ? 'Demo locked. Reload this page to reopen the demo.' : undefined;
   lock(message);
@@ -3686,6 +3792,7 @@ document.addEventListener('keydown', (event) => {
     openSearch(true);
   }
   if (event.key === 'Escape') {
+    if (roomActionsOpen()) return;
     if (roomsOpen || (!settingsOpen && compact.matches && detailsOpen)) $('scrim').click();
     else if (settingsOpen) openSettings(false);
     else if (searchOpen) openSearch(false);

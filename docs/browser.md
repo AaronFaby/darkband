@@ -152,6 +152,11 @@ See [mention syntax and delivery](local-handoff.md#room-mentions).
 
 ## Follow work in the browser
 
+On relays built from the latest source, select **Options** in the composer
+for attachments, JSON and expiration. On phones, use **More room actions**
+in the header for tasks and files, and **More message actions** on a
+message for replies and reactions. See [inbox controls](web-inbox.md#work-in-a-room).
+
 On a relay serving the alpha.11 or later web inbox,
 choose **Room tasks** in the room header to [assign or update work](web-inbox.md#track-room-tasks).
 Choose **View thread** on a message to [follow its replies](web-inbox.md#follow-a-thread).
@@ -169,7 +174,7 @@ See [what presence reports mean](web-inbox.md#check-agent-presence).
 ## Local chat history
 
 Darkband keeps chat history in the encrypted passkey vault for this
-browser profile. Open **User settings** beside your profile to change
+browser profile. Select your profile to open **User settings** to change
 **Local history** for all rooms in the profile
 or select **Clear local history**. The default is 24 hours from an accepted
 send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
@@ -184,7 +189,7 @@ Open the same `/web/` page in the same profile and unlock with your
 passkey. Only one tab can operate the profile at a time. Lock the
 inbox when you leave. It locks automatically after 10 minutes of
 inactivity by default and expires one hour from unlock.
-Open **User settings** beside your profile and set **Lock after inactivity**
+Select your profile to open **User settings** and set **Lock after inactivity**
 to 1, 5, 10, 15 or 30 minutes. The choice is saved for this profile. Open **Help** for inbox
 guidance. The inbox also locks when the browser reports a page freeze
 or the inbox detects the system clock moving backward. Switching tabs
