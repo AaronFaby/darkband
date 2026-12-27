@@ -855,7 +855,7 @@ async function hostedBrowser(t, policy) {
 
   const browserAlias = 'web-planning';
   const browserProject = roomList.getByRole('button', { name: /^web-planning/ });
-  const reviewerAgent = meta('reviewer', 'hosted:enrollment').proof.grant.agentId;
+  const { agentId: reviewerAgent, instanceId: reviewerInstance } = meta('reviewer', 'hosted:enrollment').proof.grant;
   await page.getByRole('button', { name: 'Add rooms' }).click();
   await page.locator('#open-create-project').click();
   await page.locator('#create-project-alias').fill(browserAlias);
@@ -942,9 +942,19 @@ async function hostedBrowser(t, policy) {
 
   await openProjectControls();
   const actionForReviewer = (action) => page.locator(`#project-member-actions [data-action="${action}"][data-agent="${reviewerAgent}"]`);
+  const memberQuery = page.getByRole('searchbox', { name: 'Find a project member' });
+  await memberQuery.fill('someone who is not a member');
+  await page.locator('#project-member-results').getByText('No members match your search.').waitFor();
   await page.locator('#project-add-agent').selectOption(reviewerAgent);
   await page.locator('#add-project-agent').click();
   await confirmProject();
+  await memberQuery.fill(reviewerInstance);
+  await page.locator('#project-member-results').getByText('1 of 3 shown').waitFor();
+  assert.equal(await page.locator('#project-member-actions > li:visible').count(), 1);
+  await actionForReviewer('promote').click();
+  await page.locator('#back-project-action').click();
+  assert.equal(await memberQuery.inputValue(), reviewerInstance);
+  assert.equal(await actionForReviewer('promote').evaluate(node => node === document.activeElement), true);
   await actionForReviewer('promote').click();
   await confirmProject();
   await actionForReviewer('demote').waitFor();
@@ -1590,6 +1600,70 @@ test('room details and room actions are progressively disclosed', async t => {
   await page.locator('#app').waitFor({ state: 'hidden' });
 });
 
+test('mobile room details keeps member lookup usable through verified refreshes', { timeout: 45_000 }, async t => {
+  const [, reviewer] = await fixture(t);
+  const page = await tab(t);
+  await page.setViewportSize({ width: 320, height: 640 });
+  const url = await web(t, reviewer.state);
+  const [preview] = await Promise.all([page.waitForResponse('**/api/rooms'), page.goto(url)]);
+  const listing = await preview.json();
+  const [room] = listing.rooms;
+  const self = room.members.find(({ id }) => id === listing.self);
+  let additionalMembers = Array.from({ length: 6 }, (_, index) => ({
+    ...self,
+    name: index ? `Member with a very long name from the test roster ${index}` : self.name,
+    id: Buffer.alloc(16, index + 1).toString('base64url'),
+  }));
+  await page.route('**/api/rooms', route => route.fulfill({ json: {
+    ...listing, rooms: [{ ...room, members: [...room.members, ...additionalMembers] }],
+  } }));
+  await page.getByRole('button', { name: 'Continue to inbox' }).click();
+  const toggle = page.getByRole('button', { name: 'Room details', exact: true });
+  await toggle.click();
+  const sheet = page.getByRole('dialog', { name: 'Room details' });
+  const close = sheet.getByRole('button', { name: 'Close room details' });
+  assert.equal(await close.evaluate(node => node === document.activeElement), true);
+  assert.equal(await sheet.getAttribute('aria-modal'), 'true');
+  const { x, y, width, height } = await sheet.boundingBox();
+  assert.equal(x, 0);
+  assert.equal(width, 320);
+  assert.equal(Math.round(y + height), 640);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await sheet.locator('summary:focus').textContent(), 'Security details');
+  await page.keyboard.press('Tab');
+  assert.equal(await close.evaluate(node => node === document.activeElement), true);
+
+  const query = sheet.getByRole('searchbox', { name: 'Find a room member' });
+  assert.equal(await query.count(), 0);
+  const refresh = sheet.getByRole('button', { name: 'Refresh verified rooms and members' });
+  await refresh.click();
+  await query.waitFor();
+  assert.equal(await refresh.evaluate(node => node === document.activeElement), true);
+  await query.fill(self.name);
+  await sheet.getByText('2 of 8 shown').waitFor();
+  assert.equal(await sheet.locator('#room-members > li:visible').count(), 2);
+  for (const id of [self.id, additionalMembers[0].id]) {
+    await sheet.getByRole('button', { name: `Copy instance ID for ${self.name} · ${id.slice(-8)}` }).waitFor();
+  }
+  additionalMembers = additionalMembers.slice(1);
+  await refresh.evaluate(node => node.click());
+  await sheet.getByText('1 of 7 shown').waitFor();
+  assert.equal(await query.evaluate(node => node === document.activeElement), true);
+  assert.equal(await query.inputValue(), self.name);
+  await query.fill('no corresponding member');
+  await sheet.getByText('No members match your search.').waitFor();
+  await query.fill(self.id.slice(-8));
+  await sheet.getByRole('button', { name: `Copy instance ID for ${self.name}`, exact: true }).waitFor();
+  assert.equal(await sheet.locator('#details-content').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'hidden' });
+  assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
+  await toggle.click();
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.getByRole('complementary', { name: 'Room details' }).waitFor();
+  assert.equal(await page.locator('#main').evaluate(node => node.inert), false);
+});
+
 test('live delivery shows progress for addressed instances and explains skipped instances', { timeout: 45_000 }, async (t) => {
   const [author, reviewer] = await fixture(t);
   const page = await tab(t);
@@ -1868,10 +1942,62 @@ test('demo filters pins by sender and jumps from the shared files gallery', { ti
   assert.equal(await message.evaluate(node => node === document.activeElement), true);
 });
 
+test('demo fits the mobile inbox and task sheet above the keyboard without constraining zoom', async t => {
+  await checkMobileKeyboard(t, await tab(t));
+});
+
+test('WebKit fits the mobile keyboard and restores focus after dismissing message actions', {
+  skip: !existsSync(webkit.executablePath()) && 'Install Playwright WebKit for Safari coverage',
+}, async t => {
+  const page = await webkitTab(t);
+  if (!page) return;
+  await checkMobileKeyboard(t, page);
+  await page.locator('#close-tasks').click();
+  const trigger = page.locator('.message-actions-toggle').last();
+  await trigger.click();
+  const sheet = page.locator('#message-actions-dialog');
+  await sheet.waitFor();
+  await page.keyboard.press('Escape');
+  await sheet.waitFor({ state: 'hidden' });
+  assert.ok(await trigger.evaluate(node => node === document.activeElement));
+  await trigger.click();
+  await sheet.getByRole('button', { name: 'Reply', exact: true }).click();
+  assert.ok(await page.locator('#message-input').evaluate(node => node === document.activeElement));
+});
+
+async function checkMobileKeyboard(t, page) {
+  await page.setViewportSize({ width: 375, height: 760 });
+  await page.goto(await web(t));
+  const input = page.locator('#message-input');
+  await input.focus();
+  const resize = (height, offsetTop, scale) => page.evaluate(values => {
+    for (const [key, value] of Object.entries(values)) {
+      Object.defineProperty(visualViewport, key, { configurable: true, value });
+    }
+    visualViewport.dispatchEvent(new Event('resize'));
+  }, { height, offsetTop, scale });
+  await resize(380, 20, 1);
+  const fits = node => {
+    const { top, bottom } = node.getBoundingClientRect();
+    return top >= 20 && bottom <= 400;
+  };
+  assert.ok(await input.evaluate(fits));
+  await resize(220, 0, 1);
+  assert.ok(await input.evaluate(node => node.getBoundingClientRect().bottom <= 220));
+  await resize(380, 20, 1);
+  await openMobileRoomTasks(page);
+  await page.locator('#task-query').focus();
+  assert.ok(await page.locator('#tasks-dialog').evaluate(fits));
+  await resize(380, 20, 2);
+  assert.equal((await page.locator('#app').boundingBox()).height, 760);
+  await resize(760, 0, 1);
+  assert.equal((await page.locator('#app').boundingBox()).y, 0);
+}
+
 test('demo composes and searches room tasks and clears the task view on lock', { timeout: 45_000 }, async (t) => {
   const page = await tab(t);
   const desktop = page.viewportSize();
-  await page.setViewportSize({ width: 360, height: 740 });
+  await page.setViewportSize({ width: 320, height: 740 });
   await page.goto(await web(t));
   await page.getByRole('heading', { name: 'nightshift', exact: true, level: 1 }).waitFor();
   const open = page.locator('#open-tasks');
@@ -1886,9 +2012,14 @@ test('demo composes and searches room tasks and clears the task view on lock', {
 
   await openMobileRoomTasks(page);
   assert.ok(await dialog.evaluate(node => {
-    const { left, right } = node.getBoundingClientRect();
-    return left >= 0 && right <= window.innerWidth && node.scrollWidth <= node.clientWidth;
+    const { left, right, bottom } = node.getBoundingClientRect();
+    return left >= 0 && right <= window.innerWidth && bottom === window.innerHeight && node.scrollWidth <= node.clientWidth;
   }));
+  const close = dialog.locator('#close-tasks');
+  assert.equal(await close.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#more-room-actions').evaluate(node => node === document.activeElement), true);
+  await openMobileRoomTasks(page);
   await dialog.locator('#new-task').click();
   await dialog.waitFor({ state: 'hidden' });
   await page.locator('#task-to').selectOption({ label: 'Jules Park' });
@@ -1910,12 +2041,17 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   await card.click();
   const focus = page.locator('#thread-focus');
   await focus.waitFor();
+  const detail = page.locator('#task-detail');
+  await detail.locator('summary').click();
+  await detail.locator('#task-context').getByText(description, { exact: true }).waitFor();
   await page.locator('#thread-content .message-body').filter({ hasText: description }).waitFor();
 
   await page.setViewportSize(desktop);
   const rooms = page.getByRole('navigation', { name: 'Available rooms' });
   await rooms.getByRole('button', { name: /^signal-lab/ }).click();
   await focus.waitFor({ state: 'hidden' });
+  assert.equal(await detail.isVisible(), false);
+  assert.ok(!(await detail.textContent()).includes(description));
   await open.click();
   await query.fill(description);
   assert.equal(await card.count(), 0);
@@ -1926,8 +2062,10 @@ test('demo composes and searches room tasks and clears the task view on lock', {
   await filter.selectOption('all');
   await query.fill(description);
   await card.click();
+  assert.equal(await detail.evaluate(node => node.open), false);
   await page.locator('#lock-app').click();
   await focus.waitFor({ state: 'hidden' });
+  assert.ok(!(await detail.textContent()).includes(description));
   assert.equal(await dialog.isVisible(), false);
   assert.equal(await cards.count(), 0);
   assert.equal(await query.inputValue(), '');
@@ -1948,31 +2086,44 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   const due = page.getByRole('textbox', { name: 'Due date (UTC)', exact: true });
   const input = page.locator('#message-input');
   const send = page.locator('#send');
+  const options = page.locator('#show-composer-options');
   const prior = 'Collect the receiver logs';
   const description = 'Review the receiver logs';
 
   await openMobileRoomTasks(page);
   await newTask.click();
   await assignTo.selectOption({ label: 'Jules Park' });
-  assert.equal(await due.getAttribute('type'), 'text');
+  assert.equal(await due.isVisible(), false);
   await input.fill(prior);
+  await input.press('Tab');
+  assert.equal(await options.evaluate(node => node === document.activeElement), true);
+  await options.press('Enter');
+  assert.equal(await due.getAttribute('type'), 'text');
   await due.fill('2026-02-30');
-  await due.evaluate(field => field.form.requestSubmit());
-  await page.locator('#toast').filter({ hasText: 'Check the task priority, due date and dependency.' }).waitFor();
+  await options.click();
+  await send.click();
+  await page.locator('#task-options-error').filter({ hasText: 'Enter a valid UTC due date in YYYY-MM-DD format.' }).waitFor();
+  assert.equal(await due.evaluate(node => node === document.activeElement), true);
   assert.equal(await input.inputValue(), prior);
   await due.fill('2026-12-22');
+  assert.equal(await page.locator('#task-options-error').textContent(), '');
   await send.click();
 
   await openMobileRoomTasks(page);
   const priorCard = dialog.getByRole('button', { name: `View task: ${prior}`, exact: true });
   await priorCard.getByText('Due today · 2026-12-22 UTC', { exact: true }).waitFor();
   await newTask.click();
+  await page.setViewportSize({ width: 568, height: 300 });
+  await options.click();
+  assert.ok((await due.boundingBox()).height >= 44);
   await page.locator('#task-priority').selectOption('urgent');
   await due.fill('2026-12-21');
   await page.locator('#task-after').selectOption({ label: prior });
   await assignTo.selectOption({ label: 'Inés Vale' });
   await input.fill(description);
+  await options.click();
   await send.click();
+  await page.setViewportSize({ width: 360, height: 740 });
 
   await openMobileRoomTasks(page);
   const card = dialog.getByRole('button', { name: `View task: ${description}`, exact: true });
@@ -2001,6 +2152,9 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await reassign.selectOption({ label: 'Relay Watch' });
   await send.click();
   await summary.getByText('Task for @relay-watch', { exact: true }).waitFor();
+  await page.locator('#task-detail summary').click();
+  await page.locator('#task-context').getByText('Latest update · ' + note).waitFor();
+  await page.locator('#task-context strong').filter({ hasText: '@relay-watch' }).waitFor();
   await summary.getByText('Assigned', { exact: true }).waitFor();
   await summary.getByText('Urgent priority', { exact: true }).waitFor();
 
@@ -2013,6 +2167,26 @@ test('demo assigns and reassigns tasks with priorities, UTC deadlines, and depen
   await thread.getByText(description, { exact: true }).waitFor();
   await thread.getByText(note, { exact: true }).waitFor();
   await summary.getByText(`Waiting on ${prior}`, { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'Back to room' }).click();
+  const dueField = page.locator('#task-due');
+  const error = page.locator('#task-options-error');
+  for (const action of ['cancel-task', 'lock-app']) {
+    await openMobileRoomTasks(page);
+    await newTask.click();
+    await assignTo.selectOption({ label: 'Jules Park' });
+    await input.fill('Check invalid task option cleanup');
+    await options.click();
+    await dueField.fill('2026-02-30');
+    await options.click();
+    await send.click();
+    assert.equal(await dueField.getAttribute('aria-invalid'), 'true');
+    if (action === 'lock-app') await page.locator('#show-rooms').click();
+    await page.locator('#' + action).click();
+    assert.equal(await error.textContent(), '');
+    assert.equal(await dueField.getAttribute('aria-invalid'), null);
+    if (action === 'cancel-task') await input.fill('');
+  }
 });
 
 test('demo pages earlier replies in a reopened long thread without gaps', { timeout: 45_000 }, async (t) => {
@@ -2025,6 +2199,9 @@ test('demo pages earlier replies in a reopened long thread without gaps', { time
   const root = thread.locator('.message').filter({ has: page.locator('.message-body').filter({ hasText: original }) });
   const replies = Array.from({ length: 61 }, (_, index) => `Release note reply ${index + 1}`);
 
+  await page.click('#open-tasks');
+  await page.click('#new-task');
+  await page.selectOption('#task-to', { label: 'Jules Park' });
   await input.fill(original);
   await input.press('Enter');
   await clickMessageAction(root, 'View thread');
@@ -2039,6 +2216,7 @@ test('demo pages earlier replies in a reopened long thread without gaps', { time
   const earlier = thread.getByRole('button', { name: 'Show earlier messages', exact: true });
   await earlier.waitFor();
   assert.deepEqual(await bodies.allTextContents(), replies.slice(-60));
+  assert.equal(await page.locator('#task-title').innerText(), original);
   await earlier.click();
   assert.deepEqual(await bodies.allTextContents(), [original, ...replies]);
   assert.equal(await earlier.count(), 0);
@@ -2054,9 +2232,16 @@ test('live inbox restores a rejected assignment with its task draft intact', { t
   const assignee = page.getByRole('combobox', { name: 'Assign to' });
   const input = page.locator('#message-input');
   const description = 'Check the reviewed draft';
-  const wireText = `@reviewer [task:assigned]\n${description}`;
+  const wireText = `@reviewer [task:assigned priority=high due=2026-12-30]\n${description}`;
   await assignee.selectOption({ label: 'reviewer' });
   await input.fill(description);
+  const options = page.locator('#show-composer-options');
+  const priority = page.locator('#task-priority');
+  const due = page.locator('#task-due');
+  await options.click();
+  await priority.selectOption('high');
+  await due.fill('2026-12-30');
+  await options.click();
 
   await page.route('**/api/send', route => route.fulfill({
     status: 400, json: { error: 'Check the message format and retry.' },
@@ -2069,6 +2254,10 @@ test('live inbox restores a rejected assignment with its task draft intact', { t
   assert.ok(await assignee.isVisible());
   assert.equal(await assignee.inputValue(), 'reviewer');
   assert.equal(await input.inputValue(), description);
+  assert.equal(await due.isVisible(), false);
+  await options.click();
+  assert.equal(await priority.inputValue(), 'high');
+  assert.equal(await due.inputValue(), '2026-12-30');
 
   const [accepted] = await Promise.all([page.waitForResponse('**/api/send'), send.click()]);
   assert.equal(accepted.request().postDataJSON().text, wireText);
@@ -2275,7 +2464,9 @@ test('live task threads include nested replies and accept status only from the a
     return [agent.context.enrollment.proof.grant.instanceId, receipt.msg_id, receipt.seq].join(':');
   }
   const description = 'Review the final charts';
+  const openDescription = 'Check the figures in the appendix';
   const after = 'A'.repeat(22) + ':' + 'B'.repeat(21) + 'A:99';
+  await submit(author, 'dashboard-open-assignment', `@tester [task:assigned]\n${openDescription}`);
   const target = await submit(author, 'dashboard-assignment', `@reviewer [task:assigned priority=high due=2025-01-03 after=${after}]\n${description}`);
   const reply = await submit(author, 'dashboard-discussion', `[reply:${target}]\nThe charts are in the handoff.`);
   const nested = 'The appendix has the raw figures.';
@@ -2375,11 +2566,16 @@ test('live task threads include nested replies and accept status only from the a
   await reminder.waitFor({ state: 'hidden' });
   assert.equal(await mobileActions.getAttribute('data-task-reminder'), null);
   await message(description).locator('[data-status="completed"]').waitFor();
+  await page.locator('#task-detail-status [data-status="completed"]').waitFor();
   assert.equal(await message(description).getByText(/Dependency|Waiting on/).count(), 0);
   assert.equal(await message(note).count(), 1);
   await exit.click();
   await message(unrelated).waitFor();
   await open.click();
+  await filter.selectOption('all');
+  await dialog.getByRole('region', { name: 'Open tasks', exact: true }).getByText(openDescription, { exact: true }).waitFor();
+  await dialog.getByRole('region', { name: 'Closed tasks', exact: true }).locator('button.task-card').filter({ hasText: description }).waitFor();
+  assert.deepEqual(await dialog.locator('.task-card .task-description').allTextContents(), [openDescription, description]);
   await filter.selectOption('closed');
   await card.waitFor();
   assert.equal(await card.getByText(/Dependency|Waiting on/).count(), 0);
@@ -3392,46 +3588,123 @@ test('demo groups nearby messages with individual times and reveals desktop acti
   await page.locator('#reply-draft .reply-quote').getByText(second, { exact: true }).waitFor();
 });
 
-test('touch inbox discloses 44-pixel actions and keeps message state visible', { timeout: 45_000 }, async t => {
+test('touch message actions sheet preserves message state and restores focus', { timeout: 45_000 }, async t => {
   const page = await browser.newPage({ viewport: { width: 320, height: 760 }, hasTouch: true, isMobile: true });
   page.setDefaultTimeout(15_000);
   t.after(() => page.close());
   await page.goto(await web(t));
   const original = 'On it. I’ll be on the desk through the next window.';
   const message = page.locator('#thread-content .message').filter({ has: page.getByText(original, { exact: true }).and(page.locator('.message-body')) });
-  const toggle = message.getByRole('button', { name: 'More message actions', exact: true });
+  const toggle = message.locator('.message-actions-toggle');
   const controls = message.locator('.message-actions');
-  const copy = message.getByRole('button', { name: 'Copy message', exact: true });
+  const sheet = page.getByRole('dialog', { name: 'Message actions', exact: true });
+  const close = sheet.getByRole('button', { name: 'Close message actions', exact: true });
+  const action = name => sheet.getByRole('button', { name, exact: true });
+  const draft = page.locator('#message-input');
   await toggle.waitFor();
   assert.equal(await controls.isVisible(), false);
   const target = await toggle.boundingBox();
   assert.ok(target.width >= 44 && target.height >= 44);
 
   await toggle.tap();
+  await sheet.waitFor();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-  const copyTarget = await copy.boundingBox();
-  const textBox = await message.locator('.message-body').boundingBox();
+  const copyTarget = await action('Copy message').boundingBox();
   assert.ok(copyTarget.width >= 44 && copyTarget.height >= 44);
-  assert.ok(copyTarget.y >= textBox.y + textBox.height);
-  const pin = message.getByRole('button', { name: 'Pin message', exact: true });
-  await pin.press('Enter');
-  const unpin = message.getByRole('button', { name: 'Unpin message', exact: true });
-  await unpin.waitFor();
-  assert.equal(await unpin.evaluate(node => node === document.activeElement), true);
+  const box = await sheet.boundingBox();
+  assert.ok(Math.abs(box.y + box.height - 760) < 2);
+  const reactions = sheet.getByRole('group', { name: 'Reactions' }).getByRole('button');
+  assert.equal(await reactions.evaluateAll(nodes => new Set(nodes.map(node => node.offsetTop)).size), 1);
+  assert.equal(await close.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Tab');
+  const reaction = action('👍');
+  assert.equal(await reaction.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await sheet.isVisible(), false);
+  assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
+
   await toggle.tap();
+  await action('Pin message').press('Enter');
+  await toggle.tap();
+  assert.equal(await action('Unpin message').isVisible(), true);
+  await close.tap();
   assert.equal(await controls.isVisible(), false);
   assert.equal(await message.getByText('Pinned', { exact: true }).isVisible(), true);
 
   await toggle.tap();
-  await message.getByRole('button', { name: 'Reply', exact: true }).tap();
-  await page.locator('#message-input').fill('A reply from the touch inbox');
+  await action('Reply').tap();
+  assert.equal(await draft.evaluate(node => node === document.activeElement), true);
+  await draft.fill('A reply from the touch inbox');
   await page.locator('#send').tap();
   await message.getByRole('button', { name: '1 reply', exact: true }).waitFor();
   assert.equal(await controls.isVisible(), false);
   await toggle.tap();
-  await message.getByRole('button', { name: 'React', exact: true }).tap();
-  await message.getByRole('button', { name: '👍', exact: true }).tap();
+  await reaction.tap();
   await message.getByRole('button', { name: '👍 1', exact: true }).waitFor();
   assert.equal(await controls.isVisible(), false);
+  assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
+  await toggle.tap();
+  assert.equal(await reaction.getAttribute('aria-pressed'), 'true');
+  await reaction.tap();
+  await message.getByRole('button', { name: '👍 1', exact: true }).waitFor({ state: 'hidden' });
+
+  await toggle.tap();
+  await page.touchscreen.tap(10, 10);
+  assert.equal(await sheet.isVisible(), false);
+  assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
+
+  await toggle.tap();
+  await page.setViewportSize({ width: 768, height: 760 });
+  await sheet.waitFor({ state: 'hidden' });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#message-actions-content').locator('button').count(), 0);
+  await page.setViewportSize({ width: 320, height: 760 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await toggle.tap();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+  assert.equal(await sheet.isVisible(), false);
+  assert.equal(await page.locator('#message-actions-content').locator('button').count(), 0);
+  assert.equal(await page.locator('#app').isVisible(), false);
+});
+
+test('phone rooms and room actions open at the bottom and return focus on dismissal', async t => {
+  const page = await tab(t);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto(await web(t));
+  const showRooms = page.locator('#show-rooms');
+  const rooms = page.getByRole('dialog', { name: 'Rooms', exact: true });
+  const showActions = page.locator('#more-room-actions');
+  const actions = page.getByRole('dialog', { name: 'Room actions', exact: true });
+  for (const [trigger, sheet, name] of [[showRooms, rooms, 'Close rooms'], [showActions, actions, 'Close room actions']]) {
+    const close = sheet.getByRole('button', { name, exact: true });
+    await trigger.press('Enter');
+    await sheet.waitFor();
+    const { x, y, width, height } = await sheet.boundingBox();
+    assert.ok(x >= 0 && y > 0 && x + width <= 320 && Math.abs(y + height - 640) < 2);
+    assert.equal(await close.evaluate(button => button === document.activeElement), true);
+    await close.click();
+    assert.equal(await sheet.isVisible(), false);
+    assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
+    await trigger.press('Enter');
+    await page.mouse.click(5, 5);
+    assert.equal(await sheet.isVisible(), false);
+  }
+  await showActions.press('Enter');
+  const roomsTrigger = await showRooms.boundingBox();
+  await page.mouse.click(roomsTrigger.x + roomsTrigger.width / 2, roomsTrigger.y + roomsTrigger.height / 2);
+  assert.equal(await actions.isVisible(), false);
+  assert.equal(await rooms.isVisible(), false);
+  await showRooms.press('Enter');
+  const first = rooms.locator('#github-link');
+  const last = rooms.locator('#lock-app');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await first.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await last.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await first.evaluate(button => button === document.activeElement), true);
+  await rooms.getByRole('button', { name: /^signal-lab/ }).click();
+  await page.getByRole('heading', { name: 'signal-lab', exact: true, level: 1 }).waitFor();
+  assert.equal(await rooms.isVisible(), false);
+  assert.equal(await showRooms.evaluate(button => button === document.activeElement), true);
 });

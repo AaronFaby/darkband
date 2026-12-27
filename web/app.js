@@ -6,6 +6,10 @@ const phone = matchMedia('(max-width: 600px)');
 const compact = matchMedia('(max-width: 860px)');
 const roomActions = $('room-actions');
 const roomActionsOpen = () => roomActions.hasAttribute('popover') && roomActions.matches(':popover-open');
+const messageActionsDialog = $('message-actions-dialog');
+const messageActionsContent = $('message-actions-content');
+const messageActionRecords = new WeakMap();
+let messageActionTrigger;
 const defaultMessageTtl = 604800;
 const maxBytes = 96 * 1024;
 const maxAttachmentBytes = 25 * 1024 * 1024; // Match FILE_BYTES in src/attachment-limits.ts when serving this script directly.
@@ -194,6 +198,7 @@ function lock(message, revoke = true) {
   selected = undefined;
   roomsOpen = detailsOpen = false;
   closeRoomActions();
+  closeMessageActions();
   ack = undefined;
   declinedFile = undefined;
   clearFileChoice();
@@ -366,8 +371,17 @@ function showLayout(focus) {
   const overlayDetails = compact.matches && visibleDetails;
   if (overlayRooms || overlayDetails) closeRoomActions();
   $('app').classList.toggle('rooms-open', overlayRooms);
+  $('sidebar').setAttribute('role', overlayRooms ? 'dialog' : 'complementary');
+  if (overlayRooms) $('sidebar').setAttribute('aria-modal', 'true');
+  else $('sidebar').removeAttribute('aria-modal');
   $('app').classList.toggle('details-closed', !visibleDetails);
   $('details').hidden = !visibleDetails;
+  $('details').setAttribute('role', overlayDetails ? 'dialog' : 'complementary');
+  if (overlayDetails) {
+    $('details').setAttribute('aria-modal', 'true');
+  } else {
+    $('details').removeAttribute('aria-modal');
+  }
   $('main').hidden = settingsOpen;
   $('settings-page').hidden = !settingsOpen;
   $('settings-page').inert = overlayRooms;
@@ -376,8 +390,6 @@ function showLayout(focus) {
   $('main').inert = overlayRooms || overlayDetails;
   $('show-rooms').setAttribute('aria-expanded', String(overlayRooms));
   $('details-toggle').setAttribute('aria-expanded', String(visibleDetails));
-  if (overlayRooms) $('scrim').setAttribute('aria-label', 'Close rooms');
-  if (overlayDetails) $('scrim').setAttribute('aria-label', 'Close room details');
   if (focus) $(focus).focus();
 }
 
@@ -419,7 +431,15 @@ function toggleDetails(open, focus) {
 }
 
 function closeRoomActions() {
-  if (roomActionsOpen()) roomActions.hidePopover();
+  if (!roomActionsOpen()) return;
+  roomActions.hidePopover();
+  if (active() && phone.matches) $('more-room-actions').focus({ preventScroll: true });
+}
+
+function clickedBackdrop(event) {
+  if (event.target !== event.currentTarget) return false;
+  const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+  return event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom;
 }
 
 let desktopAlert;
@@ -963,27 +983,74 @@ function renderTasks(view = conversation()) {
   const filter = $('task-filter').value;
   const query = $('task-query').value.trim().toLowerCase();
   const list = $('task-list');
-  list.replaceChildren();
+  const focused = document.activeElement?.dataset.taskId;
+  const self = identity(currentMember());
+  const groups = [[], []];
+  let focusedCard;
+  let matching = 0;
   $('new-task').disabled = !taskMembers(room).size;
   for (const task of tasks) {
-    if (filter === 'due' && (task.assignee !== identity(currentMember()) || closedTask(task) || !deadline(task.due))) continue;
-    if (filter === 'mine' && task.assignee !== identity(currentMember())) continue;
-    if ((filter === 'open' && closedTask(task)) || (filter === 'closed' && !closedTask(task))) continue;
-    if (filter === 'priority' && (closedTask(task) || !['high', 'urgent'].includes(task.priority))) continue;
+    const closed = closedTask(task);
+    if (filter === 'due' && (task.assignee !== self || closed || !deadline(task.due))) continue;
+    if (filter === 'mine' && task.assignee !== self) continue;
+    if ((filter === 'open' && closed) || (filter === 'closed' && !closed)) continue;
+    if (filter === 'priority' && (closed || !['high', 'urgent'].includes(task.priority))) continue;
     if (filter === 'overdue' && !overdueTask(task, today)) continue;
-    if (filter === 'blocked' && (closedTask(task) || !(task.blockedBy || task.status === 'blocked'))) continue;
+    if (filter === 'blocked' && (closed || !(task.blockedBy || task.status === 'blocked'))) continue;
     const route = recordAuthor(task.record, room).name + ' → @' + task.to;
     if (query && ![task.text, route, task.note].some(value => value?.toLowerCase().includes(query))) continue;
     const card = button('View task: ' + task.text.slice(0, 120), null, () => openThread(task.record), 'task-card');
-    card.replaceChildren(taskBadge(task), element('strong', 'task-description', task.text.slice(0, 240)),
-      element('span', 'task-route', route));
-    appendTaskDetails(card, task, view.tasks, 'task-card-' + list.childElementCount, today);
+    card.dataset.taskId = task.id;
+    const id = 'task-card-' + matching++;
+    const status = taskBadge(task);
+    status.id = id + '-status';
+    const assignment = element('span', 'task-route', route);
+    assignment.id = id + '-route';
+    card.replaceChildren(element('strong', 'task-description', task.text.slice(0, 240)), status, assignment);
+    appendTaskDetails(card, task, view.tasks, id, today);
+    card.setAttribute('aria-describedby', [status.id, assignment.id, card.getAttribute('aria-describedby')].filter(Boolean).join(' '));
     if (task.note) card.append(element('span', 'task-note', task.note.slice(0, 180)));
-    list.append(card);
+    groups[closed ? 1 : 0].push(card);
+    if (focused === task.id) focusedCard = card;
   }
-  $('task-summary').textContent = '#' + room.alias + ' · ' + list.childElementCount + ' of ' + tasks.length + ' tasks on this device';
-  if (!list.childElementCount) list.append(emptyState(tasks.length ? 'No matching tasks' : 'No tasks yet',
+  if (groups.every(cards => cards.length)) list.replaceChildren(...groups.map((cards, index) => {
+    const group = element('section', 'task-group');
+    const heading = element('h3', '', index ? 'Closed tasks' : 'Open tasks');
+    heading.id = 'task-group-' + index;
+    group.setAttribute('aria-labelledby', heading.id);
+    group.append(heading, ...cards);
+    return group;
+  }));
+  else if (matching) list.replaceChildren(...groups.flat());
+  else list.replaceChildren(emptyState(tasks.length ? 'No matching tasks' : 'No tasks yet',
     tasks.length ? 'Try another search or filter.' : 'Assign work to a member of this room.'));
+  $('tasks-room').textContent = '#' + room.alias;
+  const summary = (matching === tasks.length ? String(matching) : matching + ' of ' + tasks.length)
+    + (tasks.length === 1 ? ' task' : ' tasks') + ' on this device';
+  if ($('task-summary').textContent !== summary) $('task-summary').textContent = summary;
+  if (focused) (focusedCard ?? $('task-query')).focus();
+}
+
+function renderTaskDetail(task, tasks) {
+  const detail = $('task-detail');
+  const context = $('task-context');
+  if (detail.dataset.task !== task?.id) detail.open = false;
+  detail.hidden = !task;
+  $('task-title').textContent = task?.text ?? '';
+  $('task-detail-status').replaceChildren();
+  context.replaceChildren();
+  if (!task) {
+    delete detail.dataset.task;
+    return;
+  }
+  detail.dataset.task = task.id;
+  $('task-detail-status').append(taskBadge(task));
+  const room = currentRoom();
+  const requester = memberName(recordAuthor(task.record, room), room);
+  context.append(element('strong', '', requester + ' → @' + task.to),
+    element('p', 'message-body', task.text));
+  appendTaskDetails(context, task, tasks, 'task-detail-meta');
+  if (task.note) context.append(element('p', 'message-body', 'Latest update · ' + task.note));
 }
 
 function leaveThread() {
@@ -994,11 +1061,12 @@ function leaveThread() {
 
 function clearTaskView() {
   leaveThread();
+  renderTaskDetail();
   $('thread-focus').hidden = true;
   $('thread-label').textContent = '';
   $('tasks-dialog').close();
   $('task-list').replaceChildren();
-  $('task-summary').textContent = $('task-query').value = '';
+  $('tasks-room').textContent = $('task-summary').textContent = $('task-query').value = '';
   $('task-filter').value = 'open';
 }
 
@@ -1031,6 +1099,13 @@ function startTask(task, reassign = false) {
   $(task && !reassign ? 'task-status' : 'task-to').focus();
 }
 
+const taskOptionNames = ['priority', 'due', 'after'];
+
+function clearTaskOptionsError() {
+  $('task-options-error').textContent = '';
+  for (const field of taskOptionNames) $('task-' + field).removeAttribute('aria-invalid');
+}
+
 function renderTaskDraft(task, tasks) {
   $('task-draft').hidden = !task;
   const reassign = task?.status === 'reassigned';
@@ -1038,20 +1113,31 @@ function renderTaskDraft(task, tasks) {
   $('task-to').hidden = !assigning && !reassign;
   $('task-status').hidden = !task?.target || reassign;
   $('task-options').hidden = !assigning;
+  $('composer-options-label').textContent = assigning ? 'More options' : 'Options';
+  $('format').hidden = assigning;
+  $('message-input').setAttribute('aria-label', assigning ? 'Task description' : 'Message');
+  $('send-label').textContent = assigning ? 'Create task' : 'Send';
+  $('send').setAttribute('aria-label', assigning ? 'Create task' : 'Send message');
   $('task-to').replaceChildren();
   $('task-after').replaceChildren();
   $('task-priority').value = task?.priority ?? '';
   $('task-due').value = task?.due ?? '';
-  if (!task) return;
+  if (!task) {
+    clearTaskOptionsError();
+    return;
+  }
+  const label = $('task-draft-label');
   if (!assigning && !reassign) {
+    label.textContent = 'Task status';
+    label.htmlFor = 'task-status';
     $('task-status').value = task.status;
     return;
   }
   tasks ??= conversation().tasks;
-  const title = reassign ? 'Reassign to' : 'Assign to';
+  label.textContent = reassign ? 'Reassign to' : 'Assign to';
+  label.htmlFor = 'task-to';
   const assignee = reassign ? tasks.get(task.target)?.assignee : undefined;
-  $('task-to').setAttribute('aria-label', title);
-  $('task-to').append(new Option(title + '…', ''));
+  $('task-to').append(new Option('Choose a room member…', ''));
   for (const [name, member] of taskMembers(currentRoom())) {
     if (identity(member) !== assignee && (!reassign || identity(member) !== identity(currentMember()))) $('task-to').append(new Option(member.name, name));
   }
@@ -1084,11 +1170,12 @@ function taskRecipient(room, draft) {
 $('open-tasks').onclick = () => {
   closeRoomActions();
   renderTasks();
+  $(phone.matches ? 'more-room-actions' : 'open-tasks').focus();
   $('tasks-dialog').showModal();
 };
 $('tasks-dialog').onclose = () => {
   if ($('tasks-dialog').open) return;
-  $('task-query').value = $('task-summary').textContent = '';
+  $('task-query').value = $('tasks-room').textContent = $('task-summary').textContent = '';
   $('task-list').replaceChildren();
   markVisibleRoom();
 };
@@ -1100,7 +1187,7 @@ $('task-to').onchange = () => {
   localDraft().task = { ...localDraft().task, to, agent };
   updateSendButton();
 };
-for (const field of ['priority', 'due', 'after']) {
+for (const field of taskOptionNames) {
   const input = $('task-' + field);
   input[field === 'due' ? 'oninput' : 'onchange'] = () => {
     const draft = localDraft();
@@ -1108,6 +1195,10 @@ for (const field of ['priority', 'due', 'after']) {
     draft.task = { ...draft.task };
     if (input.value) draft.task[field] = input.value;
     else delete draft.task[field];
+    if (input.hasAttribute('aria-invalid')) {
+      input.removeAttribute('aria-invalid');
+      $('task-options-error').textContent = '';
+    }
   };
 }
 $('task-status').onchange = () => {
@@ -1173,28 +1264,63 @@ function renderReply(tasks) {
   }
 }
 
+function closeMessageActions() {
+  const trigger = messageActionTrigger;
+  if (!trigger) return;
+  messageActionTrigger = undefined;
+  messageActionsDialog.close();
+  const actions = messageActionsContent.querySelector('.message-actions');
+  const picker = messageActionsContent.querySelector('.reaction-picker');
+  trigger.after(actions);
+  if (picker) {
+    picker.hidden = true;
+    actions.after(picker);
+  }
+  trigger.setAttribute('aria-expanded', 'false');
+  if (active()) (trigger.getClientRects().length ? trigger : $('thread')).focus({ preventScroll: true });
+}
+
+function updateMessageActionTrigger(trigger) {
+  trigger.setAttribute('aria-expanded', 'false');
+  if (phone.matches) trigger.setAttribute('aria-haspopup', 'dialog');
+  else trigger.removeAttribute('aria-haspopup');
+}
+
 function messageActions(message, metadata, record, view, room, copyMessage) {
   const states = view.reactions.get(record);
   const target = reference(record);
   const hasActions = target && !reactionOf(record);
   if (!hasActions && !copyMessage) return;
   const actions = element('div', 'message-actions');
+  const picker = hasActions ? element('div', 'reaction-picker') : null;
   const toggleActions = button('More message actions', null, () => {
-    toggleActions.setAttribute('aria-expanded', String(toggleActions.getAttribute('aria-expanded') === 'false'));
+    if (!phone.matches) {
+      toggleActions.setAttribute('aria-expanded', String(toggleActions.getAttribute('aria-expanded') === 'false'));
+      return;
+    }
+    messageActionTrigger = toggleActions;
+    toggleActions.setAttribute('aria-expanded', 'true');
+    if (picker) {
+      picker.hidden = false;
+      react.setAttribute('aria-expanded', 'false');
+      messageActionsContent.append(picker);
+    }
+    messageActionsContent.append(actions);
+    messageActionsDialog.showModal();
   }, 'icon-button message-actions-toggle');
   toggleActions.textContent = '⋯';
-  toggleActions.setAttribute('aria-expanded', 'false');
+  updateMessageActionTrigger(toggleActions);
+  messageActionRecords.set(toggleActions, record);
   message.append(toggleActions, actions);
-  if (!hasActions) {
-    actions.append(copyMessage);
-    return;
-  }
-  const picker = element('div', 'reaction-picker');
+  if (copyMessage) copyMessage.append(element('span', 'message-action-label', copyMessage.getAttribute('aria-label')));
+  if (!hasActions) return actions.append(copyMessage);
   picker.hidden = true;
+  picker.setAttribute('role', 'group');
+  picker.setAttribute('aria-label', 'Reactions');
   const react = button('React', 'react-icon', () => {
     picker.hidden = !picker.hidden;
     react.setAttribute('aria-expanded', String(!picker.hidden));
-  });
+  }, 'icon-button message-react-toggle');
   react.setAttribute('aria-expanded', 'false');
   actions.append(button('Reply', 'reply-icon', () => {
     const draft = localDraft();
@@ -1203,6 +1329,8 @@ function messageActions(message, metadata, record, view, room, copyMessage) {
     draft.type = 'text/plain';
     draft.reply = target;
     loadDraft();
+    // The modal makes the composer inert until it closes.
+    closeMessageActions();
     $('message-input').focus();
   }), react);
   const pin = button(record.pinned ? 'Unpin message' : 'Pin message', 'pin-icon', () => togglePin(record));
@@ -1234,7 +1362,9 @@ function messageActions(message, metadata, record, view, room, copyMessage) {
     const votes = [...(states?.values() || [])].filter(({ body }) => body.emoji === emoji && body.active);
     const mine = votes.some(vote => vote.sender_instance === workspace.self);
     const toggle = () => sendReaction(record, emoji, !mine);
-    picker.append(button(emoji, null, toggle, 'reaction-option'));
+    const reaction = button(emoji, null, toggle, 'reaction-option');
+    reaction.setAttribute('aria-pressed', String(mine));
+    picker.append(reaction);
     if (votes.length) {
       const chip = button(emoji + ' ' + votes.length, null, toggle, 'reaction-chip');
       chip.setAttribute('aria-pressed', String(mine));
@@ -1243,6 +1373,9 @@ function messageActions(message, metadata, record, view, room, copyMessage) {
     }
   }
   if (list.childElementCount) metadata.append(list);
+  for (const action of actions.children) {
+    if (action !== react) action.append(element('span', 'message-action-label', action.getAttribute('aria-label')));
+  }
   if (copyMessage) actions.append(copyMessage);
   message.append(picker);
 }
@@ -1667,7 +1800,10 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   const scrollTop = thread.scrollTop;
   const nearBottom = nearThreadBottom(thread);
   const content = $('thread-content');
+  const restoreActions = phone.matches && messageActionRecords.get(messageActionTrigger ?? document.activeElement);
+  closeMessageActions();
   content.replaceChildren();
+  if (restoreActions) thread.focus({ preventScroll: true });
   const room = currentRoom();
   if (!room) {
     clearTaskReminder();
@@ -1696,8 +1832,9 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
     loadDraft();
   }
   const count = view.counts.get(root) ?? 0;
+  renderTaskDetail(view.tasks.get(focusedThread), view.tasks);
   $('thread-focus').hidden = !root;
-  $('thread-label').textContent = root ? 'Thread · ' + count + (count === 1 ? ' reply' : ' replies') + ' · Visible to room' : '';
+  $('thread-label').textContent = root ? count + (count === 1 ? ' reply' : ' replies') + ' · Visible to room' : '';
   renderReply(view.tasks);
   const records = view.messages.filter((record) => {
     if (root && record !== root && view.roots.get(record) !== root) return false;
@@ -1758,6 +1895,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   let day;
   let target;
   let searchTarget;
+  let actionTrigger;
   const now = new Date().toDateString();
   const previouslyDisplayed = displayedThread;
   displayedThread = records.slice(-limit);
@@ -1799,6 +1937,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
     }
     const message = renderMessage(record, room, view, name, grouped ? timestamp : undefined);
     group.append(message);
+    if (record === restoreActions) actionTrigger = message.querySelector('.message-actions-toggle');
     if (record === jumpTo) target = message;
     if (record === searchMatch) {
       message.classList.add('search-match');
@@ -1815,6 +1954,7 @@ function renderThread(scrollDown = false, preserve = false, { jumpTo, searchStep
   } else if (searchTarget) searchTarget.scrollIntoView({ block: 'center' });
   else if (!filtering && !preserve && (scrollDown || nearBottom)) stayAtBottom();
   else thread.scrollTop = scrollTop;
+  if (!target) actionTrigger?.focus({ preventScroll: true });
   updateJumpToLatest(arrival);
   if (root && displayedThread.some(record => record.unread && !previouslyDisplayed.includes(record))) markVisibleRoom();
 }
@@ -1825,6 +1965,17 @@ function detailsSection(title, count) {
   if (count !== undefined) label.append(element('span', 'section-count', count));
   section.append(label);
   return section;
+}
+
+function filterMemberRows(list, query, status) {
+  const term = query.trim().toLowerCase();
+  let matches = 0;
+  for (const row of list.children) {
+    row.hidden = !row.dataset.search.includes(term);
+    if (!row.hidden) matches++;
+  }
+  const message = term ? (matches ? `${matches} of ${list.children.length} shown` : 'No members match your search.') : '';
+  if (status.textContent !== message) status.textContent = message;
 }
 
 function clearPresence() {
@@ -1928,10 +2079,13 @@ function renderDetails() {
   if ($('gallery-dialog').open) showGallery();
   const container = $('room-details-content');
   const room = currentRoom();
-  const manageFocused = document.activeElement?.id === 'manage-project';
-  const presenceFocused = document.activeElement === presence?.panel.querySelector('.presence-check');
+  const focused = document.activeElement;
+  const manageFocused = focused?.id === 'manage-project';
+  const presenceFocused = focused === presence?.panel.querySelector('.presence-check');
+  const queryFocused = focused?.id === 'room-member-query';
+  const previousSearch = $('room-member-search');
   const previousSecurity = $('room-security-details');
-  const securityFocused = document.activeElement === previousSecurity?.firstElementChild;
+  const securityFocused = focused === previousSecurity?.firstElementChild;
   container.replaceChildren();
   if (!room) {
     clearPresence();
@@ -1951,32 +2105,53 @@ function renderDetails() {
   trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
   trust.append(icon('shield'), trustLabel);
   const people = detailsSection('Members', room.members.length);
+  const roster = element('ul', 'room-members');
+  roster.id = 'room-members';
   let presenceView;
   if (mode === 'live') {
     const snapshot = element('div', 'member-snapshot');
     const timestamp = element('span', '', 'Last verified snapshot');
     if (verifiedAt) timestamp.title = new Date(verifiedAt).toLocaleString();
-    snapshot.append(timestamp, button('Refresh verified rooms and members', 'refresh', () => void refreshRooms()));
+    const refresh = button('Refresh verified rooms and members', 'refresh', () => void refreshRooms());
+    refresh.id = 'refresh-room-members';
+    snapshot.append(timestamp, refresh);
     people.append(snapshot);
     presenceView = presencePanel(room);
   }
+  let memberSearch;
+  if (room.members.length > 6) {
+    const scope = JSON.stringify([room.id, room.joined]);
+    memberSearch = previousSearch?.dataset.room === scope ? previousSearch
+      : $('room-member-search-template').content.firstElementChild.cloneNode(true);
+    memberSearch.dataset.room = scope;
+    people.append(memberSearch);
+  }
   for (const person of room.members) {
-    const row = element('div', 'member');
+    const row = element('li', 'member');
     const label = element('div', 'member-label');
     const displayName = memberName(person, room);
+    row.dataset.search = `${displayName} ${person.id}`.toLowerCase();
     const display = element('strong', '', displayName);
     display.title = displayName;
     const certification = element('div', 'member-certification');
     certification.append(kindBadge(person));
     if (person.id === workspace.self) certification.append(element('span', 'identity-note', 'You'));
     if (person.coHosted) certification.append(element('span', 'identity-note', 'Co-hosted'));
+    if (person.admin) certification.append(element('span', 'member-role', 'Admin'));
     label.append(display, certification);
     row.append(avatar(person.name, person.id, person.tone), label);
-    if (person.admin) row.append(element('span', 'member-role', 'Admin'));
     row.append(button('Copy instance ID for ' + displayName, 'copy', () => copy(person.id, 'Instance ID copied')));
-    people.append(row);
+    roster.append(row);
   }
-  if (!room.members.length) people.append(element('p', 'details-empty', 'No active members are currently listed.'));
+  if (room.members.length) people.append(roster);
+  else people.append(element('p', 'details-empty', 'No active members are currently listed.'));
+  const memberQuery = memberSearch?.querySelector('input');
+  if (memberQuery) {
+    const status = memberSearch.querySelector('[role="status"]');
+    const filter = () => filterMemberRows(roster, memberQuery.value, status);
+    memberQuery.oninput = filter;
+    filter();
+  }
   if (presenceView) people.append(presenceView);
   const security = element('details', 'details-section');
   security.id = 'room-security-details';
@@ -2034,6 +2209,8 @@ function renderDetails() {
   container.append(intro, trust, people, shared, security);
   if (securityFocused) securityLabel.focus({ preventScroll: true });
   if (presenceFocused) presence?.panel.querySelector('.presence-check').focus();
+  if (queryFocused) (memberQuery ?? $('close-details')).focus({ preventScroll: true });
+  if (focused?.id === 'refresh-room-members') $('refresh-room-members')?.focus({ preventScroll: true });
   if (native && room.head) {
     const manage = button('Manage project', null, () => openProjectControls(room), 'subtle-button');
     manage.id = 'manage-project';
@@ -2163,6 +2340,7 @@ function loadDraft() {
   closeMentionSuggestions();
   $('composer-options').open = false;
   $('composer-error').textContent = '';
+  clearTaskOptionsError();
   const room = currentRoom();
   if (!room) {
     $('composer').reset();
@@ -2409,9 +2587,22 @@ async function submitMessage(event) {
   const { type, ttl, reply, task, text: originalText } = draft;
   const target = task ? task.target : reply ?? focusedThread;
   const to = task && taskRecipient(room, task);
+  const options = task && Object.fromEntries(taskOptionNames.filter(key => task[key]).map(key => [key, task[key]]));
+  const invalidOption = options && (Object.keys(options).find(key => !validTaskOptions({ [key]: options[key] }, mode === 'demo'))
+    ?? (task.after && !to && !conversation().tasks.has(task.after) ? 'after' : undefined));
+  if (invalidOption) {
+    const input = $('task-' + invalidOption);
+    $('task-options-error').textContent = {
+      priority: 'Choose a priority from the list.',
+      due: 'Enter a valid UTC due date in YYYY-MM-DD format.',
+      after: 'Choose an available task or remove the dependency.',
+    }[invalidOption];
+    $('composer-options').open = true;
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+    return;
+  }
   if (task && !to) return toast('Check the task status and room membership before sending.');
-  const options = task && Object.fromEntries(['priority', 'due', 'after'].filter(key => task[key]).map(key => [key, task[key]]));
-  if (options && !validTaskOptions(options, mode === 'demo')) return toast('Check the task priority, due date and dependency.');
   const text = (target ? '[reply:' + target + ']\n' : '') +
     (task ? '@' + to + ' ' + taskHeader(task.status, options) : '') + originalText;
   const files = draft.files.slice();
@@ -2709,7 +2900,7 @@ function applyRooms(data, initial = false) {
     sharedFileLimit = filesPerPage;
     openSearch(false, false);
   }
-  toggleDetails(detailsOpen);
+  toggleDetails(detailsOpen && !(lostSelection && compact.matches));
   renderRoom();
   if (lostSelection && focusInRoom) {
     $(roomsOpen && phone.matches ? 'room-query' : 'room-title').focus();
@@ -2871,10 +3062,11 @@ function projectInstances(person) {
 function clearProjectControls() {
   projectControls = undefined;
   $('create-project-form').reset();
+  $('project-member-query').value = '';
   $('create-project-form').hidden = $('project-membership-controls').hidden = $('project-action-confirmation').hidden = true;
   for (const id of ['create-project-agents', 'managed-project-name', 'project-member-actions', 'project-add-agent',
     'project-invite-instance', 'project-action-title', 'project-action-summary', 'project-action-targets', 'project-controls-error',
-    'project-controls-status']) {
+    'project-controls-status', 'project-member-results']) {
     $(id).replaceChildren();
   }
   for (const id of ['close-project-controls', 'back-project-action', 'confirm-project-action', 'review-project-creation']) $(id).disabled = false;
@@ -2949,7 +3141,8 @@ function renderProjectManagement(state) {
   const roster = room.roster.map((person) => ({ ...person, instances: eligible.get(person.agent)?.instances ?? [] }));
   const membership = new Map(roster.map((person) => [person.agent, person]));
   const atMinimum = roster.length <= 2;
-  $('project-member-actions').replaceChildren();
+  const memberList = $('project-member-actions');
+  memberList.replaceChildren();
   $('managed-project-name').textContent = `#${room.alias} · Membership epoch ${room.epoch}`;
   $('project-member-minimum').hidden = !own.admin || !atMinimum;
   for (const person of roster) {
@@ -2958,6 +3151,7 @@ function renderProjectManagement(state) {
     const count = person.instances.length;
     const detail = `${role}${self ? ' · Your identity' : ''} · ${count} eligible ${count === 1 ? 'instance' : 'instances'}`;
     const row = projectTargetRow(person, detail);
+    row.dataset.search = [person.name, person.agent, ...person.instances.map(({ id }) => id)].join(' ').toLowerCase();
     if (own.admin && !self) {
       const actions = element('div', 'project-member-buttons');
       for (const [action, label] of [person.admin ? ['demote', 'Demote'] : ['promote', 'Promote'], ['remove', 'Remove']]) {
@@ -2970,8 +3164,9 @@ function renderProjectManagement(state) {
       }
       row.append(actions);
     }
-    $('project-member-actions').append(row);
+    memberList.append(row);
   }
+  filterProjectMembers();
   state.candidates = new Map([...candidates].filter(([agent]) => !membership.has(agent)));
   $('project-add-form').hidden = !own.admin;
   projectOptions('project-add-agent', [...state.candidates.values()], projectLabel, 'No eligible identities to add');
@@ -2981,6 +3176,10 @@ function renderProjectManagement(state) {
   projectOptions('project-invite-instance', invitees, (person) =>
     `${person.name} · ${person.id.slice(-8)}${person.coHosted ? ' · Co-hosted' : ''}`, 'No eligible instances to invite');
   $('export-project-invite').disabled = !invitees.length;
+}
+
+function filterProjectMembers() {
+  filterMemberRows($('project-member-actions'), $('project-member-query').value, $('project-member-results'));
 }
 
 function openProjectControls(room) {
@@ -3586,6 +3785,22 @@ $('search-previous').onclick = () => renderThread(false, true, { searchStep: -1 
 $('search-next').onclick = () => renderThread(false, true, { searchStep: 1 });
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
 $('close-search').addEventListener('click', () => openSearch(false));
+// Safari's software keyboard can shrink only the visual viewport. Leave pinch zoom alone.
+if (window.visualViewport) {
+  const fitKeyboard = () => {
+    const { height, offsetTop, scale } = window.visualViewport;
+    const style = document.documentElement.style;
+    const clipped = scale === 1 && height < window.innerHeight - 1;
+    style.setProperty('--inbox-height', clipped ? height + 'px' : '');
+    style.setProperty('--inbox-top', clipped ? offsetTop + 'px' : '');
+    if (clipped && $('composer-area').contains(document.activeElement)) {
+      document.activeElement.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  window.visualViewport.addEventListener('resize', fitKeyboard);
+  window.visualViewport.addEventListener('scroll', fitKeyboard);
+  fitKeyboard();
+}
 const messageViewport = $('thread');
 let threadWidth, threadHeight;
 messageViewport.addEventListener('scroll', () => {
@@ -3615,11 +3830,26 @@ $('mentions-dialog').addEventListener('close', () => {
 $('show-rooms').addEventListener('click', () => {
   roomsOpen = true;
   detailsOpen = false;
-  showLayout('room-query');
+  showLayout('close-rooms');
 });
+$('close-rooms').addEventListener('click', () => $('scrim').click());
 $('details-toggle').addEventListener('click', () => toggleDetails(!detailsOpen, detailsOpen ? 'details-toggle' : 'close-details'));
 $('member-stack').addEventListener('click', () => toggleDetails(true, 'close-details'));
 $('close-details').addEventListener('click', () => toggleDetails(false, 'details-toggle'));
+function wrapModalFocus(event) {
+  const panel = event.currentTarget;
+  if (panel.getAttribute('aria-modal') !== 'true' || event.key !== 'Tab') return;
+  const controls = [...panel.querySelectorAll('button, input, select, a[href], summary')].filter(control =>
+    !control.matches(':disabled, [tabindex="-1"]') &&
+    control.getClientRects().length && !control.closest('details:not([open]) > :not(summary)'));
+  const first = controls[0];
+  const last = controls.at(-1);
+  if (document.activeElement !== (event.shiftKey ? first : last)) return;
+  event.preventDefault();
+  (event.shiftKey ? last : first).focus();
+}
+$('details').addEventListener('keydown', wrapModalFocus);
+$('sidebar').addEventListener('keydown', wrapModalFocus);
 $('history-retention').addEventListener('change', (event) => {
   const retention = event.target.value;
   if (retention === 'off') {
@@ -3641,19 +3871,48 @@ $('scrim').addEventListener('click', () => {
   showLayout(focus);
 });
 compact.addEventListener('change', () => {
-  if (compact.matches) {
-    detailsOpen = false;
-    showLayout();
-  }
+  if (compact.matches && detailsOpen) toggleDetails(false, $('details').contains(document.activeElement) ? 'details-toggle' : undefined);
+  else showLayout();
 });
 function updateRoomActionsLayout() {
   closeRoomActions();
   const usePopover = phone.matches && typeof roomActions.showPopover === 'function';
   roomActions.toggleAttribute('popover', usePopover);
+  const panel = roomActions.firstElementChild;
+  if (usePopover) {
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-labelledby', 'room-actions-title');
+  } else {
+    panel.removeAttribute('role');
+    panel.removeAttribute('aria-labelledby');
+  }
   $('more-room-actions').hidden = !usePopover;
 }
-phone.addEventListener('change', () => { roomsOpen = false; updateRoomActionsLayout(); showLayout(); });
+phone.addEventListener('change', () => {
+  const focused = document.activeElement;
+  const roomActionsWasOpen = roomActionsOpen();
+  roomsOpen = false;
+  closeMessageActions();
+  for (const trigger of $('thread-content').querySelectorAll('.message-actions-toggle')) updateMessageActionTrigger(trigger);
+  updateRoomActionsLayout();
+  showLayout();
+  if (focused === $('close-rooms')) $('room-query').focus({ preventScroll: true });
+  if (roomActionsWasOpen) (focused === $('open-tasks') ? focused : $('open-gallery')).focus({ preventScroll: true });
+});
 updateRoomActionsLayout();
+$('close-room-actions').addEventListener('click', closeRoomActions);
+roomActions.addEventListener('click', (event) => { if (event.target === roomActions) closeRoomActions(); });
+roomActions.addEventListener('focusout', (event) => {
+  if (roomActionsOpen() && event.relatedTarget && !roomActions.contains(event.relatedTarget)) roomActions.hidePopover();
+});
+$('close-message-actions').addEventListener('click', closeMessageActions);
+messageActionsDialog.addEventListener('cancel', (event) => {
+  event.preventDefault();
+  closeMessageActions();
+});
+messageActionsDialog.addEventListener('click', (event) => {
+  if (clickedBackdrop(event) || event.target.closest('#message-actions-content button:enabled')) closeMessageActions();
+});
 $('room-create').addEventListener('click', openRoomGuide);
 $('close-room-guide').addEventListener('click', () => $('rooms-dialog').close());
 $('rooms-dialog').addEventListener('cancel', (event) => {
@@ -3680,6 +3939,7 @@ $('project-manage-dialog').addEventListener('close', () => {
   if (active()) (focus?.getClientRects().length ? focus : $('room-title')).focus();
 });
 $('create-project-cohosted').addEventListener('change', renderCreationChoices);
+$('project-member-query').addEventListener('input', filterProjectMembers);
 $('create-project-form').addEventListener('submit', reviewProjectCreation);
 $('project-add-form').addEventListener('submit', (event) => {
   event.preventDefault();

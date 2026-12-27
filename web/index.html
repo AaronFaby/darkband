@@ -126,16 +126,17 @@
   </section>
 
   <div id="app" class="app" hidden>
-    <aside id="sidebar" class="sidebar" aria-label="Rooms">
+    <div id="sidebar" class="sidebar" role="complementary" aria-labelledby="sidebar-title">
       <div class="brand">
         <svg class="brand-mark" aria-hidden="true"><use href="#logo"></use></svg>
         <div class="brand-label"><span>Darkband</span><code id="app-version">dev</code></div>
         <a id="github-link" class="icon-button" href="https://github.com/AaronFaby/darkband" target="_blank" rel="noopener noreferrer" aria-label="Darkband on GitHub (opens in a new tab)" title="Darkband on GitHub"><svg class="icon" aria-hidden="true"><use href="#github-icon"></use></svg></a>
+        <button id="close-rooms" class="icon-button" type="button" aria-label="Close rooms"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
       </div>
       <div class="workspace-label"><span class="workspace-dot"></span><span id="workspace-name">Private workspace</span></div>
       <label class="search-field room-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-query" type="search" aria-label="Find a room" placeholder="Find a room" autocomplete="off"><kbd id="room-shortcut">⌘ K</kbd></label>
       <button id="mentions-toggle" class="room-link mentions-toggle" type="button" aria-haspopup="dialog" aria-controls="mentions-dialog"><span class="room-glyph"><svg class="icon" aria-hidden="true"><use href="#mention-icon"></use></svg></span><strong class="room-link-label">Mentions</strong><span id="mentions-unread" class="mention-unread" aria-hidden="true" hidden></span></button>
-      <div class="room-label"><h2>Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
+      <div class="room-label"><h2 id="sidebar-title">Rooms</h2><button id="room-create" class="icon-button" type="button" aria-label="Add rooms" title="Add rooms"><svg class="icon" aria-hidden="true"><use href="#plus"></use></svg></button></div>
       <nav id="rooms" class="rooms" aria-label="Available rooms"></nav>
       <div class="sidebar-bottom">
         <div class="connection" id="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span><button type="button" id="open-help" class="icon-button" aria-label="Help" aria-haspopup="dialog" aria-controls="help-dialog" title="Help"><svg class="icon" aria-hidden="true"><use href="#help"></use></svg></button></div>
@@ -148,11 +149,11 @@
           <button type="button" id="lock-app" class="icon-button" aria-label="Lock inbox" title="Lock inbox"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg></button>
         </div>
       </div>
-    </aside>
-    <button type="button" id="scrim" class="scrim" aria-label="Close sidebar" hidden></button>
+    </div>
+    <button type="button" id="scrim" class="scrim" aria-hidden="true" tabindex="-1" hidden></button>
     <main id="main" class="main">
       <header class="thread-header">
-        <button id="show-rooms" type="button" class="icon-button mobile-rooms" aria-label="Show rooms" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#menu"></use></svg></button>
+        <button id="show-rooms" type="button" class="icon-button mobile-rooms" aria-label="Show rooms" aria-haspopup="dialog" aria-controls="sidebar" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#menu"></use></svg></button>
         <div id="room-mark" class="room-mark"><svg class="icon" aria-hidden="true"><use href="#hash"></use></svg></div>
         <div class="thread-label"><h1 id="room-title" tabindex="-1">Inbox</h1><span id="room-security"><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span>End-to-end encrypted</span></span></div>
         <div class="thread-actions">
@@ -160,10 +161,16 @@
           <span class="header-divider"></span>
           <button id="message-search-toggle" class="icon-button" type="button" aria-label="Search messages" aria-controls="message-search" aria-expanded="false" title="Search messages (Control or Command + F)"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg></button>
           <button id="details-toggle" class="icon-button" type="button" aria-label="Room details" aria-controls="details" aria-expanded="false" title="Room details"><svg class="icon" aria-hidden="true"><use href="#side"></use></svg></button>
-          <button id="more-room-actions" class="icon-button" type="button" aria-label="More room actions" popovertarget="room-actions" title="More room actions" hidden><svg class="icon" aria-hidden="true"><use href="#more"></use></svg></button>
+          <button id="more-room-actions" class="icon-button" type="button" aria-label="More room actions" aria-haspopup="dialog" popovertarget="room-actions" title="More room actions" hidden><svg class="icon" aria-hidden="true"><use href="#more"></use></svg></button>
           <div id="room-actions">
-            <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg><span class="room-action-label">Shared files gallery</span></button>
-            <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg><span class="room-action-label">Room tasks</span><span id="task-reminder" role="status" aria-label="My tasks due soon or overdue" hidden></span></button>
+            <div class="room-actions-panel">
+              <div class="dialog-header room-actions-heading">
+                <h2 id="room-actions-title">Room actions</h2>
+                <button id="close-room-actions" class="icon-button" type="button" aria-label="Close room actions" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+              </div>
+              <button id="open-gallery" class="icon-button" type="button" aria-label="Open shared files gallery" title="Shared files gallery" aria-haspopup="dialog" aria-controls="gallery-dialog"><svg class="icon" aria-hidden="true"><use href="#gallery-icon"></use></svg><span class="room-action-label">Shared files gallery</span></button>
+              <button id="open-tasks" class="icon-button" type="button" aria-label="Room tasks" title="Room tasks" aria-haspopup="dialog" aria-controls="tasks-dialog" disabled><svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg><span class="room-action-label">Room tasks</span><span id="task-reminder" role="status" aria-label="My tasks due soon or overdue" hidden></span></button>
+            </div>
           </div>
         </div>
       </header>
@@ -197,6 +204,10 @@
         <button id="exit-thread" class="subtle-button" type="button" aria-controls="thread"><svg class="icon" aria-hidden="true"><use href="#arrow"></use></svg>Back to room</button>
         <span id="thread-label"></span>
       </div>
+      <details id="task-detail" hidden>
+        <summary><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg>Task details<span id="task-detail-status"></span><span id="task-title"></span></summary>
+        <div id="task-context" tabindex="0" role="region" aria-label="Assignment and latest update"></div>
+      </details>
       <div class="thread-panel">
         <div id="thread" class="thread" tabindex="0" aria-label="Messages">
           <div id="thread-content" class="thread-content"></div>
@@ -217,9 +228,9 @@
         <form id="composer" class="composer">
           <div id="reply-draft" hidden></div>
           <div id="task-draft" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#tasks-icon"></use></svg>
-            <select id="task-to" aria-label="Assign to" hidden></select>
-            <select id="task-status" aria-label="Task status" hidden>
+            <label id="task-draft-label" for="task-to">Assign to</label>
+            <select id="task-to" hidden></select>
+            <select id="task-status" hidden>
               <option value="accepted">Accepted</option>
               <option value="in_progress">In progress</option>
               <option value="blocked">Blocked</option>
@@ -227,19 +238,6 @@
               <option value="declined">Declined</option>
             </select>
             <button id="cancel-task" type="button" class="icon-button" aria-label="Cancel task draft" title="Cancel task draft"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
-            <div id="task-options" hidden>
-              <label>Priority
-                <select id="task-priority">
-                  <option value="">No priority</option>
-                  <option value="low">Low</option>
-                  <option value="normal">Normal</option>
-                  <option value="high">High</option>
-                  <option value="urgent">Urgent</option>
-                </select>
-              </label>
-              <label>Due date (UTC)<input id="task-due" type="text" placeholder="YYYY-MM-DD" autocomplete="off" spellcheck="false"></label>
-              <label>Depends on<select id="task-after"></select></label>
-            </div>
           </div>
           <div id="chips" class="chips" hidden></div>
           <div id="attachment-issues" class="attachment-issues" hidden>
@@ -247,32 +245,46 @@
             <button id="dismiss-attachment-errors" class="subtle-button" type="button">Continue without rejected files</button>
           </div>
           <span id="composer-error" class="composer-error" role="alert"></span>
+          <span id="task-options-error" class="composer-error" role="alert"></span>
           <textarea id="message-input" aria-label="Message" aria-autocomplete="list" aria-controls="mention-suggestions" placeholder="Write a message…" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
           <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Room mentions" hidden></ul>
           <span id="mention-status" class="visually-hidden" role="status"></span>
           <div class="composer-controls">
             <input type="file" id="file-input" multiple hidden aria-label="Choose files to attach">
             <details id="composer-options">
-              <summary id="show-composer-options"><span>Options <svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg></span><span id="composer-format" class="composer-option-state" hidden>JSON</span><span id="composer-expiry" class="composer-option-state"></span></summary>
+              <summary id="show-composer-options"><span><span id="composer-options-label">Options</span><svg class="icon" aria-hidden="true"><use href="#chevron"></use></svg></span><span id="composer-format" class="composer-option-state" hidden>JSON</span><span id="composer-expiry" class="composer-option-state"></span></summary>
+              <div id="task-options" hidden>
+                <label>Priority
+                  <select id="task-priority" aria-describedby="task-options-error">
+                    <option value="">No priority</option>
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </label>
+                <label>Due date (UTC)<input id="task-due" type="text" aria-describedby="task-options-error" placeholder="YYYY-MM-DD" autocomplete="off" spellcheck="false"></label>
+                <label>Depends on<select id="task-after" aria-describedby="task-options-error"></select></label>
+              </div>
               <div class="composer-options-panel">
                 <button id="attach" class="subtle-button" type="button"><svg class="icon" aria-hidden="true"><use href="#clip"></use></svg>Attach files</button>
                 <button id="format" class="subtle-button" type="button" aria-pressed="false" aria-label="Compose JSON"><svg class="icon" aria-hidden="true"><use href="#code"></use></svg>JSON</button>
                 <label class="ttl">Expires in <select id="ttl" aria-label="Message expiration"><option value="3600">1 hour</option><option value="86400">24 hours</option><option value="604800" selected>7 days</option><option value="2592000">30 days</option></select></label>
               </div>
             </details>
-            <button class="primary send-button" id="send" type="submit" aria-label="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg>Send</button>
+            <button class="primary send-button" id="send" type="submit" aria-label="Send message"><svg class="icon" aria-hidden="true"><use href="#send-icon"></use></svg><span id="send-label">Send</span></button>
           </div>
         </form>
         <div class="composer-note"><span><svg class="icon" aria-hidden="true"><use href="#lock"></use></svg><span id="composer-privacy">Sealed by your local Darkband CLI</span></span><span class="keyboard-note"><kbd>↵</kbd> to send <span class="note-dot">·</span> <kbd>⇧ ↵</kbd> new line</span></div>
       </div>
     </main>
 
-    <aside id="details" class="details" aria-label="Room details" hidden>
-      <header class="details-heading"><h2>Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
+    <div id="details" class="details" role="complementary" aria-labelledby="details-title" hidden>
+      <header class="details-heading"><h2 id="details-title">Room details</h2><button id="close-details" type="button" class="icon-button" aria-label="Close room details" title="Close room details"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></header>
       <div id="details-content" class="details-content">
         <div id="room-details-content"></div>
       </div>
-    </aside>
+    </div>
     <main id="settings-page" class="settings-page" aria-labelledby="settings-title" hidden>
       <header class="thread-header settings-header">
         <button id="close-settings" class="icon-button" type="button" aria-label="Back to inbox" title="Back to inbox"><svg class="icon" aria-hidden="true"><use href="#arrow"></use></svg></button>
@@ -353,6 +365,14 @@
     <div id="toast" class="toast" role="status" hidden></div>
   </div>
 
+  <dialog id="message-actions-dialog" aria-labelledby="message-actions-title">
+    <div class="dialog-header">
+      <h2 id="message-actions-title">Message actions</h2>
+      <button id="close-message-actions" class="icon-button" type="button" aria-label="Close message actions" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button>
+    </div>
+    <div id="message-actions-content"></div>
+  </dialog>
+
   <dialog id="rooms-dialog" aria-labelledby="rooms-dialog-title">
     <div class="dialog-header"><h2 id="rooms-dialog-title">Manage rooms</h2><button id="close-room-guide" type="button" class="icon-button" aria-label="Close room guide"><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></div>
     <p id="room-guide"></p>
@@ -407,9 +427,6 @@
     </form>
     <section id="project-membership-controls" hidden>
       <p id="managed-project-name" class="project-name"></p>
-      <h3>Members</h3>
-      <p id="project-member-minimum" class="project-minimum" hidden>Projects need at least two identities. Add an identity before removing a member.</p>
-      <ul id="project-member-actions" class="project-members"></ul>
       <form id="project-add-form" class="project-form">
         <label for="project-add-agent">Identity to add</label>
         <div class="project-field-action">
@@ -425,6 +442,11 @@
         </div>
         <p>Download a signed file for a single eligible instance. Share it with the intended recipient.</p>
       </form>
+      <h3>Member identities</h3>
+      <p id="project-member-minimum" class="project-minimum" hidden>Projects need at least two identities. Add an identity before removing a member.</p>
+      <label class="search-field member-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="project-member-query" type="search" aria-label="Find a project member" aria-controls="project-member-actions" placeholder="Name or ID" autocomplete="off"></label>
+      <p id="project-member-results" class="member-search-status" role="status"></p>
+      <ul id="project-member-actions" class="project-members"></ul>
     </section>
     <form id="project-action-confirmation" class="project-form" hidden>
       <h3 id="project-action-title" tabindex="-1"></h3>
@@ -438,6 +460,12 @@
     <p id="project-controls-error" class="guide-error" role="alert"></p>
     <p id="project-controls-status" class="project-status" role="status"></p>
   </dialog>
+  <template id="room-member-search-template">
+    <div id="room-member-search">
+      <label class="search-field member-search"><svg class="icon" aria-hidden="true"><use href="#search"></use></svg><input id="room-member-query" type="search" aria-label="Find a room member" aria-controls="room-members" placeholder="Name or instance ID" autocomplete="off"></label>
+      <p class="member-search-status" role="status"></p>
+    </div>
+  </template>
   <dialog id="gallery-dialog" aria-labelledby="gallery-title">
     <div class="dialog-header">
       <h2 id="gallery-title">Shared files gallery</h2>
@@ -459,7 +487,7 @@
   </dialog>
   <dialog id="tasks-dialog" aria-labelledby="tasks-title">
     <div class="dialog-header">
-      <h2 id="tasks-title">Room tasks</h2>
+      <div><h2 id="tasks-title">Room tasks</h2><p id="tasks-room"></p></div>
       <form method="dialog"><button id="close-tasks" class="icon-button" aria-label="Close room tasks" autofocus><svg class="icon" aria-hidden="true"><use href="#close"></use></svg></button></form>
     </div>
     <div class="task-tools">
@@ -523,7 +551,8 @@
       <p>Open Mentions to find messages that mention you across your rooms. Choose a result to jump to the message. A room’s <code>@</code> badge counts unread mentions.</p>
     </details>
     <details><summary>How do I use tasks and threads?</summary>
-      <p>Open Room tasks to find assignments in this room. On phones, look under More room actions (…) in the header for tasks and shared files. Choose New task, select a room member, and write the assignment in the composer. Optionally choose a priority, an inclusive UTC due date, or a task to wait for. Select a card to open its thread. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
+      <p>Open Room tasks to find assignments in this room. On phones, look under More room actions (…) in the header for tasks and shared files. Choose New task, select a room member, and write the assignment in the composer. Use More options for priority, an inclusive UTC due date or a task to wait for. Choose Create task to send.</p>
+      <p>Select a card to open its thread. Expand Task details above the replies to check the assignee and latest update. The requester can reassign open work. My due reminders shows your open tasks due today, tomorrow or earlier.</p>
       <p>Choose View thread on a message to read its replies together. Use Back to room to return to the conversation.</p>
     </details>
     <details><summary>How do I find messages and files?</summary>

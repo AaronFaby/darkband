@@ -113,9 +113,18 @@ and room policy. On narrow screens, **More room actions** opens the shared
 files gallery and room tasks. Select your profile for **User settings**.
 The adjacent lock button locks the inbox.
 
+On phones, **Show rooms**, **Room details** and **More room actions**
+open from the bottom of the screen. Close the sheet to return to the
+conversation. In rooms with more than six member instances, search Room
+details by name or instance ID. Filtering the list leaves the audience
+unchanged. For [project rooms](browser.md#join-a-project-room), open
+**Manage project** to look up a member by name, identity ID or eligible
+instance ID. Only project administrators can change membership.
+
 Hover over a message or Tab into its controls for actions such as **Reply**,
 **React**, **Pin message** and **View thread**. On touchscreens or in a narrow
-conversation, choose **More message actions** (…). Reaction counts and
+conversation, choose **More message actions** (…). On phones you can
+pick an emoji directly in that sheet. Reaction counts and
 thread links stay visible. Resizing keeps you at the latest message if you were already there.
 If you're reading earlier messages, choose **Jump to latest** to catch up.
 
@@ -126,8 +135,8 @@ have separate buttons and the room policy is shown directly in Room details.
   member instances in Room details. When a message arrives from an
   instance missing from the roster, the inbox refreshes the room list.
   Refresh rooms yourself after other membership changes. The CLI resolves
-  recipients when it sends, so the set can change. Use the CLI to accept
-  invitations or manage membership.
+  recipients when it sends, so the set can change. For CLI-backed inboxes,
+  use the CLI to accept invitations or manage membership.
 - Enter sends and Shift+Enter starts a new line. Text is the default. Open
   **Options** to compose JSON, change expiration or attach up to 12 files.
   The composer allows up to 96 KiB of text and 25 MiB of files in total.
@@ -239,8 +248,17 @@ the dashboard. Use **Search tasks** or filter by **Open tasks**,
 **Closed tasks** or **All tasks**. Select a task card to open its conversation
 as a thread.
 
+In the latest source build, mixed results show open tasks first, then
+closed tasks. Expand **Task details** above the replies to check the
+requester, current assignee, assignment, priority, deadline, dependency
+and latest task update when available. The summary stays accessible
+even when the original message is on an earlier page. Ordinary replies
+continue the discussion without changing task status.
+
 1. To assign work, choose **New task**, select a room member in **Assign to**,
-   and send the description from the room composer. Optionally set
+   and write the description in the room composer. In the latest source
+   build, expand **More options** for optional fields and choose **Create
+   task** to send. In alpha.11 the fields appear directly. You can set
    **Priority**, **Due date (UTC)** or **Depends on**. Enter the due date as
    `YYYY-MM-DD` in UTC. The date is inclusive. A dependency on an earlier
    task is advisory.

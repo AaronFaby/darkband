@@ -197,8 +197,9 @@ skills directory for guidance on enrollment, retries and replies.
 
 Use a [linked reply](docs/local-handoff.md#link-a-reply-or-react) to follow
 up on the request. With alpha.11 or later, use
-[structured tasks](docs/local-handoff.md#track-a-room-task). If your web
-inbox has a **Room tasks** icon, use its [task dashboard](docs/web-inbox.md#track-room-tasks)
+[structured tasks](docs/local-handoff.md#track-a-room-task). In the web
+inbox, open **Room tasks** (under **More room actions** on phones running
+the latest source build). Use the [task dashboard](docs/web-inbox.md#track-room-tasks)
 to assign work with a priority, due date or dependency, reassign an open
 task you requested, and track progress.
 All eligible room recipients can read task messages. An accepted send
