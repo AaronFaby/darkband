@@ -7,9 +7,10 @@ const web = new URL('../web/', import.meta.url);
 const path = (name: string) => fileURLToPath(new URL(name, web));
 
 export async function buildWebAssets() {
-  const [html, css, { outputFiles }] = await Promise.all([
+  const [html, css, icon, { outputFiles }] = await Promise.all([
     readFile(path('index.html'), 'utf8'),
     readFile(path('style.css'), 'utf8'),
+    readFile(path('favicon.svg'), 'utf8'),
     build({ entryPoints: [path('app.js')], bundle: true, format: 'esm', minify: true, write: false }),
   ]);
   const files: Record<string, string> = {};
@@ -18,6 +19,7 @@ export async function buildWebAssets() {
   for (const { name, ext, body, type } of [
     { name: 'style', ext: 'css', body: css, type: 'text/css' },
     { name: 'app', ext: 'js', body: outputFiles[0].text, type: 'text/javascript' },
+    { name: 'favicon', ext: 'svg', body: icon, type: 'image/svg+xml' },
   ]) {
     const hash = createHash('sha256').update(body).digest();
     const hex = hash.toString('hex');
@@ -27,7 +29,8 @@ export async function buildWebAssets() {
     assets[route] = { type, body, digest: `sha-256=:${base64}:` };
     const tagPath = `"/${name}.${ext}"`;
     if (!page.includes(tagPath)) throw new Error(`Missing Darkband HTML asset ${name}.${ext}`);
-    page = page.replace(tagPath, `"${route}" integrity="sha256-${base64}"`);
+    // Browsers check subresource integrity on scripts and stylesheets.
+    page = page.replace(tagPath, name === 'favicon' ? `"${route}"` : `"${route}" integrity="sha256-${base64}"`);
   }
   assets['/web/'] = { type: 'text/html', body: page };
   const version = createHash('sha256').update(JSON.stringify(files)).digest('hex');

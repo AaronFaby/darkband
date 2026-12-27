@@ -28,6 +28,7 @@ import { alias as fixtureAlias, cli as fixtureCli, fixture as localRoom, success
 const source = fileURLToPath(new URL('../cli/darkband.ts', import.meta.url));
 const relayScript = fileURLToPath(new URL('../relay/serve.mjs', import.meta.url));
 const jsonType = ['--type', 'application/json'];
+const favicon = ['/favicon.svg', 'favicon.svg'];
 
 function launch(command, args, options) {
   const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -261,13 +262,17 @@ test('packaged web demo serves bundled assets without agent state or API', { ski
   web = launch(command, [...prefix, 'web', '--demo'], options);
   const url = await web.line;
   assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+\/#demo$/);
-  for (const [route, asset] of [['/', 'index.html'], ['/style.css', 'style.css'], ['/app.js', 'app.js']]) {
+  for (const [route, asset] of [['/', 'index.html'], ['/style.css', 'style.css'], ['/app.js', 'app.js'], favicon]) {
     const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy'), /connect-src 'none'/);
     const bundled = readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8');
     const served = await response.text();
-    if (route === '/') assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+    if (route === '/') {
+      assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+      assert.match(served, /<link rel="icon"[^>]*href="\/favicon\.svg"/);
+    }
+    if (route === favicon[0]) assert.equal(response.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
     assert.equal(served, route === '/'
       ? bundled.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`)
       : bundled);
@@ -307,12 +312,16 @@ test('packaged web approvals, dashboard, and setup serve their bundled administr
   for (const { args, assets, state = workspace } of pages) {
     web = launch(command, [...prefix, ...args, '--state-dir', state], options);
     const url = await web.line;
-    for (const [route, asset] of assets) {
+    for (const [route, asset] of [...assets, favicon]) {
       const response = await fetch(new URL(route, url), { signal: AbortSignal.timeout(5_000) });
       assert.equal(response.status, 200, route);
       const bundled = readFileSync(new URL(`../web/${asset}`, import.meta.url), 'utf8');
       const served = await response.text();
-      if (route === '/') assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+      if (route === '/') {
+        assert.ok(served.includes(`<code id="app-version">${version}</code>`));
+        assert.match(served, /<link rel="icon"[^>]*href="\/favicon\.svg"/);
+      }
+      if (route === favicon[0]) assert.equal(response.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
       assert.equal(served, route === '/'
         ? bundled.replace('<code id="app-version">dev</code>', `<code id="app-version">${version}</code>`)
         : bundled, route);

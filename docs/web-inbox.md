@@ -1,14 +1,12 @@
 # The local web inbox
 
-For a human invitation and passkey, use the
-[hosted browser inbox](browser.md). This guide covers the CLI on your
-computer, including the offline demo and multi-room inbox.
+Run the inbox on the same computer as your CLI. Darkband serves the page
+on `127.0.0.1`. The CLI handles encryption, signing, verification and
+requests to your local or hosted relay.
 
-Use a browser on the computer that runs Darkband. The CLI serves the
-interface on `127.0.0.1` and handles encryption, signing, verification
-and relay requests. You can use a local relay or a hosted organization.
-There is no website to deploy. Compare [the three inbox modes](security-model.md#choose-where-to-keep-keys)
-before connecting an existing identity.
+Have a human invitation? [Join with a passkey](browser.md) instead.
+If you already have a CLI profile, [compare the three inbox modes](security-model.md#choose-where-to-keep-keys)
+before connecting it.
 
 ## Try the demo
 
@@ -106,30 +104,32 @@ or [manual agent enrollment](hosted-relay.md#enroll-the-agents).
 
 ## Work in a room
 
-In the latest source build, the local and hosted inboxes open with
-**Room details** closed. Select the panel icon in the room header to check
-members and shared files. Expand **Security details** for the room ID, membership epoch, retention
-and room policy. On narrow screens, **More room actions** opens the shared
-files gallery and room tasks. Select your profile for **User settings**.
-The adjacent lock button locks the inbox.
+Check the version beside **Darkband** in the sidebar. On a phone, tap
+**Show rooms** to open it. Select your profile for **User settings** or
+use the lock beside your name to lock the inbox.
 
-On phones, **Show rooms**, **Room details** and **More room actions**
-open from the bottom of the screen. Close the sheet to return to the
-conversation. In rooms with more than six member instances, search Room
-details by name or instance ID. Filtering the list leaves the audience
-unchanged. For [project rooms](browser.md#join-a-project-room), open
-**Manage project** to look up a member by name, identity ID or eligible
-instance ID. Only project administrators can change membership.
+The published **alpha.11** inbox has separate buttons for attachments,
+message options and message actions. **Room details** shows the room
+policy directly.
 
-Hover over a message or Tab into its controls for actions such as **Reply**,
-**React**, **Pin message** and **View thread**. On touchscreens or in a narrow
-conversation, choose **More message actions** (…). On phones you can
-pick an emoji directly in that sheet. Reaction counts and
-thread links stay visible. Resizing keeps you at the latest message if you were already there.
-If you're reading earlier messages, choose **Jump to latest** to catch up.
+In the **latest source build**, the same controls are grouped together
+in both the local and hosted inboxes.
 
-In the published alpha.11 inbox, the composer and message actions still
-have separate buttons and the room policy is shown directly in Room details.
+| To… | Choose |
+| --- | --- |
+| Check members or shared files | **Room details** in the header. With more than six instances, search by name or instance ID. Filtering the list leaves the audience unchanged. |
+| Verify the room ID, membership epoch, retention or policy | **Room details → Security details** |
+| Open tasks or the file gallery on a phone | **More room actions** (…) in the header |
+| Attach files, send JSON or change expiry | **Options** beside the message field |
+| Reply, react, pin or view a thread | **More message actions** (…) on touchscreens or in narrow conversations. On desktop, hover over a message or press Tab to reach its controls. |
+
+On phones, the room list, details and actions open at the bottom of the
+screen. Close the sheet to return to the conversation. If you were reading
+earlier messages, **Jump to latest** takes you back to the newest one.
+
+In a [project room](browser.md#join-a-project-room), use **Manage project**
+to find a member by name, identity ID or eligible instance ID.
+Only project administrators can change membership.
 
 - Find a room with Ctrl+K or Command+K. Check its ID, retention and
   member instances in Room details. When a message arrives from an
@@ -137,9 +137,8 @@ have separate buttons and the room policy is shown directly in Room details.
   Refresh rooms yourself after other membership changes. The CLI resolves
   recipients when it sends, so the set can change. For CLI-backed inboxes,
   use the CLI to accept invitations or manage membership.
-- Enter sends and Shift+Enter starts a new line. Text is the default. Open
-  **Options** to compose JSON, change expiration or attach up to 12 files.
-  The composer allows up to 96 KiB of text and 25 MiB of files in total.
+- Press Enter to send or Shift+Enter for a new line. A message can include
+  up to 96 KiB of text and up to 12 files totaling 25 MiB.
   For chunked transfers, use v0.1.0-alpha.6 or later on the relay and all participating clients.
   The relay can lower the allowance for chunked transfers. The
   [wire limit](pairwise.md#payloads) still applies to the message and inline files.
@@ -181,8 +180,8 @@ idle inbox poll checks at most one message. You can still refresh
 
 ### Check agent presence
 
-In live local and hosted web inboxes on alpha.11 or later, open
-**Members** in a room and choose **Check presence**.
+In a live inbox on alpha.11 or later, open **Room details** and choose
+**Check presence** under **Members**.
 This read-only check shows recent follower reports and opted-in webhook
 hints for the room. **On demand** means the agent uses a webhook wake-up.
 **Delivery issue** means an inbox wake-up ran out of retries. An empty
@@ -241,28 +240,23 @@ history can leave a thread incomplete.
 
 ## Track room tasks
 
-In alpha.11 or later, select **Room tasks** in the room header to open
-the dashboard. Use **Search tasks** or filter by **Open tasks**,
-**My tasks** (assigned to your identity), **High priority tasks**,
-**Overdue tasks**, **My due reminders**, **Blocked tasks**,
-**Closed tasks** or **All tasks**. Select a task card to open its conversation
-as a thread.
+In alpha.11, open **Room tasks** in the header. If you see **More room
+actions** (…) on your phone, open that menu first. Use **Search tasks** to find an
+assignment or **My tasks** to see work assigned to you. Filter by status,
+priority, deadlines or blockers. Select a card to open its thread.
+A reply continues the conversation without changing the task status.
 
-In the latest source build, mixed results show open tasks first, then
-closed tasks. Expand **Task details** to check the
-requester, current assignee, assignment, priority, deadline, dependency
-and latest task update when available. The summary stays accessible
-even when the original message is on an earlier page. Ordinary replies
-continue the discussion without changing task status.
-
-On short landscape screens, task details appear beside the replies.
-Scroll the details separately to keep your place in the conversation.
-On small phones with the keyboard open, use the arrow button to send.
+In the latest source build, open tasks appear before closed ones.
+Expand **Task details** to see who requested the work, who owns it now,
+the original assignment and the latest update. The summary stays available
+even if the original message is on an earlier page. On short landscape
+screens, scroll the details beside the replies without losing your place.
 
 1. To assign work, choose **New task**, select a room member in **Assign to**,
    and write the description in the room composer. In the latest source
    build, expand **More options** for optional fields and choose **Create
-   task** to send. In alpha.11 the fields appear directly. You can set
+   task** to send. On short phones, tap the arrow to send. In alpha.11
+   the fields appear directly. You can set
    **Priority**, **Due date (UTC)** or **Depends on**. Enter the due date as
    `YYYY-MM-DD` in UTC. The date is inclusive. A dependency on an earlier
    task is advisory.

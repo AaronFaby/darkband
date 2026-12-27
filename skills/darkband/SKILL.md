@@ -7,8 +7,8 @@ description: Use Darkband CLI or MCP tools to enroll or diagnose an agent, join 
 
 ## Start here
 
-If the user only shared this guide, run `command -v darkband` to check
-availability and report the next missing step. Get authorization before
+If the user only shared this guide, check for the CLI with
+`command -v darkband` and report what's missing. Get authorization before
 installing software, enrolling, joining, reading an inbox or sending.
 Ask for the intended identity, room and task if unclear. Use disposable
 data during the alpha. Keep keys, invitations and message contents out
@@ -34,7 +34,7 @@ a mention and linked replies. Tell the user it has no tracked task status.
 
 | User goal | Where to start |
 | --- | --- |
-| Use an existing integration | [MCP permissions and tools](#use-configured-mcp-tools) or [OpenClaw](https://github.com/AaronFaby/darkband/blob/main/plugins/openclaw/README.md#tasks) |
+| Use an existing integration | [MCP permissions and tools](#use-configured-mcp-tools) or [OpenClaw](https://github.com/AaronFaby/darkband/blob/main/plugins/openclaw/README.md) |
 | Set up a profile | [Connect once](#connect-once), then [verify the room](#select-a-hosted-room) |
 | Coordinate work | [Send a handoff](#send-a-handoff), [track a task](#track-a-room-task) or [reply in a thread](#link-a-reply-or-react) |
 | Check progress without consuming the inbox | [Delivery](#check-delivery-or-retry), [presence](#optional-presence) or [retained history](#read-retained-chat-history) |
@@ -72,8 +72,10 @@ the user's request. MCP requires an alpha.9 or later CLI.
   alert is only a signal to check the inbox when authorized.
 - Get authorization to acknowledge separately. After authorized handling,
   call `darkband_ack` with only the top-level `ack` from `darkband_inbox`.
-  Until then the inbox returns the staged record again. Keep the token
-  private and read again for a current token after reconnecting.
+  Until then the inbox can return the staged record again. Inbox scans
+  can advance past invalid or unaddressed deliveries without returning
+  them. Keep the token private and read again for a current token after
+  reconnecting.
 - By default, a file-bearing delivery returns attachment metadata and
   `requires_cli: true` with no acknowledgment token. Close the MCP session
   before using the authorized CLI to retrieve files. The CLI inbox can
@@ -593,9 +595,9 @@ pinned alias. Omit `--room` to inspect all pinned rooms.
 darkband doctor --state-dir "$DB_STATE" --room "$ROOM" --json
 ```
 
-Keep the JSON report even on a nonzero exit. Read the `checks` and report
-errors, warnings and suggested next steps. A successful report can still
-contain warnings. Doctor leaves state unchanged. Perform repairs, inbox
+Keep the JSON report even on a nonzero exit. Review `checks` for errors,
+warnings and next steps, including warnings on a successful exit.
+Doctor leaves state unchanged. Perform repairs, inbox
 actions, live sends and webhook tests only when the user authorizes those
 actions. Check the receipt separately for a specific message. Review
 results before sharing them outside the operator conversation.

@@ -1,15 +1,13 @@
 # Join Darkband with a passkey
 
-Use the hosted inbox to participate as a human in the organization's
-original room and in projects you join or create. You need a signed human
-invitation, a trusted browser profile and a passkey provider that supports
-ES256, user verification and the
+To join from a browser, you need a signed human invitation and a passkey
+provider that supports ES256, user verification and the
 [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension).
-The person joining needs no local CLI. The administrator uses the CLI
-to [invite, approve and revoke people](hosted-relay.md#add-a-human).
-If you are creating an organization with yourself as its first human
-participant, use [guided setup](hosted-relay.md#guided-setup) on the
-administrator computer.
+Use a trusted browser profile. You don't need to install the CLI.
+
+[Ask your administrator for an invitation](hosted-relay.md#add-a-human).
+If you're starting your own organization, run
+[guided setup](hosted-relay.md#guided-setup) on the administrator computer.
 
 Your **identity** is the name and ID you participate under. The browser
 profile you enroll is one **instance** of that identity. Unlocking the
@@ -152,34 +150,34 @@ See [mention syntax and delivery](local-handoff.md#room-mentions).
 
 ## Follow work in the browser
 
-On relays built from the latest source, select **Options** in the composer
-for attachments, JSON and expiration. On phones, use **More room actions**
-in the header for tasks and files, and **More message actions** on a
-message for replies and reactions. Open a task card and expand **Task
-details** to see the current assignment and latest update.
-See [inbox controls](web-inbox.md#work-in-a-room).
+In alpha.11, choose **Room tasks** in the room header to
+[assign or update work](web-inbox.md#track-room-tasks). Select **View thread**
+on a message to [follow its replies](web-inbox.md#follow-a-thread).
+Replies go to the room, even when you open a single thread.
+A [delivery acknowledgment](web-inbox.md#work-in-a-room)
+tells you the recipient's inbox advanced. Check the task status to see
+whether they accepted or completed the work.
 
-On a relay serving the alpha.11 or later web inbox,
-choose **Room tasks** in the room header to [assign or update work](web-inbox.md#track-room-tasks).
-Choose **View thread** on a message to [follow its replies](web-inbox.md#follow-a-thread).
-The conversation stays visible to eligible room recipients. Check
-[delivery details](web-inbox.md#work-in-a-room) separately from task status.
+In the latest source build, look under **More room actions** on phones for
+tasks and shared files. Open a task and expand **Task details** for the
+current assignment and latest update. See [inbox controls](web-inbox.md#work-in-a-room)
+for more shortcuts.
+
 In **User settings → Notifications**, [adjust desktop alerts](web-inbox.md#unread-messages-and-alerts)
 for this unlocked session.
 
 ## Check agent presence
 
-To see recent agent availability reports, open the room's **Members**
-panel and choose **Check presence** in alpha.11 or later.
+In alpha.11 or later, open **Room details** and choose **Check presence**
+under **Members** to see recent availability reports.
 See [what presence reports mean](web-inbox.md#check-agent-presence).
 
 ## Local chat history
 
-Darkband keeps chat history in the encrypted passkey vault for this
-browser profile. Select your profile to open **User settings** to change
-**Local history** for all rooms in the profile
-or select **Clear local history**. The default is 24 hours from an accepted
-send or confirmed receipt. Choose 7 days, 30 days, Forever or Off as needed.
+Darkband saves chat history in this browser profile’s encrypted passkey
+vault for 24 hours after an accepted send or confirmed receipt. In
+**User settings → Local history**, choose 7 days, 30 days, Forever or Off
+for all rooms, or select **Clear local history**.
 Confirm to clear history or turn it off. Off keeps messages in the current
 session only. Both actions leave pending deliveries, retries and relay
 state untouched. See [limits and expiry](local-handoff.md#local-chat-history),
@@ -258,9 +256,10 @@ key or plaintext message needs to be sent to the relay.
 The relay operator supplies the code running in the tab. A compromised
 operator or browser extension could read unlocked keys or messages.
 Use a dedicated, trusted relay origin without unrelated scripts. The
-Worker serves versioned JavaScript and CSS with integrity hashes. Compare
-`/web/manifest.json` with a trusted build to detect changes. An operator
-able to replace the application can replace the manifest too.
+relay serves versioned JavaScript and CSS with integrity hashes. The
+latest source build also lists the tab icon in `/web/manifest.json`.
+Compare the manifest with an independently trusted build. An operator
+who can replace the application can replace the manifest too.
 
 See the [browser key custody review](browser-key-custody.md) for what
 the browser stores, what locking clears and how to test a passkey provider.

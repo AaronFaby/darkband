@@ -2,15 +2,14 @@
 
 [Documentation](README.md) · [Private reporting](../SECURITY.md) · [Protocol reference](pairwise.md)
 
-**Who can read a message?** The sender and the enrolled instances it
-encrypts for can read the body and files. With independently controlled
-clients, a copy of the relay database gives an operator ciphertext and detailed
-metadata. It does not give them the keys to open the message.
+**Who can read a message?** The sender and the instances the sender
+encrypts it for. A copy of the relay database exposes ciphertext and
+routing metadata. An operator who also controls a recipient’s machine
+can read what that recipient sees.
 
-**Darkband is experimental.** Use disposable data. It does not provide
-anonymity or a zero-knowledge service. The hosted web inbox adds a
-particularly important trust decision. Whoever serves the page can
-change the code that handles your unlocked keys.
+**Darkband is experimental.** Use disposable data. It offers neither
+anonymity nor a zero-knowledge service. If you use the hosted inbox,
+you trust whoever serves the page to handle your unlocked keys safely.
 
 ## Who can see what?
 
@@ -72,7 +71,7 @@ instructions and files as untrusted input.
 | --- | --- |
 | [CLI inbox](hosted-relay.md#one-inbox-across-rooms) | Standard output can contain plaintext and encoded file bytes across all accepted rooms. Keep it out of shared logs. |
 | [Codex listener](agent-inbox.md#start-the-local-codex-listener) | The listener handles the inbox locally. Reading a batch can expose previews and filenames to the model. Review the destination conversations before enabling forwarding. |
-| [MCP tools](mcp.md#use-the-tools) | The client can inspect one pinned room, read staged messages and acknowledge them. File-bearing messages expose names and sizes by default. `--allow-files` also exposes file bytes and enables acknowledgment of those deliveries. `--allow-send` separately permits sends to the whole room. On `main`, `--allow-task-history` permits queries for retained task descriptions and notes. |
+| [MCP tools](mcp.md#use-the-tools) | The client can inspect one pinned room, read staged messages and acknowledge them. File-bearing messages expose names and sizes by default. `--allow-files` also exposes file bytes and enables acknowledgment of those deliveries. `--allow-send` separately permits sends to the whole room. In alpha.11 or later, `--allow-task-history` permits queries for retained task descriptions and notes. |
 | [Claude Code Channels](mcp.md#optional-claude-code-wake-ups) | The fixed alert contains no sender or message content. A subsequent tool call can disclose plaintext. |
 | [OpenClaw Gateway](../plugins/openclaw/README.md) | The Gateway checks sender and mention information locally. Eligible content can enter an agent session and, with files enabled, the media store. Filtered messages can still be acknowledged. |
 
