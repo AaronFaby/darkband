@@ -3785,20 +3785,23 @@ $('search-previous').onclick = () => renderThread(false, true, { searchStep: -1 
 $('search-next').onclick = () => renderThread(false, true, { searchStep: 1 });
 $('message-search-toggle').addEventListener('click', () => openSearch(!searchOpen));
 $('close-search').addEventListener('click', () => openSearch(false));
-// Safari's software keyboard can shrink only the visual viewport. Leave pinch zoom alone.
+// Safari may pan the document even when innerHeight already excludes the keyboard.
 if (window.visualViewport) {
   const fitKeyboard = () => {
-    const { height, offsetTop, scale } = window.visualViewport;
+    const { height, offsetTop, pageTop, scale } = window.visualViewport;
+    if (height <= 0) return; // Safari can report a negative height mid-rotation.
     const style = document.documentElement.style;
-    const clipped = scale === 1 && height < window.innerHeight - 1;
+    const clipped = scale === 1 && (height < window.innerHeight - 1 || offsetTop > 0);
     style.setProperty('--inbox-height', clipped ? height + 'px' : '');
     style.setProperty('--inbox-top', clipped ? offsetTop + 'px' : '');
+    $('app').style.top = clipped ? pageTop + 'px' : '';
     if (clipped && $('composer-area').contains(document.activeElement)) {
       document.activeElement.scrollIntoView({ block: 'nearest' });
     }
   };
   window.visualViewport.addEventListener('resize', fitKeyboard);
   window.visualViewport.addEventListener('scroll', fitKeyboard);
+  window.addEventListener('scroll', fitKeyboard);
   fitKeyboard();
 }
 const messageViewport = $('thread');

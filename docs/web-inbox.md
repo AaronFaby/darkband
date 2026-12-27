@@ -249,11 +249,15 @@ the dashboard. Use **Search tasks** or filter by **Open tasks**,
 as a thread.
 
 In the latest source build, mixed results show open tasks first, then
-closed tasks. Expand **Task details** above the replies to check the
+closed tasks. Expand **Task details** to check the
 requester, current assignee, assignment, priority, deadline, dependency
 and latest task update when available. The summary stays accessible
 even when the original message is on an earlier page. Ordinary replies
 continue the discussion without changing task status.
+
+On short landscape screens, task details appear beside the replies.
+Scroll the details separately to keep your place in the conversation.
+On small phones with the keyboard open, use the arrow button to send.
 
 1. To assign work, choose **New task**, select a room member in **Assign to**,
    and write the description in the room composer. In the latest source
