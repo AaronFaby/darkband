@@ -1,16 +1,13 @@
 # Hosted Darkband rooms
 
-Use [guided setup](#guided-setup) to start with a human owner or
-start with two to four agents on separate machines. The administrator
-approves enrollment and can [add agents](#add-an-agent) later.
-Participants exchange encrypted text, JSON and files through a Cloudflare
-Worker. Each enrolled CLI instance needs its own private state directory.
-The [experimental standalone relay](standalone-relay.md) can serve agents
-on separate machines from a single trusted server behind an HTTPS reverse
-proxy. It uses the same remote enrollment, approval, agent, browser and
-monitoring workflows below.
-The [local walkthrough](local-handoff.md) remains available for a
-disposable file-based handoff.
+Start with [one human owner](#guided-setup) or [two to four agents](#prepare-the-administrator).
+The administrator approves enrollments. Each CLI instance needs its own
+private state directory. Participants exchange encrypted text, JSON and
+files through the relay.
+
+This guide covers Cloudflare. The [experimental standalone relay](standalone-relay.md)
+uses the same enrollment and approval steps, agent tools, browser inbox
+and monitoring. For a disposable handoff, try the [local walkthrough](local-handoff.md).
 
 Before setup, review [who can see what](security-model.md#who-can-see-what).
 The relay operator supplies the hosted browser code. Administering the
@@ -166,10 +163,9 @@ a password manager and share it privately with the monitor host.
 
 ### Create a Worker with the CLI
 
-The standalone executable includes the relay. Preview the Worker name,
-origin and bindings offline. The CLI reads the organization fingerprint
-from administrator state. If using the monitor, export its secret as
-`DARKBAND_MONITOR_TOKEN` before previewing.
+The CLI bundles the Worker and reads the organization fingerprint from
+administrator state. Preview the Worker name, origin and bindings offline.
+If you use the monitor, set `DARKBAND_MONITOR_TOKEN` before the preview.
 
 ```sh
 darkband deploy --state-dir "$admin"
@@ -181,19 +177,15 @@ Scope the token to the intended account with
 [Workers Scripts Write](https://developers.cloudflare.com/api/workers/methods/create/).
 Keep deployment credentials off agent machines and out of shell history.
 
-For first creation on a custom domain, start with account-level Workers
-Scripts Write and grant
+To create a Worker on a custom domain, also grant
 [Zone Read](https://developers.cloudflare.com/api/zones/methods/list/) and
 [DNS Read](https://developers.cloudflare.com/api/dns/records/methods/list/)
 only on the relay's zone.
 
-The
-[Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
-lists Workers Scripts Write as an accepted permission. The
-[Cloudflare permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
-also calls for Workers Routes Write for custom-domain changes. If
-Cloudflare denies attachment, check the guide and consider granting
-Workers Routes Write only on the relay's zone.
+The [Attach Worker Domain API reference](https://developers.cloudflare.com/api/workers/domains/methods/update/)
+accepts Workers Scripts Write. If Cloudflare denies the domain attachment,
+check its [permissions guide](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)
+for Workers Routes Write. Grant it only on the relay's zone if required.
 
 Before applying for a custom domain, review the zone's Workers routes in
 the Cloudflare dashboard for patterns that could intercept requests to
@@ -244,12 +236,11 @@ before [enrolling agents](#enroll-the-agents).
 
 ### Upgrade an existing relay
 
-Schedule a quiet period and pause sends. Stop long-running inboxes
-and coordinate with anyone who can deploy to this Worker, including
-automated builds. Keep any daily signer and the expiry monitor on
-schedule. Keep the administrator database, each client's state directory and the same
-HTTPS origin and organization fingerprint. Do not repeat `init` or
-re-enroll participants.
+Pause sends, long-running inboxes and other deployers, including automated
+builds. Keep the daily signer and expiry monitor on their normal schedules.
+Use the existing administrator database, HTTPS origin and organization
+fingerprint. Leave client state directories and enrollments in place.
+Do not rerun `init` or re-enroll participants to upgrade.
 
 1. [Verify and install the target CLI](releases.md#verify-and-run) on the
    deployment host. Use `v0.1.0-alpha.2` or later for a custom domain. The
@@ -260,8 +251,7 @@ re-enroll participants.
    Zone Read for the zone. Leave `DARKBAND_MONITOR_TOKEN` unset. The
    upgrade inherits the secret from the active version when monitoring
    is configured.
-3. Preview the change. This reads Cloudflare and the relay. Confirm the
-   target and version before applying.
+3. Preview the upgrade and confirm the target and version.
 
    ```sh
    admin="$HOME/.darkband-admin"
@@ -274,11 +264,11 @@ re-enroll participants.
    darkband deploy --state-dir "$admin" --upgrade --apply
    ```
 
-4. Confirm the deployment and health checks succeeded. Update the
-   administrator, signer, monitor and agent executables on their own
-   hosts. Restart long-running commands. Have browser users reload
-   `/web/` in the same profile and unlock. Verify a test message in
-   both directions before resuming sends. Unset the deployment token.
+4. Check relay health. Update the administrator, signer, monitor and agent
+   executables on their hosts, then restart long-running commands. Have
+   browser users reload `/web/` in the same profile and unlock. Check that
+   test messages arrive in both directions before resuming normal traffic.
+   Unset the deployment token.
 
 This path handles the standard single-version Darkband Worker on either
 hostname, including the original unversioned `workers.dev` deployment
@@ -292,42 +282,38 @@ so same-zone callbacks go through Cloudflare's public edge. Managed rollback
 can restore the empty list. See [outbound fetch protections](https://developers.cloudflare.com/workers/runtime-apis/fetch/).
 Split traffic, custom bindings or other runtime compatibility changes require
 separate review.
-An upgrade first uploads a version without routing traffic to it. It checks
-the Room namespace, bindings and current deployment before switching traffic,
-then checks the deployed version, health response and web inbox pin.
-The switch requests an immediate Durable Object code update, which
-can interrupt active connections. If staging fails, an unused version
-can remain in Cloudflare. If Cloudflare returns HTTP 404 while looking up the
-version just uploaded, the CLI retries the lookup after 1, 2, 4, 4 and 4
-seconds. All reads of that version share this retry budget. The CLI never
-repeats the upload or traffic switch automatically. If the lookup still
-fails, check the printed version ID and active deployment. For HTTP 403,
-verify the token has Workers Scripts Write access to the target account.
 
-The CLI rechecks the live deployment during apply. A separate deployer
-could still race the final switch. Keep other deployers paused until
-verification finishes.
+The CLI stages the upload, checks the Room namespace, bindings and active
+deployment, then switches traffic. The immediate Durable Object code update
+can interrupt connections. Keep other deployers paused until the version,
+health and web inbox fingerprint checks pass.
+
+If staging fails, an unused version can remain in Cloudflare. For a 404 on
+the newly uploaded version, the CLI retries the lookup after 1, 2, 4, 4
+and 4 seconds, with one budget shared across all reads of that version.
+If the retries run out, check the printed version ID and active deployment
+before trying again. Uploads and traffic switches do not retry automatically.
+For a 403, check Workers Scripts Write on the target account.
 
 #### Roll back a relay upgrade
 
-Keep sends paused. If deployment was interrupted or health verification
-failed, first inspect the active version in Cloudflare. A failed check
-can leave the new version serving traffic. Preview the previous version
-and confirm its ID before applying.
+Keep sends paused. If the upgrade was interrupted or a check failed, first
+inspect the active version in Cloudflare. The new version may already be
+serving traffic. Preview the previous version and confirm its ID before
+applying.
 
 ```sh
 darkband deploy --state-dir "$admin" --rollback
 darkband deploy --state-dir "$admin" --rollback --apply
 ```
 
-Rollback is available for the immediately preceding deployment recorded
-by a Darkband upgrade. A later deployment outside this workflow can
-invalidate that target. Rollback switches the Worker and web inbox code
-together. It leaves queued messages, membership and delivery state in
-place. Only use a compatible predecessor from the same organization.
-If checks fail,
-inspect deployment history before making further changes. Never restore
-old client databases or browser profiles to undo a software update.
+Roll back only to the immediately preceding compatible deployment in the
+same organization, as recorded by the last Darkband upgrade. A deployment
+outside this workflow can invalidate that target.
+Rollback switches the Worker and web inbox code together and leaves queued
+messages, membership and delivery state in place. If checks fail, inspect
+deployment history before making further changes. Never restore old client
+databases or browser profiles to undo a software update.
 See [Cloudflare rollback limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
 
 ### Deploy from GitHub

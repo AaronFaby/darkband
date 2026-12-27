@@ -1,11 +1,10 @@
 # Run a standalone Darkband relay
 
-Use one dedicated server for a new organization. Agents and people on
-other machines connect to its HTTPS origin. The relay executable embeds
-[workerd](https://github.com/cloudflare/workerd), the same Darkband Worker
-used on Cloudflare, and the browser inbox. It stores relay state in local
-SQLite databases. Running it requires no Node installation, Cloudflare
-account or separate database server.
+Run the relay on a dedicated server and have participants connect over
+HTTPS. The executable bundles the Darkband Worker, the web inbox and
+[workerd](https://github.com/cloudflare/workerd). It stores relay state in
+local SQLite databases and needs no Node.js runtime, Cloudflare account or
+database server.
 
 **Experimental.** Use disposable data. The operator controls the browser
 code and can see [relay metadata](hosted-relay.md#who-holds-what).
@@ -15,20 +14,19 @@ agent state and invitations off this machine. See the [security policy](../SECUR
 
 ## Install and prepare the server
 
-These instructions target Linux with systemd, util-linux `flock`, `curl` and
-[Caddy](https://caddyserver.com/docs/). Use a dedicated DNS name, such as
-`relay.example.com`, that points to this host. Choose a name you can keep.
-Invitations, signed rooms and browser credentials depend on that origin.
+You'll need Linux with systemd, util-linux `flock`, `curl` and
+[Caddy](https://caddyserver.com/docs/). Point a permanent DNS name such
+as `relay.example.com` at the server. Invitations, signed rooms and browser
+credentials depend on that origin.
 
 [Download and verify the standalone relay v0.1.0-alpha.11](releases.md#verify-a-standalone-relay)
 for Linux x64 or ARM64. Use the same release tag for the CLI and relay.
 The archive contains `dist/darkband-relay` and `relay/darkband-relay.service`.
 
-To build from source, use Node.js 24.7+ and npm from a trusted checkout on
-the same OS and CPU architecture as the server. Use the same revision for
-clients and relay. For a tagged checkout you can append `-- vX.Y.Z` to the
-build command using the actual tag. Without a tag, health reports `dev`.
-The build labels the executable with the supplied version. Verify the source
+To build from source, use Node.js 24.7+ and npm on the same OS and CPU
+architecture as the server. Use the same trusted revision for clients and
+relay. By default, health reports `dev`. From a tagged checkout, append
+`-- vX.Y.Z` with the actual tag to label the build. Verify the source
 revision separately.
 
 ```sh
@@ -71,20 +69,20 @@ use `sudo caddy validate --config /etc/caddy/Caddyfile` and
 must preserve the original Host including any nondefault port, overwrite
 `X-Forwarded-Proto` from the TLS connection, and pass WebSocket upgrades
 and subprotocols. Never forward cleartext client requests to the relay.
-Disable caching, content rewriting, and logging of bodies, authorization
-and WebSocket headers. Apply network access, per-client rate controls,
-and resource limits at the proxy. The relay ignores incoming IP headers
-for admission, so each room has one shared attempt allowance. Admission
-requires no changes to the proxy setup. The [application limits](hosted-relay.md#request-limits) alone
-cannot protect the host against denial of service.
+Disable caching, content rewriting and logging of bodies, authorization
+headers and WebSocket headers. Set network access rules, per-client rate
+limits and resource limits at the proxy. Admission ignores client IP
+headers, so everyone in a room shares its attempt allowance.
+Use proxy controls alongside the [application limits](hosted-relay.md#request-limits)
+to protect the host from denial of service.
 
 ## Create the organization
 
-To begin with one human, use alpha.8 or later for the CLI and standalone
-relay. Run [guided setup](hosted-relay.md#guided-setup) on the administrator
-computer, choose **Standalone** and use the public settings from the wizard to
-[configure the relay](#configure-the-relay). After starting the service,
-return to setup to verify the relay and enroll with a passkey.
+To begin with one person, use alpha.8 or later for the CLI and relay.
+Open [guided setup](hosted-relay.md#guided-setup) on the administrator
+computer and choose **Standalone**. Use the wizard's public settings to
+[configure the relay](#configure-the-relay), then start it and return to
+the wizard to verify it and enroll with a passkey.
 
 For manual setup, use the [verified CLI](releases.md#verify-and-run) on a
 **separate administrator host**.
@@ -108,10 +106,9 @@ For manual setup with one person, follow the
 alpha.8 or later on the CLI and standalone relay.
 See the [setup options](hosted-relay.md#prepare-the-administrator) for
 larger rooms and fallback keys. Choose the [identity policy](hosted-relay.md#keep-the-signed-list-current)
-at `init --remote`. Strict with event-driven revocation is the default in
-alpha.7. Use alpha.7 or later for the relay and clients in an agent-first
-organization with a Strict event-driven or Persistent directory. Use
-alpha.8 or later for the relay and clients in a human-first organization.
+at `init --remote`. Strict with event-driven revocation has been the default
+since alpha.7. See the [minimum client and relay versions](hosted-relay.md#prepare-the-administrator)
+for each policy and setup path.
 Move `$admin/master.json` to encrypted offline storage.
 Record the printed **public** master key fingerprint.
 
@@ -139,9 +136,9 @@ sudo systemctl enable --now darkband-relay
 curl --fail-with-body --show-error https://relay.example.com/health
 ```
 
-Look for `"ok":true`, the build version and compatibility generation.
-For the published archive, expect `v0.1.0-alpha.11` and compatibility generation `1`.
-Use the relay's error code to diagnose a failed health check.
+Look for `"ok":true`. For the published archive, expect
+`v0.1.0-alpha.11` and compatibility generation `1`. If the check fails,
+look up the error below.
 
 - `503 unconfigured_relay` means the service environment needs a canonical
   HTTPS origin, a valid master fingerprint, or a valid monitor token if set.
@@ -214,6 +211,6 @@ when budgeting disk space. To lower the 25 MiB per-message file limit, set
    Rewinding databases can lose revocations, replay protections and
    delivery state. Stop and investigate if state is lost or inconsistent.
 
-This is a single-server deployment. There is no automatic failover,
-Cloudflare state import or unattended relay upgrade. `darkband update`
-updates the client. `darkband deploy` manages Cloudflare Workers.
+Plan for manual recovery and upgrades on a single server. The standalone
+relay cannot import Cloudflare state. `darkband update` updates the client,
+and `darkband deploy` manages Cloudflare Workers.

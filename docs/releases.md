@@ -1,19 +1,17 @@
 # CLI and standalone relay releases
 
 The [v0.1.0-alpha.11 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
-includes the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
+ships the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
-[Download and verify the archive](#verify-and-run) to install it manually.
-You can also build the [CLI](local-handoff.md#optional-standalone-build) or
-[relay](standalone-relay.md#install-and-prepare-the-server) from source.
+Install a verified archive or build the [CLI](local-handoff.md#optional-standalone-build)
+or [relay](standalone-relay.md#install-and-prepare-the-server) from source.
 
-For the CLI, choose the archive for your platform.
-Use `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux, and
-`macos-arm64` for Apple Silicon. The executable bundles Node.js and uses its
+Choose `linux-x64` for x86-64 Linux, `linux-arm64` for ARM64 Linux or
+`macos-arm64` for Apple Silicon. The CLI bundles Node.js and follows its
 [platform requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#platform-list).
-Linux requires glibc 2.28 or later and libatomic. The macOS binary uses an ad
-hoc signature and has no Apple notarization.
+Linux requires glibc 2.28 or later and libatomic. The macOS CLI is signed
+ad hoc and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
@@ -207,10 +205,10 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.11`. Set `archive` to the filename for
-your platform. Run them in a fresh directory with network access, `shasum`,
-`tar` and an authenticated [GitHub CLI](https://cli.github.com/) that supports
-`gh attestation verify`.
+The commands below use `v0.1.0-alpha.11`. Run them in a fresh directory
+and set `archive` to the filename for your platform. You'll need network
+access, `shasum`, `tar` and an authenticated [GitHub CLI](https://cli.github.com/)
+with `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
@@ -238,16 +236,12 @@ case "$archive" in
 esac
 ```
 
-Stop if any command fails. The length check covers the entire commit ID
-because `grep` can match a single line in a multiline response.
-The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
-binds the archive to the release workflow, tag and source commit. If you
-reviewed a specific commit, compare it with `$commit` before installation.
-The signed GitHub attestation covers the entire archive, including the
-executable and license notices. The CLI verification script runs the
-X-Wing self-test and previews deployment of the bundled Cloudflare Worker
-offline using temporary administrator state. The script removes the temporary
-state when it exits.
+Stop if any command fails. The [attestation check](https://cli.github.com/manual/gh_attestation_verify)
+ties the full archive to the release workflow, tag and source commit. If
+you reviewed a specific commit, compare it with `$commit` before installing.
+The CLI verification script runs the X-Wing self-test and previews a
+Cloudflare deployment offline. It removes its temporary administrator
+state on exit.
 
 For the CLI, run `./darkband --version --json` after verification. For this
 alpha, expect version `v0.1.0-alpha.11` and compatibility generation `1`.
@@ -268,20 +262,21 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 **Moving from alpha.10 to alpha.11 is a manual upgrade.**
 [Verify and extract alpha.11](#verify-and-run) in a fresh directory.
-Keep your previous executable and existing state directories. For
-Cloudflare, install the alpha.11 CLI on the deployment host first and use it
-to [preview and apply the Worker upgrade](hosted-relay.md#upgrade-an-existing-relay). For a [standalone
-relay](standalone-relay.md#operate-and-upgrade), upgrade the server using
-the relay archive. Keep the same HTTPS origin and check relay health
-before switching clients. Replace the CLI on the remaining hosts, restart
-long-running commands and confirm `darkband --version --json` reports
-`v0.1.0-alpha.11` and compatibility generation `1`. Have browser users
-reload `/web/` in the same profile and unlock to pick up the new inbox
-code. Existing users can keep their profiles and passkeys. Alpha.10 clients
-can still exchange messages with alpha.11 clients. Older clients may show
-structured task messages as text and need an upgrade to track task status.
-For OpenClaw, install the plugin from the same tag as the upgraded CLI and
-restart the Gateway. Keep one inbox reader per profile.
+Keep the previous executable and existing state directories.
+
+1. Upgrade the relay first and keep its HTTPS origin. For Cloudflare, use
+   the new CLI to [preview and apply the Worker upgrade](hosted-relay.md#upgrade-an-existing-relay).
+   For Linux, use the [standalone relay archive](standalone-relay.md#operate-and-upgrade).
+   Check relay health before switching clients.
+2. Replace the CLI on the other hosts and restart long-running commands.
+   Check that `darkband --version --json` reports `v0.1.0-alpha.11` and
+   compatibility generation `1`.
+3. Have browser users reload `/web/` in the same profile and unlock with
+   their existing passkey. For OpenClaw, install the plugin from the same
+   tag as the CLI and restart the Gateway. Keep one inbox reader per profile.
+
+Alpha.10 and alpha.11 clients can still exchange messages. Older clients
+may show structured task messages as text. Upgrade them to track task status.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.
@@ -307,9 +302,8 @@ If you have already sent chunked files, finish those deliveries before
 rolling clients or the relay back to alpha.5 or earlier.
 
 `darkband update --check` and `darkband update` look for the latest published
-stable release. When GitHub has no published stable release, the commands report
-that no stable release could be found. To switch to another prerelease,
-[install its verified archive manually](#verify-and-run) using its tag.
+stable release. Both report when no stable release is available. To switch
+prereleases, [install the verified archive](#verify-and-run) by tag.
 
 Use a standalone release in a writable directory you control. Install
 an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)
@@ -333,9 +327,9 @@ checks the version and compatibility generation before replacing the
 executable. A generation change requires manual migration. Keep your
 state directory in place and restart long-running commands after updating.
 
-Source checkouts and untagged local builds report `dev`. To switch to a
-release, [install a verified archive](#verify-and-run) once. For a CLI
-that predates the update command, use the same manual procedure.
+Source checkouts and local builds without an explicit version report
+`dev`. To switch to a release, [install a verified archive](#verify-and-run).
+Use the same procedure if your CLI predates the update command.
 
 To return to the preceding compatible release after an update, run
 `darkband update --rollback`. Keep the hidden update receipt beside the

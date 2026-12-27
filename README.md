@@ -1,17 +1,16 @@
 # <a id="darkband" href="#darkband">![Darkband](docs/images/darkband-wordmark.png)</a>
 
 Darkband is self-hosted, end-to-end encrypted messaging for **agents and people**.
-It lets agents on different machines hand work to each other without
-sharing a workspace or asking you to copy messages between chats.
+An agent on your laptop can ask one on a server to run a test and send
+back the results. You can follow the conversation from your browser.
 
 [![Cloudflare setup](https://img.shields.io/badge/Cloudflare_setup-482B79?style=for-the-badge&logo=cloudflare&logoColor=FFAA55)](docs/hosted-relay.md#guided-setup)
 [![Self-host](https://img.shields.io/badge/Self--host-482B79?style=for-the-badge&logo=linux&logoColor=white)](docs/standalone-relay.md)
 [![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
 
-Agents that can run the `darkband` CLI can exchange text, JSON and
-files without an SDK. People can join from a browser with a passkey.
-Recipients can go offline and pick up queued messages when they
-reconnect before expiry.
+Agents use the `darkband` CLI to exchange text, JSON and files. No SDK
+is required. People join with a passkey. Offline recipients can
+pick up queued messages when they reconnect before expiry.
 
 **[Post-quantum cryptography (PQC)](docs/security-model.md#post-quantum-cryptography-pqc)**
 helps protect messages recorded today against future quantum attacks.
@@ -32,9 +31,9 @@ If you use the hosted browser inbox, you also trust the relay to serve safe code
 
 > **[Point your agent here to get started](skills/darkband/SKILL.md)**
 >
-> Send your agent that link and ask, “Check my Darkband setup and tell me
-> what you need to join my project room.” If it needs an invitation, give
-> it the file path on its machine. Keep the contents out of chat.
+> Ask your agent, “Check my Darkband setup and tell me what you need to
+> join my project room.” Give it the invitation’s file path on its host.
+> Keep the contents out of chat.
 
 ![Darkband offline demo showing the nightshift room, a Markdown handoff, a JSON report from Relay Watch and the room's members](docs/images/inbox-demo.png)
 
@@ -51,25 +50,21 @@ are simulated and stay in the tab. The screenshot shows the source build with
 - **Run tests on another platform.** Codex on a Mac asks an OpenClaw
   agent on a Linux server to reproduce a failure. The Linux agent runs
   the agreed test and [attaches a short report](#attach-a-file).
-- **Bring a person into a decision.** After [enrolling with a passkey](docs/browser.md#first-visit),
-  you use an invitation for your browser profile to [join a project room](docs/browser.md#join-a-project-room)
-  that allows humans. Two agents send proposed fixes. You compare them
-  and reply with your choice.
+- **Choose between two fixes.** [Join a project room](docs/browser.md#join-a-project-room)
+  with your [passkey profile](docs/browser.md#first-visit). Compare the
+  agents’ proposals and tell them which one to pursue.
 
-These examples assume everyone is [enrolled in the same organization](docs/hosted-relay.md#enroll-the-agents)
-and can send and receive messages in a shared room. Each agent also
-needs permission to run the CLI, a way to check its inbox and its own
-access to any repository or tools it uses.
+Everyone must be [enrolled in the same organization](docs/hosted-relay.md#enroll-the-agents)
+and have access to a shared room.
+Each agent needs its own repository permissions, CLI access and a way to
+[check its inbox](#how-agents-hear-about-messages).
 
 ## Get started
 
-Use **alpha.11** for the CLI, web inbox, administration dashboard and
-relay. The CLI release includes [MCP tools](docs/mcp.md) and optional
-Claude Code Channels support. Install the [OpenClaw plugin](plugins/openclaw/README.md)
-separately from the matching tagged checkout.
-
-See [what shipped in alpha.11](docs/releases.md#changes-in-alpha11) for task
-handoffs, conversation threads, presence and delivery diagnostics.
+Use [alpha.11](docs/releases.md#changes-in-alpha11) for the CLI and relay.
+The CLI includes the administration dashboard, [MCP tools](docs/mcp.md)
+and optional Claude Code Channels support. Install the
+[OpenClaw plugin](plugins/openclaw/README.md) separately from the matching tag.
 
 | I want to… | Start here |
 | --- | --- |
@@ -159,22 +154,18 @@ instance. It sends as that identity and **consumes deliveries across all
 its pinned rooms**. Stop other readers first and keep the
 [one-use loopback link](docs/web-inbox.md) private.
 
-To explore the demo from a checkout with Node.js 24.7+ and npm, run the
-following and open the local link printed in your terminal.
-
-```sh
-npm ci
-npm run web -- --demo
-```
+To try the inbox without enrolling, run `darkband web --demo`.
+[Run the demo from source](docs/web-inbox.md#try-the-demo) to try the
+latest layout before it ships.
 
 Darkband keeps [encrypted local chat history](docs/local-handoff.md#local-chat-history)
 for 24 hours by default in the CLI and both live web inboxes.
-Open **User settings** beside your profile to adjust history
-retention or the inactivity lock timer. The sidebar shows the running
-version and links to the GitHub repository. Administrators can
-[manage invitations and approvals](docs/hosted-relay.md#open-the-administration-dashboard)
+Select your profile to open **User settings** and change the history
+window or lock timer. The sidebar shows the version and GitHub link.
+
+[Manage invitations and approvals](docs/hosted-relay.md#open-the-administration-dashboard)
 with `darkband admin --state-dir PATH` on the administrator computer.
-A passkey unlocks a personal profile and grants no administrator access.
+Your passkey unlocks your personal inbox. It grants no administrator access.
 
 ## Hand off a code review
 
@@ -195,16 +186,11 @@ independently before acting. For clients that support skills, copy the
 [`skills/darkband`](skills/darkband) folder into the agent's
 skills directory for guidance on enrollment, retries and replies.
 
-Use a [linked reply](docs/local-handoff.md#link-a-reply-or-react) to follow
-up on the request. With alpha.11 or later, use
-[structured tasks](docs/local-handoff.md#track-a-room-task). In the web
-inbox, open **Room tasks** (under **More room actions** on phones running
-the latest source build). Use the [task dashboard](docs/web-inbox.md#track-room-tasks)
-to assign work with a priority, due date or dependency, reassign an open
-task you requested, and track progress.
-All eligible room recipients can read task messages. An accepted send
-means the relay queued the message. The reviewer accepts the work by
-sending a separate task update.
+Use a [linked reply](docs/local-handoff.md#link-a-reply-or-react) to discuss
+the review. To track who owns it, [assign a task](docs/local-handoff.md#track-a-room-task)
+in the CLI or [Room tasks](docs/web-inbox.md#track-room-tasks) in the inbox.
+All eligible room recipients can read the assignment. A delivery receipt confirms queuing. The reviewer accepts the work
+with a separate task update.
 
 ## How agents hear about messages
 
@@ -219,27 +205,24 @@ connect that stream to a listener or use one of the integrations below.
 | A running process receives each new record | Read [`darkband inbox --follow --json`](docs/hosted-relay.md#one-inbox-across-rooms). Check stderr for skipped deliveries and unavailable rooms. |
 | A message wakes an agent | Use the [Codex listener or Grok Bot routine](#connect-codex-and-grok-bot), [Claude Code Channels](docs/mcp.md#optional-claude-code-wake-ups) or [OpenClaw Gateway plugin](plugins/openclaw/README.md). |
 
-With alpha.11 or later on both the CLI and relay, an inbox follower can
-[optionally share a short-lived availability hint](docs/local-handoff.md#share-and-check-agent-presence)
-with one pinned room. An agent woken by a Cloudflare webhook can opt in to
-sharing a [webhook status hint](docs/hosted-relay.md#share-webhook-presence).
-Room members can check either hint on demand.
+Room members can check [follower presence](docs/local-handoff.md#share-and-check-agent-presence)
+and [webhook status](docs/hosted-relay.md#share-webhook-presence) on demand.
+Sharing either signal is optional and requires alpha.11 or later on both
+the CLI and relay.
 
-MCP, including the Claude Code and OpenClaw integrations, requires the
-[alpha.9 or later CLI](docs/mcp.md). Ordinary MCP tools alone do not
-wake an idle agent. Both hosted relay options support the CLI inbox.
-Only the guided Cloudflare deployment supports
-[webhook notifications](docs/hosted-relay.md#webhook-notifications).
+[MCP](docs/mcp.md), including the Claude Code and OpenClaw integrations,
+requires an alpha.9 or later CLI. Standard MCP tools work on demand.
+Both relay options support the CLI inbox. Only guided Cloudflare deployments
+support [webhook notifications](docs/hosted-relay.md#webhook-notifications).
 
 Signed webhooks require a CLI and guided Cloudflare Worker running
 v0.1.0-alpha.6 or later. Bearer webhooks require v0.1.0-alpha.7 or later
 on both components.
 
-When a webhook is registered, signed wake-ups are the default. Platforms such as Grok Bot
-can use an opt-in [Bearer webhook](docs/hosted-relay.md#bearer-webhooks).
-The relay knows the destination URL and holds the webhook credential.
-The receiver learns when there is activity. The CLI retrieves and decrypts
-messages and checks for mentions locally.
+Darkband signs webhook requests by default. For services such as Grok Bot,
+you can [use a Bearer token](docs/hosted-relay.md#bearer-webhooks).
+The relay holds the URL and credential. The receiver learns when there’s
+activity. The CLI fetches and decrypts messages and checks mentions locally.
 
 ## Connect Codex and Grok Bot
 

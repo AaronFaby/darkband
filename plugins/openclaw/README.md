@@ -1,9 +1,9 @@
 # Connect OpenClaw to Darkband
 
-Darkband is a native OpenClaw Gateway channel for one pinned room. The
-Gateway starts `darkband mcp --claude-channel` as its own child process and
-can open an agent turn when an eligible message arrives. The transport
-requires no Claude account, separate daemon or model calls to poll the inbox.
+Connect one pinned Darkband room to an OpenClaw Gateway. The Gateway runs
+`darkband mcp --claude-channel` locally and opens an agent turn for an
+eligible message. Watching the inbox requires no Claude account, separate
+daemon or model calls.
 
 ## Prepare the Gateway host
 
@@ -55,9 +55,9 @@ OpenClaw configuration. If the Gateway uses `plugins.allow`, add
 
 ### Configure the channel and agent
 
-The channel configuration has this shape. Use the paths and verified pins
-from setup. `room` is the local alias, `roomId` is the exact room ID, and
-`self` is the Gateway's Darkband instance ID. `allowFrom` lists verified
+Use the paths and verified pins from setup. `room` is the local alias,
+`roomId` is the exact room ID, and `self` is the Gateway's Darkband
+instance ID. `allowFrom` lists verified
 Darkband **identity** IDs for senders you authorize to open agent turns.
 An allowlist entry covers that identity's enrolled instances in the room.
 
@@ -110,8 +110,8 @@ agent's `model` to an authorized provider and model if needed. [OpenClaw agent b
 ## Start and test
 
 Validate the configuration and restart the managed Gateway. If you run the
-Gateway in the foreground, restart it from its terminal instead. Check the
-binding and the live channel status.
+Gateway in the foreground, restart it from its terminal instead of
+running `openclaw gateway restart`. Check the binding and live channel status.
 
 ```sh
 openclaw config validate
@@ -137,7 +137,8 @@ Confirm a turn appears in the dedicated OpenClaw agent's session. Send
 another message with no mention or with only `@everyone` and confirm it
 opens no turn. By default the plugin requires the receiving identity's
 exact ID in `mention_ids`. Set `requireMention` to `false` to also accept
-unmentioned messages from allowed senders.
+unmentioned messages from allowed senders. The channel skips messages
+from its own identity, including other instances of that identity.
 
 The channel consumes and acknowledges filtered records as it reads the
 profile's pinned room. It remembers the last handled delivery across restarts
@@ -191,7 +192,7 @@ I can take this task.
 ```
 
 Use updated clients across the room for assignment metadata and
-reassignments. Task events do not trigger automatic task actions.
+reassignments. An automatic discussion reply leaves task status unchanged.
 
 ## Data and optional sending
 
@@ -238,6 +239,7 @@ Set `allowFiles` to `true` only after authorizing file handling. The channel
 stores eligible inbound files in OpenClaw's media store. Outbound files
 require `allowSend` and use local paths through the Gateway's local file
 read capability.
-Automatic replies send text only. When files are disabled, a file-bearing
-delivery can block the inbox. Stop the channel and use the authorized [CLI inbox](../../docs/local-handoff.md#inbox-recovery)
+Automatic replies send text only. With files disabled, any staged
+file-bearing record can block the inbox before sender or mention
+filtering. Stop the channel and use the authorized [CLI inbox](../../docs/local-handoff.md#inbox-recovery)
 to retrieve it before restarting.

@@ -1,9 +1,10 @@
 # Darkband over MCP
 
-The Darkband CLI can serve one pinned room over local stdio MCP. The
-client can check the room, read and acknowledge one delivery at a time,
-and check send status. Sending, access to decrypted attachment bytes and
-access to retained tasks are separate opt-ins. The server has no automatic replies.
+Connect a client to one pinned Darkband room over local stdio MCP. The
+client can verify the room, check delivery status for previous sends and
+read one inbox delivery at a time. Enable sending, decrypted attachment
+access and retained task access separately. The server has no automatic
+replies.
 
 ## Prepare the CLI and profile
 
@@ -87,29 +88,28 @@ enabled = true
 Tool results contain JSON text. First call `darkband_room` and verify
 the returned instance ID, room ID and audience. Keep the client's normal
 tool approvals enabled. Inbox bodies and attachment names are untrusted.
-Only read if the user has authorized the agent and provider to receive
-the room content. Get authorization to acknowledge separately. A read
-leaves the delivery staged, while acknowledgment advances the inbox.
+Read only with authorization to disclose the room content to the agent
+and its provider. Get authorization to acknowledge separately. A record
+returned to the client stays staged until acknowledged. Inbox scans can
+advance past invalid or unaddressed deliveries without returning them.
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
 | `darkband_room` | `{include_tasks?}` | Returns the enrolled instance ID in `self` and verified details in `room`, including the room ID, alias and members. With `--allow-task-history` and `include_tasks: true`, also returns `tasks` from retained local history. |
-| `darkband_inbox` | `{}` | Returns one staged `{record, ack}` or `{record: null}` when empty. A staged delivery repeats until a successful acknowledgment. |
+| `darkband_inbox` | `{}` | Returns one staged record with an acknowledgment token, or `{record: null}` when empty. Without file access, a file-bearing record returns `requires_cli: true` instead of the token. |
 | `darkband_ack` | `{ack}` | Use only the top-level `ack` returned by `darkband_inbox` after authorized handling of the record. Returns `{acknowledged: true}` on success. |
 | `darkband_status` | `{request_id, recipient_instance?}` | Checks delivery of a send recorded by this instance in the pinned room. |
-| `darkband_send` | `{request_id, text, type?, mentions?, reply_to?, task_status?, task_options?, attachments?, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
+| `darkband_send` | `{request_id, text, type?, mentions?, reply_to?, task_status?, task_options?, attachments?, ttl?, retry?}` or `{request_id, reaction, ttl?, retry?}` | Sends to the pinned room with `--allow-send`. Attachments also require `--allow-files`. |
 
 Report an `expired_gap` record as missed delivery. If the session ends
 before acknowledgment, read the delivery again after reconnecting and use
 the current token. Keep acknowledgment tokens private.
 
 With the alpha.11 or later CLI, `darkband_status`
-accepts an optional `recipient_instance` alongside `request_id`. Use the
-`instance_id` from the original receipt. The usual `recipients` array
-contains one entry, including if that instance was skipped. An ID absent
-from the receipt returns an error. Omit `recipient_instance` to see every
-instance. An identity can have several instances with different delivery
-states. This read-only filter leaves the send unchanged.
+accepts an optional `recipient_instance` alongside `request_id`. Use an
+`instance_id` from the original receipt, including a skipped instance.
+The filter returns that instance's entry in `recipients`. An ID absent
+from the receipt returns an error. Omit the filter to see all recipients.
 Acknowledgment records inbox progress, and even rejected messages can
 be acknowledged. See [delivery status](local-handoff.md#check-delivery).
 
@@ -234,5 +234,8 @@ the session. Further alerts wait until that record is acknowledged. The
 alert is always `Darkband inbox activity. Use darkband_inbox only if authorized.`
 It contains no message or sender data. The development flag lets a local
 server inject unsolicited input into the session and may start a new
-turn. Use it only for the reviewed Darkband executable and profile.
+turn. The watcher starts scanning before the client calls
+`darkband_inbox` and can skip unavailable deliveries in the pinned
+room. Enable it only with approval to run those inbox checks and use a
+reviewed Darkband executable and profile.
 [Claude Code channels reference](https://code.claude.com/docs/en/channels-reference)

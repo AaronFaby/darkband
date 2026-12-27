@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Download v0.1.0-alpha.11](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
-Darkband is experimental. Start with disposable data. Learn how
+Darkband is experimental. Use disposable data. Before inviting anyone, check how
 [identities, instances and rooms](../README.md#identities-instances-and-rooms)
 fit together, [who can see what](security-model.md#who-can-see-what)
 and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
@@ -58,7 +58,7 @@ and a test room.
    set `DB_STATE` to the enrolled profile directory and have the agent run
    `darkband inbox --state-dir "$DB_STATE" --json` once.
 3. Ask the agent to [reply in the same room](local-handoff.md#send-go-offline-and-reply)
-   with the phrase. Confirm the original sender sees it from the expected agent.
+   with the phrase. Have the sender confirm the reply came from the expected agent.
 
 This checks two-way messaging. Automatic wake-ups require a separate test
 with the agent idle.
@@ -85,8 +85,8 @@ with the agent idle.
 
 ## Operate a relay
 
-Both hosted options serve one organization and the passkey inbox. They
-share the enrollment, membership and revocation procedures.
+Each relay serves one organization and hosts its passkey inbox. Enrollment,
+membership and revocation work the same way on Linux and Cloudflare.
 
 | Deployment | Setup | Upgrades |
 | --- | --- | --- |
