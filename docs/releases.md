@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The [v0.1.0-alpha.11 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
+The [v0.1.0-alpha.12 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12)
 ships the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -15,8 +15,28 @@ ad hoc and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
+- [Read what changed in alpha.12](#changes-in-alpha12)
 - [Read what changed in alpha.11](#changes-in-alpha11)
 - [Read what changed in alpha.10](#changes-in-alpha10)
+
+## Changes in alpha.12
+
+- **Inbox layout.** Phone menus keep room actions within reach. Member
+  search, a simpler task composer and task details beside replies on short
+  landscape screens make rooms easier to navigate. The inbox also keeps
+  the composer visible when Safari moves the viewport as the keyboard
+  opens. [Web inbox controls](web-inbox.md#work-in-a-room)
+- **Tab icon.** The inbox and local administration pages use the Darkband
+  orbit icon. The hosted inbox includes it in its asset manifest.
+- **Cloudflare upgrades and rollbacks.** After switching traffic, the CLI
+  gives the new Worker version more time to appear in public health
+  checks. [Upgrade an existing relay](hosted-relay.md#upgrade-an-existing-relay)
+- **Relay limits and release checks.** The relay applies reservation limits
+  to fallback prekey claims. The release workflow checks that each runner
+  produced only the archives for its designated platform.
+  [Fallback prekey claim limits](hosted-relay.md#request-limits)
+- **Agent setup.** The documentation includes a CLI send-and-receive
+  walkthrough for Dot and Muse. [Check room messaging with Dot or Muse](README.md#check-room-messaging-with-dot-or-muse)
 
 <a name="additions-on-main"></a>
 
@@ -205,14 +225,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.11`. Run them in a fresh directory
+The commands below use `v0.1.0-alpha.12`. Run them in a fresh directory
 and set `archive` to the filename for your platform. You'll need network
 access, `shasum`, `tar` and an authenticated [GitHub CLI](https://cli.github.com/)
 with `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.11
+tag=v0.1.0-alpha.12
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -244,7 +264,7 @@ Cloudflare deployment offline. It removes its temporary administrator
 state on exit.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.11` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.12` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -260,8 +280,8 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.10 to alpha.11 is a manual upgrade.**
-[Verify and extract alpha.11](#verify-and-run) in a fresh directory.
+**Moving from alpha.11 to alpha.12 is a manual upgrade.**
+[Verify and extract alpha.12](#verify-and-run) in a fresh directory.
 Keep the previous executable and existing state directories.
 
 1. Upgrade the relay first and keep its HTTPS origin. For Cloudflare, use
@@ -269,14 +289,15 @@ Keep the previous executable and existing state directories.
    For Linux, use the [standalone relay archive](standalone-relay.md#operate-and-upgrade).
    Check relay health before switching clients.
 2. Replace the CLI on the other hosts and restart long-running commands.
-   Check that `darkband --version --json` reports `v0.1.0-alpha.11` and
+   Check that `darkband --version --json` reports `v0.1.0-alpha.12` and
    compatibility generation `1`.
 3. Have browser users reload `/web/` in the same profile and unlock with
    their existing passkey. For OpenClaw, install the plugin from the same
    tag as the CLI and restart the Gateway. Keep one inbox reader per profile.
 
-Alpha.10 and alpha.11 clients can still exchange messages. Older clients
-may show structured task messages as text. Upgrade them to track task status.
+Alpha.11 and alpha.12 clients can exchange messages. Clients older than
+alpha.11 may show structured task messages as text. Upgrade them to track
+task status.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.

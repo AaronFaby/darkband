@@ -196,7 +196,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.11', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.12', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -255,6 +255,24 @@ test('public docs agree on the current release and compatibility generation', ()
   ]) {
     assert.ok(prose.replace(/\s+/g, ' ').includes(expectation), `${file} version and compatibility expectation`);
   }
+});
+
+test('alpha.12 release notes link to the fallback prekey claim limits', () => {
+  const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
+    .find((part) => /^Changes in alpha\.12\r?\n/.test(part));
+  assert.ok(changes, 'release guide needs alpha.12 change notes');
+  assert.match(changes.replace(/\s+/g, ' '),
+    /\[Fallback prekey claim limits\]\(hosted-relay\.md#request-limits\)/);
+});
+
+test('the relay upgrade guide distinguishes the existing health checks from the alpha.12 extension', () => {
+  const upgrade = outsideCode(read(join(root, 'docs/hosted-relay.md'))).split(/^#{1,4} /m)
+    .find((part) => /^Upgrade an existing relay\r?\n/.test(part));
+  assert.ok(upgrade, 'hosted relay guide needs an Upgrade an existing relay section');
+  const prose = upgrade.replace(/\s+/g, ' ');
+  assert.match(prose, /In alpha\.11, the CLI checked immediately, then waited 1, 2, 4, 4 and 4 seconds between checks/);
+  assert.match(prose, /Alpha\.12 adds up to five more checks 15 seconds apart/);
+  assert.match(prose, /Requests add to the 90 seconds of scheduled waits/);
 });
 
 test('human-first enrollment requires alpha.8 or later and can resume after an alpha.7 failure', () => {
@@ -614,8 +632,8 @@ test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the m
   assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
   assert.ok(plugin.includes([
     'test -n "${commit:-}" &&',
-    'git clone --branch v0.1.0-alpha.11 https://github.com/AaronFaby/darkband.git darkband-alpha.11-source &&',
-    'cd darkband-alpha.11-source &&',
+    'git clone --branch v0.1.0-alpha.12 https://github.com/AaronFaby/darkband.git darkband-alpha.12-source &&',
+    'cd darkband-alpha.12-source &&',
     'test "$(git rev-parse HEAD)" = "$commit" &&',
     'openclaw plugins install --link ./plugins/openclaw &&',
   ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');

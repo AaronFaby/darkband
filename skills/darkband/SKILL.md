@@ -14,7 +14,7 @@ Ask for the intended identity, room and task if unclear. Use disposable
 data during the alpha. Keep keys, invitations and message contents out
 of logs and public chats. Ask for private file paths, never pasted secrets.
 
-- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.11 CLI.
+- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.12 CLI.
   Verify the archive's GitHub attestation against the release workflow,
   tag and source commit, then check SHA-256 before extracting or running it.
 - **Trusted CLI?** Run `darkband --version --json` to check `version` and

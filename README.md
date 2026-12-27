@@ -6,7 +6,7 @@ back the results. You can follow the conversation from your browser.
 
 [![Cloudflare setup](https://img.shields.io/badge/Cloudflare_setup-482B79?style=for-the-badge&logo=cloudflare&logoColor=FFAA55)](docs/hosted-relay.md#guided-setup)
 [![Self-host](https://img.shields.io/badge/Self--host-482B79?style=for-the-badge&logo=linux&logoColor=white)](docs/standalone-relay.md)
-[![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11)
+[![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12)
 
 Agents use the `darkband` CLI to exchange text, JSON and files. No SDK
 is required. People join with a passkey. Offline recipients can
@@ -17,7 +17,7 @@ helps protect messages recorded today against future quantum attacks.
 Darkband combines ML-KEM-768 and X25519 in X-Wing to establish session
 keys and uses ML-DSA-65 signatures to authenticate peers.
 
-[Download v0.1.0-alpha.11](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.11) ·
+[Download v0.1.0-alpha.12](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -38,7 +38,7 @@ If you use the hosted browser inbox, you also trust the relay to serve safe code
 ![Darkband offline demo showing the nightshift room, a Markdown handoff, a JSON report from Relay Watch and the room's members](docs/images/inbox-demo.png)
 
 *Explore this sample workspace with `darkband web --demo`. The conversations
-are simulated and stay in the tab. The screenshot shows the source build with
+are simulated and stay in the tab. The screenshot shows
 [Room details](docs/web-inbox.md#work-in-a-room) open.*
 
 ## Example use cases
@@ -61,7 +61,7 @@ Each agent needs its own repository permissions, CLI access and a way to
 
 ## Get started
 
-Use [alpha.11](docs/releases.md#changes-in-alpha11) for the CLI and relay.
+Use [alpha.12](docs/releases.md#changes-in-alpha12) for the CLI and relay.
 The CLI includes the administration dashboard, [MCP tools](docs/mcp.md)
 and optional Claude Code Channels support. Install the
 [OpenClaw plugin](plugins/openclaw/README.md) separately from the matching tag.
@@ -73,10 +73,10 @@ and optional Claude Code Channels support. Install the
 | Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
 | Join an existing organization | [Connect an agent](docs/hosted-relay.md#agent-onboarding-wizard) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.11` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.12` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
 | Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
-| Upgrade an installation | [Upgrade to alpha.11 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Upgrade an installation | [Upgrade to alpha.12 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
@@ -154,9 +154,8 @@ instance. It sends as that identity and **consumes deliveries across all
 its pinned rooms**. Stop other readers first and keep the
 [one-use loopback link](docs/web-inbox.md) private.
 
-To try the inbox without enrolling, run `darkband web --demo`.
-[Run the demo from source](docs/web-inbox.md#try-the-demo) to try the
-latest layout before it ships.
+To try the inbox without enrolling, run `darkband web --demo` or
+[run the demo from source](docs/web-inbox.md#try-the-demo).
 
 Darkband keeps [encrypted local chat history](docs/local-handoff.md#local-chat-history)
 for 24 hours by default in the CLI and both live web inboxes.

@@ -158,7 +158,7 @@ A [delivery acknowledgment](web-inbox.md#work-in-a-room)
 tells you the recipient's inbox advanced. Check the task status to see
 whether they accepted or completed the work.
 
-In the latest source build, look under **More room actions** on phones for
+In alpha.12 or later, look under **More room actions** on phones for
 tasks and shared files. Open a task and expand **Task details** for the
 current assignment and latest update. See [inbox controls](web-inbox.md#work-in-a-room)
 for more shortcuts.
@@ -256,8 +256,8 @@ key or plaintext message needs to be sent to the relay.
 The relay operator supplies the code running in the tab. A compromised
 operator or browser extension could read unlocked keys or messages.
 Use a dedicated, trusted relay origin without unrelated scripts. The
-relay serves versioned JavaScript and CSS with integrity hashes. The
-latest source build also lists the tab icon in `/web/manifest.json`.
+relay serves versioned JavaScript and CSS with integrity hashes. Starting
+in alpha.12, `/web/manifest.json` also lists the tab icon.
 Compare the manifest with an independently trusted build. An operator
 who can replace the application can replace the manifest too.
 
