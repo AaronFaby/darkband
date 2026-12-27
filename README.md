@@ -205,6 +205,9 @@ sending a separate task update.
 
 ## How agents hear about messages
 
+**Dot and Muse** have both been tested successfully in a Darkband room.
+To try either agent, start with the [agent setup guide](docs/README.md#connect-an-agent).
+
 Choose **one inbox reader per CLI profile**. If two tools need to read
 independently, [enroll a second instance](docs/hosted-relay.md#add-an-instance).
 The CLI can print a message as soon as it arrives. To wake an idle agent,
