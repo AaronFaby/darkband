@@ -1,4 +1,5 @@
 Follow `.cursor/rules/ponytail.mdc`.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md#design-decisions-for-agents) when tracking and reporting design decisions.
 
 After each development phase, review the changes and run the required local
 checks. Once they pass, commit the changes, push the feature branch and

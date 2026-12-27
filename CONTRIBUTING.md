@@ -1,5 +1,11 @@
 # Contributing to Darkband
 
+## Design decisions for agents
+
+While implementing this, keep a running list of the taste and design decisions
+you run into that weren't in my prompt. Output them for me at the end, along
+with the other options you considered for each one.
+
 ## Run a focused check
 
 Use Git and Node.js 24.7 or later with npm. From the repository root,
