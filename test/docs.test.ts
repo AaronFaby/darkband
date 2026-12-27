@@ -202,6 +202,10 @@ test('public docs agree on the current release and compatibility generation', ()
   for (const file of ['README.md', 'docs/README.md']) {
     const intro = outsideCode(read(join(root, file))).split(/^## /m, 1)[0];
     assert.ok(intro.includes(`[Download ${tag}](${url})`), `${file} download link`);
+    if (file === 'README.md') {
+      const badge = intro.match(/^\[!\[Download CLI\]\([^\r\n)]+\)\]\(([^\r\n)]+)\)\s*$/m);
+      assert.equal(badge?.[1], url, 'README.md Download CLI badge link');
+    }
   }
   const sections = outsideCode(releases).split(/^## /m);
   const intro = sections[0];
