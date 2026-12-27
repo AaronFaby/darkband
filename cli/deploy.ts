@@ -218,12 +218,14 @@ async function relayGet(url: string): Promise<Response | undefined> {
 }
 
 const relayDelays = [0, 1000, 2000, 4000, 4000, 4000];
+// An edge can still serve the previous version after Cloudflare confirms the switch.
+const switchDelays = [...relayDelays, ...Array<number>(5).fill(15_000)];
 
 type RelayCheck = 'ready' | 'health' | 'inbox' | 'pin';
 
-async function checkRelay(relay: string, id: string, tag: string | undefined, wait = true, pin?: string): Promise<RelayCheck> {
+async function checkRelay(relay: string, id: string, tag: string | undefined, delays = relayDelays, pin?: string): Promise<RelayCheck> {
   let pending: RelayCheck = 'health';
-  for (const delay of wait ? relayDelays : [0]) {
+  for (const delay of delays) {
     if (delay > 0) await timers.setTimeout(delay);
     pending = 'health';
     const response = await relayGet(`${relay}/health`);
@@ -273,7 +275,7 @@ async function waitForCustomDomain(relay: string, id: string, pin: string) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     if (delay > 0) await timers.setTimeout(Math.min(delay, remaining));
-    status = await checkRelay(relay, id, releaseVersion, false, pin);
+    status = await checkRelay(relay, id, releaseVersion, [0], pin);
     if (status === 'ready') return;
     if (status === 'pin') throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
   }
@@ -469,7 +471,7 @@ async function changeDeployment(
       || (oldFlags.length !== 0 && !isDeepStrictEqual(oldFlags, publicFetch))) {
       throw new Error('The bundled relay and deployed Worker require different Cloudflare runtime compatibility settings');
     }
-    if (await checkRelay(relay, current.id, current.tag, false, pin) !== 'ready') {
+    if (await checkRelay(relay, current.id, current.tag, [0], pin) !== 'ready') {
       throw new Error('The live origin does not match the deployed Darkband relay and web inbox');
     }
     const limit = request.bindings.find(b => b.name === fileBinding)?.text ?? current.fileLimit;
@@ -542,7 +544,7 @@ async function changeDeployment(
     if (Object.hasOwn(deployed, 'versions') && fullDeployment(deployed).version !== next.id) {
       throw new Error('Cloudflare reported 100% of traffic for a different Worker version');
     }
-    const status = await checkRelay(relay, next.id, next.tag, true, pin);
+    const status = await checkRelay(relay, next.id, next.tag, switchDelays, pin);
     if (status === 'pin') throw new Error(`Could not verify the web inbox pin at ${relay}/web/`);
     if (status === 'inbox') throw new Error(`Timed out waiting for ${relay}/web/ to become ready`);
     if (status !== 'ready') throw new Error(`Timed out waiting for the requested Worker version at ${relay}/health`);

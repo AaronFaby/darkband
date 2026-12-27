@@ -288,6 +288,13 @@ deployment, then switches traffic. The immediate Durable Object code update
 can interrupt connections. Keep other deployers paused until the version,
 health and web inbox fingerprint checks pass.
 
+After an upgrade or rollback, a Cloudflare edge can briefly serve the
+previous version. The CLI checks immediately and retries for 15 seconds,
+then checks every 15 seconds up to five more times. Requests add to the
+90 seconds of scheduled waits. A wrong inbox fingerprint stops the check
+immediately. If verification times out, check the active deployment and
+`/health` before retrying. The switch may already have succeeded.
+
 If staging fails, an unused version can remain in Cloudflare. For a 404 on
 the newly uploaded version, the CLI retries the lookup after 1, 2, 4, 4
 and 4 seconds, with one budget shared across all reads of that version.

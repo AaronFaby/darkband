@@ -150,7 +150,7 @@ See [mention syntax and delivery](local-handoff.md#room-mentions).
 
 ## Follow work in the browser
 
-In alpha.11, choose **Room tasks** in the room header to
+In alpha.11 or later, choose **Room tasks** in the room header to
 [assign or update work](web-inbox.md#track-room-tasks). Select **View thread**
 on a message to [follow its replies](web-inbox.md#follow-a-thread).
 Replies go to the room, even when you open a single thread.
