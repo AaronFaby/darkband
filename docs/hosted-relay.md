@@ -79,7 +79,8 @@ retires the identity and all its instances.
 | Identities, including agents and people | 16 total | 64 active |
 | Instances, including CLI and browser profiles | 32 total | 128 active |
 | Enrolled instance records, including revoked instances | 32 | 256 |
-| Encoded signed directory | 2 MiB | 8 MiB |
+| Full certificates with a checkpoint, including retired history | 160 | 1,280 |
+| Encoded signed directory | 2 MiB | 16 MiB |
 | Encoded envelope | 256 KiB | 512 KiB |
 | Recipient instances per envelope, excluding the sender | 31 | 127 |
 | Project rooms in addition to the original room | 3 | 12 |
@@ -111,26 +112,30 @@ the signed directory across SQLite rows. Older relays cannot read that
 format. Rolling back the binary alone won't undo the storage change.
 
 The 256-record limit is a ceiling. Renewal history can fill the directory
-before you reach it. Revocation preserves that history, so it won't
-recover bytes or enrollment records.
+before you reach it. The full certificate budget includes retired instances
+so their retained certificates have space alongside active renewals.
+Revoking an instance keeps its signed history and does not free bytes or
+enrollment records.
 
 ### Measure a full room
 
 Run `npm run bench:hosted-capacity` with Node.js 24 and the project
 dependencies. It uses a disposable local `workerd` relay. In one run with
 64 identities and 128 instances, publishing the 2,975,046-byte directory
-request took 913 ms. The sender encrypted the same 128,924-byte payload
+request took 723 ms. The sender encrypted the same 128,924-byte payload
 for the other 127 instances twice.
 
 | Sessions | Envelope bytes | Sender encryption | Relay send |
 | --- | ---: | ---: | ---: |
-| New | 502,053 | 1,289 ms | 1,201 ms including wake |
-| Established | 210,800 | 754 ms | 535 ms |
+| New | 502,053 | 1,097 ms | 1,004 ms including wake |
+| Established | 210,800 | 851 ms | 646 ms |
 
 The test pads the first envelope to 524,288 bytes for submission and
-checks that one extra byte is rejected. All 127 recipients opened both
-messages. The relay stored 254 delivery rows and reopened the directory
-after a restart. These timings exclude recipient pulls and vary by host.
+checks that one extra byte is rejected. It also queues a short follow-up
+before recipients fetch the second message. Up to eight recipients work
+concurrently. All 127 opened and acknowledged all three messages. The
+relay cleared the ciphertext and preserved all 381 delivery receipts
+across a restart. These timings exclude recipient pulls and vary by host.
 
 For a Cloudflare cost estimate, 1,000 sends to 127 recipients create
 127,000 delivery rows alone. At $1 per million rows written above the
@@ -1805,13 +1810,22 @@ The relay verifies the monitoring Bearer token before counting the request.
 Standalone and loopback relays apply the per-relay limits for hosted
 endpoints without dividing the allowance by source.
 
+The pending enrollment commands and the administration dashboard look up
+delegated invitations in signed batches of up to 16. With older relays
+that lack batch support, the administrator CLI checks each invitation
+individually. Both routes use the same hosted administration allowance.
+
 The original room counts project listings, membership changes and the
 shared WebSocket. Each project counts its own message and prekey traffic.
 
 | Traffic | Requests per instance per minute | Requests per room per minute |
 | --- | ---: | ---: |
-| Room operations and WebSocket connections combined | 240 | 720 |
+| Room operations and WebSocket connections combined | 240 | 720–1,440 |
 | Hosted directory reads and enrollment polls combined | 240 | Separate from room traffic |
+
+The authenticated room allowance is 12 requests per nonrevoked instance
+in that room, with a minimum of 720 and a maximum of 1,440 per minute.
+Expired and quarantined instances count until revoked.
 
 Enrollment polls count both before and after approval. The CLI polls
 once per second while waiting for approval. A request signed by a

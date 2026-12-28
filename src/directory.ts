@@ -21,8 +21,9 @@ export const MAX_DIRECTORY_INSTANCES = MAX_RECIPIENTS + 1;
 export const MAX_DIRECTORY_AGENTS = 64;
 export const MAX_DIRECTORY_RECORDS = 256;
 const LEGACY_CERTIFICATE_LIMIT = 80;
-const RETAINED_CERTIFICATE_LIMIT = 5 * MAX_DIRECTORY_INSTANCES;
-export const DIRECTORY_WIRE_LIMIT = 8 * 1024 * 1024;
+// Retired devices keep their anchor and renewals inside the verification window.
+const RETAINED_CERTIFICATE_LIMIT = 5 * MAX_DIRECTORY_RECORDS;
+export const DIRECTORY_WIRE_LIMIT = 16 * 1024 * 1024;
 const HISTORY_WINDOW = MAX_HISTORICAL_AGE + 2 * CLOCK_SKEW;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Enrollment = { proof: Proof; enrolledAt: number };

@@ -11,7 +11,7 @@ import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
   directoryPublicationVersion, directoryRotation, directoryInstanceCount, DIRECTORY_WIRE_LIMIT, eligibleRecipients,
   MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, MAX_DIRECTORY_RECORDS, verifyDirectory } from "../src/directory.ts";
-import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
+import { EnrollmentExpiredError, PENDING_BATCH_SIZE, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireAgentName, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
 import { MAX_PROJECTS, MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership } from "../src/membership.ts";
@@ -28,7 +28,6 @@ const MAX_DIRECTORY_POST_BYTES = DIRECTORY_WIRE_LIMIT;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
-const ROOM_REQUESTS_PER_MINUTE = 720;
 const PREAUTH_REQUESTS_PER_MINUTE = 1440;
 const HOSTED_MEMBER_LIMIT = { scope: "member", source: 240, total: 600 };
 const HOSTED_ADMIN_LIMIT = { scope: "admin", source: 60, total: 120 };
@@ -48,6 +47,18 @@ const webAssets = typeof DARKBAND_WEB_ASSETS === "undefined" ? {} : DARKBAND_WEB
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 const roomEpoch = (room) => room.membership?.epoch ?? 1;
 const roomSize = (room) => room.membership?.members.length ?? room.peers.length;
+
+export function roomRequestLimit(room) {
+  // Authenticated HTTP and WebSocket requests share 12 per nonrevoked member, floored at 720 and capped at pre-auth.
+  if (roomSize(room) <= 60) return 720;
+  const denied = room.trust.revocations.deniedInstanceIds;
+  let count = roomSize(room) - denied.length;
+  if (room.membership && denied.length) {
+    const retired = new Set(denied.map(encode));
+    count = room.membership.members.filter(i => !retired.has(encode(room.peers[i].instanceId))).length;
+  }
+  return Math.min(PREAUTH_REQUESTS_PER_MINUTE, Math.max(720, 12 * count));
+}
 
 function deliveryAudience(room, members) {
   // One binding keeps large audiences under SQLite's per-statement parameter limit.
@@ -595,7 +606,7 @@ export class Room extends DurableObject {
   #acceptRoomRequest(room, caller, auth, now) {
     this.#acceptNonce(caller, auth, now, 409);
     this.#limitRequest(encode(room.peers[caller].instanceId), now, INSTANCE_REQUESTS_PER_MINUTE, "instance_rate_limited");
-    this.#limitRequest(room.id, now, ROOM_REQUESTS_PER_MINUTE, "room_rate_limited");
+    this.#limitRequest(room.id, now, roomRequestLimit(room), "room_rate_limited");
   }
 
   #inRoom(root, id, recipient) {
@@ -629,16 +640,6 @@ export class Room extends DurableObject {
     return grant;
   }
 
-  async #invites(invites, origin) {
-    require(Array.isArray(invites) && invites.length >= 1 && invites.length <= 4 &&
-      (invites.length === 1 || invites.every((invite) => !Object.hasOwn(invite ?? {}, "adminCert"))), 400, "invalid_invites");
-    const grants = await Promise.all(invites.map((invite) => this.#invite(invite, origin)));
-    require(grants.every(({ master }) => master === grants[0].master) &&
-      ["agentId", "instanceId", "nonce"].every((field) => new Set(grants.map((grant) => grant[field])).size === grants.length),
-    400, "invalid_invites");
-    return grants;
-  }
-
   #checkDelegatedInvite(invite, grant, directory) {
     if (invite.owner === true && !directory) return null;
     require(directory && Object.hasOwn(invite, "adminCert"), 403, "enrollment_closed");
@@ -646,20 +647,19 @@ export class Room extends DurableObject {
     const snapshot = json(directory.snapshot);
     if (invite.owner === true) require(readRoomManifest(snapshot.manifest).data.members[0].grant.nonce === grant.nonce, 403, "enrollment_closed");
     require(invite.adminCert === directoryAdmin(snapshot), 403, "invalid_invite");
-    return snapshot;
+    return { snapshot, policy: readRoomManifest(snapshot.manifest).data,
+      members: directoryMembers(snapshot), revoked: directoryRevokedAgents(snapshot) };
   }
 
-  #checkEnrollmentAgent(grant, snapshot, operation, identityName) {
-    const { allowCoHosted, allowHumans } = readRoomManifest(snapshot.manifest).data;
+  #checkEnrollmentAgent(grant, { snapshot, policy, members, revoked }, operation, identityName) {
+    const { allowCoHosted, allowHumans } = policy;
     require(grant.coHosted !== true || allowCoHosted === true, 403, "co_hosting_disabled");
     require(grant.kind !== "human" || allowHumans === true, 403, "human_participation_disabled");
-    const members = directoryMembers(snapshot);
     const agent = members.find((member) => member.grant.agentId === grant.agentId);
     require(agent || grant.name !== undefined, 403, "unknown_agent");
     require(!agent || agent.grant.kind === grant.kind, 409, "participant_kind_conflict");
     if (operation === "deny") return;
     if (identityName !== undefined) require(agent?.grant.name === identityName, 409, "agent_name_conflict");
-    const revoked = directoryRevokedAgents(snapshot);
     require(!revoked.includes(grant.agentId), 403, "agent_revoked");
     if (operation !== "enroll") return;
     if (agent) {
@@ -803,10 +803,10 @@ export class Room extends DurableObject {
       if (enrolling) {
         let adminSerial = null;
         if (!row?.approved && (directory || Object.hasOwn(invite, "adminCert"))) {
-          const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
+          const roster = this.#checkDelegatedInvite(invite, grant, directory);
           const { validFrom, expiresAt, serial } = certificateMetadata(decode(invite.adminCert));
           require(now >= validFrom && now < expiresAt, 403, "invalid_invite");
-          if (snapshot) this.#checkEnrollmentAgent(grant, snapshot, operation, invite.identityName);
+          if (roster) this.#checkEnrollmentAgent(grant, roster, operation, invite.identityName);
           adminSerial = encode(serial);
         }
         this.#directory.recordEnrollment(grant, proof, adminSerial, row);
@@ -825,14 +825,23 @@ export class Room extends DurableObject {
     require(data && typeof data === "object" && Object.hasOwn(data, "adminCert"), 401, "invalid_auth");
     const denying = operation === "deny";
     const { invites, target, adminCert } = fields(data, denying ? ["invites", "target", "adminCert"] : ["invites", "adminCert"]);
-    const grants = await this.#invites(invites, origin);
+    require(Array.isArray(invites) && invites.length >= 1, 400, "invalid_invites");
+    const batch = !denying && invites.length > 1 && invites.length <= PENDING_BATCH_SIZE &&
+      typeof adminCert === "string" && invites.every(i => i?.adminCert === adminCert && !i.owner);
+    require(batch || invites.length === 1 || (invites.length <= 4 &&
+      invites.every(i => !Object.hasOwn(i ?? {}, "adminCert"))), 400, "invalid_invites");
+    const firstGrant = await this.#invite(invites[0], origin);
     const now = nowSeconds();
     const { certificate, signed } = await verified(async () => {
-      const trust = new Trust(decode(grants[0].master));
+      const trust = new Trust(decode(firstGrant.master));
       const certificate = await trust.verifyAdminCertificate(decode(adminCert), now);
       const signed = await verifyHostedRequest(operation, body, auth, certificate.publicKey, now);
       return { certificate, signed };
     }, 401, "invalid_auth");
+    const grants = [firstGrant, ...await Promise.all(invites.slice(1).map(i => this.#invite(i, origin)))];
+    const distinct = batch ? ["instanceId", "nonce"] : ["agentId", "instanceId", "nonce"];
+    require(grants.every(({ master }) => master === firstGrant.master) &&
+      distinct.every(field => new Set(grants.map(grant => grant[field])).size === grants.length), 400, "invalid_invites");
     if (denying) require(Number.isInteger(target) && target >= 0 && target < grants.length, 400, "invalid_target");
     return this.ctx.storage.transactionSync(() => {
       const committedAt = nowSeconds();
@@ -840,20 +849,21 @@ export class Room extends DurableObject {
       for (const grant of grants) requireFreshInvite(grant, committedAt);
       this.#acceptNonce(`admin:${encode(certificate.serial)}`, signed, committedAt, 401);
       const directory = this.#directory.current();
-      if (grants.length === 1) {
-        const snapshot = this.#checkDelegatedInvite(invites[0], grants[0], directory);
+      const delegated = batch || grants.length === 1;
+      let roster;
+      if (delegated) {
+        roster = this.#checkDelegatedInvite(invites[0], grants[0], directory);
         require(invites[0].adminCert === adminCert, 401, "invalid_auth");
-        if (snapshot && (denying || !this.#directory.enrollment(grants[0])?.approved)) {
-          this.#checkEnrollmentAgent(grants[0], snapshot, operation, invites[0].identityName);
-        }
       } else {
         require(!directory || directoryAdmin(json(directory.snapshot)) === adminCert, 401, "invalid_auth");
       }
-      if (!denying) return { proofs: grants.map((grant) => {
+      if (!denying) return { proofs: grants.map((grant, index) => {
         const row = this.#directory.enrollment(grant);
-        return row?.proof && !row.denied && (grants.length > 1 || row.sibling) ? json(row.proof) : null;
+        if (roster && !row?.approved) this.#checkEnrollmentAgent(grant, roster, operation, invites[index].identityName);
+        return row?.proof && !row.denied && (!delegated || row.sibling) ? json(row.proof) : null;
       }) };
       const grant = grants[target];
+      if (roster) this.#checkEnrollmentAgent(grant, roster, operation, invites[target].identityName);
       require(!directory || grants.length === 1, 409, "enrollment_closed");
       const row = this.#directory.enrollment(grant);
       require(!row?.approved, 409, "enrollment_closed");

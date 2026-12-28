@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { createInvitation, inviteEnrollment } from '../cli/hosted-admin.ts';
+import { createInvitation, dashboardRoster, inviteEnrollment, pendingEnrollments } from '../cli/hosted-admin.ts';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
 import { authenticatedHostedRequest, hostedRequest, request } from '../cli/http.ts';
 import { randomId, requireEnrollment } from '../cli/provision.ts';
@@ -1284,6 +1284,40 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
     using db = openState(join(cwd, 'admin'));
     for (let i = 14; i < 62; i++) createInvitation(db, `agent-${i}`, true, false);
     for (let i = 0; i < 48; i++) createInvitation(db, 'author', false, false);
+    const sizes = [];
+    let responseMode = 'current';
+    const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, origin + '/v1/hosted/pending');
+      const { invites } = JSON.parse(JSON.parse(options.body).body);
+      sizes.push(invites.length);
+      if (responseMode === 'unavailable') return Response.json({}, { status: 429 });
+      if ((responseMode === 'enrollment_expired' || responseMode === 'agent_revoked') && sizes.length <= 2) {
+        return Response.json({ error: responseMode }, { status: 403 });
+      }
+      if (responseMode === 'legacy' && invites.length > 1) return Response.json({ error: 'invalid_invites' }, { status: 400 });
+      return Response.json({ proofs: invites.map(() => null) });
+    });
+    const { view } = await dashboardRoster(db, () => true);
+    assert.equal(view.invitations.length, 96);
+    assert.ok(view.invitations.every(entry => entry.ready === false));
+    assert.deepEqual(sizes.splice(0), [16, 16, 16, 16, 16, 16]);
+    const pending = await pendingEnrollments(db, false);
+    assert.equal(pending.length, 48);
+    assert.deepEqual(sizes.splice(0), [16, 16, 16]);
+    for (const error of ['enrollment_expired', 'agent_revoked']) {
+      responseMode = error;
+      assert.deepEqual(await pendingEnrollments(db, false), pending.slice(1));
+      assert.deepEqual(sizes.splice(0), [16, ...Array(16).fill(1), 16, 16]);
+    }
+    responseMode = 'unavailable';
+    const unavailable = await dashboardRoster(db, () => true);
+    assert.equal(unavailable.view.invitations.length, 96);
+    assert.ok(unavailable.view.invitations.every(entry => entry.ready === null));
+    assert.deepEqual(sizes.splice(0), [16]);
+    responseMode = 'legacy';
+    assert.equal((await pendingEnrollments(db, true)).length, 48);
+    assert.deepEqual(sizes, [16, ...Array(48).fill(1)]);
+    fetch.mock.restore();
   }
   const approvedPath = 'grants/approved.json';
   await invite('agent', 'approved', approvedPath);
@@ -1324,7 +1358,7 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
   // Pad the fixture to one available slot in the certificate history.
   const body = JSON.parse(Buffer.from(decode(directory.body)).toString('utf8'));
   body.checkpoint = body.certificates.map(() => []);
-  body.certificates[0].push(...Array(639 - body.certificates.length).fill(body.certificates[0][0]));
+  body.certificates[0].push(...Array(1279 - body.certificates.length).fill(body.certificates[0][0]));
   const bytes = Buffer.from(JSON.stringify(body));
   directory = { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, decode(authority.adminSeed))) };
   saveDirectory();

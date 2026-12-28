@@ -308,6 +308,26 @@ test('retired instances free active slots but cannot extend full enrollment hist
   await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(60)), /enrollment history is full/);
 });
 
+test('full Strict roster renews after replacing a revoked device', async () => {
+  const initial = await capacityRoster(MAX_DIRECTORY_INSTANCES + 1, 1);
+  const retired = directoryMembers(initial)[MAX_DIRECTORY_AGENTS].grant.instanceId;
+  const retiredCertificate = directoryCertificate(initial, MAX_DIRECTORY_AGENTS);
+  let current = initial;
+  for (let cycle = 1; cycle <= 5; cycle++) {
+    const renewed = await reviseDirectory(current, authority, 'renew-due', undefined, now + cycle * 26 * day);
+    assert.equal(directoryVersion(renewed), directoryVersion(current) + MAX_DIRECTORY_INSTANCES);
+    current = renewed;
+  }
+  const at = now + 5 * 26 * day;
+  const room = await verifyDirectory(current, masterHash, at, initial);
+  assert.deepEqual(room.trust.revocations?.deniedInstanceIds.map(encode), [retired]);
+  assert.equal(directoryCertificate(current, MAX_DIRECTORY_AGENTS), retiredCertificate);
+  assert.equal(directoryMembers(current).length, MAX_DIRECTORY_INSTANCES + 1);
+  assert.equal(directoryInstanceCount(current), MAX_DIRECTORY_INSTANCES);
+  assert.ok(room.peers.every(({ chain }, index) => index === MAX_DIRECTORY_AGENTS
+    || certificateMetadata(chain.instance).expiresAt > at));
+});
+
 test('only revoking an identity frees its slot at the active identity limit', async () => {
   const full = await capacityRoster(MAX_DIRECTORY_AGENTS, 0);
   const proof = sibling(60, { ...grants[0], agentId: encode(id(60)), name: 'replacement' });
@@ -745,14 +765,14 @@ test('certificate history has a bound that leaves room for revocation and refres
     body.certificates[0].push(...history);
   });
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial));
-  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 638));
-  assert.throws(() => requireDirectoryCertificateCapacity(initial, 639), /history is full/);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 1278));
+  assert.throws(() => requireDirectoryCertificateCapacity(initial, 1279), /history is full/);
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(full));
   assert.equal(directoryMembers(await reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56))).length, 3);
   const upgraded = await reviseDirectory(full, authority, 'renew', 0, now + 1);
   assert.equal(directoryVersion(upgraded), 80);
-  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(upgraded, 559));
-  assert.throws(() => requireDirectoryCertificateCapacity(upgraded, 560), /history is full/);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(upgraded, 1199));
+  assert.throws(() => requireDirectoryCertificateCapacity(upgraded, 1200), /history is full/);
   const oversized = resign(upgraded, (body) => {
     delete body.checkpoint;
   });

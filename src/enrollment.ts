@@ -5,6 +5,7 @@ import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, requireAgentName, requireGrant, type Grant } from './local.ts';
 
 export type Invite = { grant: Grant; signature: string; adminCert?: string; owner?: true; identityName?: string };
+export const PENDING_BATCH_SIZE = 16;
 export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base' | 'recovery';
 
 const context = 'asm/v1/enrollment-grant';
