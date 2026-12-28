@@ -144,7 +144,8 @@ test('Safari registration recovers only a matching, valid ES256 key from none at
   await assert.rejects(read(response(auth(), 'packed')), /registration data/);
   await assert.rejects(read(response(auth(), 'none', -257)), /unsupported algorithm/);
   await assert.rejects(read(response(auth(), 'none', 0, expected.buffer)), /inconsistent/);
-  await assert.rejects(read(response(auth(), 'none', -7)), /inconsistent/);
+  assert.deepEqual(await read(response(auth(), 'none', -7)), expected);
+  await assert.rejects(read(response(auth(encode(new Map(cose).set(3, -257))), 'none', -7)), /no valid ES256/);
   await assert.rejects(read(response(auth().with(55, 1))), /expected passkey/);
   await assert.rejects(read(response(auth().with(32, 0x41))), verificationError);
   await assert.rejects(read(response(auth().with(0, 0))), verificationError);

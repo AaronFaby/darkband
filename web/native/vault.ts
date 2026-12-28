@@ -171,8 +171,8 @@ async function assertPasskey(passkey: Passkey, signal: AbortSignal) {
   }
 }
 
-// Some WebKit registrations return algorithm 0 and no SPKI. Only accept the
-// requested none attestation and a complete ES256 COSE key in that case.
+// WebKit can omit the SPKI and report 0 for an unknown algorithm.
+// Only the credential key in the attestation may establish ES256 in that case.
 export async function registrationKey(response: AuthenticatorAttestationResponse, rawId: ArrayBuffer, challenge: Uint8Array,
   relay: Pick<Location, 'hostname' | 'origin'>) {
   const algorithm = response.getPublicKeyAlgorithm();
@@ -180,7 +180,7 @@ export async function registrationKey(response: AuthenticatorAttestationResponse
   const publicKey = response.getPublicKey();
   const cbor = { useMaps: true, rejectDuplicateMapKeys: true, strict: true, allowIndefinite: false, rejectInvalidUtf8: true };
   let data: Uint8Array<ArrayBuffer>;
-  if (algorithm === 0 && !publicKey) {
+  if (!publicKey) {
     try {
       if (response.attestationObject.byteLength > 16_384) throw new Error();
       const attestation = decode(new Uint8Array(response.attestationObject), cbor);
@@ -192,7 +192,7 @@ export async function registrationKey(response: AuthenticatorAttestationResponse
       throw new Error('The browser returned incomplete passkey registration data. Try another browser or passkey provider.');
     }
   } else {
-    if (algorithm !== -7 || !publicKey) throw new Error('The browser returned inconsistent passkey details. Try another passkey provider.');
+    if (algorithm !== -7) throw new Error('The browser returned inconsistent passkey details. Try another passkey provider.');
     data = new Uint8Array(response.getAuthenticatorData());
   }
   await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.create', relay);

@@ -66,6 +66,7 @@ regardless of the order in which its fields arrived.
 | Original grant | `master`, `relay`, `agentId`, `instanceId`, `nonce`, `expiresAt` | Master, `asm/v1/enrollment-grant` |
 | Delegated invitation | `grant`, `adminCert` | Administrator, `asm/v1/enrollment-grant` |
 | Human owner invitation | `grant`, `adminCert`, `owner` | Administrator, `asm/v1/enrollment-grant` |
+| Additional human instance invitation | `grant`, `adminCert`, `identityName` | Administrator, `asm/v1/enrollment-grant` |
 | Proof of possession | `grant`, `publicKey`, `kind`, `coHosted` | Instance, `asm/v1/enroll` |
 | Original room | `epoch`, `strict`, optional `fallbackDays`, optional `retention`, optional `allowCoHosted`, optional `allowHumans`, `admin`, `signer`, `list`, `members` | Administrator, `asm/v1/membership` |
 
@@ -74,8 +75,12 @@ and a 16-byte nonce. A delegated grant can append `name`, `coHosted` and
 `kind` in that order. Omit absent names and false hosting flags. Include
 `kind` only for `"human"`. Original grants signed by the master always
 enroll agents. A human owner invitation includes `owner: true` in the
-signed invitation body and requires a named human grant. The transmitted
-proof contains `grant`, `publicKey` and `signature`. The signed
+signed invitation body and requires a named human grant. An additional
+human instance invitation uses `identityName` for the existing human identity
+named by `grant.agentId`. Set `grant.kind` to `"human"` and omit both
+`grant.name` and `owner`.
+
+The transmitted proof contains `grant`, `publicKey` and `signature`. The signed
 input always includes the resolved `kind` (default `"agent"`) and boolean
 `coHosted` (default false).
 

@@ -591,7 +591,9 @@ test('hosted CLI preserves human enrollment and room policy on retries', {
   }
   const siblingPath = 'grants/alice-sibling.json';
   const sibling = (await run([...admin, 'instance', 'invite', 'alice', '--out', siblingPath])).trim();
-  assert.equal(JSON.parse(readFileSync(join(cwd, siblingPath), 'utf8')).grant.kind, 'human');
+  const siblingInvite = JSON.parse(readFileSync(join(cwd, siblingPath), 'utf8'));
+  assert.equal(siblingInvite.grant.kind, 'human');
+  assert.equal(siblingInvite.identityName, 'alice');
   assert.equal((await pending('instance', sibling)).kind, 'human');
 
   const blocked = /Room does not permit human participants/;

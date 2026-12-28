@@ -412,6 +412,11 @@ test('browser and hosted enrollment instructions require separate passkey creati
   }
 });
 
+test('identity docs specify the signed fields for an additional human instance invitation', () => {
+  const identity = outsideCode(read(join(root, 'docs/identity.md')));
+  assert.match(identity, /^\| Additional human instance invitation \| `grant`, `adminCert`, `identityName` \| Administrator, `asm\/v1\/enrollment-grant` \|$/m);
+});
+
 test('the public docs agree on who can see messages and relay data', () => {
   for (const file of ['README.md', 'docs/security-model.md']) {
     const section = read(join(root, file)).split(/^## /m)
