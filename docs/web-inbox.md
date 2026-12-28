@@ -108,7 +108,7 @@ Check the version beside **Darkband** in the sidebar. On a phone, tap
 **Show rooms** to open it. Select your profile for **User settings** or
 use the lock beside your name to lock the inbox.
 
-The table shows the local and hosted inbox controls in alpha.12. In
+The table shows the local and hosted inbox controls in alpha.13. In
 alpha.11, look for separate buttons for attachments, message options and
 message actions. Open **Room details** to see the policy directly.
 
@@ -128,7 +128,7 @@ In a [project room](browser.md#join-a-project-room), use **Manage project**
 to find a member by name, identity ID or eligible instance ID.
 Only project administrators can change membership.
 
-On builds after alpha.12, **Room details → Members** lists each identity
+In alpha.13 and later, **Room details → Members** lists each identity
 once. Click or tap a member with multiple devices to see each instance ID
 and copy it. The count includes each identity once even when messages go
 to several devices. Device names saved in the local administrator dashboard

@@ -1,6 +1,6 @@
 # CLI and standalone relay releases
 
-The [v0.1.0-alpha.12 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12)
+The [v0.1.0-alpha.13 prerelease](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.13)
 ships the CLI for Linux x64, Linux ARM64 and Apple Silicon macOS, and the
 [standalone relay](#verify-a-standalone-relay) for Linux x64 and Linux ARM64.
 Both use compatibility generation `1`. Use disposable data with this alpha.
@@ -15,9 +15,31 @@ ad hoc and has no Apple notarization.
 
 - [Verify and install a download](#verify-and-run)
 - [Upgrade an existing installation](#update-the-cli)
+- [Read what changed in alpha.13](#changes-in-alpha13)
 - [Read what changed in alpha.12](#changes-in-alpha12)
 - [Read what changed in alpha.11](#changes-in-alpha11)
 - [Read what changed in alpha.10](#changes-in-alpha10)
+
+## Changes in alpha.13
+
+- **Safari passkey enrollment.** The hosted inbox can enroll when Safari
+  returns the ES256 public key only in the [registration attestation](browser-key-custody.md#where-the-keys-live).
+  New invitations for additional human devices show the
+  [signed identity name](browser.md). [PR #144](https://github.com/AaronFaby/darkband/pull/144)
+- **Device names and room members.** Administrators can name devices in the
+  local dashboard. The inbox lists each identity once and lets members
+  expand it to see its instances. [Administration dashboard](hosted-relay.md#open-the-administration-dashboard) · [PR #145](https://github.com/AaronFaby/darkband/pull/145)
+- **Organization capacity.** Hosted organizations support 64 active identities,
+  128 active instances and 12 project rooms alongside the original room.
+  Revocation frees active slots while preserving enrollment history.
+  Each envelope can address up to 127 recipient instances and occupy up to
+  512 KiB. [Organization capacity](hosted-relay.md#organization-capacity) · [PR #146](https://github.com/AaronFaby/darkband/pull/146)
+- **Renewal and relay throughput.** The larger certificate budget leaves
+  room for active renewals while retaining retired instances' history.
+  Pending enrollment lookups use signed batches, and the room request
+  limit scales to 1,440 per minute. Local CI checks that the relay clears
+  ephemeral ciphertext after all recipients acknowledge it in a full room.
+  [Relay request limits](hosted-relay.md#request-limits) · [PR #147](https://github.com/AaronFaby/darkband/pull/147)
 
 ## Changes in alpha.12
 
@@ -225,14 +247,14 @@ or submitting the enrollment request. See [browser enrollment](browser.md#first-
 
 ## Verify and run
 
-The commands below use `v0.1.0-alpha.12`. Run them in a fresh directory
+The commands below use `v0.1.0-alpha.13`. Run them in a fresh directory
 and set `archive` to the filename for your platform. You'll need network
 access, `shasum`, `tar` and an authenticated [GitHub CLI](https://cli.github.com/)
 with `gh attestation verify`.
 
 ```sh
 repo=AaronFaby/darkband
-tag=v0.1.0-alpha.12
+tag=v0.1.0-alpha.13
 archive="darkband-$tag-macos-arm64.tar.gz"
 # For a Linux x64 relay, replace the preceding line with
 # archive="darkband-relay-$tag-linux-x64.tar.gz"
@@ -264,7 +286,7 @@ Cloudflare deployment offline. It removes its temporary administrator
 state on exit.
 
 For the CLI, run `./darkband --version --json` after verification. For this
-alpha, expect version `v0.1.0-alpha.12` and compatibility generation `1`.
+alpha, expect version `v0.1.0-alpha.13` and compatibility generation `1`.
 Run the verified `./darkband` from this directory or install it in a directory
 you control on your `PATH`.
 
@@ -280,8 +302,8 @@ running version before accepting traffic. [Upgrade the server separately](standa
 
 ## Update the CLI
 
-**Moving from alpha.11 to alpha.12 is a manual upgrade.**
-[Verify and extract alpha.12](#verify-and-run) in a fresh directory.
+**Moving from alpha.12 to alpha.13 is a manual upgrade.**
+[Verify and extract alpha.13](#verify-and-run) in a fresh directory.
 Keep the previous executable and existing state directories.
 
 1. Upgrade the relay first and keep its HTTPS origin. For Cloudflare, use
@@ -289,18 +311,19 @@ Keep the previous executable and existing state directories.
    For Linux, use the [standalone relay archive](standalone-relay.md#operate-and-upgrade).
    Check relay health before switching clients.
 2. Replace the CLI on the other hosts and restart long-running commands.
-   Check that `darkband --version --json` reports `v0.1.0-alpha.12` and
+   Check that `darkband --version --json` reports `v0.1.0-alpha.13` and
    compatibility generation `1`.
 3. Have browser users reload `/web/` in the same profile and unlock with
    their existing passkey. For OpenClaw, install the plugin from the same
    tag as the CLI and restart the Gateway. Keep one inbox reader per profile.
 
-Alpha.11 and alpha.12 clients can exchange messages. Clients older than
-alpha.11 may show structured task messages as text. Upgrade them to track
-task status.
-
-For working builds after alpha.12, upgrade the relay and all clients
-before exceeding the [published alpha.12 limits](hosted-relay.md#organization-capacity).
+Alpha.11 through alpha.13 clients use compatibility generation `1` and can
+exchange messages within the [limits of the oldest release in use](hosted-relay.md#organization-capacity).
+Before using expanded capacity, upgrade the relay, all clients, and the
+administrator and signer tools to alpha.13. Upgrade the administrator CLI
+and relay together before issuing [additional-device invitations with signed human names](browser.md).
+Clients older than alpha.11 may show structured task messages as text.
+Upgrade them to track task status.
 
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.

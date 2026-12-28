@@ -141,12 +141,12 @@ names and bytes are covered by the same message and expiry. The wire
 payload still carries `[]` when no files are attached. Upgrade receivers
 before sending files. Older clients reject the entire payload.
 
-Working builds after alpha.12 allow up to 512 KiB per **encoded envelope**
+Alpha.13 allows up to 512 KiB per **encoded envelope**
 and one to 127 recipient instances. Alpha.12 allows 256 KiB and one to
 31 recipients. File encoding, the body, padding, recipient key wraps and
 the signature all consume space. Upgrade all clients and the relay before
 exceeding the [alpha.12 limits](hosted-relay.md#organization-capacity).
-For 31 to 127 recipients, the payload limit in working builds is 126
+For 31 to 127 recipients, the payload limit in alpha.13 is 126
 1,024-byte blocks after padding.
 Python payload methods support inline files only. The CLI
 and browser also support the following extension on upgraded relays.

@@ -196,7 +196,7 @@ test('public docs agree on the current release and compatibility generation', ()
   const shell = recipe.match(/^```sh\r?\n([\s\S]*?)^```\r?$/m)?.[1] ?? '';
   const tag = shell.match(/^tag=(\S+)\r?$/m)?.[1];
   assert.ok(tag && isReleaseVersion(tag), 'The verification recipe needs a valid release tag');
-  assert.equal(tag, 'v0.1.0-alpha.12', 'The verification recipe must use the current public release');
+  assert.equal(tag, 'v0.1.0-alpha.13', 'The verification recipe must use the current public release');
 
   const url = `https://github.com/AaronFaby/darkband/releases/tag/${tag}`;
   for (const file of ['README.md', 'docs/README.md']) {
@@ -222,6 +222,27 @@ test('public docs agree on the current release and compatibility generation', ()
   const shortTag = tag.replace(/^v[\d.]+-/, '');
   assert.ok(upgradeRow?.includes(`[Upgrade to ${shortTag} manually](docs/releases.md#update-the-cli)`),
     'README.md upgrade row must link to the current manual upgrade');
+  const skill = outsideCode(read(join(root, 'skills/darkband/SKILL.md')));
+  const install = skill.split(/\r?\n/).find((line) => line.startsWith('- **Missing CLI?**'));
+  assert.ok(install?.includes(`for the ${shortTag} CLI`), 'The skill must recommend the current CLI release');
+  // Docs CI runs before npm install, so read the literal instead of importing the wire module.
+  const wire = read(join(root, 'src/crypto/pairwise-wire.ts'));
+  const limit = wire.match(/^export const MAX_WIRE_BYTES = (\d+);\r?$/m)?.[1];
+  assert.ok(limit, 'The wire module must declare MAX_WIRE_BYTES');
+  const bytes = Number(limit).toLocaleString('en-US');
+  assert.ok(skill.replace(/\s+/g, ' ').includes(`encoded envelope must fit in ${bytes} bytes on ${shortTag}`),
+    'The skill must name the current encoded envelope limit');
+
+  const plugin = read(join(root, 'plugins/openclaw/README.md'));
+  assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
+  assert.ok(plugin.includes([
+    'test -n "${commit:-}" &&',
+    `git clone --branch ${tag} https://github.com/AaronFaby/darkband.git darkband-${shortTag}-source &&`,
+    `cd darkband-${shortTag}-source &&`,
+    'test "$(git rev-parse HEAD)" = "$commit" &&',
+    'openclaw plugins install --link ./plugins/openclaw &&',
+  ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');
+
   const hosted = outsideCode(read(join(root, 'docs/hosted-relay.md')));
   const customDomains = hosted.split(/^#{1,4} /m).find((part) => part.split(/\r?\n/, 1)[0] === 'Custom domains');
   assert.ok(customDomains?.replace(/\s+/g, ' ').includes(`Verify and install the \`${tag}\` CLI`),
@@ -255,6 +276,23 @@ test('public docs agree on the current release and compatibility generation', ()
   ]) {
     assert.ok(prose.replace(/\s+/g, ' ').includes(expectation), `${file} version and compatibility expectation`);
   }
+});
+
+test('alpha.13 Safari release notes link to attestation and signed invitation name guidance', () => {
+  const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
+    .find((part) => /^Changes in alpha\.13\r?\n/.test(part));
+  assert.ok(changes, 'release guide needs alpha.13 change notes');
+  const safari = changes.split(/^- /m).find((part) => part.startsWith('**Safari passkey enrollment.**'));
+  assert.ok(safari, 'alpha.13 change notes need a Safari passkey enrollment bullet');
+  const links = markdownLinks(safari);
+  assert.ok(links.includes('browser-key-custody.md#where-the-keys-live'), 'Safari bullet must link to registration attestation guidance');
+  assert.ok(links.includes('browser.md'), 'Safari bullet must link to the signed name guidance at the top of the browser guide');
+
+  const custody = outsideCode(read(join(root, 'docs/browser-key-custody.md'))).split(/^## /m)
+    .find((part) => /^Where the keys live\r?\n/.test(part));
+  assert.match(custody?.replace(/\s+/g, ' ') ?? '', /reads the credential key from the registration attestation/);
+  const browserIntro = outsideCode(read(join(root, 'docs/browser.md'))).split(/^## /m, 1)[0];
+  assert.match(browserIntro.replace(/\s+/g, ' '), /existing human identity's signed name in new invitations for additional instances/);
 });
 
 test('alpha.12 release notes link to the fallback prekey claim limits', () => {
@@ -625,7 +663,7 @@ test('MCP docs preserve the room scope and tool authorization boundaries', () =>
     /\]\(https:\/\/github\.com\/AaronFaby\/darkband\/blob\/main\/docs\/mcp\.md\)/);
 });
 
-test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the matching release tag', () => {
+test('alpha.9 release notes explain the introduction of MCP and OpenClaw', () => {
   const changes = outsideCode(read(join(root, 'docs/releases.md'))).split(/^## /m)
     .find((part) => /^Changes in alpha\.9\r?\n/.test(part));
   assert.ok(changes, 'release guide needs alpha.9 change notes');
@@ -633,15 +671,6 @@ test('alpha.9 introduced MCP and the current OpenClaw plugin installs from the m
   assert.match(prose, /alpha\.9 CLI includes `darkband mcp`/);
   assert.match(prose, /`--claude-channel` and opt in on the Claude Code side/);
   assert.match(prose, /Install the plugin separately from the tagged source that matches the CLI release/);
-  const plugin = read(join(root, 'plugins/openclaw/README.md'));
-  assert.match(plugin, /\]\(\.\.\/\.\.\/docs\/mcp\.md#prepare-the-cli-and-profile\)/);
-  assert.ok(plugin.includes([
-    'test -n "${commit:-}" &&',
-    'git clone --branch v0.1.0-alpha.12 https://github.com/AaronFaby/darkband.git darkband-alpha.12-source &&',
-    'cd darkband-alpha.12-source &&',
-    'test "$(git rev-parse HEAD)" = "$commit" &&',
-    'openclaw plugins install --link ./plugins/openclaw &&',
-  ].join('\n')), 'OpenClaw install must stop unless the checkout matches the verified release commit');
 });
 
 test('the security model records what MCP and OpenClaw can acknowledge', () => {

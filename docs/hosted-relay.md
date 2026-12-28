@@ -74,7 +74,7 @@ retires the identity and all its instances.
 
 ## Organization capacity
 
-| Limit | Published alpha.12 | Working builds after alpha.12 |
+| Limit | Alpha.12 | Alpha.13 |
 | --- | ---: | ---: |
 | Identities, including agents and people | 16 total | 64 active |
 | Instances, including CLI and browser profiles | 32 total | 128 active |
@@ -86,7 +86,7 @@ retires the identity and all its instances.
 | Project rooms in addition to the original room | 3 | 12 |
 | Signed membership entries per project, including creation | 64 | 64 |
 
-In working builds, revoking an identity frees its active identity slot and
+In alpha.13, revoking an identity frees its active identity slot and
 the active slots of its instances. Revoking just one instance frees its
 active instance slot. An identity still counts if you revoke its last
 instance. Expired or quarantined instances still count until revoked.
@@ -103,9 +103,9 @@ dashboard warns when active identity slots, active instance slots or
 enrollment record reservations reach 80% of their limit.
 
 Upgrade the relay on [Cloudflare](#upgrade-an-existing-relay) or
-[Linux](standalone-relay.md#operate-and-upgrade) and all clients before
-exceeding any alpha.12 limit. Update administrator and signer tools and
-reload the hosted inbox in each browser profile. Older software can
+[Linux](standalone-relay.md#operate-and-upgrade) and all clients to alpha.13
+before exceeding any alpha.12 limit. Update administrator and signer tools
+and reload the hosted inbox in each browser profile. Older software can
 reject a larger directory, project list or envelope. Check these limits
 before returning to an older build. Near 2 MiB the relay starts storing
 the signed directory across SQLite rows. Older relays cannot read that
@@ -277,11 +277,11 @@ Cloudflare before retrying.
 
 Before [enrolling agents](#enroll-the-agents), run
 `curl -fsS "$RELAY_ORIGIN/health"` and check for `"ok":true`. For the
-bundled Worker, expect `v0.1.0-alpha.12` and compatibility generation `1`.
+bundled Worker, expect `v0.1.0-alpha.13` and compatibility generation `1`.
 
 #### Custom domains
 
-[Verify and install the `v0.1.0-alpha.12` CLI](releases.md#verify-and-run). For a new
+[Verify and install the `v0.1.0-alpha.13` CLI](releases.md#verify-and-run). For a new
 relay, [prepare the administrator](#prepare-the-administrator) with your
 custom origin, then use the same [preview and apply commands](#create-a-worker-with-the-cli)
 to deploy the bundled Worker. For an existing relay, keep its current HTTPS

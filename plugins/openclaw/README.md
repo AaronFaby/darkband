@@ -8,7 +8,7 @@ daemon or model calls.
 ## Prepare the Gateway host
 
 - Use OpenClaw `2026.12.18`. Check with `openclaw --version`.
-- [Verify and install the alpha.12 CLI](../../docs/releases.md#verify-and-run).
+- [Verify and install the alpha.13 CLI](../../docs/releases.md#verify-and-run).
   Keep the executable at a stable absolute path on the Gateway host.
 - Use a dedicated Darkband instance and a disposable room for the first
   test. For a fresh hosted enrollment, ask the administrator for an
@@ -25,7 +25,7 @@ before starting the channel. Use a separate enrollment for another reader.
 ## Install and configure
 
 Install the plugin separately from the Darkband checkout at
-`v0.1.0-alpha.12`. Run the following commands on the Gateway host with
+`v0.1.0-alpha.13`. Run the following commands on the Gateway host with
 its OpenClaw profile. Keep the checkout at a stable path. After the
 [CLI verification commands](../../docs/releases.md#verify-and-run) succeed,
 keep the same shell so `$commit` contains the source commit from the
@@ -35,8 +35,8 @@ as a channel and asks to allow it to supply turn input. [OpenClaw local plugin i
 
 ```sh
 test -n "${commit:-}" &&
-git clone --branch v0.1.0-alpha.12 https://github.com/AaronFaby/darkband.git darkband-alpha.12-source &&
-cd darkband-alpha.12-source &&
+git clone --branch v0.1.0-alpha.13 https://github.com/AaronFaby/darkband.git darkband-alpha.13-source &&
+cd darkband-alpha.13-source &&
 test "$(git rev-parse HEAD)" = "$commit" &&
 openclaw plugins install --link ./plugins/openclaw &&
 node plugins/openclaw/setup.mjs &&
