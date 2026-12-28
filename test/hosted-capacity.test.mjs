@@ -12,7 +12,7 @@ import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
 import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryCertificate, directoryDeadlines, directoryInstanceCount, directoryMembers, directoryVersion,
+import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryCertificate, directoryDeadlines, directoryInstanceCount, directoryMembers, directoryVersion, DIRECTORY_WIRE_LIMIT,
   refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
@@ -23,7 +23,6 @@ const now = () => Math.floor(Date.now() / 1000);
 const id = () => encode(crypto.getRandomValues(new Uint8Array(16)));
 const day = 86400;
 const wireLimit = 512 * 1024;
-const directoryLimit = 8 * 1024 * 1024;
 const legacyDirectoryLimit = 2 * 1024 * 1024;
 const benchmark = process.env.DARKBAND_CAPACITY_BENCHMARK === "1";
 const directoryBody = (directory) => JSON.parse(Buffer.from(directory.body, "base64url").toString("utf8"));
@@ -119,7 +118,7 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
   await addMembers(siblings);
   assert.equal(directoryBody(directory).checkpoint.length, 128);
   const directoryBytes = Buffer.byteLength(JSON.stringify({ directory }));
-  assert.ok(directoryBytes > legacyDirectoryLimit && directoryBytes <= directoryLimit);
+  assert.ok(directoryBytes > legacyDirectoryLimit && directoryBytes <= DIRECTORY_WIRE_LIMIT);
   elapsed("enrollAndBuildDirectory");
   await publish(version);
   elapsed("publishFullDirectory");
@@ -203,7 +202,13 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
     target.receiveState = receiver.snapshot();
   }
 
-  for (const [i, target] of prepared.entries()) {
+  async function receiveAll(deliver) {
+    for (let first = 0; first < prepared.length; first += 8) {
+      await Promise.all(prepared.slice(first, first + 8).map((target, i) => deliver(target, first + i)));
+    }
+  }
+
+  await receiveAll(async (target, i) => {
     const { recipient } = target;
     await receive(target, i, 1, wire, message);
     const ackTime = now();
@@ -213,27 +218,30 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
     }, recipient.key.privateSeed);
     assert.deepEqual(await call(recipient, "session-ack", target.ack), [200, { ok: true }]);
     assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [200, { ok: true }]);
-  }
+  });
   elapsed("coldPullOpenAndAck");
 
-  async function deliveryStatus(msgId, wire, expected) {
+  async function deliveryStatus(msgId, wire) {
     const query = { id: msgId, digest: createHash("sha256").update(wire).digest("base64url") };
     const [status, result] = await call(sender, "status", query);
     assert.equal(status, 200);
-    assert.deepEqual(result.recipients, recipients.map(({ grant }, i) => ({
-      instance_id: grant.instanceId, status: expected(i),
+    assert.deepEqual(result.recipients, recipients.map(({ grant }) => ({
+      instance_id: grant.instanceId, status: "acknowledged",
     })));
     return { query, result };
   }
 
-  const coldStatus = await deliveryStatus(msgId, wire, () => "acknowledged");
+  const coldStatus = await deliveryStatus(msgId, wire);
   const warmId = id();
-  const offers = recipients.map(({ grant }, i) => ({
-    instance: grant.instanceId, session_id: cold.states[i].sessionId, next: cold.states[i].next,
-  }));
-  assert.deepEqual(await call(sender, "claim", { id: warmId, sessions: offers }), [200, {
-    records: offers.map(({ instance, session_id }, i) => ({ instance, session_id, ack: prepared[i].ack })),
-  }]);
+  async function claimWarm(id, states) {
+    const sessions = recipients.map(({ grant }, i) => ({
+      instance: grant.instanceId, session_id: states[i].sessionId, next: states[i].next,
+    }));
+    assert.deepEqual(await call(sender, "claim", { id, sessions }), [200, {
+      records: sessions.map(({ instance, session_id }, i) => ({ instance, session_id, ack: prepared[i].ack })),
+    }]);
+  }
+  await claimWarm(warmId, cold.states);
   elapsed("warmClaimAndColdStatus");
   const warmMessage = "w" + message.slice(1);
   const warmAt = now();
@@ -247,14 +255,26 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
   elapsed("warmSeal");
   assert.deepEqual(await call(sender, "send", { wire: warm.wire }), [200, { seq: 2, msg_id: warmId, recipients: queued }]);
   elapsed("warmSend");
-  // Sample warm delivery ACKs to keep the complete round trip below the room's request limit.
-  const ackWarm = (i) => i === 0 || i === recipients.length - 1;
-  for (const [i, target] of prepared.entries()) {
+  // Queue another message to include catch-up traffic in the concurrent receive phase.
+  const catchupId = id();
+  await claimWarm(catchupId, warm.states);
+  const catchupAt = now();
+  const catchupMessage = "Queued follow-up";
+  const catchup = await sealSessions(room.trust, prepared.map(({ pair }, i) => ({
+    pair, state: warm.states[i], acknowledged: true,
+  })), sender.key.privateSeed, catchupMessage, catchupAt, catchupAt + 600, decode(catchupId));
+  assert.deepEqual(await call(sender, "send", { wire: catchup.wire }),
+    [200, { seq: 3, msg_id: catchupId, recipients: queued }]);
+  elapsed("queueFollowup");
+  await receiveAll(async (target, i) => {
     await receive(target, i, 2, warm.wire, warmMessage);
-    if (ackWarm(i)) assert.deepEqual(await call(target.recipient, "ack", { seq: 2 }), [200, { ok: true }]);
-  }
-  const warmStatus = await deliveryStatus(warmId, warm.wire, (i) => ackWarm(i) ? "acknowledged" : "pulled");
-  elapsed("warmPullOpenAndAckSample");
+    assert.deepEqual(await call(target.recipient, "ack", { seq: 2 }), [200, { ok: true }]);
+    await receive(target, i, 3, catchup.wire, catchupMessage);
+    assert.deepEqual(await call(target.recipient, "ack", { seq: 3 }), [200, { ok: true }]);
+  });
+  const warmStatus = await deliveryStatus(warmId, warm.wire);
+  const catchupStatus = await deliveryStatus(catchupId, catchup.wire);
+  elapsed("warmAndFollowupPullOpenAndAck");
 
   await server.stop();
   elapsed("stopWorkerd");
@@ -265,7 +285,7 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
     assert.ok(shard);
     using db = new DatabaseSync(join(storage, shard), { readOnly: true });
     const { messages, retainedWireBytes } = db.prepare(
-      "SELECT COUNT(*) AS messages, SUM(length(CAST(wire AS BLOB))) AS retainedWireBytes FROM messages",
+      "SELECT COUNT(*) AS messages, COALESCE(SUM(length(CAST(wire AS BLOB))), 0) AS retainedWireBytes FROM messages",
     ).get();
     const { deliveries, acknowledgedDeliveries } = db.prepare(
       "SELECT COUNT(*) AS deliveries, SUM(acked) AS acknowledgedDeliveries FROM deliveries",
@@ -274,6 +294,10 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
     const { page_count: pages } = db.prepare("PRAGMA page_count").get();
     const { page_size: pageBytes } = db.prepare("PRAGMA page_size").get();
     storageStats = { messages, retainedWireBytes, deliveries, acknowledgedDeliveries, sessions, databaseBytes: pages * pageBytes };
+    assert.deepEqual({ messages, retainedWireBytes, deliveries, acknowledgedDeliveries, sessions }, {
+      messages: 3, retainedWireBytes: 0, deliveries: recipients.length * 3,
+      acknowledgedDeliveries: recipients.length * 3, sessions: recipients.length,
+    });
     elapsed("inspectDatabase");
   }
   server = await start(profile, pin, new URL(origin).port, monitor);
@@ -281,12 +305,14 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
   assert.deepEqual(await call(recipients.at(-1), "pull", { after: 0 }), [200, {}]);
   assert.deepEqual(await call(sender, "status", coldStatus.query), [200, coldStatus.result]);
   assert.deepEqual(await call(sender, "status", warmStatus.query), [200, warmStatus.result]);
+  assert.deepEqual(await call(sender, "status", catchupStatus.query), [200, catchupStatus.result]);
   elapsed("restartAndVerify");
   if (benchmark) {
     t.diagnostic(JSON.stringify({
       identities: 64, instances: 128, recipients: recipients.length, directoryBytes,
       payloadBytes: Buffer.byteLength(message), coldWireBytes: Buffer.byteLength(cold.wire),
       acceptedColdWireBytes: Buffer.byteLength(wire), warmWireBytes: Buffer.byteLength(warm.wire),
+      followupWireBytes: Buffer.byteLength(catchup.wire),
       elapsedMs, storage: storageStats,
     }));
   }

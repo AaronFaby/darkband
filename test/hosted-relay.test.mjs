@@ -38,6 +38,20 @@ async function loadWorker(t) {
   return import("../relay/worker.mjs");
 }
 
+test("room request allowance counts only nonrevoked members of this room", async t => {
+  const { roomRequestLimit } = await loadWorker(t);
+  const peers = Array.from({ length: 128 }, () => ({ instanceId: decode(randomId()) }));
+  const deniedInstanceIds = [];
+  const room = { peers, trust: { revocations: { deniedInstanceIds } } };
+  assert.equal(roomRequestLimit(room), 1440);
+  deniedInstanceIds.push(...peers.slice(0, 28).map(peer => peer.instanceId));
+  assert.equal(roomRequestLimit(room), 1200);
+  const project = { ...room, membership: { members: peers.map((_, i) => i).slice(20, 100) } };
+  assert.equal(roomRequestLimit(project), 72 * 12);
+  project.membership.members.length = 65;
+  assert.equal(roomRequestLimit(project), 720);
+});
+
 test("only the hosted root creates webhook tables with Worker version metadata", async (t) => {
   const { Room } = await loadWorker(t);
   const pin = "ab".repeat(32);
@@ -336,6 +350,25 @@ test("hosted enrollment is pinned, single-use and published atomically with dire
   });
   assert.deepEqual(await enrollment({ ...sibling, coHosted: true }), [403, { error: "co_hosting_disabled" }]);
   assert.deepEqual(await enrollment(sibling), [200, { status: "pending" }]);
+  const delegated = grant => invite(grant, admin.privateSeed, adminCert);
+  const waiting = Array.from({ length: 123 }, () => delegated({ ...sibling, nonce: randomId(), instanceId: randomId() }));
+  const batch = [delegated(sibling), ...waiting];
+  const [pendingStatus, { proofs: [submitted] }] = await adminCall("pending", { invites: [batch[0]], adminCert });
+  assert.equal(pendingStatus, 200);
+  assert.deepEqual(submitted.grant, sibling);
+  for (let i = 0; i < batch.length; i += 16) {
+    const invites = batch.slice(i, i + 16);
+    assert.deepEqual(await adminCall("pending", { invites, adminCert }), [200, {
+      proofs: invites.map((_, index) => i + index === 0 ? submitted : null),
+    }]);
+  }
+  for (const invites of [batch.slice(0, 17), [batch[0], batch[0]], [batch[0], author.invite]]) {
+    assert.deepEqual(await adminCall("pending", { invites, adminCert }), [400, { error: "invalid_invites" }]);
+  }
+  assert.deepEqual(await adminCall("deny", { invites: batch.slice(0, 2), target: 0, adminCert }),
+    [400, { error: "invalid_invites" }]);
+  assert.deepEqual(await adminCall("pending", { invites: [batch[0], { ...batch[1], signature: batch[0].signature }], adminCert }),
+    [400, { error: "invalid_invite" }]);
   assert.deepEqual(await hosted("enroll", { invite: author.invite, proof: author.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", { proof: reviewer.proof }), unauthorized);
   assert.deepEqual(await hosted("directory", await signed("directory", { proof: reviewer.proof }, author.key)), unauthorized);

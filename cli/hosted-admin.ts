@@ -10,7 +10,7 @@ import { adminRotationSerial, createDirectory, directoryAdmin, directoryCertific
   directoryInstanceCount, directoryRevokedAgents, directoryRoom, directoryVersion,
   MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, MAX_DIRECTORY_RECORDS,
   requireDirectoryCertificateCapacity, reviseDirectory, sameDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
-import { invite, type Invite } from '../src/enrollment.ts';
+import { invite, PENDING_BATCH_SIZE, type Invite } from '../src/enrollment.ts';
 import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof,
   type Grant, type Retention } from '../src/local.ts';
 import { authenticatedHostedRequest, directoryResponseLimit, hostedRequest, RelayResponseError, RelayUnavailableError } from './http.ts';
@@ -352,6 +352,36 @@ function inactiveInvitation(error: unknown) {
   return error instanceof RelayResponseError && (error.code === 'enrollment_expired' || error.code === 'agent_revoked');
 }
 
+async function* pendingProofs(admin: Admin, entries: EnrollmentInvite[], dashboard?: { blocked: boolean; active: () => boolean }) {
+  let singleUntil = 0;
+  let unavailable = dashboard?.blocked;
+  for (let i = 0; i < entries.length;) {
+    if (dashboard && !dashboard.active()) throw new Error('Dashboard expired');
+    const batch = entries.slice(i, i + (i < singleUntil ? 1 : PENDING_BATCH_SIZE)).map(entry => entry.invite);
+    let proofs: (Proof | null)[] | undefined;
+    if (!unavailable) {
+      try {
+        proofs = await enrollmentProofs(admin, batch);
+      } catch (error) {
+        // Older relays accept one delegated invitation at a time.
+        if (batch.length > 1 && error instanceof RelayResponseError && error.status === 400 && error.code === 'invalid_invites') {
+          singleUntil = entries.length;
+          continue;
+        }
+        if (inactiveInvitation(error)) {
+          if (batch.length > 1) singleUntil = i + batch.length;
+          else i++;
+          continue;
+        }
+        if (!dashboard || !(error instanceof RelayUnavailableError)) throw error;
+        unavailable = true;
+      }
+    }
+    for (const [index, invite] of batch.entries()) yield { grant: invite.grant, proof: proofs?.[index] };
+    i += batch.length;
+  }
+}
+
 export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, agentsOnly = false) {
   const admin = requireAdmin(db);
   const directory = wantedDirectory(db);
@@ -359,16 +389,10 @@ export async function pendingEnrollments(db: DatabaseSync, newAgent: boolean, ag
   const agents = directoryAgents(members);
   const revoked = directoryRevokedAgents(directory);
   const entries = [];
-  for (const { invite } of activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())) {
-    const { agentId, instanceId, expiresAt, name, coHosted, kind } = invite.grant;
-    if (newAgent !== (name !== undefined) || expiresAt <= nowSeconds() || (agentsOnly && kind === 'human')) continue;
-    let proof;
-    try {
-      [proof] = await enrollmentProofs(admin, [invite]);
-    } catch (error) {
-      if (inactiveInvitation(error)) continue;
-      throw error;
-    }
+  const pending = activeInvitations(enrollmentInvites(db), members, revoked, nowSeconds())
+    .filter(({ invite: { grant } }) => newAgent === (grant.name !== undefined) && (!agentsOnly || grant.kind !== 'human'));
+  for await (const { grant, proof } of pendingProofs(admin, pending)) {
+    const { agentId, instanceId, expiresAt, name, coHosted, kind } = grant;
     entries.push({
       ...(newAgent ? { name } : { role: agents.get(agentId)!.name }),
       agent_id: agentId, instance_id: instanceId, co_hosted: coHosted === true,
@@ -1073,22 +1097,9 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
   const blocked = dashboardBlock(db, directory);
   const fingerprints = new Map<string, string>();
   const invitations = [];
-  let unavailable = !!blocked;
-  for (const { invite } of dashboardInvites(db, directory)) {
-    const grant = invite.grant;
-    let ready = null;
-    if (!active()) throw new Error('Dashboard expired');
-    if (!unavailable) {
-      try {
-        const [proof] = await enrollmentProofs(admin, [invite]);
-        ready = !!proof;
-        if (proof) fingerprints.set(grant.instanceId, publicKeyFingerprint(proof.publicKey));
-      } catch (error) {
-        if (inactiveInvitation(error)) continue;
-        if (!(error instanceof RelayUnavailableError)) throw error;
-        unavailable = true;
-      }
-    }
+  for await (const { grant, proof } of pendingProofs(admin, dashboardInvites(db, directory), { blocked: !!blocked, active })) {
+    const ready = proof === undefined ? null : !!proof;
+    if (proof) fingerprints.set(grant.instanceId, publicKeyFingerprint(proof.publicKey));
     invitations.push({
       name: grant.name ?? agents.get(grant.agentId)!.name, instance: grant.instanceId,
       kind: grant.kind ?? 'agent', additional: grant.name === undefined, coHosted: !!grant.coHosted,
