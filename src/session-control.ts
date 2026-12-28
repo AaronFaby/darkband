@@ -1,9 +1,9 @@
 import { concatBytes } from '@noble/post-quantum/utils.js';
 import { CLOCK_SKEW } from './crypto/identity.ts';
 import { ML_DSA_SIGNATURE_BYTES, sign, verify } from './crypto/mldsa.ts';
-import { base64url, decodeField, requireInteger, uint64 } from './crypto/pairwise-wire.ts';
+import { base64url, decodeField, MAX_RECIPIENTS, requireInteger, uint64 } from './crypto/pairwise-wire.ts';
 
-export const MAX_SESSION_OFFERS = 64;
+export const MAX_SESSION_OFFERS = 2 * (MAX_RECIPIENTS + 1);
 
 type Kind = 'ack' | 'reset';
 type UnsignedControl = {

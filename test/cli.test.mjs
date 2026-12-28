@@ -446,7 +446,7 @@ test('paired CLI agents recover sends across schema upgrades and hand off a PR w
   assert.match(sendHelp, /--json selects a JSON receipt/i);
   assert.match(sendHelp, /--request-id=ID \| --retry=ID/);
   assert.match(sendHelp, /repeat --attach PATH/i);
-  assert.match(sendHelp, /262144-byte encoded envelope limit/);
+  assert.match(sendHelp, /524288-byte encoded envelope limit/);
   assert.match(sendHelp, /Larger files require an updated relay and recipients\. The default file limit is 25 MiB total\./);
   assert.match(sendHelp, /seven days by default.*--ttl accepts 1 through 2592000/i);
   assert.match(cli(['session-reset', '--help']), /--sender=INSTANCE_ID --session=SESSION_ID/);

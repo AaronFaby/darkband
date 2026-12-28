@@ -9,8 +9,8 @@ import { EnvelopeError, Receiver, Sender } from '../src/crypto/pairwise.ts';
 import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryBaseline, directoryCertificate,
-  directoryDeadlines, directoryMembers, directoryPublicationVersion, directoryRevokedAgents, directoryRoom, directoryVersion,
-  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
+  directoryDeadlines, directoryInstanceCount, directoryMembers, directoryPublicationVersion, directoryRevokedAgents, directoryRoom, directoryVersion,
+  eligibleRecipients, MAX_DIRECTORY_RECORDS, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
 import { decode, encode, issue, issueWithAdmin, verifyRoom, prove, readRoomManifest, relayOrigin, requireAgentName, requireGrant, type Grant, type Proof } from '../src/local.ts';
@@ -250,11 +250,16 @@ test('sibling roster is append-only and accepts only distinct proofs of an exist
   }
   await assert.rejects(enroll(next, sibling(58), now + 60), /grant has expired/);
 
-  let full = await reviseDirectory(next, authority, 'revoke', 2, now + 2);
-  for (let i = 3; i < MAX_DIRECTORY_INSTANCES; i++) full = await enroll(full, sibling(60 + i, grants[i % 2]), now + i);
-  assert.equal(directoryMembers(full).length, MAX_DIRECTORY_INSTANCES);
-  assert.equal((await verifyDirectory(full, masterHash, now + MAX_DIRECTORY_INSTANCES)).peers.length, MAX_DIRECTORY_INSTANCES);
-  await assert.rejects(enroll(full, sibling(70), now + MAX_DIRECTORY_INSTANCES), /instance roster is full/);
+  const retired = await reviseDirectory(next, authority, 'revoke', 2, now + 2);
+  assert.equal(directoryInstanceCount(retired), 2);
+  const replaced = await enroll(retired, sibling(60), now + 3);
+  assert.equal(directoryMembers(replaced).length, 4);
+  assert.equal(directoryInstanceCount(replaced), 3);
+  await assert.rejects(enroll(replaced, proof, now + 4), /distinct instance ID/);
+  const overflow = resign(initial, body => {
+    body.certificates = Array(MAX_DIRECTORY_RECORDS + 1).fill(body.certificates[0]);
+  });
+  assert.throws(() => directoryMembers(overflow), /membership history/);
 });
 
 test('only delegated enrollment can name an agent and the first signed name remains bound to its new ID', async () => {
@@ -292,12 +297,6 @@ test('only delegated enrollment can name an agent and the first signed name rema
     body.enrollments![0].proof = prove({ ...grant, name: 'later-name' }, seed(53), now);
   });
   await assert.rejects(verifyDirectory(renamed, masterHash, now + 1, first), /enrollment history rollback or conflict/);
-
-  let full = second;
-  for (let index = 3; index < MAX_DIRECTORY_AGENTS; index++) {
-    full = await enroll(full, sibling(60 + index, { ...grants[0], agentId: encode(id(60 + index)), name: `agent-${index}` }));
-  }
-  await assert.rejects(enroll(full, sibling(80, { ...grant, agentId: encode(id(80)), name: 'overflow' })), /agent roster is full/);
 });
 
 test('human grants are delegated, policy gated, and retain their signed kind across siblings and renewal', async () => {
@@ -389,6 +388,7 @@ test('agent revocation denies every sibling and serial while preserving permanen
 
   const { signer } = readRoomManifest(initial.manifest).data;
   for (const [instances, serials, reason] of [
+    [[...deniedInstanceIds, id(255)], revokedSerials, /denied an unknown instance/],
     [deniedInstanceIds.slice(0, 1), revokedSerials, /omitted an instance/],
     [deniedInstanceIds, revokedSerials.slice(0, 2), /omitted a live serial/],
   ] as const) {
@@ -688,14 +688,14 @@ test('certificate history has a bound that leaves room for revocation and refres
     body.certificates[0].push(...history);
   });
   assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial));
-  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 78));
-  assert.throws(() => requireDirectoryCertificateCapacity(initial, 79), /history is full/);
-  assert.throws(() => requireDirectoryCertificateCapacity(full), /history is full/);
-  await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56)), /history is full/);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(initial, 638));
+  assert.throws(() => requireDirectoryCertificateCapacity(initial, 639), /history is full/);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(full));
+  assert.equal(directoryMembers(await reviseDirectory(full, authority, 'enroll', undefined, now, sibling(56))).length, 3);
   const upgraded = await reviseDirectory(full, authority, 'renew', 0, now + 1);
   assert.equal(directoryVersion(upgraded), 80);
-  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(upgraded, 79));
-  assert.throws(() => requireDirectoryCertificateCapacity(upgraded, 80), /history is full/);
+  assert.doesNotThrow(() => requireDirectoryCertificateCapacity(upgraded, 559));
+  assert.throws(() => requireDirectoryCertificateCapacity(upgraded, 560), /history is full/);
   const oversized = resign(upgraded, (body) => {
     delete body.checkpoint;
   });

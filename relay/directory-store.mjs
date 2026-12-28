@@ -15,6 +15,7 @@ export class DirectoryStore {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL,
         origin TEXT NOT NULL, snapshot TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS directory_parts (part INTEGER PRIMARY KEY, content TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS directory_rotation (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), successor TEXT NOT NULL
       );
@@ -38,7 +39,11 @@ export class DirectoryStore {
   }
 
   current() {
-    return first(this.#sql, "SELECT version,origin,snapshot FROM directory WHERE singleton = 1");
+    const row = first(this.#sql, "SELECT version,origin,snapshot FROM directory WHERE singleton = 1");
+    if (row?.snapshot === "") {
+      row.snapshot = this.#sql.exec("SELECT content FROM directory_parts ORDER BY part").toArray().map(r => r.content).join("");
+    }
+    return row;
   }
 
   rotationClaim() {
@@ -63,6 +68,16 @@ export class DirectoryStore {
   }
 
   publish(version, origin, snapshot) {
+    // The signed snapshot is ASCII. Keep each SQLite row below the Durable Object row limit.
+    const chunk = 1024 * 1024;
+    this.#sql.exec("DELETE FROM directory_parts");
+    // Preserve the old inline format where it fits, allowing space for row metadata.
+    if (snapshot.length > 2 * chunk - 4096) {
+      for (let offset = 0; offset < snapshot.length; offset += chunk) {
+        this.#sql.exec("INSERT INTO directory_parts VALUES (?,?)", offset, snapshot.slice(offset, offset + chunk));
+      }
+      snapshot = "";
+    }
     this.#sql.exec("INSERT INTO directory VALUES (1,?,?,?) ON CONFLICT (singleton) DO UPDATE SET " +
       "version = excluded.version,snapshot = excluded.snapshot", version, origin, snapshot);
     this.#sql.exec("DELETE FROM directory_rotation");

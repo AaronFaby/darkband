@@ -1,29 +1,41 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { certificateMetadata, CLOCK_SKEW, signAdmin, signInstance, signRevocations } from "../src/crypto/identity.ts";
 import { generateSigningKeyPair, sign } from "../src/crypto/mldsa.ts";
 import { parseEnvelopes } from "../src/crypto/pairwise-wire.ts";
-import { Receiver, sealRoom } from "../src/crypto/pairwise.ts";
+import { Receiver, sealSessions } from "../src/crypto/pairwise.ts";
 import { signPrekey } from "../src/crypto/prekey.ts";
 import { generateKeyPair, XWING_SUITE } from "../src/crypto/xwing.ts";
-import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryCertificate, directoryDeadlines, directoryVersion,
+import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryCertificate, directoryDeadlines, directoryInstanceCount, directoryMembers, directoryVersion,
   refreshDirectory, reviseDirectory, verifyDirectory } from "../src/directory.ts";
 import { invite, signHostedRequest } from "../src/enrollment.ts";
 import { authenticate, decode, encode, issue, prove, readRoomManifest } from "../src/local.ts";
+import { makeControl } from "../src/session-control.ts";
 import { post, start } from "./fixtures/hosted-relay.mjs";
 
 const now = () => Math.floor(Date.now() / 1000);
 const id = () => encode(crypto.getRandomValues(new Uint8Array(16)));
 const day = 86400;
-const wireLimit = 2 * 1024 * 1024;
+const wireLimit = 512 * 1024;
+const directoryLimit = 8 * 1024 * 1024;
+const legacyDirectoryLimit = 2 * 1024 * 1024;
+const benchmark = process.env.DARKBAND_CAPACITY_BENCHMARK === "1";
 const directoryBody = (directory) => JSON.parse(Buffer.from(directory.body, "base64url").toString("utf8"));
 
-test("workerd delivers to 31 recipients and reopens an 80-certificate directory", { timeout: 360000 }, async (t) => {
+test("workerd delivers cold and warm to 127 recipients and reopens a directory over 2 MiB", { timeout: 360000 }, async (t) => {
+  const elapsedMs = {};
+  let started = performance.now();
+  function elapsed(stage) {
+    const ended = performance.now();
+    elapsedMs[stage] = Math.round(ended - started);
+    started = ended;
+  }
   const [master, admin, revoker] = Array.from({ length: 3 }, () => generateSigningKeyPair());
   const pin = createHash("sha256").update(master.publicKey).digest("hex");
   const monitor = "a5".repeat(32);
@@ -60,31 +72,62 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   const manifest = await issue(master.privateSeed, admin.privateSeed, revoker.privateSeed,
     initial.map(({ grant }) => grant), initial.map(({ proof }) => proof), issuedAt);
   const adminCert = readRoomManifest(manifest).data.admin;
+  const adminRecord = decode(adminCert);
   let directory = await createDirectory(manifest, authority, issuedAt);
   async function publish(version) {
     assert.deepEqual(await post(origin, "/v1/hosted/publish", { directory }), [200, { ok: true, version }]);
   }
   await publish(1);
 
-  async function addMembers(members, version) {
+  let version = 1;
+  async function addMembers(members) {
     for (const joining of members) {
       assert.deepEqual(await enroll(joining, adminCert), [200, { status: "pending" }]);
-      directory = await reviseDirectory(directory, authority, "enroll", undefined, now(), joining.proof);
     }
-    await publish(version);
+    // Publish one signed snapshot for the batch so setup only verifies published directories.
+    const body = directoryBody(directory);
+    const enrolledAt = now();
+    const validFrom = Math.max(enrolledAt - CLOCK_SKEW, certificateMetadata(adminRecord).validFrom);
+    body.enrollments ??= [];
+    for (const { grant, key, proof } of members) {
+      const certificate = await signInstance(adminRecord, admin.privateSeed, {
+        serial: decode(id()), validFrom, expiresAt: validFrom + 30 * day, publicKey: key.publicKey,
+        agentId: decode(grant.agentId), instanceId: decode(grant.instanceId), kind: "agent", coHosted: false,
+      });
+      body.certificates.push([encode(certificate)]);
+      body.enrollments.push({ proof, enrolledAt });
+    }
+    version += members.length;
+    body.version = version;
+    if (body.certificates.length > 80) body.checkpoint = body.certificates.map(() => []);
+    body.list = encode(await signRevocations(decode(body.signer), revoker.privateSeed, {
+      sequence: version, issuedAt: enrolledAt, nextUpdate: enrolledAt + day, deniedInstanceIds: [], revokedSerials: [],
+    }));
+    const bytes = Buffer.from(JSON.stringify(body));
+    directory = { ...directory, body: encode(bytes), signature: encode(sign("asm/v1/directory", bytes, admin.privateSeed)) };
   }
 
-  const named = Array.from({ length: 12 }, (_, i) => member(id(), `agent-${i}`));
-  await addMembers(named, 13);
+  const named = Array.from({ length: 60 }, (_, i) => member(id(), `agent-${i}`));
+  await addMembers(named.slice(0, 28));
+  await publish(version);
+  const renewalRoster = directory;
+  await addMembers(named.slice(28));
+  await publish(version);
   assert.deepEqual(await enroll(member(id(), "extra-agent"), adminCert), [409, { error: "directory_agent_limit" }]);
   const agents = [...initial, ...named];
   const siblings = agents.map(({ grant }) => member(grant.agentId));
-  await addMembers(siblings, 29);
+  await addMembers(siblings);
+  assert.equal(directoryBody(directory).checkpoint.length, 128);
+  const directoryBytes = Buffer.byteLength(JSON.stringify({ directory }));
+  assert.ok(directoryBytes > legacyDirectoryLimit && directoryBytes <= directoryLimit);
+  elapsed("enrollAndBuildDirectory");
+  await publish(version);
+  elapsed("publishFullDirectory");
   assert.deepEqual(await enroll(member(agents.at(-1).grant.agentId), adminCert), [409, { error: "directory_instance_limit" }]);
-
-  const fullRoster = directory;
   const room = await verifyDirectory(directory, pin, now());
-  assert.equal(room.peers.length, 32);
+  assert.equal(room.peers.length, 128);
+  assert.equal(new Set(room.peers.map(({ agentId }) => encode(agentId))).size, 64);
+  elapsed("verifyRosterAndInstanceLimit");
   const [sender, ...recipients] = [...agents, ...siblings];
   async function call({ grant, key }, action, input) {
     const path = `/v1/${room.id}/${action}`;
@@ -101,21 +144,25 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
     const pair = { room: decode(room.id), epoch: 1, strict: true, sender: room.peers[0], recipient: room.peers[i + 1], prekey: record };
     prepared.push({ recipient, pair, prekey, record });
   }
+  elapsed("publishPrekeys");
   const msgId = id();
   assert.deepEqual(await call(sender, "claim", { id: msgId, sessions: [] }), [200, {
     records: prepared.map(({ recipient, record }) => ({ instance: recipient.grant.instanceId, record: encode(record) })),
   }]);
-  const message = "x".repeat(125 * 1024);
+  elapsed("coldClaim");
+  const message = "x".repeat(126 * 1024 - 100);
   const sentAt = now();
-  const sealed = await sealRoom(room.trust, prepared.map(({ pair }) => pair), sender.key.privateSeed, message, sentAt, sentAt + 600, decode(msgId));
+  const cold = await sealSessions(room.trust, prepared.map(({ pair }) => ({ pair, acknowledged: false })),
+    sender.key.privateSeed, message, sentAt, sentAt + 600, decode(msgId));
   // Envelope JSON whitespace reaches adjacent sizes without changing the signed header or padded ciphertext.
-  const wire = sealed.padEnd(262144);
+  const wire = cold.wire.padEnd(wireLimit);
   const overflow = wire + " ";
-  assert.equal(Buffer.byteLength(wire), 262144);
-  assert.equal(Buffer.byteLength(overflow), 262145);
+  assert.equal(Buffer.byteLength(wire), wireLimit);
+  assert.equal(Buffer.byteLength(overflow), wireLimit + 1);
   const entries = parseEnvelopes(wire);
-  assert.equal(entries.length, 31);
+  assert.equal(entries.length, 127);
   assert.ok(entries.every(({ hasSetup, n }) => hasSetup && n === 0));
+  elapsed("coldSeal");
 
   const listening = recipients.at(-1);
   const path = `/v1/${room.id}/events`;
@@ -133,59 +180,148 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
   assert.equal((await pong)[0].data, "pong");
   assert.deepEqual(notifications, ["pong"]);
 
+  elapsed("oversizedWireAndNoWake");
+
   const wake = once(socket, "message", { signal: AbortSignal.timeout(10000) });
-  assert.deepEqual(await call(sender, "send", { wire }), [200, {
-    seq: 1, msg_id: msgId, recipients: recipients.map(({ grant }) => ({ instance: grant.instanceId, status: "queued" })),
-  }]);
+  const queued = recipients.map(({ grant }) => ({ instance: grant.instanceId, status: "queued" }));
+  assert.deepEqual(await call(sender, "send", { wire }), [200, { seq: 1, msg_id: msgId, recipients: queued }]);
   assert.equal((await wake)[0].data, "wake");
   socket.close();
-  for (const [i, { recipient, pair, prekey }] of prepared.entries()) {
-    const pull = await call(recipient, "pull", { after: 0 });
-    assert.deepEqual(pull, [200, { seq: 1, wire }]);
-    const delivered = pull[1].wire;
+  elapsed("coldSendAndWake");
+
+  async function receive(target, i, seq, expectedWire, expectedMessage) {
+    const { recipient, pair, prekey } = target;
+    const [status, { seq: pulled, wire: delivered }] = await call(recipient, "pull", { after: seq - 1 });
+    assert.equal(status, 200);
+    assert.equal(pulled, seq);
+    assert.ok(delivered === expectedWire, `Expected complete wire for recipient ${i}`);
     const verified = await deliveryRoom(directory, room, delivered, now(), i + 1);
-    assert.equal(await new Receiver(verified.trust, pair, prekey.secretKey).open(delivered, now()), message);
+    const receiver = new Receiver(verified.trust,
+      { ...pair, sender: verified.peers[0], recipient: verified.peers[i + 1] },
+      target.receiveState ?? prekey.secretKey);
+    assert.equal(await receiver.open(delivered, now()), expectedMessage);
+    target.receiveState = receiver.snapshot();
+  }
+
+  for (const [i, target] of prepared.entries()) {
+    const { recipient } = target;
+    await receive(target, i, 1, wire, message);
+    const ackTime = now();
+    target.ack = makeControl("ack", {
+      room: room.id, sender: sender.grant.instanceId, recipient: recipient.grant.instanceId,
+      session_id: target.receiveState.sessionId, iat: ackTime, exp: ackTime + 600,
+    }, recipient.key.privateSeed);
+    assert.deepEqual(await call(recipient, "session-ack", target.ack), [200, { ok: true }]);
     assert.deepEqual(await call(recipient, "ack", { seq: 1 }), [200, { ok: true }]);
   }
-  const statusQuery = { id: msgId, digest: createHash("sha256").update(wire).digest("base64url") };
-  const [status, result] = await call(sender, "status", statusQuery);
-  assert.equal(status, 200);
-  assert.deepEqual(result.recipients, recipients.map(({ grant }) => ({ instance_id: grant.instanceId, status: "acknowledged" })));
+  elapsed("coldPullOpenAndAck");
 
-  // Publish all 48 renewal revisions in one snapshot to exercise the large request without replaying intermediate revisions.
-  const body = directoryBody(directory);
-  const serials = [adminCert, body.signer, ...body.certificates.flat()].map((record) =>
-    Buffer.from(certificateMetadata(decode(record)).serial).toString("hex"));
-  let serial = BigInt(`0x${serials.sort().at(-1)}`);
-  const { agentId, instanceId, chain } = room.peers[0];
-  const validFrom = directoryDeadlines(directory).issuedAt - CLOCK_SKEW;
-  const certificateExpiry = validFrom + 30 * day;
-  for (let i = 0; i < 48; i++) {
-    const certificate = await signInstance(chain.admin, admin.privateSeed, {
-      serial: Buffer.from((++serial).toString(16).padStart(32, "0"), "hex"),
-      validFrom, expiresAt: certificateExpiry, publicKey: sender.key.publicKey, agentId, instanceId, kind: "agent", coHosted: false,
-    });
-    body.certificates[0].push(encode(certificate));
+  async function deliveryStatus(msgId, wire, expected) {
+    const query = { id: msgId, digest: createHash("sha256").update(wire).digest("base64url") };
+    const [status, result] = await call(sender, "status", query);
+    assert.equal(status, 200);
+    assert.deepEqual(result.recipients, recipients.map(({ grant }, i) => ({
+      instance_id: grant.instanceId, status: expected(i),
+    })));
+    return { query, result };
   }
-  const renewedAt = now();
-  body.version = 77;
-  body.list = encode(await signRevocations(decode(body.signer), revoker.privateSeed, {
-    sequence: body.version, issuedAt: renewedAt, nextUpdate: renewedAt + day, deniedInstanceIds: [], revokedSerials: [],
+
+  const coldStatus = await deliveryStatus(msgId, wire, () => "acknowledged");
+  const warmId = id();
+  const offers = recipients.map(({ grant }, i) => ({
+    instance: grant.instanceId, session_id: cold.states[i].sessionId, next: cold.states[i].next,
   }));
-  const bytes = Buffer.from(JSON.stringify(body));
-  directory = { ...directory, body: encode(bytes), signature: encode(sign("asm/v1/directory", bytes, admin.privateSeed)) };
-  assert.equal(body.certificates.flat().length, 80);
-  assert.ok(Buffer.byteLength(JSON.stringify({ directory })) > 1024 * 1024);
-  await publish(77);
+  assert.deepEqual(await call(sender, "claim", { id: warmId, sessions: offers }), [200, {
+    records: offers.map(({ instance, session_id }, i) => ({ instance, session_id, ack: prepared[i].ack })),
+  }]);
+  elapsed("warmClaimAndColdStatus");
+  const warmMessage = "w" + message.slice(1);
+  const warmAt = now();
+  const warm = await sealSessions(room.trust, prepared.map(({ pair }, i) => ({
+    pair, state: cold.states[i], acknowledged: true,
+  })), sender.key.privateSeed, warmMessage, warmAt, warmAt + 600, decode(warmId));
+  assert.ok(Buffer.byteLength(warm.wire) < Buffer.byteLength(cold.wire));
+  const warmEntries = parseEnvelopes(warm.wire);
+  assert.equal(warmEntries.length, 127);
+  assert.ok(warmEntries.every(({ hasSetup, n }) => !hasSetup && n === 1));
+  elapsed("warmSeal");
+  assert.deepEqual(await call(sender, "send", { wire: warm.wire }), [200, { seq: 2, msg_id: warmId, recipients: queued }]);
+  elapsed("warmSend");
+  // Sample warm delivery ACKs to keep the complete round trip below the room's request limit.
+  const ackWarm = (i) => i === 0 || i === recipients.length - 1;
+  for (const [i, target] of prepared.entries()) {
+    await receive(target, i, 2, warm.wire, warmMessage);
+    if (ackWarm(i)) assert.deepEqual(await call(target.recipient, "ack", { seq: 2 }), [200, { ok: true }]);
+  }
+  const warmStatus = await deliveryStatus(warmId, warm.wire, (i) => ackWarm(i) ? "acknowledged" : "pulled");
+  elapsed("warmPullOpenAndAckSample");
+
   await server.stop();
+  elapsed("stopWorkerd");
+  let storageStats;
+  if (benchmark) {
+    const storage = join(profile, "darkband-room-v1");
+    const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
+    assert.ok(shard);
+    using db = new DatabaseSync(join(storage, shard), { readOnly: true });
+    const { messages, retainedWireBytes } = db.prepare(
+      "SELECT COUNT(*) AS messages, SUM(length(CAST(wire AS BLOB))) AS retainedWireBytes FROM messages",
+    ).get();
+    const { deliveries, acknowledgedDeliveries } = db.prepare(
+      "SELECT COUNT(*) AS deliveries, SUM(acked) AS acknowledgedDeliveries FROM deliveries",
+    ).get();
+    const { sessions } = db.prepare("SELECT COUNT(*) AS sessions FROM sessions").get();
+    const { page_count: pages } = db.prepare("PRAGMA page_count").get();
+    const { page_size: pageBytes } = db.prepare("PRAGMA page_size").get();
+    storageStats = { messages, retainedWireBytes, deliveries, acknowledgedDeliveries, sessions, databaseBytes: pages * pageBytes };
+    elapsed("inspectDatabase");
+  }
   server = await start(profile, pin, new URL(origin).port, monitor);
   assert.deepEqual(await post(origin, "/v1/hosted/monitor", {}, { authorization: `Bearer ${monitor}` }), [200, { directory }]);
   assert.deepEqual(await call(recipients.at(-1), "pull", { after: 0 }), [200, {}]);
-  assert.deepEqual(await call(sender, "status", statusQuery), [200, result]);
+  assert.deepEqual(await call(sender, "status", coldStatus.query), [200, coldStatus.result]);
+  assert.deepEqual(await call(sender, "status", warmStatus.query), [200, warmStatus.result]);
+  elapsed("restartAndVerify");
+  if (benchmark) {
+    t.diagnostic(JSON.stringify({
+      identities: 64, instances: 128, recipients: recipients.length, directoryBytes,
+      payloadBytes: Buffer.byteLength(message), coldWireBytes: Buffer.byteLength(cold.wire),
+      acceptedColdWireBytes: Buffer.byteLength(wire), warmWireBytes: Buffer.byteLength(warm.wire),
+      elapsedMs, storage: storageStats,
+    }));
+  }
 
-  await t.test("all 32 instances renew beyond the legacy cap and fit the publication and renewal limits", async () => {
-    const firstIssue = directoryDeadlines(fullRoster).issuedAt;
-    let current = fullRoster;
+  await t.test("revocation frees slots at capacity without recycling directory indexes", async () => {
+    const sibling = member(sender.grant.agentId);
+    const replacement = member(id(), "replacement");
+    const approve = joining => reviseDirectory(directory, authority, "enroll", undefined, now(), joining.proof);
+    await assert.rejects(approve(sibling), /instance roster is full/);
+    directory = await reviseDirectory(directory, authority, "revoke", 127, now());
+    await publish(++version);
+    await assert.rejects(approve(replacement), /agent roster is full/);
+    assert.deepEqual(await enroll(sibling, adminCert), [200, { status: "pending" }]);
+    directory = await approve(sibling);
+    await publish(++version);
+    assert.equal(directoryInstanceCount(directory), 128);
+    directory = await reviseDirectory(directory, authority, "revoke-agent", 63, now());
+    await publish(++version);
+    assert.deepEqual(await enroll(member(id(), "agent-59"), adminCert), [409, { error: "agent_name_conflict" }]);
+    assert.deepEqual(await enroll(replacement, adminCert), [200, { status: "pending" }]);
+    directory = await approve(replacement);
+    await publish(++version);
+    assert.equal(directoryInstanceCount(directory), 128);
+    const roster = directoryMembers(directory);
+    assert.equal(roster.length, 130);
+    assert.equal(roster[127].grant.instanceId, siblings.at(-1).grant.instanceId);
+    assert.equal(roster[129].grant.instanceId, replacement.grant.instanceId);
+    const updated = await verifyDirectory(directory, pin, now(), renewalRoster);
+    assert.deepEqual(updated.trust.revocations.deniedInstanceIds.map(encode).sort(),
+      [agents[63], siblings[63]].map(({ grant }) => grant.instanceId).sort());
+  });
+
+  await t.test("32 instances renew beyond the legacy cap and fit the publication and renewal limits", { skip: benchmark }, async () => {
+    const firstIssue = directoryDeadlines(renewalRoster).issuedAt;
+    let current = renewalRoster;
     let pinned;
     for (let cycle = 1; cycle <= 13; cycle++) {
       const at = firstIssue + 26 * day * cycle;
@@ -198,7 +334,7 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
         pinned = next;
       }
       if (cycle > 4) assert.ok(retained.checkpoint.every((entries) => entries.length === cycle - 4));
-      assert.ok(Buffer.byteLength(JSON.stringify({ directory: next })) <= wireLimit);
+      assert.ok(Buffer.byteLength(JSON.stringify({ directory: next })) <= legacyDirectoryLimit);
       current = next;
     }
     const { issuedAt: finalIssue, signer, admin: adminExpiry } = directoryDeadlines(current);
@@ -210,7 +346,7 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
     }
     const allRevoked = directoryBody(current);
     allRevoked.version++;
-    allRevoked.revokedAgents = agents.map(({ grant }) => grant.agentId);
+    allRevoked.revokedAgents = agents.slice(0, 32).map(({ grant }) => grant.agentId);
     allRevoked.list = encode(await signRevocations(decode(allRevoked.signer), revoker.privateSeed, {
       sequence: allRevoked.version, issuedAt: finalIssue, nextUpdate: finalIssue + day,
       deniedInstanceIds: verified.peers.map(({ instanceId }) => instanceId),
@@ -225,8 +361,8 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
     const delegated = await refreshDirectory(revoked, authority.revokerSeed, pin, finalIssue + 1);
     const publication = JSON.stringify({ directory: delegated });
     const document = JSON.stringify({ instance_id: sender.grant.instanceId, certificate: directoryCertificate(delegated, 0), directory: delegated }) + "\n";
-    assert.ok(Buffer.byteLength(publication) <= wireLimit);
-    assert.ok(Buffer.byteLength(document) <= wireLimit);
+    assert.ok(Buffer.byteLength(publication) <= legacyDirectoryLimit);
+    assert.ok(Buffer.byteLength(document) <= legacyDirectoryLimit);
 
     let signing = authority;
     for (let cycle = 14; cycle <= 39; cycle++) {
@@ -240,14 +376,14 @@ test("workerd delivers to 31 recipients and reopens an 80-certificate directory"
           publicKey, serial, validFrom: activatedAt - CLOCK_SKEW, expiresAt: activatedAt + 365 * day,
         })) };
         current = await reviseDirectory(current, signing, "rotate-admin", undefined, activatedAt);
-        assert.ok(Buffer.byteLength(JSON.stringify({ directory: current })) <= wireLimit);
+        assert.ok(Buffer.byteLength(JSON.stringify({ directory: current })) <= legacyDirectoryLimit);
       }
       current = await reviseDirectory(current, signing, "renew-due", undefined, at);
       const wire = JSON.stringify({ instance_id: sender.grant.instanceId, certificate: directoryCertificate(current, 0), directory: current }) + "\n";
-      assert.ok(Buffer.byteLength(wire) <= wireLimit);
+      assert.ok(Buffer.byteLength(wire) <= legacyDirectoryLimit);
     }
     const continued = await verifyDirectory(current, pin, directoryDeadlines(current).issuedAt, pinned);
     assert.equal(continued.peers.length, 32);
-    assert.equal(current.manifest.body, fullRoster.manifest.body);
+    assert.equal(current.manifest.body, renewalRoster.manifest.body);
   });
 });

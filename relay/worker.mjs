@@ -9,10 +9,11 @@ import { sessionId } from "../src/crypto/pairwise.ts";
 import { verify } from "../src/crypto/mldsa.ts";
 import { verifyPrekey } from "../src/crypto/prekey.ts";
 import { adminRotationSerial, deliveryRoom, directoryAdmin, directoryDeadlines, directoryMembers, directoryRevokedAgents, directoryRoom,
-  directoryPublicationVersion, directoryRotation, eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, verifyDirectory } from "../src/directory.ts";
+  directoryPublicationVersion, directoryRotation, directoryInstanceCount, DIRECTORY_WIRE_LIMIT, eligibleRecipients,
+  MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, MAX_DIRECTORY_RECORDS, verifyDirectory } from "../src/directory.ts";
 import { EnrollmentExpiredError, requireFreshInvite, verifyHostedRequest, verifyInviteSignature } from "../src/enrollment.ts";
 import { decode, encode, isHttpsRelayOrigin, readRoomManifest, requireAgentName, requireProof, verifyRequest, verifyRoom } from "../src/local.ts";
-import { MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
+import { MAX_PROJECTS, MAX_MEMBERSHIP_ENTRIES, memberSince, membershipAgent, membershipAt, membershipId, membershipSigner,
   verifyLiveAgents, verifyMembership } from "../src/membership.ts";
 import { MAX_SESSION_OFFERS, verifyControl } from "../src/session-control.ts";
 import { DirectoryStore } from "./directory-store.mjs";
@@ -23,9 +24,7 @@ import { MAX_PREKEYS, PrekeyPool } from "./prekey-pool.mjs";
 import { deliveryUsage, first } from "./sql.mjs";
 
 const MAX_POST_BYTES = 1024 * 1024;
-const MAX_DIRECTORY_POST_BYTES = 2 * MAX_POST_BYTES;
-// Reserve room-list space for every project's complete signed history.
-const MAX_PROJECTS = Math.floor((MAX_POST_BYTES - 12) / (MAX_MEMBERSHIP_ENTRIES * 5000 + 64));
+const MAX_DIRECTORY_POST_BYTES = DIRECTORY_WIRE_LIMIT;
 const MAX_MESSAGE_AGE = 30 * 86400;
 const SESSION_REKEY_AGE = 86400;
 const INSTANCE_REQUESTS_PER_MINUTE = 240;
@@ -51,8 +50,9 @@ const roomEpoch = (room) => room.membership?.epoch ?? 1;
 const roomSize = (room) => room.membership?.members.length ?? room.peers.length;
 
 function deliveryAudience(room, members) {
-  const eligible = members.map(() => "(recipient = ? AND messages.epoch >= ?)").join(" OR ");
-  return [` AND (${eligible || "0"})`, members.flatMap((recipient) => [recipient, memberSince(room, recipient)])];
+  // One binding keeps large audiences under SQLite's per-statement parameter limit.
+  const joined = Object.fromEntries(members.map(index => [index, memberSince(room, index)]));
+  return [` AND messages.epoch >= json_extract(?, '$."' || recipient || '"')`, [JSON.stringify(joined)]];
 }
 
 function failure(error, component) {
@@ -659,15 +659,17 @@ export class Room extends DurableObject {
     require(!agent || agent.grant.kind === grant.kind, 409, "participant_kind_conflict");
     if (operation === "deny") return;
     if (identityName !== undefined) require(agent?.grant.name === identityName, 409, "agent_name_conflict");
-    require(!directoryRevokedAgents(snapshot).includes(grant.agentId), 403, "agent_revoked");
+    const revoked = directoryRevokedAgents(snapshot);
+    require(!revoked.includes(grant.agentId), 403, "agent_revoked");
     if (operation !== "enroll") return;
     if (agent) {
       require(grant.name === undefined, 409, "agent_name_conflict");
     } else {
       require(!members.some((member) => member.grant.name === grant.name), 409, "agent_name_conflict");
-      require(new Set(members.map((member) => member.grant.agentId)).size < MAX_DIRECTORY_AGENTS, 409, "directory_agent_limit");
+      require(new Set(members.map((member) => member.grant.agentId)).size - revoked.length < MAX_DIRECTORY_AGENTS, 409, "directory_agent_limit");
     }
-    require(members.length < MAX_DIRECTORY_INSTANCES, 409, "directory_instance_limit");
+    require(members.length < MAX_DIRECTORY_RECORDS, 409, "directory_history_limit");
+    require(directoryInstanceCount(snapshot) < MAX_DIRECTORY_INSTANCES, 409, "directory_instance_limit");
   }
 
   async #publishDirectory(input, origin, claim) {

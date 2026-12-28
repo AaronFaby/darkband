@@ -388,24 +388,24 @@ test('pairwise envelopes reject malformed field names, encoding, times and size'
   const encoded = JSON.parse(wire);
   await assert.rejects(receiver.open(JSON.stringify({ ...encoded, s: encoded.s + '=' }), now), /base64url/);
   await assert.rejects(receiver.open(wire, exp), EnvelopeError);
-  const overlong = ' '.repeat(262144 - wire.length + 1) + wire;
+  const overlong = ' '.repeat(524288 - wire.length + 1) + wire;
   await assert.rejects(receiver.open(overlong, now), /wire size/);
   assert.equal(await receiver.open(wire, now), 'valid');
 });
 
-test('room send and envelope parsing reject 32 recipients', async () => {
+test('room send and envelope parsing reject 128 recipients', async () => {
   const { trust, forward, now } = await setup();
   const expiresAt = now + 1800;
-  await assert.rejects(sealRoom(trust, Array(32).fill(forward.pair), forward.signingSeed, 'oversized roster', now, expiresAt,
-    new Uint8Array(16)), /requires 1 to 31 recipients/);
+  await assert.rejects(sealRoom(trust, Array(128).fill(forward.pair), forward.signingSeed, 'oversized roster', now, expiresAt,
+    new Uint8Array(16)), /requires 1 to 127 recipients/);
   const sender = new Sender(trust, forward.pair, forward.signingSeed);
   const wire = await sender.seal('one recipient', now, expiresAt);
   const oversized = alterHeader(wire, (text) => {
     const header = JSON.parse(text);
-    header.recipients = Array(32).fill(header.recipients[0]);
+    header.recipients = Array(128).fill(header.recipients[0]);
     return JSON.stringify(header);
   });
-  assert.throws(() => parseEnvelope(oversized), /requires 1 to 31 recipients/);
+  assert.throws(() => parseEnvelope(oversized), /requires 1 to 127 recipients/);
 });
 
 test('only authenticated future envelopes matching the session are eligible for retry', async () => {

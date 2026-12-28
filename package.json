@@ -16,6 +16,7 @@
     "test:node": "node --test --test-concurrency=8 test/*.test.ts plugins/openclaw/test/*.test.mjs",
     "test:web": "node --test test/web-browser.test.mjs",
     "test:local": "node --test test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-*.test.mjs",
+    "bench:hosted-capacity": "DARKBAND_CAPACITY_BENCHMARK=1 node --test test/hosted-capacity.test.mjs",
     "test:interop": "node --test --test-concurrency=4 test/interop.test.mjs test/cli-interop.test.mjs",
     "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
   },

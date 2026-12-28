@@ -301,15 +301,15 @@ class PairwiseTest(unittest.TestCase):
             self.receiver.open('{"v":1,' + wire[1:], _NOW)
         self.assertEqual(self.receiver.open(wire, _NOW), "payload")
 
-    def test_room_send_and_envelope_parsing_reject_32_recipients(self):
+    def test_room_send_and_envelope_parsing_reject_128_recipients(self):
         expires_at = _NOW + 500
-        with self.assertRaisesRegex(ValueError, "requires 1 to 31 recipients"):
-            seal_room(self.trust, [self.pair] * 32, self.send_key.private_seed, "oversized roster", _NOW, expires_at, b"0" * 16)
+        with self.assertRaisesRegex(ValueError, "requires 1 to 127 recipients"):
+            seal_room(self.trust, [self.pair] * 128, self.send_key.private_seed, "oversized roster", _NOW, expires_at, b"0" * 16)
         wire = json.loads(self.sender.seal("one recipient", _NOW, expires_at))
         header = json.loads(_raw(wire["h"]))
-        header["recipients"] *= 32
+        header["recipients"] *= 128
         wire["h"] = _b64(json.dumps(header).encode())
-        with self.assertRaisesRegex(EnvelopeError, "requires 1 to 31 recipients"):
+        with self.assertRaisesRegex(EnvelopeError, "requires 1 to 127 recipients"):
             self.receiver.open(json.dumps(wire), _NOW)
 
     def test_strict_room_validates_all_wraps_and_opens_for_each_recipient(self):
@@ -428,7 +428,7 @@ class PairwiseTest(unittest.TestCase):
 
         with patch("darkband.pairwise._json", side_effect=reordered):
             wire = self.sender.seal("déjà vu", _NOW, _NOW + 500)
-        at_limit = wire + " " * (262144 - len(wire))
+        at_limit = wire + " " * (524288 - len(wire))
         with self.assertRaisesRegex(ValueError, "wire size"):
             self.receiver.open(at_limit + " ", _NOW)
         self.assertEqual(self.receiver.open(at_limit, _NOW), "déjà vu")

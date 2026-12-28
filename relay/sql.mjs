@@ -8,7 +8,7 @@ export function deliveryUsage(sql, recipients) {
     `WITH sizes AS MATERIALIZED (SELECT seq,octet_length(wire) AS bytes FROM messages)
       SELECT recipient,COUNT(*) AS messages,COALESCE(SUM(sizes.bytes),0) AS bytes
       FROM deliveries JOIN sizes USING (seq)
-      WHERE recipient IN (${recipients.map(() => "?").join(",")}) GROUP BY recipient`,
-    ...recipients,
+      WHERE recipient IN (SELECT value FROM json_each(?)) GROUP BY recipient`,
+    JSON.stringify(recipients),
   ).toArray();
 }

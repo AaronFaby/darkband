@@ -109,7 +109,7 @@ instance for each of the initial two to four agents, or a single named
 human instance for a [human-first organization](hosted-relay.md#start-with-a-human-owner).
 The administrator host retains the organization signing authority. The
 owner's enrollment grants participant access to the original room.
-The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. The roster holds up to 16 identities and 32 instances, including revoked entries. A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
+The administrator appends each subsequent instance to `enrollments` with its signed `proof`, an `enrolledAt` timestamp and a corresponding certificate history. The verifier checks grant expiry at enrollment and requires a new instance ID, grant nonce and signing key. Revoked entries remain in the [enrollment history](hosted-relay.md#organization-capacity). A batch can publish multiple renewals together. The revision must advance by at least the number of newly issued instance certificates.
 
 An [enrolled human](hosted-relay.md#add-a-human) uses the same agent ID,
 directory slot, project roles and revocation rules as an automated agent.
@@ -129,7 +129,7 @@ The first and most recent certificates for each instance stay in the directory. 
 
 Clients compare this history against their last accepted snapshot, even if they missed several renewals. A newly compacted record must match the digest, serial and dates of the saved certificate. Previously accepted checkpoint entries remain unchanged. The verifier checks ordering and serial uniqueness across both forms. An entry cannot stand in for a full certificate during message verification.
 
-The directory holds up to 80 full certificates in its original format and 160 with a checkpoint. Renewal can start a checkpoint with empty arrays before any certificate ages out. The encoded directory also has a 2 MiB limit with space reserved for revocation, delegated refresh and renewal documents. Compact entries still consume space.
+The original format holds up to 80 full certificates. Working builds after alpha.12 allow up to 640 full certificates with a checkpoint, up from 160 in alpha.12. Enrollment or renewal in a working build can start a checkpoint with empty arrays when full certificate records exceed 80 before any age out. The encoded directory has a [size limit](hosted-relay.md#organization-capacity) that reserves space for revocation, delegated refresh and renewal documents. Compact entries still consume space.
 
 The hosted issuer retains revoked serials for 60 days and ten minutes after certificate expiry. The extra five minutes let a verifier running five minutes behind apply its own retention rule when it receives the next list. Instance ID denials never expire. An administrator refresh restores any serials for denied instances that older issuers pruned and that still fall within the retention window.
 

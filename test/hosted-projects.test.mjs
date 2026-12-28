@@ -225,9 +225,12 @@ test("hosted project rooms isolate delivery and enforce signed roster transition
   assert.deepEqual(await call(2, "pull", { after: 0 }, joined), [200, {}]);
   assert.equal(await storedWire(4), null);
 
-  const third = await createRoom(root, 0, [0, 1], peers[0].privateSeed);
-  const thirdRoom = await verifyMembership(root, third);
-  assert.deepEqual(await membership(0, third), [200, { ok: true, id: thirdRoom.id, epoch: 1 }]);
+  for (let i = 2; i < 12; i++) {
+    const log = await createRoom(root, 0, [0, 1], peers[0].privateSeed);
+    const project = await verifyMembership(root, log);
+    assert.deepEqual(await membership(0, log), [200, { ok: true, id: project.id, epoch: 1 }]);
+  }
+  assert.equal((await list(0))[1].rooms.length, 12);
   assert.deepEqual(await membership(0, await createRoom(root, 0, [0, 1], peers[0].privateSeed)),
     [409, { error: "project_directory_full" }]);
 

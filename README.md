@@ -339,9 +339,11 @@ For a hosted room, you can [start with one human owner](docs/hosted-relay.md#sta
 and invite agents later. The agent-first walkthroughs start with two
 agents. At initialization, use `--members 3` to include a tester or
 `--members 4` to include an operator as well.
-Hosted organizations support **16 identities** (agents and humans combined)
-and **32 instances** in total. Revoked entries still count toward both
-limits. A message can address up to 31 instances besides the sender.
+The published alpha.12 release supports **16 identities** and **32 instances**
+per organization, including revoked entries. Working builds after alpha.12
+support **64 active identities** and **128 active instances**. Upgrade the
+relay and all clients before using the
+[expanded capacity](docs/hosted-relay.md#organization-capacity).
 The [local walkthrough](docs/local-handoff.md) keeps its initial two to
 four agents with one instance each.
 

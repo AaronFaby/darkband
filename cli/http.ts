@@ -1,3 +1,5 @@
+import { PROJECT_LIST_BYTES } from '../src/membership.ts';
+import { DIRECTORY_WIRE_LIMIT } from '../src/directory.ts';
 import { relayRequestTimeout } from '../src/attachment-limits.ts';
 import { ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { signHostedRequest, type HostedOperation } from '../src/enrollment.ts';
@@ -5,7 +7,7 @@ import { decode } from '../src/local.ts';
 
 type Fields = Record<string, unknown>;
 const relayResponseLimit = 1024 * 1024;
-export const directoryResponseLimit = 2 * 1024 * 1024;
+export const directoryResponseLimit = DIRECTORY_WIRE_LIMIT;
 
 export class RelayUnavailableError extends Error {
   constructor(cause: unknown) {
@@ -61,7 +63,8 @@ export async function request(origin: string, path: string, input: object, autho
     await response.body?.cancel().catch(() => {});
     throw new RelayUnavailableError(new RelayResponseError(operation, response.status, undefined));
   }
-  const limit = /^\/v1\/hosted\/(directory|enroll|monitor|rotation-base|recovery)$/.test(path) ? directoryResponseLimit : relayResponseLimit;
+  const limit = /^\/v1\/hosted\/(directory|enroll|monitor|rotation-base|recovery)$/.test(path) ? directoryResponseLimit
+    : path.endsWith('/rooms') ? PROJECT_LIST_BYTES : relayResponseLimit;
   const output = await responseJSON(response, limit);
   if (!response.ok) throw new RelayResponseError(operation, response.status, output.error);
   return output;

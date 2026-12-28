@@ -1,3 +1,4 @@
+import { PROJECT_LIST_BYTES } from '../../src/membership.ts';
 import type { MentionFields } from '../../src/mentions.ts';
 import { certificateMetadata, CLOCK_SKEW } from '../../src/crypto/identity.ts';
 import { SESSION_AGE, utf8 } from '../../src/crypto/pairwise-wire.ts';
@@ -68,7 +69,7 @@ export async function post(context: Context, operation: Operation, input: object
   const body = JSON.stringify(input);
   const auth = await authenticate(path, body, access.instance, access.seed, at);
   requireCurrent(context);
-  const response = await browserPost(path, { auth, body }, access.signal);
+  const response = await browserPost(path, { auth, body }, access.signal, operation === 'rooms' ? PROJECT_LIST_BYTES : undefined);
   requireCurrent(context);
   return response;
 }

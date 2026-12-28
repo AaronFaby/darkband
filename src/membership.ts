@@ -14,8 +14,12 @@ export const MAX_MEMBERSHIP_ENTRIES = 64;
 const CONTEXT = 'asm/v1/membership';
 const INVITE_CONTEXT = 'asm/v1/room-invite';
 const INVITE_LIFETIME = 86400;
-const MAX_BODY_CHARS = 512;
+// Genesis may name 64 identities with three-digit historical indexes.
+const MAX_BODY_CHARS = 768;
 const SIGNATURE_CHARS = Math.ceil(ML_DSA_SIGNATURE_BYTES * 4 / 3);
+export const PROJECT_LIST_BYTES = 4 * 1024 * 1024;
+export const MAX_PROJECTS = Math.floor((PROJECT_LIST_BYTES - 12) /
+  (MAX_MEMBERSHIP_ENTRIES * (MAX_BODY_CHARS + SIGNATURE_CHARS + 32) + 64));
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const histories = new WeakMap<RoomMembership, readonly RoomMembership[]>();
 const projects = new WeakMap<Room, { root: Room; creator: number }>();

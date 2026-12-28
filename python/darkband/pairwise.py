@@ -28,9 +28,9 @@ _MAX_INTEGER = 2**53 - 1
 _MAX_AGE = 30 * 86400
 _CLOCK_SKEW = 300
 _MAX_MESSAGES = 1000
-_MAX_WIRE = 262144
+_MAX_WIRE = 524288
 _BLOCK = 1024
-_MAX_RECIPIENTS = 31
+_MAX_RECIPIENTS = 127
 _MAX_JSON_DEPTH = 64
 _INVALID_ATTACHMENT_NAME = re.compile(r"[/\\\x00-\x1f\x7f\ud800-\udfff]")
 
@@ -402,7 +402,7 @@ def _encode_body(body: str | Payload, recipient_count: int = 1) -> bytes:
         body = Payload("text/plain", body)
     if type(body) is not Payload:
         raise ValueError("Message body must be text or a typed payload")
-    limit = (186 - 2 * (recipient_count - 1)) * _BLOCK
+    limit = (186 - 2 * min(30, recipient_count - 1)) * _BLOCK
     body = _validate_payload(body, limit - 4)
     payload = _json({"type": body.type, "body": body.body, "attachments": body.attachments or []}).encode("utf-8")
     prefixed_size = 4 + len(payload)

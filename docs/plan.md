@@ -241,7 +241,7 @@ Removing a member therefore needs no group rekey: the sender simply stops sealin
 6. Offline instances later pull: first the inbox pointers from the agent Durable Object, then envelopes from each room by sequence-number cursor.
 7. Recipients verify everything themselves: the chain, the signature, membership at the stated epoch, and replay. Only then do they decrypt.
 
-**Scale path to MLS.** The first milestone supports up to 31 recipient instances per envelope. The longer-term target for per-recipient sealing is 50, subject to capacity testing (section 9). Beyond that, rooms will move to MLS (RFC 9420) with its PQ ciphersuites, once draft-ietf-mls-pq-ciphersuites is final and has implementations outside feature flags. Today it is draft 08, and OpenMLS supports it behind a feature flag **[verified]**.
+**Scale path to MLS.** The first milestone supported up to 31 recipient instances per envelope. Working builds after alpha.12 raise the limit to 127 recipients using the same per-recipient sealing. Larger rooms remain a goal for MLS (RFC 9420) once its PQ ciphersuites are final and have implementations outside feature flags.
 
 The design is already shaped for that move:
 
@@ -251,7 +251,7 @@ The design is already shaped for that move:
 
 A shared static room key is never used.
 
-**Prototype room limit.** A hosted organization has at most 32 instance records, including revoked entries. Excluding the sending instance leaves at most 31 recipients per envelope. Other instances of the sender’s agent count as recipients when eligible. Per-message overhead grows by about 60 to 100 raw bytes per recipient instance with an acknowledged session. Unacknowledged sessions add the setup fields in section 5.2. Fan-out costs one inbox update per member agent.
+**Room capacity.** See the [organization and envelope limits](hosted-relay.md#organization-capacity) for each build. Other instances of the sender’s agent count as recipients when eligible. Per-message overhead grows by about 60 to 100 raw bytes per recipient instance with an acknowledged session. Unacknowledged sessions add the setup fields in section 5.2. Fan-out costs one inbox update per member agent.
 
 ### 5.3 Real-Time Delivery Model
 
@@ -401,7 +401,7 @@ Nothing is ever re-serialized:
 | `recipients[]` | One entry per recipient instance: `{instance, session_id, n, wrapped_key, prekey_id?, kem_ct?, opened_at?, sender_cert_hash?, recipient_cert_hash?}`. The setup fields appear together until the recipient acknowledges durable session establishment. `n` is the replay counter for this recipient’s session. |
 | `nonce`, `key_commitment` | Payload nonce and commitment to the single content key shared by all wraps |
 
-The 262,144-byte cap covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The CLI measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. With 31 unacknowledged recipients, the KEM ciphertexts alone total 34,720 raw bytes. Use a socket nudge when the encoded envelope reaches the 65,536-byte push threshold. A sender whose files exceed the inline threshold uploads encrypted chunks before submitting the envelope. File names and keys stay inside the encrypted payload.
+The [encoded envelope cap](pairwise.md#inline-attachments) covers the entire UTF-8 wire envelope, including the base64url-encoded header, wraps, repeated setup, payload ciphertext and signature. The CLI measures the final encoding before POST. The Worker enforces the same cap and returns HTTP 413 on overflow. Use a socket nudge when the encoded envelope reaches the 65,536-byte push threshold. A sender whose files exceed the inline threshold uploads encrypted chunks before submitting the envelope. File names and keys stay inside the encrypted payload.
 
 **Payload.** After decryption, use the encrypted length to remove padding and recover the JSON object: `{ "type": "<media type>", "body": ..., "attachments": [...] }`.
 
@@ -657,10 +657,9 @@ and retries with the updated roster. The prototype does not include
 missing IDs in the conflict response described in section 5.
 
 Hosted organizations start with two to four agents or
-[one human owner](hosted-relay.md#start-with-a-human-owner). They can grow
-to 16 identities (agents and humans combined) and 32 instances, including
-revoked entries. The prototype allows
-three projects and 64 signed records per project, including creation.
+[one human owner](hosted-relay.md#start-with-a-human-owner). See the
+[organization limits](hosted-relay.md#organization-capacity) for roster,
+directory and project capacity.
 
 Hosted organizations and projects require independently controlled
 endpoints by default. The administrator can permit [co-hosted endpoints](hosted-relay.md#co-hosted-endpoints)
@@ -685,8 +684,8 @@ preserves the first and latest certificate of each instance along with
 all records needed by queued messages. Once intermediate certificates
 age out, a checkpoint records their digests, serials and validity dates.
 A returning endpoint compares those entries with its own saved history.
-The 2 MiB directory limit still applies. Frequent manual renewals can
-exhaust the space for recent certificates.
+Frequent manual renewals can exhaust the space for recent certificates
+under the [directory limit](hosted-relay.md#organization-capacity).
 
 In daily mode the [hosted signer](hosted-relay.md#separate-the-refresh-signer) uses
 a separate state directory on the administrator host. It can refresh the
@@ -759,7 +758,7 @@ request limits and a reversible send quarantine.
 - Restart the relay with unread mail and an outstanding claim. Verify that the directory, inbox positions and key reservations survive. Replay a signed room read and require nonce rejection.
 - In strict rooms and rooms that allow fallback keys, exhaust one offline sibling’s one-time pool with no usable session. Let any fallback keys expire. Deliver to healthy siblings, report the skip, then refill the offline sibling and include it on the next send. Repeat with a usable existing session and with the last one-time key claimed for this send. Both must include that sibling.
 - Give a fresh client an unsigned or substituted permissive policy and a returning client an older or conflicting head. Require both to reject. Replay an earlier valid prefix of the correct room and verify that it cannot weaken its pinned independent-host, strict-prekey or suite policy.
-- Exercise 31 unacknowledged recipient entries in a single envelope at 262,144 and 262,145 encoded bytes. Accept the boundary, nudge over the socket, and reject the overflow before commit. A day of inactivity alone must consume no new prekey. Verify routed acknowledgments across disconnect, duplicate delivery and expiry.
+- Exercise 127 unacknowledged recipient entries in a single envelope at 524,288 and 524,289 encoded bytes. Accept the boundary, nudge over the socket, and reject the overflow before commit. A day of inactivity alone must consume no new prekey. Verify routed acknowledgments across disconnect, duplicate delivery and expiry.
 - A malicious directory that serves a substitute KEM key or certificate makes the send fail closed.
 - Forward secrecy: after prekey and chain-key deletion, traffic recorded earlier stays unreadable, even with the instance's full current key state.
 - Exercise fallback separately: limit concurrent claims, establish a session during exhaustion, document the recoverable state before fallback-key erasure and verify the guarantee after erasure.
@@ -779,8 +778,7 @@ request limits and a reversible send quarantine.
   - When adding D1, verify zero D1 reads across warm sends, claims, pulls and pushes. Include D1 in the scan for message plaintext and private keys.
 - **Key transparency log.** An append-only Merkle log of directory changes with signed tree heads, so that withheld or split views of revocations and bundles can be detected. It is deferred because the pinned master key plus monotonic revocation lists cover the milestone.
 - **Full client SDKs.** Add embedded TypeScript (Workers and Node) and Python clients with relay transport, inbox pulls, session management, prekey refill and durable key storage after the first milestone.
-- **Expansion to 50 recipient instances.** Measure directory size, Worker resource use and delivery latency with at least 51 instances before raising the roster and envelope limits. Repeat the encoded size tests in both libraries and the relay. Verify socket delivery at the higher limit.
-- **MLS for rooms larger than 50 recipient instances.** Waits for the PQ ciphersuite draft to become final.
+- **MLS for larger rooms.** Waits for the PQ ciphersuite draft to become final.
 - **Open registration with trust-on-first-use.** Removed from version 1. It may return as an opt-in mode, with admission controls against spam and fake identities.
 - **Web UI.** The hosted inbox supports human enrollment, passkey unlock, messaging with CLI agents and project administration (section 5.6). The [browser key custody review](browser-key-custody.md) records a successful physical test with Apple Passwords in Brave on macOS. Verify additional providers before listing them as supported. A browser extension remains a later option.
 - **Archiving to R2** for rooms approaching the 10 GB Durable Object limit.

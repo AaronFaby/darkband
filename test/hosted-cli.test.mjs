@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { inviteEnrollment } from '../cli/hosted-admin.ts';
+import { createInvitation, inviteEnrollment } from '../cli/hosted-admin.ts';
 import { createHostedRoom } from '../cli/hosted-rooms.ts';
 import { authenticatedHostedRequest, hostedRequest, request } from '../cli/http.ts';
 import { randomId, requireEnrollment } from '../cli/provision.ts';
@@ -1249,7 +1249,8 @@ test('hosted CLI registers named agents, grants project access explicitly and re
 
 test('source hosted CLI reserves roster capacity for live invitations', { skip: Boolean(binary), timeout: 60000 }, async (t) => {
   const { cwd, origin, cli, meta } = await workspace(t);
-  const now = seconds();
+  // In-process invitations use wall time and must outlive the first simulated expiry.
+  const now = seconds() - 5;
   const clock = join(cwd, 'clock');
   writeFileSync(clock, String(now));
   const run = (args, options) => cli([...admin, ...args], { ...options, clock });
@@ -1278,6 +1279,12 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
     directory = await reviseDirectory(directory, authority, 'enroll', undefined, now, proof(grant));
   }
   saveDirectory();
+  // Reserve the extra slots in process so the boundary check needs no per-invite subprocess.
+  {
+    using db = openState(join(cwd, 'admin'));
+    for (let i = 14; i < 62; i++) createInvitation(db, `agent-${i}`, true, false);
+    for (let i = 0; i < 48; i++) createInvitation(db, 'author', false, false);
+  }
   const approvedPath = 'grants/approved.json';
   await invite('agent', 'approved', approvedPath);
   const approved = JSON.parse(readFileSync(join(cwd, approvedPath), 'utf8'));
@@ -1286,36 +1293,38 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
 
   const pendingPath = 'grants/pending.json';
   const pendingId = await invite('agent', 'pending', pendingPath);
-  await invite('agent', 'overflow', 'grants/too-many-agents.json', /already contains 16 agents/);
+  await invite('agent', 'overflow', 'grants/too-many-agents.json', /already contains 64 agents/);
   assert.equal(existsSync(join(cwd, 'grants/too-many-agents.json')), false);
   const retiredPath = 'grants/retired.json';
   await invite('instance', 'reviewer', retiredPath);
   writeFileSync(clock, String(now + 1));
   const deniedId = await invite('instance', 'author', 'grants/denied.json');
   for (let i = 0; i < 14; i++) await invite('instance', 'author', `grants/sibling-${i}.json`);
-  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 128 instances/);
   assert.equal(existsSync(join(cwd, 'grants/too-many-instances.json')), false);
   assert.equal(await invite('agent', 'pending', pendingPath), pendingId);
   assert.equal(await invite('agent', 'approved', approvedPath), approved.grant.instanceId);
 
   markDenied(deniedId);
   await invite('instance', 'author', 'grants/after-denial.json');
-  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 128 instances/);
   directory = await reviseDirectory(directory, authority, 'revoke-agent', 1, now + 1);
   saveDirectory();
   await invite('instance', 'author', 'grants/after-revocation.json');
-  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  await invite('agent', 'replacement', 'grants/replacement.json');
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 128 instances/);
   await invite('instance', 'reviewer', retiredPath, /has been revoked/);
 
   writeFileSync(clock, String(now + 3600));
   await invite('agent', 'pending', pendingPath, /denied or expired/);
   await invite('agent', 'pending', 'grants/after-expiry.json');
-  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 32 instances/);
+  await invite('instance', 'author', 'grants/too-many-instances.json', /already contains 128 instances/);
 
   writeFileSync(clock, String(now + 7200));
   // Pad the fixture to one available slot in the certificate history.
   const body = JSON.parse(Buffer.from(decode(directory.body)).toString('utf8'));
-  body.certificates[0].push(...Array(79 - body.certificates.length).fill(body.certificates[0][0]));
+  body.checkpoint = body.certificates.map(() => []);
+  body.certificates[0].push(...Array(639 - body.certificates.length).fill(body.certificates[0][0]));
   const bytes = Buffer.from(JSON.stringify(body));
   directory = { ...directory, body: encode(bytes), signature: encode(sign('asm/v1/directory', bytes, decode(authority.adminSeed))) };
   saveDirectory();

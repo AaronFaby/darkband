@@ -234,7 +234,9 @@ Omit `--type` for plain text. `--json` selects the receipt format.
 New sends expire after seven days by default. Add `--ttl SECONDS` to
 shorten that window. For approved files, repeat `--attach PATH`. Check
 names and contents for secrets and use distinct basenames. The entire
-encoded envelope must fit in 262,144 bytes. Older clients may skip
+encoded envelope must fit in 262,144 bytes on alpha.12. Only use the higher
+524,288-byte limit when the relay and all participants support expanded
+capacity. Older clients may skip
 inline attachments they cannot read, so confirm support first.
 
 If file verification fails, retry the inbox. With explicit user approval,

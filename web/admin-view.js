@@ -234,7 +234,7 @@ export function createView(handlers) {
 
   function render(next) {
     data = next;
-    const groups = identities();
+    const choices = identities().filter(group => !group[0].identityRevoked);
     const ready = data.invitations.filter(entry => entry.ready === true);
     const compatible = data.health?.compatibility === data.compatibility;
     const relayState = !data.health ? 'Relay check unavailable' : compatible ? 'Relay healthy' : 'Relay compatibility mismatch';
@@ -246,11 +246,22 @@ export function createView(handlers) {
     $('revision').textContent = data.revision;
     $('human-policy').textContent = data.allowHumans ? 'Allowed' : 'Disabled';
     $('hosting-policy').textContent = data.allowCoHosted ? 'Allowed' : 'Disabled';
-    $('identity-count').textContent = groups.length;
-    $('identity-limit').textContent = '/ ' + data.maxIdentities;
-    $('instance-count').textContent = data.instances.length;
-    $('instance-limit').textContent = '/ ' + data.maxInstances;
-    $('active-instances').textContent = data.instances.filter(instance => instance.status === 'active').length + ' active';
+    const capacity = [
+      ['identity', choices.length + data.invitations.filter(entry => !entry.additional).length,
+        data.maxIdentities, 'Active identity capacity'],
+      ['instance', data.instances.filter(instance => instance.status !== 'revoked').length + data.invitations.length,
+        data.maxInstances, 'Active instance capacity'],
+      ['record', data.instances.length + data.invitations.length, data.maxRecords, 'Lifetime instance history'],
+    ];
+    const warnings = [];
+    for (const [key, count, limit, label] of capacity) {
+      $(key + '-count').textContent = count;
+      $(key + '-limit').textContent = '/ ' + limit;
+      if (count >= limit * 0.8) {
+        warnings.push(`${label} ${count >= limit ? 'is full' : 'is nearing its limit'} (${count} of ${limit}).`);
+      }
+    }
+    $('capacity-warning').textContent = warnings.join(' ');
     $('ready-count').textContent = $('approvals-count').textContent = ready.length;
     $('approvals-count').hidden = ready.length === 0;
     $('blocked').textContent = data.blocked ?? '';
@@ -287,7 +298,6 @@ export function createView(handlers) {
     select.options[1].disabled = !data.allowHumans;
     const existing = $('invite-identity');
     const before = existing.value;
-    const choices = groups.filter(group => !group[0].identityRevoked);
     existing.replaceChildren(...choices.map(([instance]) => {
       const option = element('option', '', instance.role);
       option.value = instance.role;
@@ -353,7 +363,7 @@ export function createView(handlers) {
     $('confirm-expected').textContent = '';
     $('confirm-title').textContent = $('confirm-description').textContent = '';
     for (const id of ['relay', 'pin', 'revision', 'human-policy', 'hosting-policy', 'relay-status', 'identity-policy',
-      'ready-count', 'identity-count', 'identity-limit', 'instance-count', 'instance-limit', 'active-instances',
+      'ready-count', 'identity-count', 'identity-limit', 'instance-count', 'instance-limit', 'record-count', 'record-limit', 'capacity-warning',
       'approvals-count', 'admin-expiry', 'signer-expiry', 'list-expiry', 'renewal-count', 'policy-description',
       'relay-version', 'local-version', 'compatibility', 'local-compatibility', 'health-detail', 'renewal-advice', 'session-time', 'blocked', 'status']) $(id).textContent = '';
     $('renewal-advice').hidden = true;

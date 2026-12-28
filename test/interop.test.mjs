@@ -104,7 +104,7 @@ async function run(adapter, operation, input) {
   }
   if (operation === "roomSeal") {
     const { wire } = result ?? {};
-    assert.ok(typeof wire === "string" && wire.length > 0 && wire.length <= 262144, "Invalid room wire response");
+    assert.ok(typeof wire === "string" && wire.length > 0 && wire.length <= 524288, "Invalid room wire response");
     return input.persist ? { wire, states: result.states } : { wire };
   }
   return checkedHex(result, outputLengths[operation], `${adapter.name} ${operation} returned`);
@@ -113,7 +113,7 @@ async function run(adapter, operation, input) {
 function checkedTransfer(result) {
   const { context, wires } = result ?? {};
   assert.ok(Array.isArray(wires) && wires.length > 0 && wires.length <= pairwiseMessages.length && wires.every(
-    (wire) => typeof wire === "string" && wire.length > 0 && wire.length <= 262144,
+    (wire) => typeof wire === "string" && wire.length > 0 && wire.length <= 524288,
   ), "Invalid pairwise wire response");
   const label = "Pairwise transfer";
   const peerLengths = { agentId: 32, instanceId: 32, certificate: 10754 };
@@ -180,6 +180,20 @@ for (const [sender, recipient] of [[node, python], [python, node]]) {
     });
   }
 }
+
+test("Node and Python open each other's maximum 127-recipient setup envelope", async () => {
+  const keys = await Promise.all(Array.from({ length: 127 }, () => run(node, "generateSigned", { kind: "one-time" })));
+  const input = await prepareRoom(keys);
+  input.message = "x".repeat(126 * 1024 - 100);
+  for (const [sender, receiver] of [[node, python], [python, node]]) {
+    const { wire } = await run(sender, "roomSeal", input);
+    assert.equal(parseEnvelopes(wire).length, 127);
+    const result = await run(receiver, "pairwiseOpen", {
+      context: input.contexts.at(-1), wires: [wire], secretKey: keys.at(-1).secretKey,
+    });
+    assert.deepEqual(result.messages, [input.message]);
+  }
+});
 
 test("Node and Python can resume each other's epoch 2 ratchets with mixed setup and setup-free wraps", async () => {
   const keys = await Promise.all([run(python, "generateSigned"), run(node, "generateSigned")]);

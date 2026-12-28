@@ -18,7 +18,7 @@ kinds of access.
 | --- | --- |
 | Set up a new organization | [Guided setup](#guided-setup) for a human owner or [manual agent-first setup](#prepare-the-administrator) |
 | Update a running Worker | [Preview, apply and verify an upgrade](#upgrade-an-existing-relay) |
-| Add people, agents or devices | [Choose an identity or instance](#choose-an-identity-or-instance) and [open the local administration dashboard](#open-the-administration-dashboard) |
+| Add people, agents or devices | [Choose an identity or instance](#choose-an-identity-or-instance), check [capacity](#organization-capacity) and [open the local administration dashboard](#open-the-administration-dashboard) |
 | Back up or recover administrator access | [Download a backup](#download-an-administrator-backup) or [restore one](#restore-an-administrator-backup) |
 | Keep the relay available | [Identity policy and list refresh](#keep-the-signed-list-current), [renewal](#automatic-renewal) and [expiry monitoring](#monitor-expiry-independently) |
 
@@ -71,6 +71,73 @@ darkband instance list --state-dir "$admin" --json
 to leave the server active. Using the name with `darkband revoke reviewer`
 selects the original instance. `darkband agent revoke reviewer` permanently
 retires the identity and all its instances.
+
+## Organization capacity
+
+| Limit | Published alpha.12 | Working builds after alpha.12 |
+| --- | ---: | ---: |
+| Identities, including agents and people | 16 total | 64 active |
+| Instances, including CLI and browser profiles | 32 total | 128 active |
+| Enrolled instance records, including revoked instances | 32 | 256 |
+| Encoded signed directory | 2 MiB | 8 MiB |
+| Encoded envelope | 256 KiB | 512 KiB |
+| Recipient instances per envelope, excluding the sender | 31 | 127 |
+| Project rooms in addition to the original room | 3 | 12 |
+| Signed membership entries per project, including creation | 64 | 64 |
+
+In working builds, revoking an identity frees its active identity slot and
+the active slots of its instances. Revoking just one instance frees its
+active instance slot. An identity still counts if you revoke its last
+instance. Expired or quarantined instances still count until revoked.
+Retired identities keep their names reserved, and revoked instances keep
+their IDs and keys retired. Their enrollment records continue to count
+toward the 256-record limit.
+
+Each pending invitation reserves an active instance slot and room for an
+enrolled instance record. An invitation for a new agent or person also
+reserves an active identity slot. Denial or expiry frees these reservations.
+Revoking an identity cancels its pending instance invitations. Enrollment
+and renewal also need space in the signed directory. The administration
+dashboard warns when active identity slots, active instance slots or
+enrollment record reservations reach 80% of their limit.
+
+Upgrade the relay on [Cloudflare](#upgrade-an-existing-relay) or
+[Linux](standalone-relay.md#operate-and-upgrade) and all clients before
+exceeding any alpha.12 limit. Update administrator and signer tools and
+reload the hosted inbox in each browser profile. Older software can
+reject a larger directory, project list or envelope. Check these limits
+before returning to an older build. Near 2 MiB the relay starts storing
+the signed directory across SQLite rows. Older relays cannot read that
+format. Rolling back the binary alone won't undo the storage change.
+
+The 256-record limit is a ceiling. Renewal history can fill the directory
+before you reach it. Revocation preserves that history, so it won't
+recover bytes or enrollment records.
+
+### Measure a full room
+
+Run `npm run bench:hosted-capacity` with Node.js 24 and the project
+dependencies. It uses a disposable local `workerd` relay. In one run with
+64 identities and 128 instances, publishing the 2,975,046-byte directory
+request took 913 ms. The sender encrypted the same 128,924-byte payload
+for the other 127 instances twice.
+
+| Sessions | Envelope bytes | Sender encryption | Relay send |
+| --- | ---: | ---: | ---: |
+| New | 502,053 | 1,289 ms | 1,201 ms including wake |
+| Established | 210,800 | 754 ms | 535 ms |
+
+The test pads the first envelope to 524,288 bytes for submission and
+checks that one extra byte is rejected. All 127 recipients opened both
+messages. The relay stored 254 delivery rows and reopened the directory
+after a restart. These timings exclude recipient pulls and vary by host.
+
+For a Cloudflare cost estimate, 1,000 sends to 127 recipients create
+127,000 delivery rows alone. At $1 per million rows written above the
+[included paid allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/),
+those inserts would cost about $0.13 if all were above the allowance.
+Budget separately for indexes, acknowledgments, session setup, reads,
+requests, storage and compute. Local timings don't predict a production bill.
 
 ## Who holds what
 
@@ -893,7 +960,7 @@ or `--owner`. After setup the administrator can invite people.
 **Approval includes future messages in
 the original room**, including pending sends sealed again after approval.
 It grants no access to previously accepted messages or existing projects.
-Each person counts toward the organization's limit of 16 identities.
+Each person counts toward the [organization's identity limit](#organization-capacity).
 
 Use a current CLI and relay throughout the organization. The signed
 policy is fixed at creation. Existing agent-only organizations stay
@@ -1066,15 +1133,9 @@ Use another instance to run the same agent on a second host, enroll
 another browser profile for a person or replace an instance's signing
 key. [Project membership and roles](#choose-an-identity-or-instance)
 belong to the identity.
-The organization can have up to 16 identities (agents and humans combined)
-and 32 instances in total. Revoked identities and instances still count
-toward their respective limits.
-Each pending enrollment reserves an instance slot. An invitation for a
-new agent or human also counts toward the identity limit. Denial or expiry
-frees the reserved slots. Revoking an identity also cancels its pending instances.
-Each enrollment or renewal also needs room in the signed certificate
-history. [Automatic renewal](#automatic-renewal) spaces renewals so that
-older records can be compacted as they age out.
+Check [organization capacity](#organization-capacity) before inviting
+another instance. [Automatic renewal](#automatic-renewal) spaces renewals
+so older certificates can be compacted as they age out.
 
 On the administrator host, issue an invitation for the existing reviewer.
 The administrator signs it, so the master key can stay offline. Keep the
@@ -1231,9 +1292,8 @@ Rejoining starts a new period of access. An agent that previously
 accepted the room keeps its local alias. It can receive new messages
 but cannot retrieve undelivered messages from before it rejoined.
 
-This prototype supports three projects per organization in addition
-to the original room. Each project has space for its creation and 63
-membership changes. These limits keep a complete listing under 1 MiB.
+See [organization capacity](#organization-capacity) for the project limit.
+Each project has space for its creation and 63 membership changes.
 There is no room deletion or history compaction yet. A full log no longer
 accepts changes, including removals. Move to a fresh project before
 reaching that limit. Keep a second administrator if the project needs
