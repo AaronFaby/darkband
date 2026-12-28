@@ -49,7 +49,7 @@ const roomEpoch = (room) => room.membership?.epoch ?? 1;
 const roomSize = (room) => room.membership?.members.length ?? room.peers.length;
 
 export function roomRequestLimit(room) {
-  // Allow six pull/ack pairs per member without raising the pre-authentication ceiling.
+  // Authenticated HTTP and WebSocket requests share 12 per nonrevoked member, floored at 720 and capped at pre-auth.
   if (roomSize(room) <= 60) return 720;
   const denied = room.trust.revocations.deniedInstanceIds;
   let count = roomSize(room) - denied.length;

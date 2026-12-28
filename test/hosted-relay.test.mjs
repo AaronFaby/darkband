@@ -1696,6 +1696,8 @@ test("named enrollment joins the root, inherits project membership for siblings,
   assert.deepEqual(await call(siblingIndex, "rooms", {}), [200, { rooms: [{ log: updated, seq: 0 }] }]);
   const pending = member(joining.grant.agentId);
   assert.deepEqual(await enroll(pending), [200, { status: "pending" }]);
+  const live = [member(grants[0].agentId), member(grants[1].agentId)];
+  for (const entry of live) assert.deepEqual(await enroll(entry), [200, { status: "pending" }]);
   current = await reviseDirectory(current, authority, "revoke-agent", siblingIndex, now());
   assert.deepEqual(await publish(current), { status: 200, result: { ok: true, version: 4 } });
   for (const index of [joined, siblingIndex]) {
@@ -1704,6 +1706,11 @@ test("named enrollment joins the root, inherits project membership for siblings,
   assert.deepEqual(await enroll(joining), [200, { status: "approved", directory: current }]);
   assert.deepEqual(await hosted("directory", { proof: sibling.proof }, sibling.key), [200, { directory: current }]);
   assert.deepEqual(await enroll(pending), [403, { error: "agent_revoked" }]);
+  const invites = [live[0], pending, live[1]].map(entry => entry.signedInvite);
+  assert.deepEqual(await hosted("pending", { invites, adminCert }, admin), [403, { error: "agent_revoked" }]);
+  for (const entry of live) {
+    assert.deepEqual(await hosted("pending", options(entry), admin), [200, { proofs: [entry.proof] }]);
+  }
   assert.deepEqual(await hosted("pending", options(pending), admin), [403, { error: "agent_revoked" }]);
   assert.deepEqual(await hosted("deny", { ...options(pending), target: 0 }, admin), [200, { ok: true }]);
   assert.deepEqual(await enroll(pending), [403, { error: "enrollment_denied" }]);

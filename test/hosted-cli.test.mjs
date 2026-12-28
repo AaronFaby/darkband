@@ -1291,7 +1291,9 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
       const { invites } = JSON.parse(JSON.parse(options.body).body);
       sizes.push(invites.length);
       if (responseMode === 'unavailable') return Response.json({}, { status: 429 });
-      if (responseMode === 'expired' && sizes.length <= 2) return Response.json({ error: 'enrollment_expired' }, { status: 403 });
+      if ((responseMode === 'enrollment_expired' || responseMode === 'agent_revoked') && sizes.length <= 2) {
+        return Response.json({ error: responseMode }, { status: 403 });
+      }
       if (responseMode === 'legacy' && invites.length > 1) return Response.json({ error: 'invalid_invites' }, { status: 400 });
       return Response.json({ proofs: invites.map(() => null) });
     });
@@ -1299,11 +1301,14 @@ test('source hosted CLI reserves roster capacity for live invitations', { skip: 
     assert.equal(view.invitations.length, 96);
     assert.ok(view.invitations.every(entry => entry.ready === false));
     assert.deepEqual(sizes.splice(0), [16, 16, 16, 16, 16, 16]);
-    assert.equal((await pendingEnrollments(db, false)).length, 48);
+    const pending = await pendingEnrollments(db, false);
+    assert.equal(pending.length, 48);
     assert.deepEqual(sizes.splice(0), [16, 16, 16]);
-    responseMode = 'expired';
-    assert.equal((await pendingEnrollments(db, false)).length, 47);
-    assert.deepEqual(sizes.splice(0), [16, ...Array(16).fill(1), 16, 16]);
+    for (const error of ['enrollment_expired', 'agent_revoked']) {
+      responseMode = error;
+      assert.deepEqual(await pendingEnrollments(db, false), pending.slice(1));
+      assert.deepEqual(sizes.splice(0), [16, ...Array(16).fill(1), 16, 16]);
+    }
     responseMode = 'unavailable';
     const unavailable = await dashboardRoster(db, () => true);
     assert.equal(unavailable.view.invitations.length, 96);

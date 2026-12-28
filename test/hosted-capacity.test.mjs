@@ -279,7 +279,7 @@ test("workerd delivers cold and warm to 127 recipients and reopens a directory o
   await server.stop();
   elapsed("stopWorkerd");
   let storageStats;
-  if (benchmark) {
+  {
     const storage = join(profile, "darkband-room-v1");
     const shard = (await readdir(storage)).find((file) => /^[0-9a-f]{64}\.sqlite$/.test(file));
     assert.ok(shard);
