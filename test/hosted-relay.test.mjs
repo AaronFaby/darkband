@@ -1490,6 +1490,11 @@ test("the relay authenticates approved humans only in opted-in rooms and rejects
   assert.deepEqual(await publish(approved), { status: 200, result: { ok: true, version: 2 } });
   const agentSibling = { ...grants[1], agentId: human.agentId, instanceId: randomId(), nonce: randomId() };
   assert.deepEqual(await enroll(agentSibling), mismatch);
+  const phone = { ...agentSibling, kind: "human" };
+  const addPhone = (name) => hosted("enroll", { invite: invite(phone, admin.privateSeed, adminCert, false, name),
+    proof: prove(phone, key.privateSeed, now()) }, key);
+  assert.deepEqual(await addPhone("eve"), [409, { error: "agent_name_conflict" }]);
+  assert.deepEqual(await addPhone("alice"), [200, { status: "pending" }]);
   grants.push(human);
   const humanIndex = peers.push(key) - 1;
   assert.deepEqual(await call(humanIndex, "rooms", {}), [200, { rooms: [] }]);

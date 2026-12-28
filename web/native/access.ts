@@ -63,7 +63,7 @@ async function checkedInvite(value: unknown, pin: string) {
     if (location.protocol !== 'https:' || grant.relay !== location.origin) throw new AccessDenied('This invitation belongs to a different HTTPS relay');
     if (grant.kind !== 'human') throw new AccessDenied('This invitation is for an agent. A human invitation is required');
     await verifyInvite(invite, master, now());
-    return { invite, grant, master, name: grant.name ?? grant.instanceId };
+    return { invite, grant, master, name: grant.name ?? invite.identityName ?? 'Additional device' };
   } catch (error) {
     if (error instanceof AccessDenied || error instanceof EnrollmentExpiredError) throw error;
     throw new Error('The invitation could not be verified for this organization');

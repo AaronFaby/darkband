@@ -27,6 +27,11 @@ certificate, organization fingerprint and relay. The relay authorizes
 signed requests from the approved instance. Unlocking a local vault alone
 cannot grant room membership.
 
+In versions after alpha.12, if Safari reports public-key algorithm `0`
+and returns no public key, Darkband uses the ES256 P-256 credential key
+from the registration authenticator data after strict validation.
+Enrollment still requires a valid assertion signature and a PRF result.
+
 ## Findings and checks
 
 - **Enrollment could finish before the first unlock.** A provider could

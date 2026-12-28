@@ -333,7 +333,7 @@ export function createInvitation(db: DatabaseSync, value: string, newAgent: bool
     try {
       const signed = invite({ master, relay, agentId: agentId ?? randomId(), instanceId: randomId(), nonce: randomId(),
         expiresAt: now + 3600, ...(newAgent ? { name } : {}), ...(coHosted ? { coHosted: true } : {}), ...(kind ? { kind } : {}) },
-        seed, admin.adminCert);
+        seed, admin.adminCert, false, !newAgent && kind === 'human' ? name : undefined);
       const created = { invite: signed, output: file };
       setMetadata(db, enrollmentInvitesKey, [...saved, created]);
       return created;

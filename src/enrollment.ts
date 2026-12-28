@@ -4,7 +4,7 @@ import { ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, sig
 import { decodeField, requireInteger, utf8 } from './crypto/pairwise-wire.ts';
 import { decode, encode, fields, requireAgentName, requireGrant, type Grant } from './local.ts';
 
-export type Invite = { grant: Grant; signature: string; adminCert?: string; owner?: true };
+export type Invite = { grant: Grant; signature: string; adminCert?: string; owner?: true; identityName?: string };
 export type HostedOperation = 'enroll' | 'directory' | 'pending' | 'deny' | 'rotation-base' | 'recovery';
 
 const context = 'asm/v1/enrollment-grant';
@@ -18,29 +18,38 @@ function invitationGrant(value: unknown) {
   return grant;
 }
 
-function invitationBody(grant: Grant, adminCert: string | undefined, owner: boolean) {
+function invitationBody(grant: Grant, adminCert: string | undefined, owner: boolean, identityName?: string) {
   if (owner && (!adminCert || grant.kind !== 'human' || !grant.name)) throw new Error('Expected a named human owner');
   if (grant.name !== undefined && adminCert === undefined) throw new Error('Named agent grants require a delegated admin');
   if (grant.coHosted && adminCert === undefined) throw new Error('Co-hosted grants require a delegated admin');
   if (grant.kind === 'human' && adminCert === undefined) throw new Error('Human grants require a delegated admin');
-  return utf8.encode(JSON.stringify(adminCert === undefined ? grant : { grant, adminCert, ...(owner ? { owner: true } : {}) }));
+  // A name on the grant itself creates an identity. This label only identifies an existing one.
+  if (identityName !== undefined) {
+    if (grant.kind !== 'human' || grant.name !== undefined) throw new Error('Expected an additional human instance');
+    requireAgentName(identityName);
+  }
+  return utf8.encode(JSON.stringify(adminCert === undefined ? grant : { grant, adminCert,
+    ...(owner ? { owner: true } : {}), ...(identityName !== undefined ? { identityName } : {}) }));
 }
 
-export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string, owner = false): Invite {
+export function invite(grant: Grant, signingSeed: Uint8Array, adminCert?: string, owner = false, identityName?: string): Invite {
   const approved = invitationGrant(grant);
-  const body = invitationBody(approved, adminCert, owner);
+  const body = invitationBody(approved, adminCert, owner, identityName);
   const signature = sign(context, body, signingSeed);
   const key = adminCert === undefined ? decode(approved.master) : readCertificatePublicKey(decode(adminCert, CERTIFICATE_BYTES));
   if (!verify(context, body, signature, key)) throw new Error('Grant does not match the signing key');
-  return { grant: approved, signature: encode(signature), ...(adminCert === undefined ? {} : { adminCert }), ...(owner ? { owner: true } : {}) };
+  return { grant: approved, signature: encode(signature), ...(adminCert === undefined ? {} : { adminCert }),
+    ...(owner ? { owner: true } : {}), ...(identityName !== undefined ? { identityName } : {}) };
 }
 
 export async function verifyInviteSignature(value: Invite, masterHash: string, now?: number): Promise<Grant> {
   const delegated = Object.hasOwn(value ?? {}, 'adminCert');
   const owner = value?.owner === true;
-  fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []), ...(owner ? ['owner'] : []));
+  const identityName = Object.hasOwn(value ?? {}, 'identityName') ? requireAgentName(value.identityName) : undefined;
+  fields(value, 'grant', 'signature', ...(delegated ? ['adminCert'] : []), ...(owner ? ['owner'] : []),
+    ...(identityName ? ['identityName'] : []));
   const grant = invitationGrant(value.grant);
-  const body = invitationBody(grant, delegated ? value.adminCert : undefined, owner);
+  const body = invitationBody(grant, delegated ? value.adminCert : undefined, owner, identityName);
   const master = decode(grant.master);
   const signature = decode(value.signature, ML_DSA_SIGNATURE_BYTES);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', master));

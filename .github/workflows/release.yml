@@ -78,6 +78,7 @@ jobs:
           for package in ciphers curves hashes post-quantum; do
             cp "node_modules/@noble/$package/LICENSE" "$staging/licenses/noble-$package.txt"
           done
+          cp node_modules/cborg/LICENSE "$staging/licenses/cborg.txt"
           if [[ "$RUNNER_OS" == Linux ]]; then
             npm run build:relay -- "$GITHUB_REF_NAME"
             printf 'Cloudflare workerd %s is distributed under the Apache License 2.0 terms in the LICENSE file included in this archive.\nhttps://github.com/cloudflare/workerd\n' \

@@ -312,6 +312,13 @@ test('human grants are delegated, policy gated, and retain their signed kind acr
   await assert.rejects(verifyInvite(masterSigned, masterHash, now), /Human grants require a delegated admin/);
   const delegated = invite(named, seed(2), admin);
   assert.deepEqual(await verifyInvite(delegated, masterHash, now), named);
+  const additional = invite(human, seed(2), admin, false, 'alice');
+  assert.deepEqual(await verifyInvite(additional, masterHash, now), human);
+  await assert.rejects(verifyInvite({ ...additional, identityName: 'eve' }, masterHash, now), /invitation signature/);
+  const { identityName, ...stripped } = additional;
+  await assert.rejects(verifyInvite(stripped, masterHash, now), /invitation signature/);
+  assert.throws(() => invite(named, seed(2), admin, false, 'eve'), /additional human/);
+  assert.throws(() => invite(grants[0], seed(2), admin, false, 'eve'), /additional human/);
   const { kind: ignored, ...agentLabel } = named;
   await assert.rejects(verifyInvite({ ...delegated, grant: agentLabel }, masterHash, now), /invitation signature/);
   const humanGenesis = [human, grants[1]];

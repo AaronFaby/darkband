@@ -649,7 +649,7 @@ export class Room extends DurableObject {
     return snapshot;
   }
 
-  #checkEnrollmentAgent(grant, snapshot, operation) {
+  #checkEnrollmentAgent(grant, snapshot, operation, identityName) {
     const { allowCoHosted, allowHumans } = readRoomManifest(snapshot.manifest).data;
     require(grant.coHosted !== true || allowCoHosted === true, 403, "co_hosting_disabled");
     require(grant.kind !== "human" || allowHumans === true, 403, "human_participation_disabled");
@@ -658,6 +658,7 @@ export class Room extends DurableObject {
     require(agent || grant.name !== undefined, 403, "unknown_agent");
     require(!agent || agent.grant.kind === grant.kind, 409, "participant_kind_conflict");
     if (operation === "deny") return;
+    if (identityName !== undefined) require(agent?.grant.name === identityName, 409, "agent_name_conflict");
     require(!directoryRevokedAgents(snapshot).includes(grant.agentId), 403, "agent_revoked");
     if (operation !== "enroll") return;
     if (agent) {
@@ -803,7 +804,7 @@ export class Room extends DurableObject {
           const snapshot = this.#checkDelegatedInvite(invite, grant, directory);
           const { validFrom, expiresAt, serial } = certificateMetadata(decode(invite.adminCert));
           require(now >= validFrom && now < expiresAt, 403, "invalid_invite");
-          if (snapshot) this.#checkEnrollmentAgent(grant, snapshot, operation);
+          if (snapshot) this.#checkEnrollmentAgent(grant, snapshot, operation, invite.identityName);
           adminSerial = encode(serial);
         }
         this.#directory.recordEnrollment(grant, proof, adminSerial, row);
@@ -841,7 +842,7 @@ export class Room extends DurableObject {
         const snapshot = this.#checkDelegatedInvite(invites[0], grants[0], directory);
         require(invites[0].adminCert === adminCert, 401, "invalid_auth");
         if (snapshot && (denying || !this.#directory.enrollment(grants[0])?.approved)) {
-          this.#checkEnrollmentAgent(grants[0], snapshot, operation);
+          this.#checkEnrollmentAgent(grants[0], snapshot, operation, invites[0].identityName);
         }
       } else {
         require(!directory || directoryAdmin(json(directory.snapshot)) === adminCert, 401, "invalid_auth");

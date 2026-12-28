@@ -1,3 +1,4 @@
+import { decode, decodeFirst } from 'cborg';
 import { concatBytes, equalBytes } from '@noble/post-quantum/utils.js';
 import { decodeField, utf8 } from '../../src/crypto/pairwise-wire.ts';
 import { encode, fields } from '../../src/local.ts';
@@ -170,6 +171,51 @@ async function assertPasskey(passkey: Passkey, signal: AbortSignal) {
   }
 }
 
+// Some WebKit registrations return algorithm 0 and no SPKI. Only accept the
+// requested none attestation and a complete ES256 COSE key in that case.
+export async function registrationKey(response: AuthenticatorAttestationResponse, rawId: ArrayBuffer, challenge: Uint8Array,
+  relay: Pick<Location, 'hostname' | 'origin'>) {
+  const algorithm = response.getPublicKeyAlgorithm();
+  if (algorithm !== -7 && algorithm !== 0) throw new Error('This credential uses an unsupported algorithm. Choose an ES256 passkey provider.');
+  const publicKey = response.getPublicKey();
+  const cbor = { useMaps: true, rejectDuplicateMapKeys: true, strict: true, allowIndefinite: false, rejectInvalidUtf8: true };
+  let data: Uint8Array<ArrayBuffer>;
+  if (algorithm === 0 && !publicKey) {
+    try {
+      if (response.attestationObject.byteLength > 16_384) throw new Error();
+      const attestation = decode(new Uint8Array(response.attestationObject), cbor);
+      if (!(attestation instanceof Map) || attestation.size !== 3 || attestation.get('fmt') !== 'none'
+        || !(attestation.get('attStmt') instanceof Map) || attestation.get('attStmt').size !== 0
+        || !(attestation.get('authData') instanceof Uint8Array)) throw new Error();
+      data = attestation.get('authData');
+    } catch {
+      throw new Error('The browser returned incomplete passkey registration data. Try another browser or passkey provider.');
+    }
+  } else {
+    if (algorithm !== -7 || !publicKey) throw new Error('The browser returned inconsistent passkey details. Try another passkey provider.');
+    data = new Uint8Array(response.getAuthenticatorData());
+  }
+  await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.create', relay);
+  const offset = 55 + rawId.byteLength;
+  if (data.length <= offset || new DataView(data.buffer, data.byteOffset).getUint16(53) !== rawId.byteLength
+    || !equalBytes(data.subarray(55, offset), new Uint8Array(rawId))) {
+    throw new Error('The browser did not register the expected passkey');
+  }
+  if (publicKey) return new Uint8Array(publicKey);
+  try {
+    const [key, rest] = decodeFirst(data.subarray(offset), cbor);
+    if (!(key instanceof Map) || key.size !== 5 || key.get(1) !== 2 || key.get(3) !== -7 || key.get(-1) !== 1
+      || ((data[32] & 0x80) ? !(decode(rest, cbor) instanceof Map) : rest.length !== 0)) throw new Error();
+    const x = key.get(-2), y = key.get(-3);
+    if (!(x instanceof Uint8Array) || x.length !== 32 || !(y instanceof Uint8Array) || y.length !== 32) throw new Error();
+    const point = Uint8Array.of(4, ...x, ...y);
+    const checked = await crypto.subtle.importKey('raw', point, p256, true, ['verify']);
+    return new Uint8Array(await crypto.subtle.exportKey('spki', checked));
+  } catch {
+    throw new Error('The registered passkey has no valid ES256 public key. Try another passkey provider.');
+  }
+}
+
 async function createPasskey(name: string, signal: AbortSignal) {
   const challenge = random();
   const user = random();
@@ -184,20 +230,11 @@ async function createPasskey(name: string, signal: AbortSignal) {
   signal.throwIfAborted();
   const value = credential(created);
   const { response } = value;
-  if (!(response instanceof AuthenticatorAttestationResponse) || response.getPublicKeyAlgorithm() !== -7) {
-    throw new Error('This passkey cannot create an ES256 credential');
-  }
-  const publicKey = response.getPublicKey();
-  const data = new Uint8Array(response.getAuthenticatorData());
-  await verifyAuthenticatorData(response.clientDataJSON, data, challenge, 'webauthn.create', location);
-  if (!publicKey || data.length < 55 + value.rawId.byteLength
-    || new DataView(data.buffer).getUint16(53) !== value.rawId.byteLength
-    || !equalBytes(data.subarray(55, 55 + value.rawId.byteLength), new Uint8Array(value.rawId))) {
-    throw new Error('The browser did not register the expected passkey');
-  }
+  if (!(response instanceof AuthenticatorAttestationResponse)) throw new Error('The browser did not return a passkey registration response.');
+  const publicKey = await registrationKey(response, value.rawId, challenge, location);
   if (prf?.enabled !== true) throw new Error('This passkey does not support WebAuthn PRF');
   signal.throwIfAborted();
-  return { id: value.id, spki: encode(new Uint8Array(publicKey)), salt: encode(random()), user: encode(user) };
+  return { id: value.id, spki: encode(publicKey), salt: encode(random()), user: encode(user) };
 }
 
 export function sealedRecord(value: unknown): Ciphertext {
