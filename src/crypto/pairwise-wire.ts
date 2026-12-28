@@ -1,12 +1,12 @@
 import { concatBytes } from '@noble/post-quantum/utils.js';
 
-export const MAX_WIRE_BYTES = 262144;
-export const MAX_RECIPIENTS = 31;
+export const MAX_WIRE_BYTES = 524288;
+export const MAX_RECIPIENTS = 127;
 export const MAX_SESSION_MESSAGES = 1000;
 export const SESSION_AGE = 30 * 86400;
 const PADDING_BLOCK = 1024;
 const TAG_BYTES = 16;
-// The header and signature leave 186 padded blocks, minus two per additional fixed-size wrap.
+// Preserve the original payload budgets through 31 recipients. Larger rooms use the extra wire space for wraps.
 const PAIR_PADDED_BLOCKS = 186;
 const MAX_JSON_DEPTH = 64;
 
@@ -49,7 +49,10 @@ export function decodeField(value: unknown, length?: number) {
     throw new TypeError('Invalid envelope field size or base64url encoding');
   }
   const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4);
-  const result = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
+  // Avoid an intermediate array of millions of numbers for a large signed directory.
+  const raw = atob(padded);
+  const result = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) result[i] = raw.charCodeAt(i);
   if ((length !== undefined && result.length !== length) || base64url(result) !== value) {
     throw new TypeError('Invalid envelope field size or base64url encoding');
   }
@@ -344,7 +347,7 @@ export function encodePlaintext(input: string | Payload, recipientCount = 1) {
   } else {
     throw new TypeError('Unsupported payload type');
   }
-  const limit = (PAIR_PADDED_BLOCKS - 2 * (recipientCount - 1)) * PADDING_BLOCK;
+  const limit = (PAIR_PADDED_BLOCKS - 2 * Math.min(30, recipientCount - 1)) * PADDING_BLOCK;
   const prefix = `{"type":"${type}","body":${encodedBody},"attachments":`;
   const attachments = attachmentsField
     ? JSON.stringify(readAttachments(attachmentsField.value, limit - 4 - prefix.length - 1))

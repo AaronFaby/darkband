@@ -55,6 +55,7 @@
 
       <div id="admin-shell" hidden>
         <p id="blocked" class="status warning" role="status" hidden></p>
+        <p id="capacity-warning" class="status warning" role="status"></p>
         <section id="overview" class="page" aria-labelledby="overview-title">
           <header class="hero">
             <div class="hero-content">
@@ -69,8 +70,8 @@
             <div class="hero-mark" aria-hidden="true"><svg class="icon"><use href="#i-brand"/></svg></div>
           </header>
           <div class="metric-grid">
-            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-members"/></svg>Identities</div><p class="metric-value"><strong id="identity-count"></strong><span id="identity-limit"></span></p><button type="button" class="text-button" data-page="members">View members <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
-            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg>Instances</div><p class="metric-value"><strong id="instance-count"></strong><span id="instance-limit"></span></p><p id="active-instances" class="muted"></p></article>
+            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-members"/></svg>Active identity slots</div><p class="metric-value"><strong id="identity-count"></strong><span id="identity-limit"></span></p><button type="button" class="text-button" data-page="members">View members <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
+            <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg>Active instance slots</div><p class="metric-value"><strong id="instance-count"></strong><span id="instance-limit"></span></p><p class="muted">Pending invitations reserve slots.</p></article>
             <article class="panel metric"><div class="metric-label"><svg class="icon" aria-hidden="true"><use href="#i-approve"/></svg>Waiting for approval</div><p class="metric-value"><strong id="ready-count"></strong></p><button type="button" class="text-button" data-page="approvals">Review approvals <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></article>
           </div>
           <div class="overview-grid">
@@ -78,6 +79,7 @@
               <h2>Organization details</h2>
               <dl class="facts">
                 <div><dt>Directory revision</dt><dd id="revision"></dd></div>
+                <div><dt>Lifetime instance records</dt><dd><span id="record-count"></span> <span id="record-limit"></span></dd></div>
                 <div><dt>Human identities</dt><dd id="human-policy"></dd></div>
                 <div><dt>Co-hosted instances</dt><dd id="hosting-policy"></dd></div>
                 <div><dt>Organization fingerprint</dt><dd><code id="pin"></code></dd></div>

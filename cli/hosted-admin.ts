@@ -7,7 +7,8 @@ import { CERTIFICATE_BYTES, certificateMetadata, CLOCK_SKEW, NO_EXPIRY, readCert
 import { generateSigningKeyPair, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES } from '../src/crypto/mldsa.ts';
 import { decodeField } from '../src/crypto/pairwise-wire.ts';
 import { adminRotationSerial, createDirectory, directoryAdmin, directoryCertificate, directoryDeadlines, directoryMembers,
-  directoryRevokedAgents, directoryRoom, directoryVersion, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES,
+  directoryInstanceCount, directoryRevokedAgents, directoryRoom, directoryVersion,
+  MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, MAX_DIRECTORY_RECORDS,
   requireDirectoryCertificateCapacity, reviseDirectory, sameDirectory, verifyDirectory, type Authority, type Directory } from '../src/directory.ts';
 import { invite, type Invite } from '../src/enrollment.ts';
 import { decode, encode, fields, issueWithAdmin, relayOrigin, requireAgentName, requireProof, requireRetention, type Proof,
@@ -320,11 +321,14 @@ export function createInvitation(db: DatabaseSync, value: string, newAgent: bool
       if (agentId !== undefined || pendingAgents.some(({ invite }) => invite.grant.name === name)) {
         throw new Error(`The agent name ${name} already has an enrollment or pending invitation`);
       }
-      if (agents.size + pendingAgents.length >= MAX_DIRECTORY_AGENTS) {
+      if (agents.size - revoked.length + pendingAgents.length >= MAX_DIRECTORY_AGENTS) {
         throw new Error(`The directory already contains ${MAX_DIRECTORY_AGENTS} agents including pending invitations`);
       }
     }
-    if (members.length + pendingInvites.length >= MAX_DIRECTORY_INSTANCES) {
+    if (members.length + pendingInvites.length >= MAX_DIRECTORY_RECORDS) {
+      throw new Error('The directory enrollment history is full including pending invitations');
+    }
+    if (directoryInstanceCount(directory) + pendingInvites.length >= MAX_DIRECTORY_INSTANCES) {
       throw new Error(`The directory already contains ${MAX_DIRECTORY_INSTANCES} instances including pending invitations`);
     }
     if (file && existsSync(file)) throw new Error('Choose a new path for the enrollment invitation');
@@ -682,7 +686,7 @@ async function publishEnrollment(db: DatabaseSync, admin: Admin, expected?: Dire
     if (!(error instanceof RelayResponseError)
       || !(error.status === 403 && ['enrollment_expired', 'enrollment_denied', 'stale_directory', 'agent_revoked', 'unknown_agent'].includes(String(error.code))
         || error.status === 409 && ['missing_enrollment_proof', 'agent_name_conflict', 'directory_agent_limit',
-          'directory_instance_limit'].includes(String(error.code)))) throw error;
+          'directory_instance_limit', 'directory_history_limit'].includes(String(error.code)))) throw error;
     rejected = error;
   }
   transaction(db, () => {
@@ -1097,7 +1101,7 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
     allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans, humanFirst: !!admin.invites[0]?.owner,
     policy: deadlines.persistent ? 'persistent' : 'strict', eventDriven: deadlines.eventDriven,
     adminExpiresAt: deadlines.admin, signerExpiresAt: deadlines.signer, listExpiresAt: deadlines.list, due,
-    maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES,
+    maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES, maxRecords: MAX_DIRECTORY_RECORDS,
     instances: instances.map((entry, index) => ({ ...entry, kind: entry.kind ?? 'agent',
       deviceName: names[entry.instance_id],
       expiresAt: certificateMetadata(room.peers[index].chain.instance).expiresAt,

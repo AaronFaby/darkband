@@ -3582,7 +3582,13 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.locator('#admin-shell').waitFor();
   assert.equal(new URL(page.url()).hash, '');
   assert.equal(await page.locator('#pin').textContent(), pin);
-  assert.equal(await page.locator('#identity-count').textContent(), '3');
+  assert.equal(await page.locator('#identity-count').textContent(), '4');
+  assert.equal(await page.locator('#identity-limit').textContent(), '/ 64');
+  assert.equal(await page.locator('#instance-count').textContent(), '4');
+  assert.equal(await page.locator('#instance-limit').textContent(), '/ 128');
+  assert.equal(await page.locator('#record-count').textContent(), '4');
+  assert.equal(await page.locator('#record-limit').textContent(), '/ 256');
+  assert.equal(await page.locator('#capacity-warning').isVisible(), false);
   await page.setViewportSize({ width: 375, height: 760 });
   for (const section of ['overview', 'security', 'members', 'invitations']) {
     await page.click('#navigation [data-page="' + section + '"]');
@@ -3663,6 +3669,41 @@ test('local administrator verifies a new agent without exposing signing authorit
   await page.click('#refresh');
   await page.locator('#health-detail', { hasText: 'Relay health check passed.' }).waitFor();
   assert.equal(await page.locator('#renewal-advice').isVisible(), false);
+
+  const instanceStates = {
+    author: { status: 'expired' },
+    reviewer: { quarantined: true },
+    builder: { status: 'revoked', identityRevoked: true },
+    publisher: { status: 'revoked' },
+  };
+  const capacitySnapshot = {
+    ...snapshot, maxIdentities: 5, maxInstances: 5, maxRecords: 6,
+    instances: snapshot.instances.map(entry => ({ ...entry, ...instanceStates[entry.role] })),
+    invitations: [...snapshot.invitations,
+      { ...snapshot.invitations[0], name: 'publisher', kind: 'agent', instance: 'pending-instance', additional: true }],
+  };
+  await page.route('**/api/snapshot', route => route.fulfill({ json: capacitySnapshot }));
+  await page.click('#refresh');
+  const warning = page.locator('#capacity-warning');
+  await warning.waitFor();
+  assert.match(await warning.textContent(), /Active identity capacity is nearing its limit \(4 of 5\)/);
+  assert.match(await warning.textContent(), /Active instance capacity is nearing its limit \(4 of 5\)/);
+  assert.match(await warning.textContent(), /Lifetime instance history is full \(6 of 6\)/);
+  await page.click('#navigation [data-page="invitations"]');
+  await page.selectOption('#invite-kind', 'instance');
+  assert.deepEqual((await page.locator('#invite-identity option').allTextContents()).sort(), ['author', 'publisher', 'reviewer']);
+  await page.click('#navigation [data-page="members"]');
+  await page.selectOption('#member-status', 'revoked');
+  await page.fill('#member-search', 'builder');
+  await page.locator('#member-list .member', { hasText: 'Identity revoked' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Revoke identity' }).count(), 0);
+  await page.fill('#member-search', 'publisher');
+  assert.equal(await page.getByRole('button', { name: 'Revoke identity' }).count(), 1);
+  await page.unroute('**/api/snapshot');
+  await page.click('#refresh');
+  await warning.waitFor({ state: 'hidden' });
+  await page.click('#navigation [data-page="security"]');
+
   const backupBytes = Buffer.from([0x44, 0x42, 0x00, 0x80, 0xff]);
   const backupId = createHash('sha256').update(backupBytes).digest('hex').slice(0, 16);
   const validBackup = { id: backupId, file: backupBytes.toString('base64') };

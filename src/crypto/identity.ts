@@ -283,17 +283,16 @@ type Certificate = ReturnType<typeof readCertificate>;
 export function revocationInterval(record: Uint8Array) {
   if (record.length < listLength(0, 0) || ![VERSION, EVENT_LIST, PERSISTENT_LIST].includes(record[0])) throw new Error('Invalid revocation list version or length');
   const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
-  return { issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65), eventDriven: record[0] !== VERSION, persistent: record[0] === PERSISTENT_LIST };
+  return { instanceCount: view.getUint32(73), issuedAt: readU53(view, 57), nextUpdate: readU53(view, 65), eventDriven: record[0] !== VERSION, persistent: record[0] === PERSISTENT_LIST };
 }
 
 function readRevocations(record: Uint8Array<ArrayBuffer>, admin: Certificate, signer: Certificate) {
-  const { issuedAt, nextUpdate, eventDriven } = revocationInterval(record);
+  const { issuedAt, nextUpdate, eventDriven, instanceCount } = revocationInterval(record);
   if (!equalBytes(record.subarray(1, 33), signer.org) || !equalBytes(record.subarray(33, 49), signer.serial)) {
     throw new Error('Revocation list does not match its signer');
   }
   const view = new DataView(record.buffer);
   const sequence = readU53(view, 49);
-  const instanceCount = view.getUint32(73);
   const serialCount = view.getUint32(77);
   if (record.length !== listLength(instanceCount, serialCount)) throw new Error('Invalid revocation list length');
   requireListInterval(issuedAt, nextUpdate, signer, eventDriven);

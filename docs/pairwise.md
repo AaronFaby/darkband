@@ -141,9 +141,13 @@ names and bytes are covered by the same message and expiry. The wire
 payload still carries `[]` when no files are attached. Upgrade receivers
 before sending files. Older clients reject the entire payload.
 
-The 262,144-byte limit applies to the **encoded envelope**. A room envelope
-supports one to 31 recipient instances. File encoding, the body,
-padding, recipient key wraps and the signature all consume space.
+Working builds after alpha.12 allow up to 512 KiB per **encoded envelope**
+and one to 127 recipient instances. Alpha.12 allows 256 KiB and one to
+31 recipients. File encoding, the body, padding, recipient key wraps and
+the signature all consume space. Upgrade all clients and the relay before
+exceeding the [alpha.12 limits](hosted-relay.md#organization-capacity).
+For 31 to 127 recipients, the payload limit in working builds is 126
+1,024-byte blocks after padding.
 Python payload methods support inline files only. The CLI
 and browser also support the following extension on upgraded relays.
 
@@ -222,7 +226,8 @@ All binary fields in JSON use unpadded base64url. Integers in binary input
 to the algorithms below are unsigned big-endian. Times are Unix seconds.
 Hash means SHA-256. Labels are ASCII without a terminator. Envelope and
 header numbers use integer syntax and range from zero through 2⁵³ − 1. Reject duplicate
-and unknown fields. The full UTF-8 envelope may occupy at most 262,144 bytes.
+and unknown fields. Apply the [encoded envelope limit](#inline-attachments)
+to the full UTF-8 envelope.
 
 1. Hash the concatenation of the byte 2, sender and recipient instance IDs
    (16 bytes each), sender and recipient instance certificate hashes (32

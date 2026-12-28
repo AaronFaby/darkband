@@ -145,7 +145,7 @@ sequenceDiagram
 The client pads the payload in 1,024-byte blocks. Envelope size still
 reveals information about content length and the number of recipients.
 Inline attachments share the message lifetime. The
-[262,144-byte wire limit](pairwise.md#inline-attachments) includes
+[encoded envelope limit](pairwise.md#inline-attachments) includes
 encoding, padding, signature and every recipient's key material.
 Even a small file can require a [chunked upload](local-handoff.md#larger-encrypted-files)
 because the client reserves space for the maximum number of recipients

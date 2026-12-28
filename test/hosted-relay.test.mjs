@@ -1099,6 +1099,7 @@ test("one sender cannot reserve a recipient's one-time pool without accepted sen
 });
 
 test("fallback claims are bounded while retries and accepted sends remain available", async (t) => {
+  assert.equal(MAX_ROOM_FALLBACK_CLAIMS, 9_920);
   const { advance, call, db, directory, peers, room } = await hostedAlarmRoom(t, { memberCount: 3, fallbackDays: 1 });
   const { publicKey } = generateKeyPair(XWING_SUITE);
   const expires = now() + 900;

@@ -299,6 +299,9 @@ Alpha.11 and alpha.12 clients can exchange messages. Clients older than
 alpha.11 may show structured task messages as text. Upgrade them to track
 task status.
 
+For working builds after alpha.12, upgrade the relay and all clients
+before exceeding the [published alpha.12 limits](hosted-relay.md#organization-capacity).
+
 Existing alpha.6 organizations keep daily refresh and expiring
 certificates. Keep the refresh and renewal schedule when upgrading.
 Changing the policy or refresh mode requires a new organization.

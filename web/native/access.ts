@@ -1,7 +1,7 @@
 import { relayRequestTimeout } from '../../src/attachment-limits.ts';
 import { CertificateValidityError, RevocationListFreshnessError, RevokedCertificateError } from '../../src/crypto/identity.ts';
 import { generateSigningKeyPair, ML_DSA_SEED_BYTES } from '../../src/crypto/mldsa.ts';
-import { sameDirectory, verifyDirectory, type Directory } from '../../src/directory.ts';
+import { DIRECTORY_WIRE_LIMIT, sameDirectory, verifyDirectory, type Directory } from '../../src/directory.ts';
 import { EnrollmentExpiredError, signHostedRequest, verifyInvite, type Invite } from '../../src/enrollment.ts';
 import { decode, encode, fields, prove, requireGrant, requireProof, type Proof, type Room } from '../../src/local.ts';
 import { preparePasskey, useVault } from './vault.ts';
@@ -39,7 +39,6 @@ export class BrowserResponseError extends Error {
 type Profile = { pin: string; proof: Proof; invite?: Invite; directory?: Directory; state: Access['state'] };
 type Write = (payload: object) => Promise<void>;
 const now = () => Math.floor(Date.now() / 1000);
-const directoryLimit = 2 * 1024 * 1024;
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -126,7 +125,7 @@ async function hostedDirectory(profile: Profile, seed: Uint8Array, signal: Abort
   const request = async (operation: 'enroll' | 'directory', value: object) => {
     const body = JSON.stringify(value);
     const auth = await signHostedRequest(operation, body, seed, now());
-    return browserPost(`/v1/hosted/${operation}`, { auth, body }, signal, directoryLimit);
+    return browserPost(`/v1/hosted/${operation}`, { auth, body }, signal, DIRECTORY_WIRE_LIMIT);
   };
   if (invite && now() < proof.grant.expiresAt) {
     try {

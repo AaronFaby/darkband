@@ -232,7 +232,7 @@ The client can also use chunks when a smaller file would make the
 payload too large. The default file limit is 25 MiB total per message.
 The relay can set a lower limit for chunked transfers. The message and
 inline files still have to fit in the
-[262,144-byte encoded envelope](pairwise.md#inline-attachments), including
+[encoded envelope limit](pairwise.md#inline-attachments), including
 the recipient information and encryption overhead.
 
 Keep the original files until the send is accepted. To resume an

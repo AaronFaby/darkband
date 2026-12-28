@@ -1,12 +1,11 @@
 import { CLOCK_SKEW } from "../src/crypto/identity.ts";
-import { MAX_RECIPIENTS } from "../src/crypto/pairwise-wire.ts";
 import { require } from "./http.mjs";
 import { first } from "./sql.mjs";
 
 export const MAX_PREKEYS = 100;
 export const MAX_OUTSTANDING_CLAIMS = 10;
-// Reserve one outstanding quota for every directed pair in the largest supported room.
-export const MAX_ROOM_FALLBACK_CLAIMS = MAX_OUTSTANDING_CLAIMS * MAX_RECIPIENTS * (MAX_RECIPIENTS + 1);
+// shortcut: 9,920 preserves the alpha.12 room storage budget, revisit if 128-instance rooms regularly reach it.
+export const MAX_ROOM_FALLBACK_CLAIMS = 9_920;
 const REFILL_PREKEYS = 20;
 const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (
   owner INTEGER NOT NULL, key_id TEXT NOT NULL, record TEXT NOT NULL,

@@ -18,10 +18,11 @@ const CONTEXT = 'asm/v1/directory';
 const REFRESH_CONTEXT = 'asm/v1/directory-refresh';
 const DAY = 86400;
 export const MAX_DIRECTORY_INSTANCES = MAX_RECIPIENTS + 1;
-export const MAX_DIRECTORY_AGENTS = 16;
+export const MAX_DIRECTORY_AGENTS = 64;
+export const MAX_DIRECTORY_RECORDS = 256;
 const LEGACY_CERTIFICATE_LIMIT = 80;
 const RETAINED_CERTIFICATE_LIMIT = 5 * MAX_DIRECTORY_INSTANCES;
-const DIRECTORY_WIRE_LIMIT = 2 * 1024 * 1024;
+export const DIRECTORY_WIRE_LIMIT = 8 * 1024 * 1024;
 const HISTORY_WINDOW = MAX_HISTORICAL_AGE + 2 * CLOCK_SKEW;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Enrollment = { proof: Proof; enrolledAt: number };
@@ -82,7 +83,7 @@ function directoryBody(directory: Directory): Body {
     decodeField(signature, ML_DSA_SIGNATURE_BYTES);
     delegation = { version: baseVersion, list: baseList as string, signature: signature as string };
   }
-  if (version < 1 || !Array.isArray(certificates) || certificates.length < 1 || certificates.length > MAX_DIRECTORY_INSTANCES
+  if (version < 1 || !Array.isArray(certificates) || certificates.length < 1 || certificates.length > MAX_DIRECTORY_RECORDS
     || certificates.some((member) => !Array.isArray(member) || member.length < 1)) {
     throw new Error('Invalid directory revision or membership history');
   }
@@ -115,7 +116,7 @@ function directoryBody(directory: Directory): Body {
     for (const id of quarantined) decodeField(id, 16);
   }
   if (hasRevokedAgents) {
-    if (version === 1 || !Array.isArray(revokedAgents) || !revokedAgents.length || revokedAgents.length > MAX_DIRECTORY_AGENTS) {
+    if (version === 1 || !Array.isArray(revokedAgents) || !revokedAgents.length || revokedAgents.length > MAX_DIRECTORY_RECORDS) {
       throw new Error('Invalid directory revoked agent list');
     }
     for (const id of revokedAgents) decodeField(id, 16);
@@ -166,8 +167,8 @@ function directoryBody(directory: Directory): Body {
 function requireDirectorySize(directory: Directory, bodyBytes: number, data: Body): void {
   const encoded = (bytes: number) => Math.ceil(bytes * 4 / 3);
   // Reserve the revocation entries, wrapper, and duplicate certificate in a renewal document.
-  const listReserve = encoded(ML_DSA_SIGNATURE_BYTES + 81 + 16 * MAX_DIRECTORY_INSTANCES + 24 * RETAINED_CERTIFICATE_LIMIT);
-  const idReserve = 25 * (MAX_DIRECTORY_INSTANCES + MAX_DIRECTORY_AGENTS
+  const listReserve = encoded(ML_DSA_SIGNATURE_BYTES + 81 + 16 * MAX_DIRECTORY_RECORDS + 24 * RETAINED_CERTIFICATE_LIMIT);
+  const idReserve = 25 * (MAX_DIRECTORY_INSTANCES + MAX_DIRECTORY_RECORDS
     - (data.quarantined?.length ?? 0) - (data.revokedAgents?.length ?? 0));
   const refreshReserve = data.refresh ? 0 : Math.max(listReserve, data.list.length) + encoded(ML_DSA_SIGNATURE_BYTES) + 64;
   const size = encoded(bodyBytes + Math.max(0, listReserve - data.list.length) + idReserve + refreshReserve)
@@ -201,11 +202,11 @@ function compactableEnd(history: string[], now: number, replacingLatest = false)
 export function requireDirectoryCertificateCapacity(directory: Directory, required = 1, now?: number): void {
   requireInteger(required);
   if (now !== undefined) requireInteger(now);
-  const { certificates, checkpoint } = directoryBody(directory);
+  const { certificates } = directoryBody(directory);
   const compactable = now === undefined ? 0
     : certificates.reduce((total, history) => total + compactableEnd(history, now) - 1, 0);
   requireCertificateCapacity(certificateCount(certificates) - compactable,
-    checkpoint || compactable ? RETAINED_CERTIFICATE_LIMIT : LEGACY_CERTIFICATE_LIMIT, required, required > 1);
+    RETAINED_CERTIFICATE_LIMIT, required, required > 1);
 }
 
 export function directoryVersion(directory: Directory): number {
@@ -262,6 +263,12 @@ export async function adminRotationSerial(room: string, previousAdmin: string, p
 
 export function directoryMembers(directory: Directory) {
   return roster(directoryBody(directory), readRoomManifest(directory.manifest).data);
+}
+
+// Invitation preflight on saved directories only. Verification counts actual matching denials.
+export function directoryInstanceCount(directory: Directory): number {
+  const { certificates, list } = directoryBody(directory);
+  return certificates.length - revocationInterval(decode(list)).instanceCount;
 }
 
 export function directoryRevokedAgents(directory: Directory): readonly string[] {
@@ -545,7 +552,6 @@ export async function verifyDirectory(
     } else {
       if (agentKinds.has(agentId)) throw new Error('Cannot name an existing agent');
       if (names.has(name)) throw new Error('Agent name is already registered');
-      if (agentKinds.size === MAX_DIRECTORY_AGENTS) throw new Error('Directory agent roster is full');
       agentKinds.set(agentId, kind);
       names.add(name);
     }
@@ -634,6 +640,11 @@ export async function verifyDirectory(
   if (revokedAgentIds && (orderedRevoked.length !== revokedAgentIds.length
     || orderedRevoked.some((id, index) => id !== revokedAgentIds[index]))) {
     throw new Error('Invalid directory revoked agent membership or order');
+  }
+  if (agentKinds.size - revokedAgents.size > MAX_DIRECTORY_AGENTS) throw new Error('Directory agent roster is full');
+  for (const id of denied) if (!instanceIds.has(id)) throw new Error('Directory denied an unknown instance');
+  if (members.length - denied.size > MAX_DIRECTORY_INSTANCES) {
+    throw new Error('Directory instance roster is full');
   }
   if (quarantined) {
     if (quarantined.some((id) => denied.has(id))) throw new Error('Directory quarantines a denied instance');
@@ -794,7 +805,7 @@ export async function reviseDirectory(
   }
   if (rotateAdmin && authority.adminCert === undefined) throw new Error('Admin rotation requires a replacement certificate');
   if ((action === 'enroll') !== (enrollment !== undefined)) throw new TypeError('Directory enrollment requires a proof');
-  if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_INSTANCES) throw new Error('Directory instance roster is full');
+  if (action === 'enroll' && body.certificates.length === MAX_DIRECTORY_RECORDS) throw new Error('Directory enrollment history is full');
   const proof = enrollment === undefined ? undefined : requireProof(enrollment);
   if (proof?.grant.name !== undefined) requireAgentName(proof.grant.name);
   if (proof && now >= proof.grant.expiresAt) throw new Error('Enrollment grant has expired');
@@ -877,7 +888,7 @@ export async function reviseDirectory(
     if (renewals.size || proof) {
       const retained = certificateCount(body.certificates);
       const required = (proof ? 1 : renewals.size) + reservedEnrollments;
-      if (renewals.size && retained + required > LEGACY_CERTIFICATE_LIMIT) {
+      if (retained + required > LEGACY_CERTIFICATE_LIMIT) {
         body.checkpoint ??= body.certificates.map(() => []);
       }
       requireCertificateCapacity(retained, body.checkpoint ? RETAINED_CERTIFICATE_LIMIT : LEGACY_CERTIFICATE_LIMIT,
