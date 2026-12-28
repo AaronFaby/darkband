@@ -27,7 +27,7 @@ certificate, organization fingerprint and relay. The relay authorizes
 signed requests from the approved instance. Unlocking a local vault alone
 cannot grant room membership.
 
-After alpha.12, if the browser returns no public key and reports ES256
+In alpha.13 and later, if the browser returns no public key and reports ES256
 (`-7`) or an unknown algorithm (`0`), Darkband reads the credential key
 from the registration attestation. The key must explicitly specify ES256
 on P-256 and pass the same origin, challenge and credential ID checks.

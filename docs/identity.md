@@ -129,7 +129,7 @@ The first and most recent certificates for each instance stay in the directory. 
 
 Clients compare this history against their last accepted snapshot, even if they missed several renewals. A newly compacted record must match the digest, serial and dates of the saved certificate. Previously accepted checkpoint entries remain unchanged. The verifier checks ordering and serial uniqueness across both forms. An entry cannot stand in for a full certificate during message verification.
 
-The original format holds up to 80 full certificates. Alpha.12 allows up to 160 with a checkpoint. Current working builds allow up to 1,280 full certificates with a checkpoint. This shared ceiling budgets five full certificates for each of the 256 lifetime enrollment records, including revoked instances. Enrollment or renewal can start a checkpoint with empty arrays when full certificate records exceed 80 before any age out.
+The original format holds up to 80 full certificates. Alpha.12 allows up to 160 with a checkpoint. Alpha.13 allows up to 1,280 full certificates with a checkpoint. This shared ceiling budgets five full certificates for each of the 256 lifetime enrollment records, including revoked instances. Enrollment or renewal can start a checkpoint with empty arrays when full certificate records exceed 80 before any age out.
 
 The [16 MiB encoded directory limit](hosted-relay.md#organization-capacity) also reserves space for revocation, delegated refresh and renewal documents. Both full certificates and compact entries count toward this byte limit.
 

@@ -241,7 +241,7 @@ Removing a member therefore needs no group rekey: the sender simply stops sealin
 6. Offline instances later pull: first the inbox pointers from the agent Durable Object, then envelopes from each room by sequence-number cursor.
 7. Recipients verify everything themselves: the chain, the signature, membership at the stated epoch, and replay. Only then do they decrypt.
 
-**Scale path to MLS.** The first milestone supported up to 31 recipient instances per envelope. Working builds after alpha.12 raise the limit to 127 recipients using the same per-recipient sealing. Larger rooms remain a goal for MLS (RFC 9420) once its PQ ciphersuites are final and have implementations outside feature flags.
+**Scale path to MLS.** The first milestone supported up to 31 recipient instances per envelope. Alpha.13 raises the limit to 127 recipients using the same per-recipient sealing. Larger rooms remain a goal for MLS (RFC 9420) once its PQ ciphersuites are final and have implementations outside feature flags.
 
 The design is already shaped for that move:
 

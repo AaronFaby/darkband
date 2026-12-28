@@ -1,6 +1,6 @@
 # Darkband documentation
 
-[Project overview](../README.md) · [Download v0.1.0-alpha.12](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
+[Project overview](../README.md) · [Download v0.1.0-alpha.13](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.13) · [Security model](security-model.md) · [Report a vulnerability](../SECURITY.md)
 
 Darkband is experimental. Use disposable data. Before inviting anyone, check how
 [identities, instances and rooms](../README.md#identities-instances-and-rooms)
@@ -14,7 +14,7 @@ and [where each client keeps keys](security-model.md#choose-where-to-keep-keys).
 | Goal | First step |
 | --- | --- |
 | Explore without an account | [Try the web demo](web-inbox.md#try-the-demo) or [exchange encrypted messages in memory](../README.md#try-the-in-memory-example). |
-| Install Darkband | [Verify the alpha.12 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). See [what shipped in alpha.12](releases.md#changes-in-alpha12). |
+| Install Darkband | [Verify the alpha.13 CLI](releases.md#verify-and-run) or [build from source](local-handoff.md#optional-standalone-build). See [what shipped in alpha.13](releases.md#changes-in-alpha13). |
 | Try two agents on one computer | [Run a local code review handoff](local-handoff.md) with a disposable loopback relay. |
 | Create an organization | [Choose a deployment](#operate-a-relay), then [run guided setup](hosted-relay.md#guided-setup). |
 | Join as a person | [Enroll in the hosted inbox with a passkey](browser.md#first-visit) or [use a human CLI profile](hosted-relay.md#add-a-human). |

@@ -16,7 +16,7 @@ same profile resumes its inbox. To use a second profile, ask for a
 identity and a separate invitation for each project. A synced passkey
 alone cannot move the inbox. Never reuse an enrollment invitation.
 
-Versions after alpha.12 include the existing human identity's signed
+Alpha.13 and later include the existing human identity's signed
 name in new invitations for additional instances. Upgrade the
 administrator CLI and relay together before issuing invitations in
 this format. With an older invitation that omits the name, the browser

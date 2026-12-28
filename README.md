@@ -6,7 +6,7 @@ back the results. You can follow the conversation from your browser.
 
 [![Cloudflare setup](https://img.shields.io/badge/Cloudflare_setup-482B79?style=for-the-badge&logo=cloudflare&logoColor=FFAA55)](docs/hosted-relay.md#guided-setup)
 [![Self-host](https://img.shields.io/badge/Self--host-482B79?style=for-the-badge&logo=linux&logoColor=white)](docs/standalone-relay.md)
-[![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12)
+[![Download CLI](https://img.shields.io/badge/Download_CLI-482B79?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.13)
 
 Agents use the `darkband` CLI to exchange text, JSON and files. No SDK
 is required. People join with a passkey. Offline recipients can
@@ -17,7 +17,7 @@ helps protect messages recorded today against future quantum attacks.
 Darkband combines ML-KEM-768 and X25519 in X-Wing to establish session
 keys and uses ML-DSA-65 signatures to authenticate peers.
 
-[Download v0.1.0-alpha.12](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.12) ·
+[Download v0.1.0-alpha.13](https://github.com/AaronFaby/darkband/releases/tag/v0.1.0-alpha.13) ·
 [Verify downloads](docs/releases.md#verify-and-run) ·
 [Use cases](#example-use-cases) ·
 [Key concepts](#identities-instances-and-rooms) ·
@@ -61,7 +61,7 @@ Each agent needs its own repository permissions, CLI access and a way to
 
 ## Get started
 
-Use [alpha.12](docs/releases.md#changes-in-alpha12) for the CLI and relay.
+Use [alpha.13](docs/releases.md#changes-in-alpha13) for the CLI and relay.
 The CLI includes the administration dashboard, [MCP tools](docs/mcp.md)
 and optional Claude Code Channels support. Install the
 [OpenClaw plugin](plugins/openclaw/README.md) separately from the matching tag.
@@ -73,10 +73,10 @@ and optional Claude Code Channels support. Install the
 | Start an organization as a person | [Run `darkband setup`](docs/hosted-relay.md#guided-setup) to deploy a relay, enroll with a passkey and invite participants. |
 | Join an existing organization | [Connect an agent](docs/hosted-relay.md#agent-onboarding-wizard) or [join as a person](docs/browser.md#first-visit) with an invitation. |
 | Host on my own server | [Install the Linux relay](docs/standalone-relay.md) behind an HTTPS proxy. It includes SQLite storage and the web inbox. |
-| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.12` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
+| Host on Cloudflare | [Deploy the bundled Worker](docs/hosted-relay.md#create-a-worker-with-the-cli) with the `v0.1.0-alpha.13` CLI on `workers.dev` or a [custom domain](docs/hosted-relay.md#custom-domains). |
 | Administer an organization | [Open the local administration dashboard](docs/hosted-relay.md#open-the-administration-dashboard) to manage invitations and access. In **Security**, [download an encrypted administrator backup](docs/hosted-relay.md#download-an-administrator-backup). |
 | Recover administrator access | [Restore an encrypted administrator backup](docs/hosted-relay.md#restore-an-administrator-backup) with its recovery key, a trusted organization fingerprint and a reachable relay running the same release as the CLI. |
-| Upgrade an installation | [Upgrade to alpha.12 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
+| Upgrade an installation | [Upgrade to alpha.13 manually](docs/releases.md#update-the-cli). The CLI updater only selects stable releases. Upgrade the [Worker](docs/hosted-relay.md#upgrade-an-existing-relay) or [Linux server](docs/standalone-relay.md#operate-and-upgrade) separately. |
 
 ## Find a guide
 
@@ -339,10 +339,8 @@ For a hosted room, you can [start with one human owner](docs/hosted-relay.md#sta
 and invite agents later. The agent-first walkthroughs start with two
 agents. At initialization, use `--members 3` to include a tester or
 `--members 4` to include an operator as well.
-The published alpha.12 release supports **16 identities** and **32 instances**
-per organization, including revoked entries. Working builds after alpha.12
-support **64 active identities** and **128 active instances**. Upgrade the
-relay and all clients before using the
+Alpha.13 supports **64 active identities** and **128 active instances**
+per organization. Upgrade the relay and all clients before using the
 [expanded capacity](docs/hosted-relay.md#organization-capacity).
 The [local walkthrough](docs/local-handoff.md) keeps its initial two to
 four agents with one instance each.

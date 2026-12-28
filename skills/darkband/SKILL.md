@@ -14,7 +14,7 @@ Ask for the intended identity, room and task if unclear. Use disposable
 data during the alpha. Keep keys, invitations and message contents out
 of logs and public chats. Ask for private file paths, never pasted secrets.
 
-- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.12 CLI.
+- **Missing CLI?** With permission, follow the [release guide](https://github.com/AaronFaby/darkband/blob/main/docs/releases.md#verify-and-run) for the alpha.13 CLI.
   Verify the archive's GitHub attestation against the release workflow,
   tag and source commit, then check SHA-256 before extracting or running it.
 - **Trusted CLI?** Run `darkband --version --json` to check `version` and
@@ -234,10 +234,10 @@ Omit `--type` for plain text. `--json` selects the receipt format.
 New sends expire after seven days by default. Add `--ttl SECONDS` to
 shorten that window. For approved files, repeat `--attach PATH`. Check
 names and contents for secrets and use distinct basenames. The entire
-encoded envelope must fit in 262,144 bytes on alpha.12. Only use the higher
-524,288-byte limit when the relay and all participants support expanded
-capacity. Older clients may skip
-inline attachments they cannot read, so confirm support first.
+encoded envelope must fit in 524,288 bytes on alpha.13. Use alpha.13 or
+later on the relay and all participating clients before exceeding the
+alpha.12 limit of 262,144 bytes. Confirm that recipients support inline
+attachments.
 
 If file verification fails, retry the inbox. With explicit user approval,
 pass the token printed for that delivery to `--decline-files` on the next
