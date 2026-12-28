@@ -20,7 +20,8 @@
     "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.config.json"
   },
   "dependencies": {
-    "@noble/post-quantum": "0.7.1"
+    "@noble/post-quantum": "0.7.1",
+    "cborg": "7.0.2"
   },
   "devDependencies": {
     "@cloudflare/config": "1.1.1",

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { es256Signature, sealedRecord, verifyAuthenticatorData } from '../web/native/vault.ts';
+import { encode } from 'cborg';
+import { registrationKey, es256Signature, sealedRecord, verifyAuthenticatorData } from '../web/native/vault.ts';
 
 const fromHex = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
 const relay = { hostname: 'relay.example', origin: 'https://relay.example:8443' };
@@ -119,4 +120,44 @@ test('browser vault records require a complete IV, authentication tag, and valid
     assert.throws(() => sealedRecord({ ...record, passkey: { ...passkey, ...metadata } }),
       /Invalid .*field|Invalid browser vault record|Unexpected local record fields/, field);
   }
+});
+
+test('Safari registration recovers only a matching, valid ES256 key from none attestation', async () => {
+  const { publicKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify', 'sign']);
+  const point = new Uint8Array(await crypto.subtle.exportKey('raw', publicKey));
+  const id = Uint8Array.of(4, 2);
+  const header = new Uint8Array(55 + id.length);
+  header.set(fromHex(rpHash));
+  header[32] = 0x45;
+  header[54] = id.length;
+  header.set(id, 55);
+  const cose = new Map<number, number | Uint8Array>([[1, 2], [3, -7], [-1, 1], [-2, point.slice(1, 33)], [-3, point.slice(33)]]);
+  const auth = (key = encode(cose)) => Uint8Array.of(...header, ...key);
+  const response = (authData = auth(), fmt = 'none', alg = 0, spki: ArrayBuffer | null = null) => ({
+    clientDataJSON: clientData('webauthn.create'),
+    attestationObject: Uint8Array.from(encode({ fmt, attStmt: {}, authData })).buffer,
+    getPublicKeyAlgorithm: () => alg, getPublicKey: () => spki,
+  } as AuthenticatorAttestationResponse);
+  const read = (r: AuthenticatorAttestationResponse) => registrationKey(r, id.buffer, challenge, relay);
+  const expected = new Uint8Array(await crypto.subtle.exportKey('spki', publicKey));
+  assert.deepEqual(await read(response()), expected);
+  await assert.rejects(read(response(auth(), 'packed')), /registration data/);
+  await assert.rejects(read(response(auth(), 'none', -257)), /unsupported algorithm/);
+  await assert.rejects(read(response(auth(), 'none', 0, expected.buffer)), /inconsistent/);
+  assert.deepEqual(await read(response(auth(), 'none', -7)), expected);
+  await assert.rejects(read(response(auth(encode(new Map(cose).set(3, -257))), 'none', -7)), /no valid ES256/);
+  await assert.rejects(read(response(auth().with(55, 1))), /expected passkey/);
+  await assert.rejects(read(response(auth().with(32, 0x41))), verificationError);
+  await assert.rejects(read(response(auth().with(0, 0))), verificationError);
+  for (const [label, value] of [[1, 3], [3, 0], [-1, 2], [-2, new Uint8Array(31)], [-3, new Uint8Array(32)]] as const) {
+    await assert.rejects(read(response(auth(encode(new Map(cose).set(label, value))))), /no valid ES256/);
+  }
+  const duplicateAlg = Uint8Array.of(0xa6, ...encode(cose).slice(1), 3, 0x26);
+  await assert.rejects(read(response(auth(duplicateAlg))), /no valid ES256/);
+  await assert.rejects(read(response(auth().slice(0, -1))), /no valid ES256/);
+  await assert.rejects(read(response(new Uint8Array(16_385))), /registration data/);
+  await assert.rejects(read(response(Uint8Array.of(...auth(), 0xa0))), /no valid ES256/);
+  header[32] |= 0x80;
+  await assert.rejects(read(response()), /no valid ES256/);
+  assert.deepEqual(await read(response(Uint8Array.of(...auth(), 0xa0))), expected);
 });

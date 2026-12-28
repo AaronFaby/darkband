@@ -72,8 +72,9 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
   const substituted = tap.join('\n').replace(missing, 'MCP unrelated test');
   // Run the workflow's real tar commands with stand-ins for the toolchain and executables.
   const setup = `
-    mkdir -p dist relay scripts test-vectors bin
+    mkdir -p dist relay scripts test-vectors bin node_modules/cborg
     touch dist/darkband LICENSE relay/darkband-relay.service scripts/verify-release.sh test-vectors/NOTICE
+    echo 'cborg license fixture' > node_modules/cborg/LICENSE
     for package in ciphers curves hashes post-quantum; do
       mkdir -p "node_modules/@noble/$package"
       touch "node_modules/@noble/$package/LICENSE"
@@ -111,6 +112,8 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const cli = `darkband-${suffix}`;
     const relay = `darkband-relay-${suffix}`;
     assert.deepEqual(readdirSync(dir).sort(), linux ? [relay, cli] : [cli]);
+    const cborgLicense = execFileSync('tar', ['-xOf', join(dir, cli), 'licenses/cborg.txt'], { encoding: 'utf8' });
+    assert.equal(cborgLicense, 'cborg license fixture\n', platform);
     const inventoryScript = inventory.replace('${{ matrix.relay }}', String(linux))
       .replace('${{ matrix.platform }}', platform);
     const inventoryArgs = ['-eo', 'pipefail', '-c', inventoryScript];
@@ -129,6 +132,7 @@ test('release packaging includes the standalone relay only on Linux', { skip: pr
     const members = execFileSync('tar', ['-tzf', join(dir, relay)], { encoding: 'utf8' }).trim().split('\n');
     assert.deepEqual(members.sort(), [
       'dist/darkband-relay', 'relay/darkband-relay.service', 'LICENSE', 'WORKERD-NOTICE.txt', 'licenses/',
+      'licenses/cborg.txt',
       ...['ciphers', 'curves', 'hashes', 'post-quantum'].map(name => `licenses/noble-${name}.txt`),
     ].sort());
     const notice = execFileSync('tar', ['-xOf', join(dir, relay), 'WORKERD-NOTICE.txt'], { encoding: 'utf8' });

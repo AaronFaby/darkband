@@ -13,7 +13,8 @@ import { buildWorkerOutput } from '../scripts/worker-output.ts';
 import { base64url, parseEnvelopes } from '../src/crypto/pairwise-wire.ts';
 import { certificateMetadata } from '../src/crypto/identity.ts';
 import { directoryCertificate, directoryMembers, reviseDirectory } from '../src/directory.ts';
-import { prove } from '../src/local.ts';
+import { invite as signInvite } from '../src/enrollment.ts';
+import { decode, prove } from '../src/local.ts';
 import { membershipId } from '../src/membership.ts';
 import { PRESENCE_SECONDS } from '../src/presence.ts';
 import { eventually, initializedMasterPin, startWorkerd, workspace } from './fixtures/hosted-cli.mjs';
@@ -517,9 +518,25 @@ async function hostedBrowser(t, policy) {
   const { authenticatorId } = await authenticator(true);
   await observeAssertion('cancel');
   await invite(pin);
+  if (policy === 'persistent') {
+    await page.evaluate(() => {
+      const create = navigator.credentials.create;
+      navigator.credentials.create = async (options) => {
+        navigator.credentials.create = create;
+        const credential = await create.call(navigator.credentials, options);
+        // Preserve the real attestationObject while simulating the iOS convenience methods.
+        credential.response.getPublicKeyAlgorithm = () => 0;
+        credential.response.getPublicKey = () => null;
+        credential.response.getAuthenticatorData = () => new ArrayBuffer(0);
+        window.usedIOSPasskeyResponse = true;
+        return credential;
+      };
+    });
+  }
   await page.locator('#create-passkey').click();
   await page.locator('#verify-passkey').click();
   await page.getByText('Passkey verification was canceled or timed out').waitFor();
+  if (policy === 'persistent') assert.equal(await page.evaluate(() => window.usedIOSPasskeyResponse), true);
   assert.deepEqual(posts, []);
   await page.locator('#verify-passkey').click();
   const fingerprintLabel = page.locator('#enrollment-fingerprint');
@@ -637,6 +654,28 @@ async function hostedBrowser(t, policy) {
     await tasks.getByRole('button', task).waitFor();
 
     assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
+
+    const siblingFile = 'grants/alice-sibling.json';
+    const siblingId = (await cli([...admin, 'instance', 'invite', 'alice', '--out', siblingFile])).trim();
+    const { grant, adminCert } = JSON.parse(await readFile(join(cwd, siblingFile), 'utf8'));
+    const legacy = signInvite(grant, decode(meta('admin', 'hosted:admin').adminSeed), adminCert);
+    const secondDevice = await browser.newContext({ ignoreHTTPSErrors: true });
+    t.after(() => secondDevice.close());
+    const review = await secondDevice.newPage();
+    review.setDefaultTimeout(15_000);
+    await review.goto(`${origin}/web/`);
+    for (const [file, label] of [
+      [join(cwd, siblingFile), 'alice · Human'],
+      [{ name: 'legacy.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(legacy)) }, 'Additional device · Human'],
+    ]) {
+      await review.locator('#invite-file').setInputFiles(file);
+      await review.locator('#org-fingerprint').fill(pin);
+      await review.locator('#review-invitation').click();
+      await review.locator('#create-passkey').waitFor();
+      assert.equal(await review.locator('#invitation-name').textContent(), label);
+      assert.equal(await review.locator('#invitation-instance').textContent(), siblingId);
+      await review.locator('#cancel-invitation').click();
+    }
     return;
   }
   await page.evaluate(() => {

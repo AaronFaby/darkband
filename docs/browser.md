@@ -16,6 +16,12 @@ same profile resumes its inbox. To use a second profile, ask for a
 identity and a separate invitation for each project. A synced passkey
 alone cannot move the inbox. Never reuse an enrollment invitation.
 
+Versions after alpha.12 include the existing human identity's signed
+name in new invitations for additional instances. Upgrade the
+administrator CLI and relay together before issuing invitations in
+this format. With an older invitation that omits the name, the browser
+shows **Additional device** and displays the instance ID separately.
+
 To view an existing CLI instance's inbox, use the
 [local web inbox](web-inbox.md). It uses that instance's keys and
 delivery positions.
@@ -47,6 +53,8 @@ invitation file alone is insufficient.*
    is canceled or times out, stay on the same screen and select
    **Verify passkey** again to reuse the passkey you just created. Reloading or
    closing the tab before verification completes clears the pending step.
+   Your passkey provider may still show the saved passkey. Check for a
+   pending request in Darkband to confirm that enrollment was submitted.
    If your provider lacks PRF support, use a compatible provider or the
    CLI enrollment path with an unused invitation.
    There is no password fallback.
