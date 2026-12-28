@@ -23,9 +23,9 @@ ad hoc and has no Apple notarization.
 ## Changes in alpha.13
 
 - **Safari passkey enrollment.** The hosted inbox can enroll when Safari
-  returns the ES256 public key only inside the attestation.
-  New invitations for additional human devices show the signed identity
-  name. [Browser enrollment](browser.md#first-visit) · [PR #144](https://github.com/AaronFaby/darkband/pull/144)
+  returns the ES256 public key only in the [registration attestation](browser-key-custody.md#where-the-keys-live).
+  New invitations for additional human devices show the
+  [signed identity name](browser.md). [PR #144](https://github.com/AaronFaby/darkband/pull/144)
 - **Device names and room members.** Administrators can name devices in the
   local dashboard. The inbox lists each identity once and lets members
   expand it to see its instances. [Administration dashboard](hosted-relay.md#open-the-administration-dashboard) · [PR #145](https://github.com/AaronFaby/darkband/pull/145)
@@ -317,8 +317,8 @@ Keep the previous executable and existing state directories.
    their existing passkey. For OpenClaw, install the plugin from the same
    tag as the CLI and restart the Gateway. Keep one inbox reader per profile.
 
-Alpha.13 uses compatibility generation `1`. When running mixed versions,
-stay within the [limits of the oldest release in use](hosted-relay.md#organization-capacity).
+Alpha.11 through alpha.13 clients use compatibility generation `1` and can
+exchange messages within the [limits of the oldest release in use](hosted-relay.md#organization-capacity).
 Before using expanded capacity, upgrade the relay, all clients, and the
 administrator and signer tools to alpha.13. Upgrade the administrator CLI
 and relay together before issuing [additional-device invitations with signed human names](browser.md).
