@@ -100,6 +100,7 @@ export function createView(handlers) {
     const label = element('label', '', 'Device name');
     const input = element('input');
     input.value = name ?? '';
+    input.maxLength = 48;
     input.autocomplete = 'off';
     input.dir = 'auto';
     input.dataset.control = 'write';

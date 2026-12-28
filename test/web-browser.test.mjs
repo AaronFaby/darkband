@@ -1692,6 +1692,10 @@ test('mobile room details keeps member lookup usable through verified refreshes'
   await query.fill(self.name);
   await sheet.getByText('2 of 8 shown').waitFor();
   assert.equal(await sheet.locator('#room-members > li:visible').count(), 2);
+  for (const member of [self, additionalMembers[1]]) {
+    const label = sheet.locator(`#room-members > li[data-identity="${member.agent}"] strong`);
+    assert.equal(await label.textContent(), `${member.name} · ${member.agent.slice(-8)}`);
+  }
   const devices = sheet.locator('#room-members details');
   const summary = devices.locator('summary');
   assert.equal(await devices.count(), 1);
@@ -1726,6 +1730,11 @@ test('mobile room details keeps member lookup usable through verified refreshes'
   await query.fill(self.id.slice(-8));
   await sheet.getByRole('button', { name: `Copy instance ID for ${self.name}`, exact: true }).waitFor();
   assert.equal(await sheet.locator('#details-content').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  // Seven devices across six identities no longer need a search box.
+  additionalMembers[0] = { ...self, id: additionalMembers[0].id };
+  await refresh.click();
+  await query.waitFor({ state: 'detached' });
+  assert.equal(await sheet.locator('#room-members > li').count(), 6);
   await page.keyboard.press('Escape');
   await sheet.waitFor({ state: 'hidden' });
   assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
@@ -3609,6 +3618,7 @@ test('local administrator verifies a new agent without exposing signing authorit
   const device = page.locator('#member-list .instance').filter({ hasText: grant.instanceId });
   await device.locator('summary').click();
   const nickname = 'Studio <Mini>';
+  assert.equal(await device.getByLabel('Device name').evaluate(input => input.maxLength), 48);
   await device.getByLabel('Device name').fill(nickname);
   await device.getByRole('button', { name: 'Save name' }).click();
   await device.locator('summary', { hasText: nickname }).waitFor();

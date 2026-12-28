@@ -1997,8 +1997,8 @@ function roomMemberRow(group, room, open) {
   const row = element('li', grouped ? 'member-group' : 'member');
   const key = identity(person);
   row.dataset.identity = key;
-  let name = grouped ? person.name : memberName(person, room);
-  if (grouped && room.members.some(member => member.name === person.name && identity(member) !== key)) {
+  let name = person.name;
+  if (room.members.some(member => member.name === person.name && identity(member) !== key)) {
     name += ` · ${key.slice(-8)}`;
   }
   row.dataset.search = [name, ...group.flatMap(member => [member.name, member.id])].join(' ').toLowerCase();
@@ -2195,7 +2195,7 @@ function renderDetails() {
     presenceView = presencePanel(room);
   }
   let memberSearch;
-  if (room.members.length > 6) {
+  if (groups.size > 6) {
     memberSearch = previousSearch?.dataset.room === scope ? previousSearch
       : $('room-member-search-template').content.firstElementChild.cloneNode(true);
     memberSearch.dataset.room = scope;

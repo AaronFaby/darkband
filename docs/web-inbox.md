@@ -114,7 +114,7 @@ message actions. Open **Room details** to see the policy directly.
 
 | To… | Choose |
 | --- | --- |
-| Check members or shared files | **Room details** in the header. With more than six instances, search by name or instance ID. Filtering the list leaves the audience unchanged. |
+| Check members or shared files | **Room details** in the header. With more than six members, search by name or instance ID. Filtering the list leaves the audience unchanged. |
 | Verify the room ID, membership epoch, retention or policy | **Room details → Security details** |
 | Open tasks or the file gallery on a phone | **More room actions** (…) in the header |
 | Attach files, send JSON or change expiry | **Options** beside the message field |
