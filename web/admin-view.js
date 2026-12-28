@@ -81,16 +81,51 @@ export function createView(handlers) {
 
   function instanceDetails(instance) {
     const entry = element('details', 'instance');
+    entry.dataset.instance = instance.instance_id;
     const summary = element('summary');
     const status = instance.quarantined && instance.status === 'active' ? 'quarantined' : instance.status;
-    summary.append(element('code', 'item-code', instance.instance_id), element('span',
+    const id = element('code', 'item-code', instance.instance_id);
+    const name = instance.deviceName;
+    summary.append(name ? element('bdi', 'device-name', name) : id, element('span',
       'badge ' + (status === 'active' ? 'good' : status === 'revoked' ? 'bad' : 'warn'), status),
     element('span', 'badge', hosting(instance.co_hosted)));
+    if (name) summary.append(id);
     entry.append(summary);
     const facts = element('div', 'inline-facts');
     facts.append(labeledCode('Key fingerprint', instance.fingerprint));
     if (data.policy !== 'persistent') facts.append(element('p', 'compact-label', 'Certificate expires ' + date(instance.expiresAt)));
     entry.append(facts);
+
+    const form = element('form', 'device-name-form row');
+    const label = element('label', '', 'Device name');
+    const input = element('input');
+    input.value = name ?? '';
+    input.autocomplete = 'off';
+    input.dir = 'auto';
+    input.dataset.control = 'write';
+    const submit = button('Save name', null, 'secondary', true);
+    submit.type = 'submit';
+    label.append(input);
+    form.append(label, submit);
+    async function saveName(value) {
+      if (working || data.blocked) return;
+      await handlers.deviceName(instance.instance_id, value);
+      if ($('members').hidden || document.activeElement !== document.body) return;
+      const updated = $('member-list').querySelector(`[data-instance="${CSS.escape(instance.instance_id)}"] summary`);
+      (updated ?? $('member-search')).focus();
+    }
+    input.oninput = () => input.setCustomValidity('');
+    form.onsubmit = event => {
+      event.preventDefault();
+      const raw = input.value;
+      const value = raw.trim().normalize('NFC');
+      const valid = value.length <= 48 && raw.isWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw);
+      input.setCustomValidity(valid ? '' : 'Use up to 48 characters without control characters or line breaks.');
+      if (input.reportValidity()) void saveName(value);
+    };
+    if (name) form.append(button('Clear name', () => saveName(''), 'text-button', true));
+    entry.append(form);
+
     if (instance.status !== 'revoked') {
       const controls = element('div', 'row');
       if (instance.status === 'active') {
@@ -114,14 +149,15 @@ export function createView(handlers) {
 
   function renderMembers() {
     if (!data) return;
-    const query = $('member-search').value.trim().toLowerCase();
+    const query = $('member-search').value.trim().normalize('NFC').toLowerCase();
     const status = $('member-status').value;
+    const expanded = new Set(Array.from($('member-list').querySelectorAll('.instance[open]'), entry => entry.dataset.instance));
     const rows = [];
     for (const group of identities()) {
       const first = group[0];
       const visible = group.filter(instance =>
         (!status || (status === 'quarantined' ? instance.quarantined && instance.status === 'active' : instance.status === status))
-        && [instance.role, instance.agent_id, instance.instance_id].some(value => value.toLowerCase().includes(query)));
+        && [instance.role, instance.agent_id, instance.instance_id, instance.deviceName].some(value => value?.toLowerCase().includes(query)));
       if (!visible.length) continue;
       const card = element('article', 'panel member');
       const head = element('header', 'item-heading member-heading');
@@ -133,7 +169,11 @@ export function createView(handlers) {
         head.append(button('Revoke identity', () => handlers.change('revoke-agent', first.agent_id), 'danger', true));
       }
       const list = element('div', 'instance-list');
-      list.append(...visible.map(instanceDetails));
+      list.append(...visible.map(instance => {
+        const entry = instanceDetails(instance);
+        entry.open = expanded.has(instance.instance_id);
+        return entry;
+      }));
       card.append(head, labeledCode('Identity ID', first.agent_id), list);
       rows.push(card);
     }

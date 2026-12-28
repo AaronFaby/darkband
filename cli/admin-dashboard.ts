@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { requireAgentName } from '../src/local.ts';
 import { downloadBackup } from './backup.ts';
 import { approveEnrollment, changeDashboardAccess, createInvitation, currentDashboard, dashboardInvite,
-  dashboardRoster, denyEnrollment } from './hosted-admin.ts';
+  dashboardRoster, denyEnrollment, saveDeviceName } from './hosted-admin.ts';
 import { responseJSON } from './http.ts';
 import { compatibility, isReleaseVersion, version } from './version.ts';
 import { WebClientError } from './web-client.ts';
@@ -47,6 +47,18 @@ export function dashboardClient(db: DatabaseSync, organization: { relay: string;
       return true;
     }
     guard();
+    if (action === 'device-name') {
+      if (count !== 3 || typeof instance !== 'string' || typeof name !== 'string') throw invalid;
+      const entry = view.instances.find(item => item.instance_id === instance);
+      if (!entry) throw stale;
+      const label = name.trim().normalize('NFC');
+      if (label.length > 48 || !name.isWellFormed() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) {
+        throw new WebClientError('Use up to 48 characters without control characters or line breaks.');
+      }
+      reviewed = undefined;
+      if (!saveDeviceName(db, instance, label, entry.deviceName, guard)) throw stale;
+      return { ok: true };
+    }
     if (action === 'backup') {
       if (count !== 1) throw invalid;
       return downloadBackup(db, directory, guard);

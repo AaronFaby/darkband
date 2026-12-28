@@ -1042,6 +1042,25 @@ function dashboardBlock(db: DatabaseSync, directory: Directory) {
   return null;
 }
 
+// Local annotations stay outside the signed directory and portable backups.
+const deviceNamesKey = 'dashboard:device-names';
+
+function deviceNames(db: DatabaseSync) {
+  return metadata<Record<string, string>>(db, deviceNamesKey) ?? {};
+}
+
+export function saveDeviceName(db: DatabaseSync, instance: string, name: string, previous: string | undefined, guard: () => void) {
+  return transaction(db, () => {
+    guard();
+    const names = deviceNames(db);
+    if (names[instance] !== previous) return false;
+    if (name) names[instance] = name;
+    else delete names[instance];
+    setMetadata(db, deviceNamesKey, names);
+    return true;
+  });
+}
+
 export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
   const admin = requireAdmin(db);
   const { directory, instances, room, agents, due } = await organizationRoster(db, wantedDirectory(db));
@@ -1072,6 +1091,7 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
       expiresAt: grant.expiresAt, ready,
     });
   }
+  const names = deviceNames(db);
   return { directory, fingerprints, view: {
     relay: admin.relay, masterHash: admin.masterHash, revision: directoryVersion(directory),
     allowCoHosted: !!admin.allowCoHosted, allowHumans: !!admin.allowHumans, humanFirst: !!admin.invites[0]?.owner,
@@ -1079,6 +1099,7 @@ export async function dashboardRoster(db: DatabaseSync, active: () => boolean) {
     adminExpiresAt: deadlines.admin, signerExpiresAt: deadlines.signer, listExpiresAt: deadlines.list, due,
     maxIdentities: MAX_DIRECTORY_AGENTS, maxInstances: MAX_DIRECTORY_INSTANCES,
     instances: instances.map((entry, index) => ({ ...entry, kind: entry.kind ?? 'agent',
+      deviceName: names[entry.instance_id],
       expiresAt: certificateMetadata(room.peers[index].chain.instance).expiresAt,
       identityRevoked: revoked.includes(entry.agent_id) })),
     invitations, blocked,

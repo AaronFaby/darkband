@@ -531,6 +531,7 @@ test('local administrator dashboard manages enrollment and membership without ex
   const proofs = new Map(initial.map(proof => [proof.grant.instanceId, proof]));
   const denied = new Set<string>();
   let published = 0;
+  let publicationRequests = 0;
   let relayUnavailable = false;
   let failPublication = false;
   let pendingError: string | undefined;
@@ -547,6 +548,7 @@ test('local administrator dashboard manages enrollment and membership without ex
     assert.ok(url.startsWith(relay + '/v1/hosted/'));
     const payload = JSON.parse(String(options?.body));
     if (url.endsWith('/publish')) {
+      publicationRequests++;
       if (failPublication) return Response.json({ error: 'private_relay_diagnostic' }, { status: 503 });
       published = directoryVersion(payload.directory as Directory);
       return Response.json({ ok: true, version: published });
@@ -622,6 +624,30 @@ test('local administrator dashboard manages enrollment and membership without ex
   assert.equal((await requestBackup()).status, 409);
   let view = await snapshot();
   assert.equal((await action('backup', { revision: published, key: 'chosen' })).status, 400);
+  const author = initial[0].grant.instanceId;
+  const nameInput = { revision: view.revision, instance: author };
+  const signedDirectory = metadata(db, directoryKey);
+  const priorPublications = publicationRequests;
+  assert.equal((await post(origin, 'device-name', launch, JSON.stringify({ ...nameInput, name: 'Laptop' }))).status, 401);
+  for (const name of [undefined, 7, 'x'.repeat(49), '🖥'.repeat(25), 'Desk\nTop', 'Desk\u202eTop', '\ud800']) {
+    assert.equal((await action('device-name', { ...nameInput, name })).status, 400, JSON.stringify(name));
+  }
+  assert.equal((await action('device-name', { ...nameInput, instance: randomId(), name: 'Laptop' })).status, 409);
+  assert.equal((await action('device-name', { ...nameInput, revision: view.revision - 1, name: 'Laptop' })).status, 409);
+  assert.deepEqual(await success('device-name', { ...nameInput, name: '  Cafe\u0301 laptop  ' }), { ok: true });
+  view = await snapshot();
+  assert.deepEqual(view.instances.map((entry: { deviceName?: string }) => entry.deviceName), ['Café laptop', undefined]);
+  setMetadata(db, 'dashboard:device-names', { [author]: 'Renamed elsewhere' });
+  assert.equal((await action('device-name', { ...nameInput, name: 'Stale rename' })).status, 409);
+  view = await snapshot();
+  assert.equal(view.instances[0].deviceName, 'Renamed elsewhere');
+  const privateDeviceName = '🖥'.repeat(24);
+  assert.deepEqual(await success('device-name', { ...nameInput, name: privateDeviceName }), { ok: true });
+  view = await snapshot();
+  assert.equal(view.instances[0].deviceName, privateDeviceName);
+  const instanceList = spawnSync(process.execPath, ['cli/darkband.ts', 'instance', 'list', '--state-dir', path, '--json'], { encoding: 'utf8' });
+  assert.equal(instanceList.status, 0, instanceList.stderr);
+  assert.equal(JSON.parse(instanceList.stdout)[0].deviceName, undefined);
   const tty = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY');
   const lines: string[] = [];
   const write = process.stderr.write.bind(process.stderr);
@@ -665,6 +691,7 @@ test('local administrator dashboard manages enrollment and membership without ex
       cipher.setAuthTag(file.subarray(-16));
       const plaintext = Buffer.concat([cipher.update(file.subarray(offset, -16)), cipher.final()]).toString();
       assert.ok(!plaintext.includes(masterSeed) && !plaintext.includes(path));
+      assert.ok(!plaintext.includes(privateDeviceName));
       const { records } = JSON.parse(plaintext);
       using copy = openState(temporary(t));
       for (const [name, value] of Object.entries(records)) storeMetadata(copy, name, value);
@@ -718,7 +745,9 @@ test('local administrator dashboard manages enrollment and membership without ex
     close(t, other.server);
     const target = new URL(other.url);
     const session = JSON.parse((await post(target.origin, 'open', target.hash.slice(1))).body).token;
-    assert.equal((await post(target.origin, 'snapshot', session)).status, 200);
+    const reopened = await post(target.origin, 'snapshot', session);
+    assert.equal(reopened.status, 200, reopened.body);
+    assert.equal(JSON.parse(reopened.body).instances[0].deviceName, privateDeviceName);
     const encodeBuffer = Buffer.prototype.toString;
     const encoding = t.mock.method(Buffer.prototype, 'toString', function (this: Buffer, ...args: Parameters<typeof encodeBuffer>) {
       if (args[0] === 'base64' && this.indexOf('Darkband-admin-v1\n') === 0) {
@@ -755,7 +784,11 @@ test('local administrator dashboard manages enrollment and membership without ex
   assert.deepEqual(view.instances.map((instance: { role: string }) => instance.role), ['author', 'reviewer']);
   assert.deepEqual(view.invitations, []);
   assert.equal((await action('invite', { ...inviteOptions, output: path })).status, 400);
-  const author = initial[0].grant.instanceId;
+  assert.deepEqual(await success('device-name', { ...nameInput, name: '   ' }), { ok: true });
+  view = await snapshot();
+  assert.equal(view.instances[0].deviceName, undefined);
+  assert.deepEqual(metadata(db, directoryKey), signedDirectory);
+  assert.equal(publicationRequests, priorPublications);
   await setSenderQuarantine(db, author, 'quarantine');
   assert.equal(published, view.revision + 1);
   assert.equal((await action('backup', { revision: view.revision })).status, 409);
@@ -813,6 +846,11 @@ test('local administrator dashboard manages enrollment and membership without ex
   assert.notEqual(sibling.instanceId, human.instanceId);
 
   view = await snapshot();
+  await success('device-name', { revision: view.revision, instance: sibling.instanceId, name: 'Second browser' });
+  view = await snapshot();
+  const siblingNames = view.instances.filter((entry: { agent_id: string }) => entry.agent_id === human.agentId)
+    .map((entry: { instance_id: string; deviceName?: string }) => [entry.instance_id, entry.deviceName]);
+  assert.deepEqual(siblingNames, [[human.instanceId, undefined], [sibling.instanceId, 'Second browser']]);
   const { instance: cancel } = await success('invite', { ...inviteOptions, revision: view.revision });
   assert.equal((await action('deny', { revision: view.revision, instance: cancel })).status, 409);
   proofs.set(cancel, initial[0]);

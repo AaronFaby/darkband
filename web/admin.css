@@ -127,8 +127,12 @@ legend { padding: 0; margin-bottom: 13px; color: #f5f0fb; font-size: 18px; font-
 .instance { padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; background: #181520; }
 .instance summary { cursor: pointer; overflow-wrap: anywhere; padding-block: 4px; }
 .instance summary .badge { margin-left: 5px; }
+.instance summary .device-name { font-weight: 680; }
+.instance summary .device-name ~ code { display: block; margin-left: 1em; color: var(--muted); }
 .instance .row, .invitation .row { margin-top: 11px; }
 .instance .row button { font-size: 13px; }
+.device-name-form.row { align-items: end; }
+.device-name-form label { flex: 1 1 14rem; max-width: 24rem; }
 .inline-facts { display: grid; gap: 6px; }
 .approval-form { margin-top: 12px; display: grid; gap: 9px; }
 .approval-form input, #confirm-input { font: 13px/1.5 "SFMono-Regular", Consolas, monospace; }

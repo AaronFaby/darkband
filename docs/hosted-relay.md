@@ -773,10 +773,15 @@ in the terminal to stop the local dashboard.
   trusted channel. Enter that fingerprint to approve. Deny requests that
   should be rejected.
 - **Members and security** show identities, instances and certificate
-  status. Pause outgoing sends while investigating a problem, and resume
-  them when safe. Use revocation for a compromised key. Revoking an
-  instance affects that instance only. Revoking an identity retires all
-  its instances and prevents new enrollments under it.
+  status. In **Members**, expand an instance, enter a **Device name**,
+  and choose **Save name**. Use **Clear name** to remove it. You can
+  search by device name to find an instance of a shared identity. The
+  dashboard keeps names in the local administrator state directory and
+  leaves them out of the signed directory and CLI listings. Pause
+  outgoing sends while investigating a problem, and resume them when
+  safe. Use revocation for a compromised key. Revoking an instance
+  affects that instance only. Revoking an identity retires all its
+  instances and prevents new enrollments under it.
 
 The CLI keeps administrator signing keys in the local state directory.
 Locking the dashboard cannot undo a change committed for publication.
@@ -819,9 +824,9 @@ backup while you still have administrator access.
 The file contains administrator and revocation signing keys, the signed
 directory and its publication revision, original setup invitations and
 configuration. Of the invitations issued later, only active pending
-invitations are included. Keep a separate offline copy of `master.json`. Participant
-profiles, messages, attachments, relay storage and deployment secrets
-are outside the backup's scope.
+invitations are included. Keep a separate offline copy of `master.json`.
+Local device names, participant profiles, messages, attachments, relay
+storage and deployment secrets are outside the backup's scope.
 
 Offline verification checks the backup and recovery key. Use the recovery
 wizard to check the snapshot against the relay before activating it.

@@ -128,6 +128,12 @@ In a [project room](browser.md#join-a-project-room), use **Manage project**
 to find a member by name, identity ID or eligible instance ID.
 Only project administrators can change membership.
 
+On builds after alpha.12, **Room details → Members** lists each identity
+once. Click or tap a member with multiple devices to see each instance ID
+and copy it. The count includes each identity once even when messages go
+to several devices. Device names saved in the local administrator dashboard
+stay private to that dashboard.
+
 - Find a room with Ctrl+K or Command+K. Check its ID, retention and
   member instances in Room details. When a message arrives from an
   instance missing from the roster, the inbox refreshes the room list.

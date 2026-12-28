@@ -413,6 +413,16 @@ button.reply-quote:hover { background: #2d2242; }
 .room-members { list-style: none; padding: 0; margin: 4px 0 8px; }
 .room-members .member { padding-block: 8px; border-bottom: 1px solid var(--line-soft); }
 .room-members .member-label strong { white-space: normal; overflow-wrap: anywhere; }
+.member-group { border-bottom: 1px solid var(--line-soft); }
+.member-devices summary { cursor: pointer; list-style: none; }
+.member-devices summary::-webkit-details-marker { display: none; }
+.member-devices summary.member, .room-members .member-device { border-bottom: 0; }
+.member-device-count { color: var(--muted); font-size: var(--caption-size); white-space: nowrap; }
+.member-devices summary > .icon { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.member-devices:not([open]) summary > .icon { transform: rotate(-90deg); }
+.member-device-list { list-style: none; margin: 0 0 6px 14px; padding: 0 0 0 12px; border-left: 1px solid var(--line); }
+.room-members .member-device { border-top: 1px solid var(--line-soft); }
+.member-device code { color: var(--muted); font-size: var(--caption-size); overflow-wrap: anywhere; }
 .member-search { margin-block: 6px; }
 .member-search-status { color: var(--muted); font-size: var(--caption-size); margin-block: 6px; }
 .member-search-status:empty { margin: 0; }
@@ -610,6 +620,8 @@ dialog p { color: var(--body); font-size: 13px; line-height: 1.6; }
   :is(.mobile-rooms, .thread-actions .icon-button, #github-link, #room-create, #open-help, #lock-app, #close-settings, #close-details) { width: var(--touch-target); height: var(--touch-target); }
   .member-stack { justify-content: center; min-width: var(--touch-target); min-height: var(--touch-target); }
   .profile-settings-button, .mentions-toggle, #room-security-details summary { min-height: var(--touch-target); }
+  .member-devices :is(summary, .icon-button) { min-height: var(--touch-target); }
+  .member-devices .icon-button { min-width: var(--touch-target); }
 }
 @media (max-width: 600px) {
   :root { --header-height: 62px; }
