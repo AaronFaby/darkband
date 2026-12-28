@@ -1833,8 +1833,11 @@ In addition, each sender can hold up to ten live one-time prekey claims
 and ten live fallback prekey claims per recipient while awaiting accepted
 sends. A claim stops counting toward its per-recipient cap once the relay
 accepts its send or the key expires. The relay also caps retained fallback
-claims without an accepted send at 9,920 per room. Expired claims can still
-count toward this room-wide cap until the relay removes them. These caps
+claims without an accepted send at 9,920 per room. This keeps the alpha.12
+storage budget. In a room with 128 instances, the shared cap can throttle
+new fallback claims even when a sender is below its per-recipient limit.
+Expired claims can still count toward the shared cap until the relay
+removes them. These caps
 persist across restarts and rate-limit windows. To retry a send, use the
 original request ID with `--retry=ID` and the original input. This reuses
 any still-valid claims. When a claim leaves fewer than 20 one-time prekeys

@@ -4,7 +4,7 @@ import { first } from "./sql.mjs";
 
 export const MAX_PREKEYS = 100;
 export const MAX_OUTSTANDING_CLAIMS = 10;
-// Keep the room storage budget independent of roster growth.
+// shortcut: 9,920 preserves the alpha.12 room storage budget, revisit if 128-instance rooms regularly reach it.
 export const MAX_ROOM_FALLBACK_CLAIMS = 9_920;
 const REFILL_PREKEYS = 20;
 const prekeys = `CREATE TABLE IF NOT EXISTS prekeys (

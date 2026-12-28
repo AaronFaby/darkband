@@ -10,7 +10,8 @@ import { signPrekey } from '../src/crypto/prekey.ts';
 import { generateKeyPair, XWING_SUITE } from '../src/crypto/xwing.ts';
 import { adminRotationSerial, createDirectory, deliveryRoom, directoryAdmin, directoryBaseline, directoryCertificate,
   directoryDeadlines, directoryInstanceCount, directoryMembers, directoryPublicationVersion, directoryRevokedAgents, directoryRoom, directoryVersion,
-  eligibleRecipients, MAX_DIRECTORY_RECORDS, refreshDirectory, requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
+  eligibleRecipients, MAX_DIRECTORY_AGENTS, MAX_DIRECTORY_INSTANCES, MAX_DIRECTORY_RECORDS, refreshDirectory,
+  requireDirectoryCertificateCapacity, reviseDirectory, verifyDirectory,
   type Directory } from '../src/directory.ts';
 import { invite, verifyInvite } from '../src/enrollment.ts';
 import { decode, encode, issue, issueWithAdmin, verifyRoom, prove, readRoomManifest, relayOrigin, requireAgentName, requireGrant, type Grant, type Proof } from '../src/local.ts';
@@ -260,6 +261,62 @@ test('sibling roster is append-only and accepts only distinct proofs of an exist
     body.certificates = Array(MAX_DIRECTORY_RECORDS + 1).fill(body.certificates[0]);
   });
   assert.throws(() => directoryMembers(overflow), /membership history/);
+});
+
+// Sign one snapshot per boundary instead of re-verifying every intermediate roster.
+async function capacityRoster(count: number, retired: number) {
+  const initial = await fixture;
+  const { admin, signer } = readRoomManifest(initial.manifest).data;
+  const enrollments: { proof: Proof; enrolledAt: number }[] = [];
+  const certificates: string[][] = [];
+  const deniedInstanceIds = [];
+  const revokedSerials = [];
+  for (let i = grants.length; i < count; i++) {
+    const instanceId = crypto.getRandomValues(new Uint8Array(16));
+    const grant = { ...grants[0], instanceId: encode(instanceId), nonce: encode(instanceId),
+      ...(i < MAX_DIRECTORY_AGENTS ? { agentId: encode(instanceId), name: `agent-${i}` } : {}) };
+    const proof = prove(grant, crypto.getRandomValues(new Uint8Array(32)), now);
+    const certificate = await signInstance(decode(admin), seed(2), {
+      serial: instanceId, validFrom: now - CLOCK_SKEW, expiresAt: now + 29 * day, publicKey: decode(proof.publicKey),
+      agentId: decode(grant.agentId), instanceId, kind: 'agent', coHosted: false,
+    });
+    enrollments.push({ proof, enrolledAt: now });
+    certificates.push([encode(certificate)]);
+    if (i >= MAX_DIRECTORY_AGENTS && i < MAX_DIRECTORY_AGENTS + retired) {
+      deniedInstanceIds.push(instanceId);
+      revokedSerials.push(certificateMetadata(certificate));
+    }
+  }
+  const version = 1 + enrollments.length + retired;
+  const list = encode(await signRevocations(decode(signer), seed(3), {
+    sequence: version, issuedAt: now, nextUpdate: now + day, deniedInstanceIds, revokedSerials,
+  }));
+  return resign(initial, body => {
+    body.version = version;
+    body.list = list;
+    body.certificates.push(...certificates);
+    body.enrollments = enrollments;
+    if (retired) body.checkpoint = body.certificates.map(() => []);
+  });
+}
+
+test('retired instances free active slots but cannot extend full enrollment history', async () => {
+  const full = await capacityRoster(MAX_DIRECTORY_RECORDS, MAX_DIRECTORY_RECORDS - MAX_DIRECTORY_INSTANCES + 1);
+  await verifyDirectory(full, masterHash, now);
+  assert.equal(directoryMembers(full).length, MAX_DIRECTORY_RECORDS);
+  assert.equal(directoryInstanceCount(full), MAX_DIRECTORY_INSTANCES - 1);
+  await assert.rejects(reviseDirectory(full, authority, 'enroll', undefined, now, sibling(60)), /enrollment history is full/);
+});
+
+test('only revoking an identity frees its slot at the active identity limit', async () => {
+  const full = await capacityRoster(MAX_DIRECTORY_AGENTS, 0);
+  const proof = sibling(60, { ...grants[0], agentId: encode(id(60)), name: 'replacement' });
+  const enroll = (roster: Directory) => reviseDirectory(roster, authority, 'enroll', undefined, now, proof);
+  const inactive = await reviseDirectory(full, authority, 'revoke', 2, now);
+  await assert.rejects(enroll(inactive), /agent roster is full/);
+  const retired = await reviseDirectory(inactive, authority, 'revoke-agent', 2, now);
+  const replaced = await enroll(retired);
+  assert.equal(directoryMembers(replaced).at(-1)?.grant.agentId, proof.grant.agentId);
 });
 
 test('only delegated enrollment can name an agent and the first signed name remains bound to its new ID', async () => {
