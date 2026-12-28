@@ -142,6 +142,7 @@ const view = createView({
   deny: instance => run('deny', { instance }, 'Invitation denied.', {
     title: 'Deny invitation?', label: 'Deny', description: recipient(instance) + '. The recipient will need a new invitation.',
   }),
+  deviceName: (instance, name) => run('device-name', { instance, name }, name ? 'Device name saved.' : 'Device name cleared.'),
   change(action, id) {
     const identity = action === 'revoke-agent';
     const member = data.instances.find(entry => identity ? entry.agent_id === id : entry.instance_id === id);
@@ -151,8 +152,9 @@ const view = createView({
       revoke: ['Revoke instance', 'Permanently revokes this instance. Other instances of this identity are unaffected.'],
       'revoke-agent': ['Revoke identity', 'Permanently revokes every instance and prevents new enrollments for this identity.'],
     }[action];
+    const target = [member.role, !identity && member.deviceName, id].filter(Boolean).join(' · ');
     return run(action, identity ? { agent: id } : { instance: id }, 'Directory updated for ' + member.role + '.', {
-      title: label + '?', label, description: member.role + ' · ' + id + '. ' + consequence,
+      title: label + '?', label, description: target + '. ' + consequence,
       expected: identity ? member.role : action === 'revoke' ? id : undefined,
     });
   },

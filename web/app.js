@@ -699,7 +699,8 @@ function renderRooms() {
     graphic.append(icon('hash'));
     const label = element('span', 'room-link-label');
     label.append(element('strong', '', room.alias));
-    label.append(element('small', '', room.description || `${room.members.length} ${room.members.length === 1 ? 'member' : 'members'}`));
+    const memberCount = roomMemberGroups(room.members).size;
+    label.append(element('small', '', room.description || `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`));
     item.replaceChildren(graphic, label);
     const count = unread.get(room.id);
     const mentionCount = mentionCounts.get(room.id);
@@ -771,12 +772,11 @@ function renderRoom(jumpTo) {
   $('details-toggle').disabled = mode !== 'live' && !room;
   $('composer-area').hidden = !room;
   const stack = $('member-stack');
+  const members = room ? [...roomMemberGroups(room.members).values()] : [];
   stack.replaceChildren();
-  stack.hidden = !room?.members.length;
-  if (room) {
-    for (const member of room.members.slice(0, 3)) stack.append(avatar(member.name, member.id, member.tone));
-    if (room.members.length > 3) stack.append(element('span', 'member-count', '+' + (room.members.length - 3)));
-  }
+  stack.hidden = !members.length;
+  for (const [member] of members.slice(0, 3)) stack.append(avatar(member.name, member.id, member.tone));
+  if (members.length > 3) stack.append(element('span', 'member-count', '+' + (members.length - 3)));
   renderRooms();
   renderThread(true, false, { jumpTo });
   renderDetails();
@@ -1967,6 +1967,74 @@ function detailsSection(title, count) {
   return section;
 }
 
+function roomMemberGroups(members) {
+  const groups = new Map();
+  for (const member of members) {
+    const key = identity(member);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(member);
+  }
+  return groups;
+}
+
+function memberCopyButton(person, room) {
+  const control = button('Copy instance ID for ' + memberName(person, room), 'copy', () => copy(person.id, 'Instance ID copied'));
+  control.dataset.instance = person.id;
+  return control;
+}
+
+function memberDeviceStatus(person, grouped) {
+  const status = element('span', 'member-certification');
+  if (person.id === workspace.self) status.append(element('span', 'identity-note', grouped ? 'This device' : 'You'));
+  if (grouped || person.coHosted) status.append(element('span', 'identity-note', person.coHosted ? 'Co-hosted' : 'Independent'));
+  if (person.admin) status.append(element('span', 'member-role', 'Admin'));
+  return status;
+}
+
+function roomMemberRow(group, room, open) {
+  const [person] = group;
+  const grouped = group.length > 1;
+  const row = element('li', grouped ? 'member-group' : 'member');
+  const key = identity(person);
+  row.dataset.identity = key;
+  let name = person.name;
+  if (room.members.some(member => member.name === person.name && identity(member) !== key)) {
+    name += ` · ${key.slice(-8)}`;
+  }
+  row.dataset.search = [name, ...group.flatMap(member => [member.name, member.id])].join(' ').toLowerCase();
+  const label = element('span', 'member-label');
+  const display = element('strong', '', name);
+  display.title = name;
+  const certification = grouped ? element('span', 'member-certification') : memberDeviceStatus(person, false);
+  certification.prepend(kindBadge(person));
+  label.append(display, certification);
+  const graphic = avatar(person.name, person.id, person.tone);
+  if (!grouped) {
+    row.append(graphic, label, memberCopyButton(person, room));
+    return row;
+  }
+
+  if (group.some(member => member.id === workspace.self)) certification.append(element('span', 'identity-note', 'You'));
+  const coHosted = group.filter(member => member.coHosted).length;
+  if (coHosted) certification.append(element('span', 'identity-note', coHosted === group.length ? 'Co-hosted' : 'Mixed hosting'));
+  if (group.some(member => member.admin)) certification.append(element('span', 'member-role', 'Admin'));
+  const details = element('details', 'member-devices');
+  details.open = open;
+  const summary = element('summary', 'member');
+  summary.append(graphic, label, element('span', 'member-device-count', `${group.length} devices`), icon('chevron'));
+  const devices = element('ul', 'member-device-list');
+  for (const instance of group) {
+    const device = element('li', 'member member-device');
+    const deviceLabel = element('div', 'member-label');
+    deviceLabel.append(element('code', '', instance.id), memberDeviceStatus(instance, true));
+    device.append(deviceLabel, memberCopyButton(instance, room));
+    devices.append(device);
+  }
+  details.append(summary, devices);
+  row.append(details);
+  return row;
+}
+
 function filterMemberRows(list, query, status) {
   const term = query.trim().toLowerCase();
   let matches = 0;
@@ -2084,6 +2152,8 @@ function renderDetails() {
   const presenceFocused = focused === presence?.panel.querySelector('.presence-check');
   const queryFocused = focused?.id === 'room-member-query';
   const previousSearch = $('room-member-search');
+  const previousRoster = $('room-members');
+  const focusedMember = focused?.closest('#room-members > li');
   const previousSecurity = $('room-security-details');
   const securityFocused = focused === previousSecurity?.firstElementChild;
   container.replaceChildren();
@@ -2104,9 +2174,15 @@ function renderDetails() {
     ? 'Your browser seals messages and verifies senders.' : 'Your local Darkband CLI seals messages and verifies senders.';
   trustLabel.append(element('strong', '', trustTitle), element('p', '', trustText));
   trust.append(icon('shield'), trustLabel);
-  const people = detailsSection('Members', room.members.length);
+  const groups = roomMemberGroups(room.members);
+  const people = detailsSection('Members', groups.size);
   const roster = element('ul', 'room-members');
   roster.id = 'room-members';
+  const scope = JSON.stringify([room.id, room.joined]);
+  roster.dataset.room = scope;
+  const sameRoster = previousRoster?.dataset.room === scope;
+  const expanded = new Set(sameRoster ? Array.from(previousRoster.querySelectorAll('.member-devices[open]'),
+    details => details.parentElement.dataset.identity) : []);
   let presenceView;
   if (mode === 'live') {
     const snapshot = element('div', 'member-snapshot');
@@ -2119,31 +2195,14 @@ function renderDetails() {
     presenceView = presencePanel(room);
   }
   let memberSearch;
-  if (room.members.length > 6) {
-    const scope = JSON.stringify([room.id, room.joined]);
+  if (groups.size > 6) {
     memberSearch = previousSearch?.dataset.room === scope ? previousSearch
       : $('room-member-search-template').content.firstElementChild.cloneNode(true);
     memberSearch.dataset.room = scope;
     people.append(memberSearch);
   }
-  for (const person of room.members) {
-    const row = element('li', 'member');
-    const label = element('div', 'member-label');
-    const displayName = memberName(person, room);
-    row.dataset.search = `${displayName} ${person.id}`.toLowerCase();
-    const display = element('strong', '', displayName);
-    display.title = displayName;
-    const certification = element('div', 'member-certification');
-    certification.append(kindBadge(person));
-    if (person.id === workspace.self) certification.append(element('span', 'identity-note', 'You'));
-    if (person.coHosted) certification.append(element('span', 'identity-note', 'Co-hosted'));
-    if (person.admin) certification.append(element('span', 'member-role', 'Admin'));
-    label.append(display, certification);
-    row.append(avatar(person.name, person.id, person.tone), label);
-    row.append(button('Copy instance ID for ' + displayName, 'copy', () => copy(person.id, 'Instance ID copied')));
-    roster.append(row);
-  }
-  if (room.members.length) people.append(roster);
+  for (const [key, group] of groups) roster.append(roomMemberRow(group, room, expanded.has(key)));
+  if (groups.size) people.append(roster);
   else people.append(element('p', 'details-empty', 'No active members are currently listed.'));
   const memberQuery = memberSearch?.querySelector('input');
   if (memberQuery) {
@@ -2210,6 +2269,13 @@ function renderDetails() {
   if (securityFocused) securityLabel.focus({ preventScroll: true });
   if (presenceFocused) presence?.panel.querySelector('.presence-check').focus();
   if (queryFocused) (memberQuery ?? $('close-details')).focus({ preventScroll: true });
+  if (focusedMember) {
+    const row = sameRoster && roster.querySelector(`[data-identity="${CSS.escape(focusedMember.dataset.identity)}"]:not([hidden])`);
+    const instance = focused.dataset.instance;
+    const control = row && ((instance && row.querySelector(`[data-instance="${CSS.escape(instance)}"]`))
+      || row.querySelector('summary, button'));
+    (control || memberQuery || $('close-details')).focus({ preventScroll: true });
+  }
   if (focused?.id === 'refresh-room-members') $('refresh-room-members')?.focus({ preventScroll: true });
   if (native && room.head) {
     const manage = button('Manage project', null, () => openProjectControls(room), 'subtle-button');

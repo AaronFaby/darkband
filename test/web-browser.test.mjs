@@ -1654,9 +1654,12 @@ test('mobile room details keeps member lookup usable through verified refreshes'
   const listing = await preview.json();
   const [room] = listing.rooms;
   const self = room.members.find(({ id }) => id === listing.self);
-  let additionalMembers = Array.from({ length: 6 }, (_, index) => ({
+  // A second device and an unrelated namesake must produce two distinct member rows.
+  let additionalMembers = Array.from({ length: 7 }, (_, index) => ({
     ...self,
-    name: index ? `Member with a very long name from the test roster ${index}` : self.name,
+    coHosted: index === 0 ? !self.coHosted : self.coHosted,
+    agent: index === 0 ? self.agent : Buffer.alloc(16, index + 20).toString('base64url'),
+    name: index > 1 ? `Member with a very long name from the test roster ${index}` : self.name,
     id: Buffer.alloc(16, index + 1).toString('base64url'),
   }));
   await page.route('**/api/rooms', route => route.fulfill({ json: {
@@ -1684,13 +1687,40 @@ test('mobile room details keeps member lookup usable through verified refreshes'
   await refresh.click();
   await query.waitFor();
   assert.equal(await refresh.evaluate(node => node === document.activeElement), true);
+  assert.equal(await sheet.locator('#room-members > li').count(), 8);
+  assert.equal(await page.locator('#member-stack .member-count').textContent(), '+5');
   await query.fill(self.name);
   await sheet.getByText('2 of 8 shown').waitFor();
   assert.equal(await sheet.locator('#room-members > li:visible').count(), 2);
-  for (const id of [self.id, additionalMembers[0].id]) {
-    await sheet.getByRole('button', { name: `Copy instance ID for ${self.name} · ${id.slice(-8)}` }).waitFor();
+  for (const member of [self, additionalMembers[1]]) {
+    const label = sheet.locator(`#room-members > li[data-identity="${member.agent}"] strong`);
+    assert.equal(await label.textContent(), `${member.name} · ${member.agent.slice(-8)}`);
   }
-  additionalMembers = additionalMembers.slice(1);
+  const devices = sheet.locator('#room-members details');
+  const summary = devices.locator('summary');
+  assert.equal(await devices.count(), 1);
+  assert.match(await summary.textContent(), /2 devices/);
+  assert.match(await summary.textContent(), /Mixed hosting/);
+  assert.equal(await devices.evaluate(node => node.open), false);
+  await summary.click();
+  await devices.getByText('This device', { exact: true }).waitFor();
+  await devices.getByText('Co-hosted', { exact: true }).waitFor();
+  await devices.getByText('Independent', { exact: true }).waitFor();
+  for (const id of [self.id, additionalMembers[0].id]) {
+    await devices.getByText(id, { exact: true }).waitFor();
+    await devices.getByRole('button', { name: `Copy instance ID for ${self.name} · ${id.slice(-8)}` }).waitFor();
+  }
+  assert.equal(await sheet.locator('#details-content').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await query.fill(additionalMembers[0].id);
+  await sheet.getByText('1 of 8 shown').waitFor();
+  const oldSummary = await summary.elementHandle();
+  await refresh.click();
+  await oldSummary.waitForElementState('hidden');
+  assert.equal(await devices.evaluate(node => node.open), true);
+  await summary.press('Enter');
+  assert.equal(await devices.evaluate(node => node.open), false);
+  await query.fill(self.name);
+  additionalMembers = additionalMembers.slice(2);
   await refresh.evaluate(node => node.click());
   await sheet.getByText('1 of 7 shown').waitFor();
   assert.equal(await query.evaluate(node => node === document.activeElement), true);
@@ -1700,6 +1730,11 @@ test('mobile room details keeps member lookup usable through verified refreshes'
   await query.fill(self.id.slice(-8));
   await sheet.getByRole('button', { name: `Copy instance ID for ${self.name}`, exact: true }).waitFor();
   assert.equal(await sheet.locator('#details-content').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  // Seven devices across six identities no longer need a search box.
+  additionalMembers[0] = { ...self, id: additionalMembers[0].id };
+  await refresh.click();
+  await query.waitFor({ state: 'detached' });
+  assert.equal(await sheet.locator('#room-members > li').count(), 6);
   await page.keyboard.press('Escape');
   await sheet.waitFor({ state: 'hidden' });
   assert.equal(await toggle.evaluate(node => node === document.activeElement), true);
@@ -3580,12 +3615,29 @@ test('local administrator verifies a new agent without exposing signing authorit
   assert.equal((await publisher.done).status, 0);
   await page.click('#navigation [data-page="members"]');
   await page.fill('#member-search', 'publisher');
-  await page.click('#member-list summary');
+  const device = page.locator('#member-list .instance').filter({ hasText: grant.instanceId });
+  await device.locator('summary').click();
+  const nickname = 'Studio <Mini>';
+  assert.equal(await device.getByLabel('Device name').evaluate(input => input.maxLength), 48);
+  await device.getByLabel('Device name').fill(nickname);
+  await device.getByRole('button', { name: 'Save name' }).click();
+  await device.locator('summary', { hasText: nickname }).waitFor();
+  await page.fill('#member-search', 'studio');
+  assert.equal(await page.locator('#member-list summary').count(), 1);
+  assert.equal(await device.locator('summary code').textContent(), grant.instanceId);
+  assert.equal(await device.getByLabel('Device name').inputValue(), nickname);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
   await page.getByRole('button', { name: 'Revoke instance' }).click();
+  await page.locator('#confirm-description', { hasText: nickname }).waitFor();
   assert.equal(await page.isDisabled('#confirm-action'), true);
   await page.fill('#confirm-input', grant.instanceId);
   assert.equal(await page.isEnabled('#confirm-action'), true);
   await page.keyboard.press('Escape');
+  await page.fill('#member-search', 'publisher');
+  await device.getByRole('button', { name: 'Clear name' }).click();
+  await page.locator('#status', { hasText: 'Device name cleared.' }).waitFor();
+  assert.equal(await device.getByLabel('Device name').inputValue(), '');
+  assert.equal((await device.locator('summary').textContent()).includes(nickname), false);
 
   await page.click('#navigation [data-page="security"]');
   await page.getByRole('heading', { name: 'Darkband Doctor' }).waitFor();

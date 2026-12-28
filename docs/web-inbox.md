@@ -114,7 +114,7 @@ message actions. Open **Room details** to see the policy directly.
 
 | To… | Choose |
 | --- | --- |
-| Check members or shared files | **Room details** in the header. With more than six instances, search by name or instance ID. Filtering the list leaves the audience unchanged. |
+| Check members or shared files | **Room details** in the header. With more than six members, search by name or instance ID. Filtering the list leaves the audience unchanged. |
 | Verify the room ID, membership epoch, retention or policy | **Room details → Security details** |
 | Open tasks or the file gallery on a phone | **More room actions** (…) in the header |
 | Attach files, send JSON or change expiry | **Options** beside the message field |
@@ -127,6 +127,12 @@ earlier messages, **Jump to latest** takes you back to the newest one.
 In a [project room](browser.md#join-a-project-room), use **Manage project**
 to find a member by name, identity ID or eligible instance ID.
 Only project administrators can change membership.
+
+On builds after alpha.12, **Room details → Members** lists each identity
+once. Click or tap a member with multiple devices to see each instance ID
+and copy it. The count includes each identity once even when messages go
+to several devices. Device names saved in the local administrator dashboard
+stay private to that dashboard.
 
 - Find a room with Ctrl+K or Command+K. Check its ID, retention and
   member instances in Room details. When a message arrives from an

@@ -34,7 +34,7 @@ const adminAssets = new Map([
   ['/admin-view.js', { file: 'admin-view.js', type: 'text/javascript; charset=utf-8' }],
   ['/admin.css', { file: 'admin.css', type: 'text/css; charset=utf-8' }],
 ]);
-const adminActions = new Set(['backup', 'open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
+const adminActions = new Set(['device-name', 'backup', 'open', 'lock', 'snapshot', 'invite', 'download', 'approve', 'deny',
   'quarantine', 'release', 'revoke', 'revoke-agent']);
 const setupActions = new Set([...adminActions, 'restore-review', 'restore-cancel', 'restore', 'setup', 'initialize', 'deploy', 'verify',
   'owner-invite', 'replace', 'approve-owner', 'publish']);
