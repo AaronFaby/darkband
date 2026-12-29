@@ -39,9 +39,10 @@ still runs that entire file.
 
 Standard combines these groups and runs each test file once.
 
-- `web/app.js`, `web/index.html` and `web/style.css` run browser, web client,
-  web server and icon tests.
-- The admin, approvals and setup stylesheets run browser and CLI tests.
+- `web/app.js`, `web/index.html` and `web/style.css` run browser, web client
+  and web server tests. The JavaScript and HTML files also run icon checks.
+- The admin, approvals and setup stylesheets run CLI tests for the served
+  assets and browser tests that open and interact with those pages.
 - `cli/connect-output.ts` runs connection guide and hosted onboarding tests.
 - `cli/tasks.ts` runs task coordination and send tests. The shared
   `web/task-format.js` and its declaration also run client delivery and

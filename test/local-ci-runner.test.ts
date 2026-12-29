@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -45,6 +45,27 @@ exit "$DOCS_TEST_STATUS"
     if (failedFile) assertTimed(output, `${failedFile} failed (${result.status})`);
     else for (const file of files) assertTimed(output, `${file} passed`);
   }
+});
+
+test('documentation CI reports slow tests from Node TAP output', {
+  skip: !process.versions.node.startsWith('24.') && 'The local CI runner requires Node 24',
+}, (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'db-docs-tap-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const node24 = join(cwd, 'node24/bin/node');
+  mkdirSync(dirname(node24), { recursive: true });
+  symlinkSync(process.execPath, node24);
+  mkdirSync(join(cwd, 'test'));
+  for (const file of ['docs', 'wire-freeze']) {
+    writeFileSync(join(cwd, `test/${file}.test.ts`), `import test from 'node:test';\ntest('${file} fixture', () => {});\n`);
+  }
+  const result = spawnSync('/bin/bash', [runner, 'docs'], {
+    cwd, encoding: 'utf8', timeout: 10_000,
+    env: { PATH: '/usr/bin:/bin', HOME: cwd, TMPDIR: cwd, DARKBAND_CI_HOME: cwd },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^Darkband CI: test\/docs\.test\.ts slow test \d+\.\d ms - docs fixture$/m);
 });
 
 test('reduced CI installs, typechecks, and runs distinct selected tests in order', (t) => {

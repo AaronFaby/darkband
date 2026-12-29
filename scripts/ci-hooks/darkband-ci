@@ -83,7 +83,8 @@ select_suite() {
     suite=standard
     case $path in
       web/app.js|web/index.html|web/style.css)
-        tests+=(test/web-client.test.ts test/web-server.test.ts test/web-browser.test.mjs test/web-icons.test.ts) ;;
+        tests+=(test/web-client.test.ts test/web-server.test.ts test/web-browser.test.mjs)
+        if [[ $path != web/style.css ]]; then tests+=(test/web-icons.test.ts); fi ;;
       web/admin.css|web/approvals.css|web/setup.css)
         tests+=(test/web-browser.test.mjs test/cli.test.mjs) ;;
       cli/connect-output.ts)

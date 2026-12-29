@@ -56,18 +56,22 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   writeFileSync(join(cwd, 'snapshot'), 'first\n');
   mkdirSync(join(cwd, 'test'));
   const releasePin = "  assert.equal(tag, 'v0.1.0-alpha.13', 'The verification recipe must use the current public release');";
-  const docsTest = `import assert from 'node:assert/strict';
+  const docsImports = `import assert from 'node:assert/strict';
 import test from 'node:test';
-
+`;
+  const releaseDocsTest = `
 test('fixture docs check', () => {
   const tag = 'v0.1.0-alpha.13';
+  assert.ok(tag.startsWith('v0.1.0-'));
 ${releasePin}
 });
-
+`;
+  const existingDocsTest = `
 test('existing assertion', () => {
   assert.equal(1, 1);
 });
 `;
+  const docsTest = docsImports + releaseDocsTest + existingDocsTest;
   writeFileSync(join(cwd, 'test/docs.test.ts'), docsTest);
   git('add', 'snapshot', 'test/docs.test.ts');
   git('commit', '-qm', 'First');
@@ -259,8 +263,10 @@ test('another new docs assertion', () => {
     ['docs-test-release-pin', bumpedDocsTest, 'docs'],
     ['docs-test-release-pin-and-append', bumpedDocsTest + appendedTests, 'docs'],
     ['docs-test-release-pin-downgrade', docsTest.replace(releasePin, releasePin.replace('alpha.13', 'alpha.12')), 'full'],
+    ['docs-test-release-pin-and-edited-assertion', bumpedDocsTest.replace("startsWith('v0.1.0-')", "startsWith('v0.')"), 'full'],
     ['docs-test-changed-assertion', docsTest.replace('assert.equal(1, 1)', 'assert.equal(1, 2)') + appendedTests, 'full'],
     ['docs-test-removed-case', docsTest.slice(0, docsTest.indexOf("\ntest('existing assertion'")), 'full'],
+    ['docs-test-reordered-cases', docsImports + existingDocsTest + releaseDocsTest, 'full'],
   ]) {
     git('switch', '--detach', docs);
     pushCandidate(commitFiles({ 'test/docs.test.ts': content, 'docs/README.md': '# More docs\n' }), branch);
@@ -295,8 +301,8 @@ test('another new docs assertion', () => {
   assert.equal(log('suite-log').at(-1), 'full second');
 
   git('restore', 'README.md');
-  const uiTests = ['test/web-client.test.ts', 'test/web-server.test.ts',
-    'test/web-browser.test.mjs', 'test/web-icons.test.ts'];
+  const styleTests = ['test/web-client.test.ts', 'test/web-server.test.ts', 'test/web-browser.test.mjs'];
+  const uiTests = [...styleTests, 'test/web-icons.test.ts'];
   for (const [path, ...expected] of [
     ['cli/tasks.ts', 'test/task-coordination.test.ts', 'test/send.test.mjs'],
     ['cli/connect-output.ts', 'test/connect-output.test.ts', 'test/hosted-connect.test.mjs'],
@@ -307,7 +313,7 @@ test('another new docs assertion', () => {
     ['web/setup.css', 'test/web-browser.test.mjs', 'test/cli.test.mjs'],
     ['web/app.js', ...uiTests],
     ['web/index.html', ...uiTests],
-    ['web/style.css', ...uiTests],
+    ['web/style.css', ...styleTests],
     ['plugins/openclaw/channel.mjs', 'plugins/openclaw/test/channel.test.mjs', 'plugins/openclaw/test/entry.test.mjs',
       'plugins/openclaw/test/setup.test.mjs', 'plugins/openclaw/test/transport.test.mjs', 'test/send.test.mjs'],
   ]) {
