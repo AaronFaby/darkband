@@ -29,6 +29,31 @@ is_darkband_origin() {
   is_darkband_url "${fetch_url%$'\n.'}" && is_darkband_url "${push_url%$'\n.'}"
 }
 
+# Keep every existing docs check intact except for advancing the release pin.
+docs_test_update() {
+  "$ci_home/node24/bin/node" - "$1" "$2" <<'NODE'
+const { execFileSync } = require('node:child_process');
+const read = sha => execFileSync('git', ['cat-file', 'blob', sha + ':test/docs.test.ts'], {encoding: 'utf8'});
+const before = read(process.argv[2]);
+const after = read(process.argv[3]);
+const pin = /^  assert\.equal\(tag, 'v0\.1\.0-alpha\.(\d+)', 'The verification recipe must use the current public release'\);$/m;
+const next = before.replace(pin, (line, n) => line.replace('alpha.' + n, 'alpha.' + (Number(n) + 1)));
+// Compare whole blocks in order so an insertion inside an assertion cannot skip it.
+const blocks = source => source.split(/(?=^test\(')/m).map(block => block.replace(/\n+$/, ''));
+const candidate = blocks(after);
+function preserves(source) {
+  const original = blocks(source);
+  let i = 0;
+  for (const block of candidate) {
+    if (block === original[i]) i++;
+    else if (!block.startsWith("test('")) return false;
+  }
+  return i === original.length;
+}
+if (!preserves(before) && !preserves(next)) process.exit(1);
+NODE
+}
+
 # Only regular files with a known test mapping can select a smaller suite.
 select_suite() {
   local base=$1 sha=$2 changes=$3 header path
@@ -44,7 +69,10 @@ select_suite() {
     esac
     case $path in
       README.md|CONTRIBUTING.md|SECURITY.md|docs/*.md|plugins/openclaw/README.md|skills/darkband/SKILL.md) continue ;;
-      test/local-ci*|test/ci-workflow.test.ts|test/docs.test.ts|test/wire-freeze.test.ts) return 1 ;;
+      test/docs.test.ts)
+        [[ $header == ':100644 100644 '* ]] && docs_test_update "$base" "$sha" || return 1
+        continue ;;
+      test/local-ci*|test/ci-workflow.test.ts|test/wire-freeze.test.ts) return 1 ;;
     esac
     [[ $header != ':100644 000000 '* ]] || return 1
     if [[ $path =~ ^test/[a-z0-9-]+\.test\.(ts|mjs)$ || $path =~ ^plugins/openclaw/test/[a-z0-9-]+\.test\.mjs$ ]]; then
@@ -55,7 +83,11 @@ select_suite() {
     suite=standard
     case $path in
       web/app.js|web/index.html|web/style.css)
-        tests+=(test/web-client.test.ts test/web-server.test.ts test/web-browser.test.mjs) ;;
+        tests+=(test/web-client.test.ts test/web-server.test.ts test/web-browser.test.mjs test/web-icons.test.ts) ;;
+      web/admin.css|web/approvals.css|web/setup.css)
+        tests+=(test/web-browser.test.mjs test/cli.test.mjs) ;;
+      cli/connect-output.ts)
+        tests+=(test/connect-output.test.ts test/hosted-connect.test.mjs) ;;
       cli/tasks.ts)
         tests+=(test/task-coordination.test.ts test/send.test.mjs) ;;
       web/task-format.js|web/task-format.d.ts)

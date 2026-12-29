@@ -18,27 +18,31 @@ remote commit to annotate.
 
 Fetch `origin` first. The trusted hook normally checks the cumulative
 diff from the merge base with `origin/main`. The terminal shows each
-stage's elapsed time and the total. GitHub receives the suite name in
+stage's elapsed time and the total. For Node test stages, the runner also
+prints up to five of the slowest tests from the local TAP output. These
+timings help identify expensive tests and stay on the machine. GitHub receives the suite name in
 the description of the required `ci/local-macos` status.
 
 | Suite | When the hook selects it | Checks |
 | --- | --- | --- |
-| Docs | Only the Markdown paths below | Whitespace, documentation and frozen references |
+| Docs | Eligible Markdown and limited additions to the docs tests | Whitespace, documentation and frozen references |
 | Quick | Only eligible test files, optionally with docs | Docs checks, clean install using npm's download cache, type checks and each changed test file |
 | Standard | Recognized application files below, optionally with tests or docs | Quick checks plus the relevant integration suites |
 | Full | Everything else, including shared delivery, identity, cryptography, relay, dependencies, packaging and CI changes | Entire suite, including packaged binaries |
 
 Quick accepts regular files named `test/<name>.test.ts` or
 `test/<name>.test.mjs` and OpenClaw's `plugins/openclaw/test/<name>.test.mjs`
-with lowercase letters, digits and hyphens in the name. Changes to CI,
-docs and frozen-reference tests themselves select Full. Each selected file
+with lowercase letters, digits and hyphens in the name. Changes to CI
+scripts, their tests or frozen-reference tests select Full. Each selected file
 must run at least one test. A test-only change to a large browser suite
 still runs that entire file.
 
 Standard combines these groups and runs each test file once.
 
-- `web/app.js`, `web/index.html` and `web/style.css` run browser, web client
-  and web server tests.
+- `web/app.js`, `web/index.html` and `web/style.css` run browser, web client,
+  web server and icon tests.
+- The admin, approvals and setup stylesheets run browser and CLI tests.
+- `cli/connect-output.ts` runs connection guide and hosted onboarding tests.
 - `cli/tasks.ts` runs task coordination and send tests. The shared
   `web/task-format.js` and its declaration also run client delivery and
   browser tests.
@@ -47,6 +51,15 @@ Standard combines these groups and runs each test file once.
 
 Eligible docs are `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, Markdown
 under `docs/`, `plugins/openclaw/README.md` and `skills/darkband/SKILL.md`.
+
+For a new documentation check, add a top-level `test('…')` in
+`test/docs.test.ts` between existing tests or at the end. The hook compares
+blocks starting with `test('` at the beginning of a line. Existing blocks
+must stay intact and in order. The one exception is advancing the public
+alpha assertion by one release. Editing or removing existing checks
+selects Full. All docs and wire-freeze tests still run. Other changed
+paths can require a larger suite.
+
 Unknown paths, nonregular or executable files, deleted code or tests,
 empty changes and missing or ambiguous bases select Full. Both sides of a
 rename count.

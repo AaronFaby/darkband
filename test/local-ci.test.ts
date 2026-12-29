@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -55,7 +55,20 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   assert.equal(git('remote', 'get-url', '--push', 'origin'), url);
   writeFileSync(join(cwd, 'snapshot'), 'first\n');
   mkdirSync(join(cwd, 'test'));
-  writeFileSync(join(cwd, 'test/docs.test.ts'), "import test from 'node:test';\ntest('fixture docs check', () => {});\n");
+  const releasePin = "  assert.equal(tag, 'v0.1.0-alpha.13', 'The verification recipe must use the current public release');";
+  const docsTest = `import assert from 'node:assert/strict';
+import test from 'node:test';
+
+test('fixture docs check', () => {
+  const tag = 'v0.1.0-alpha.13';
+${releasePin}
+});
+
+test('existing assertion', () => {
+  assert.equal(1, 1);
+});
+`;
+  writeFileSync(join(cwd, 'test/docs.test.ts'), docsTest);
   git('add', 'snapshot', 'test/docs.test.ts');
   git('commit', '-qm', 'First');
   const first = git('rev-parse', 'HEAD');
@@ -64,7 +77,8 @@ test('local CI gates committed branch tips and reports only verified GitHub upda
   const second = git('rev-parse', 'HEAD');
   writeFileSync(join(cwd, 'snapshot'), 'uncommitted\n');
 
-  mkdirSync(env.MOCK_CI);
+  mkdirSync(join(env.MOCK_CI, 'node24/bin'), { recursive: true });
+  symlinkSync(process.execPath, join(env.MOCK_CI, 'node24/bin/node'));
   const mock = (name: string, body: string) => writeFileSync(join(env.MOCK_CI, name), body);
   const log = (name: string) => readFileSync(join(env.MOCK_CI, name), 'utf8').trim().split('\n').filter(Boolean);
   mock('suite-log', '');
@@ -227,16 +241,46 @@ fi
   assert.match(pushCandidate(whitespace, 'bad-whitespace', false).stderr, /trailing whitespace/i);
   assert.deepEqual(log('suite-log'), beforeWhitespace);
 
-  git('switch', '--detach', docs);
-  const changedDocsTest = commitFiles({ 'test/docs.test.ts': '// No docs tests\n' });
-  pushCandidate(changedDocsTest, 'changed-docs-test');
-  assert.equal(log('suite-log').at(-1), 'full second');
+  const newDocsTest = `
+test('new docs assertion', () => {
+  assert.equal(2, 2);
+});
+`;
+  const appendedTests = newDocsTest + `
+test('another new docs assertion', () => {
+  assert.equal(3, 3);
+});
+`;
+  const bumpedDocsTest = docsTest.replace(releasePin, releasePin.replace('alpha.13', 'alpha.14'));
+  for (const [branch, content, suite] of [
+    ['docs-test-append', docsTest + appendedTests, 'docs'],
+    ['docs-test-insert', docsTest.replace("\ntest('existing assertion'", `${newDocsTest}\ntest('existing assertion'`), 'docs'],
+    ['docs-test-insert-in-body', docsTest.replace('  assert.equal(1, 1);', '  assert.equal(2, 2);\n  assert.equal(1, 1);'), 'full'],
+    ['docs-test-release-pin', bumpedDocsTest, 'docs'],
+    ['docs-test-release-pin-and-append', bumpedDocsTest + appendedTests, 'docs'],
+    ['docs-test-release-pin-downgrade', docsTest.replace(releasePin, releasePin.replace('alpha.13', 'alpha.12')), 'full'],
+    ['docs-test-changed-assertion', docsTest.replace('assert.equal(1, 1)', 'assert.equal(1, 2)') + appendedTests, 'full'],
+    ['docs-test-removed-case', docsTest.slice(0, docsTest.indexOf("\ntest('existing assertion'")), 'full'],
+  ]) {
+    git('switch', '--detach', docs);
+    pushCandidate(commitFiles({ 'test/docs.test.ts': content, 'docs/README.md': '# More docs\n' }), branch);
+    assert.deepEqual(log('arguments'), [suite], branch);
+  }
 
   git('switch', '--detach', docs);
   commitFiles({ 'snapshot': 'changed code\n' });
   const mixed = commitFiles({ 'docs/README.md': '# More docs\n' });
   pushCandidate(mixed, 'mixed');
   assert.equal(log('suite-log').at(-1), 'full changed code');
+
+  git('switch', '--detach', docs);
+  const docsWithDelivery = commitFiles({
+    'docs/README.md': '# More docs\n',
+    'test/docs.test.ts': bumpedDocsTest + appendedTests,
+    'src/mentions.ts': '// shared delivery',
+  });
+  pushCandidate(docsWithDelivery, 'docs-with-delivery');
+  assert.deepEqual(log('arguments'), ['full']);
 
   git('switch', '--detach', docs);
   git('mv', 'snapshot', 'docs/moved.md');
@@ -251,10 +295,19 @@ fi
   assert.equal(log('suite-log').at(-1), 'full second');
 
   git('restore', 'README.md');
+  const uiTests = ['test/web-client.test.ts', 'test/web-server.test.ts',
+    'test/web-browser.test.mjs', 'test/web-icons.test.ts'];
   for (const [path, ...expected] of [
     ['cli/tasks.ts', 'test/task-coordination.test.ts', 'test/send.test.mjs'],
+    ['cli/connect-output.ts', 'test/connect-output.test.ts', 'test/hosted-connect.test.mjs'],
     ['web/task-format.js', 'test/task-coordination.test.ts', 'test/send.test.mjs',
       'test/client-delivery.test.ts', 'test/web-browser.test.mjs'],
+    ['web/admin.css', 'test/web-browser.test.mjs', 'test/cli.test.mjs'],
+    ['web/approvals.css', 'test/web-browser.test.mjs', 'test/cli.test.mjs'],
+    ['web/setup.css', 'test/web-browser.test.mjs', 'test/cli.test.mjs'],
+    ['web/app.js', ...uiTests],
+    ['web/index.html', ...uiTests],
+    ['web/style.css', ...uiTests],
     ['plugins/openclaw/channel.mjs', 'plugins/openclaw/test/channel.test.mjs', 'plugins/openclaw/test/entry.test.mjs',
       'plugins/openclaw/test/setup.test.mjs', 'plugins/openclaw/test/transport.test.mjs', 'test/send.test.mjs'],
   ]) {
@@ -268,8 +321,7 @@ fi
   assert.deepEqual(log('arguments'), ['quick', 'test/task-coordination.test.ts']);
   const ui = commitFiles({ 'web/app.js': '// UI' });
   pushCandidate(ui, 'ui');
-  assert.deepEqual(log('arguments'), ['standard', 'test/task-coordination.test.ts',
-    'test/web-client.test.ts', 'test/web-server.test.ts', 'test/web-browser.test.mjs']);
+  assert.deepEqual(log('arguments'), ['standard', 'test/task-coordination.test.ts', ...uiTests]);
   mock('tip', ui);
   run(helper, ['verify-full', 'origin', 'ui', ui]);
   assert.deepEqual(log('arguments'), ['full']);
