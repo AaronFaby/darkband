@@ -331,6 +331,7 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
     [browserInclude, '', 'browser-hosted', 19],
     [browserExclude, '', 'browser-rest', 19],
     ['', browserInclude, 'browser-hosted', 1],
+    ['', browserExclude, 'browser-rest', 1],
   ] as const) {
     const browserFailure = run(failSource, emptySource);
     assert.equal(browserFailure.status, 1, browserFailure.output);

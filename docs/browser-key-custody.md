@@ -94,9 +94,10 @@ from your provider if it remains, including after an interrupted run.
 Record the browser, OS, provider and outcome without credentials or PINs.
 
 For an optional headless rehearsal, run `node scripts/check-passkey.mjs --virtual`.
-[Local CI](local-ci.md) runs the [Chromium tests](../test/web-browser.test.mjs)
-with a simulated authenticator via `npm run test:web`. Neither headless
-check exercises a physical provider.
+[Local CI](local-ci.md) splits the [Chromium tests](../test/web-browser.test.mjs)
+into two groups. Run the same test file manually with `npm run test:web`.
+Both use a simulated authenticator. To exercise a physical provider, use the
+interactive check above.
 
 ## Residual risks
 
