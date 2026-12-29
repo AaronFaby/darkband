@@ -6,6 +6,9 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 
 const runner = join(import.meta.dirname, '../scripts/local-ci.sh');
+const browserFile = 'test/web-browser.test.mjs';
+const browserInclude = '--test-name-pattern=^hosted browser resumes ';
+const browserExclude = '--test-skip-pattern=^hosted browser resumes ';
 
 function assertTimed(output: string, message: string) {
   assert.ok(output.split('\n').some((line) =>
@@ -91,7 +94,12 @@ if [[ $step == "$FAIL_STEP" ]]; then exit 19; fi
 `);
   script('node24/bin/node', `
 if [[ $1 == -p ]]; then echo 24; exit; fi
-[[ $# == 2 && $1 == --test-reporter=tap ]]
+[[ $1 == --test-reporter=tap ]]
+if [[ $2 == '${browserInclude}' || $2 == '${browserExclude}' ]]; then
+  [[ $# == 3 && $3 == '${browserFile}' ]]
+else
+  [[ $# == 2 && $2 != '${browserFile}' ]]
+fi
 [[ -d "$HOME" && -d "$TMPDIR" && "$HOME" != "$TMPDIR" ]]
 printf '%s\t%s\t%s\n' "$2" "$HOME" "$TMPDIR" >> calls
 if [[ $2 == "$EMPTY_FILE" ]]; then echo '# tests 0'; exit; fi
@@ -134,6 +142,16 @@ echo '# pass 2'
     for (const directory of directories) assert.ok(directory?.startsWith(`${scratch}/`), directory);
     for (const stage of stages) assertTimed(result.output, `${stage} passed`);
     assertTimed(result.output, `${suite} finished`);
+
+    const browser = run([suite, mjs, browserFile, browserFile, plugin]);
+    assert.equal(browser.status, 0, browser.output);
+    const browserStages = browser.events.map(([stage]) => stage);
+    assert.deepEqual(browserStages.filter((stage) => !stage.startsWith('--test-')),
+      ['install', 'typecheck', mjs, plugin, docs, wire]);
+    assert.deepEqual(browserStages.filter((stage) => stage.startsWith('--test-')).sort(), [browserInclude, browserExclude]);
+    const browserDirectories = browser.events.slice(1).flatMap(([, home, temp]) => [home, temp]);
+    assert.equal(new Set(browserDirectories).size, browserDirectories.length);
+    for (const stage of ['browser-hosted', 'browser-rest']) assertTimed(browser.output, `${stage} passed`);
   }
 
   for (const [failStep, emptyFile, stages] of [
@@ -216,20 +234,28 @@ fi
 `);
   script('tools/node24/bin/node', `
 if [[ $1 == -p ]]; then echo 24; exit; fi
-[[ $1 == --test && $2 == --test-reporter=tap ]]
-if [[ $3 == --test-concurrency=3 ]]; then
-  [[ "$*" == '--test --test-reporter=tap --test-concurrency=3 test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-connect.test.mjs test/hosted-lifecycle.test.mjs' ]]
+if [[ $1 == --test-reporter=tap ]]; then
+  [[ $# == 3 && $3 == '${browserFile}' ]]
+  [[ $2 == '${browserInclude}' || $2 == '${browserExclude}' ]]
+  name=$2
 else
-  [[ $# == 4 && $4 == test/hosted-cli.test.mjs ]]
+  [[ $1 == --test && $2 == --test-reporter=tap ]]
+  if [[ $3 == --test-concurrency=3 ]]; then
+    [[ "$*" == '--test --test-reporter=tap --test-concurrency=3 test/relay.test.mjs test/cli.test.mjs test/send.test.mjs test/hosted-connect.test.mjs test/hosted-lifecycle.test.mjs' ]]
+  else
+    [[ $# == 4 && $4 == test/hosted-cli.test.mjs ]]
+  fi
+  name=$3
 fi
-source_done "$3"
+source_done "$name"
 echo 'TAP version 13'
-if [[ $3 == "$FAIL_SOURCE" ]]; then
-  tap_result 'not ok' "$3" 42.1
+if [[ $name == "$EMPTY_SOURCE" ]]; then echo '# tests 0'; exit; fi
+if [[ $name == "$FAIL_SOURCE" ]]; then
+  tap_result 'not ok' "$name" 42.1
   echo '# tests 1'
   exit 19
 fi
-tap_result ok "$3" 42.1
+tap_result ok "$name" 42.1
 echo '# tests 1'
 `);
   script('tools/node26/bin/node', `
@@ -243,7 +269,7 @@ echo '# tests 1'
 `);
   script('tools/node26/bin/npm', `
 case "$*" in
-  test|'run test:web'|'run test:interop')
+  test|'run test:interop')
     [[ $NODE_OPTIONS == '--test-reporter=tap' ]]
     printf 'unit-step\t%s\n' "$*" >> "$CI_TEST_ROOT/events"
     echo 'TAP version 13'
@@ -275,14 +301,14 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
 `);
   script('node_modules/.bin/cf', 'exit 0');
 
-  function run(failSource = '') {
+  function run(failSource = '', emptySource = '') {
     writeFileSync(join(cwd, 'events'), '');
     const result = spawnSync('/bin/bash', [runner], {
       // The nested runner starts multiple processes while the full suite is busy.
       cwd, encoding: 'utf8', timeout: 60_000,
       env: {
         PATH: '/usr/bin:/bin', HOME: cwd, TMPDIR: scratch,
-        BASH_ENV: join(cwd, 'stub-functions'), CI_TEST_ROOT: cwd, FAIL_SOURCE: failSource,
+        BASH_ENV: join(cwd, 'stub-functions'), CI_TEST_ROOT: cwd, FAIL_SOURCE: failSource, EMPTY_SOURCE: emptySource,
         DARKBAND_CI_HOME: join(cwd, 'tools'),
         npm_config_cache: join(cwd, 'npm-cache'),
         PLAYWRIGHT_BROWSERS_PATH: join(cwd, 'browsers'),
@@ -294,31 +320,55 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
   }
   const failure = run('--test-name-pattern=second');
   assert.equal(failure.status, 1, failure.output);
-  assert.equal(failure.events.filter(([event]) => event === 'wait').length, 4);
+  assert.equal(failure.events.filter(([event]) => event === 'wait').length, 6);
   assert.ok(!failure.events.some(([event]) => event === 'build' || event === 'test'));
   assert.ok(!failure.output.includes('all checks passed'));
   assertTimed(failure.output, 'hosted-cli-1 failed (19)');
   assert.match(failure.output, /^Darkband CI: hosted-cli-1 slow test 42\.1 ms - --test-name-pattern=second$/m);
   assertTimed(failure.output, 'full finished');
 
+  for (const [failSource, emptySource, stage, status] of [
+    [browserInclude, '', 'browser-hosted', 19],
+    [browserExclude, '', 'browser-rest', 19],
+    ['', browserInclude, 'browser-hosted', 1],
+    ['', browserExclude, 'browser-rest', 1],
+  ] as const) {
+    const browserFailure = run(failSource, emptySource);
+    assert.equal(browserFailure.status, 1, browserFailure.output);
+    assert.deepEqual(browserFailure.events.filter(([event]) => event === 'source').map(([, name]) => name).sort(),
+      ['--test-concurrency=3', browserInclude, browserExclude, 'unit']);
+    assert.equal(browserFailure.events.filter(([event]) => event === 'wait').length, 3);
+    assert.ok(!browserFailure.events.some(([event]) => event === 'build' || event === 'test'));
+    assert.ok(!browserFailure.output.includes('all checks passed'));
+    assertTimed(browserFailure.output, `${stage} failed (${status})`);
+    if (emptySource) assert.match(browserFailure.output, /ran no tests/);
+    assertTimed(browserFailure.output, 'full finished');
+  }
+
   const { status, output, events } = run();
   assert.equal(status, 0, output);
   assert.deepEqual(events.slice(-2), [['build'], ['test']]);
   const sourcePhase = events.slice(0, -2);
   assert.deepEqual(sourcePhase.filter(([event]) => event === 'unit-step').map(([, step]) => step), [
-    'ci --prefer-offline --no-audit --no-fund', 'run typecheck', 'test', 'run test:web', 'run demo', 'python', 'run test:interop',
+    'ci --prefer-offline --no-audit --no-fund', 'run typecheck', 'test', 'run demo', 'python', 'run test:interop',
   ]);
-  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 4);
+  assert.equal(sourcePhase.filter(([event]) => event === 'wait').length, 6);
+  const firstHosted = output.search(/^Darkband CI: hosted-cli-\d started$/m);
+  assert.ok(firstHosted >= 0, output);
+  for (const stage of ['browser-hosted', 'browser-rest']) {
+    assertTimed(output.slice(0, firstHosted), `${stage} passed`);
+  }
   const sources = sourcePhase.filter(([event]) => event === 'source');
   assert.deepEqual(sources[0]?.slice(0, 2), ['source', 'unit']);
   assert.deepEqual(sources.map(([, name]) => name).sort(), [
-    '--test-concurrency=3', '--test-name-pattern=first', '--test-name-pattern=second', '--test-name-pattern=third', 'unit',
+    '--test-concurrency=3', browserInclude, '--test-name-pattern=first', '--test-name-pattern=second',
+    '--test-name-pattern=third', browserExclude, 'unit',
   ]);
   const directories = sources.flatMap(([, , home, temp]) => [home, temp]);
-  assert.equal(new Set(directories).size, 10);
+  assert.equal(new Set(directories).size, directories.length);
   for (const directory of directories) assert.ok(directory.startsWith(`${scratch}/`), directory);
   for (const stage of [
-    'install', 'typecheck', 'unit', 'browser', 'demo', 'python', 'interop', 'local',
+    'install', 'typecheck', 'unit', 'demo', 'python', 'interop', 'local', 'browser-hosted', 'browser-rest',
     'hosted-cli-0', 'hosted-cli-1', 'hosted-cli-2', 'packaged-build', 'packaged-cli',
   ]) assertTimed(output, `${stage} passed`);
   const unitPrefix = 'Darkband CI: unit slow test ';
@@ -328,7 +378,8 @@ touch .cloudflare/output/v1/workers/default/bundle/index.js
     '41.3 ms - nested', '11.5 ms - fourth', '11.2 ms - test',
   ]);
   for (const [stage, summary] of [
-    ['browser', '11.2 ms - run test:web'], ['interop', '11.2 ms - run test:interop'],
+    ['browser-hosted', `42.1 ms - ${browserInclude}`], ['browser-rest', `42.1 ms - ${browserExclude}`],
+    ['interop', '11.2 ms - run test:interop'],
     ['local', '42.1 ms - --test-concurrency=3'], ['hosted-cli-0', '42.1 ms - --test-name-pattern=first'],
     ['hosted-cli-1', '42.1 ms - --test-name-pattern=second'], ['hosted-cli-2', '42.1 ms - --test-name-pattern=third'],
     ['packaged-cli', '33.4 ms - packaged test'],

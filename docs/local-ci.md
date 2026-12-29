@@ -34,10 +34,11 @@ Quick accepts regular files named `test/<name>.test.ts` or
 `test/<name>.test.mjs` and OpenClaw's `plugins/openclaw/test/<name>.test.mjs`
 with lowercase letters, digits and hyphens in the name. Changes to CI
 scripts, their tests or frozen-reference tests select Full. Each selected file
-must run at least one test. A test-only change to a large browser suite
-still runs that entire file.
+must run at least one test. When Quick or Standard selects the browser
+file, it runs the hosted passkey enrollment scenario and the remaining
+browser tests in two isolated groups.
 
-Standard combines these groups and runs each test file once.
+Standard combines the groups below and runs each selected test once.
 
 - `web/app.js`, `web/index.html` and `web/style.css` run browser, web client
   and web server tests. The JavaScript and HTML files also run icon checks.
@@ -82,11 +83,14 @@ The full suite includes TypeScript checks, Node and Python tests, headless
 Chromium, the demo, SDK interoperability, local and hosted relay tests,
 a Worker build, dry run and startup check, the standalone CLI build,
 isolated self-test and packaged CLI tests. Allow several minutes per
-branch. The unit and browser checks finish before the CLI groups run in
-parallel to reduce timeouts under load. Each group gets its own home and
-temporary directory. The local relay group runs at most three test files
-at once. Packaging starts only after all source groups pass. The Worker
-runs locally. No Cloudflare deployment is needed.
+branch. After the unit group passes, the local relay group runs up to
+three test files at a time alongside the two browser groups. One browser
+group runs the hosted passkey enrollment scenario and the other runs the
+remaining browser tests. Once both browser groups pass, the three hosted
+CLI groups start in parallel while any remaining local relay tests finish.
+Each group gets its own home and temporary directory. Packaging starts
+only after all source groups pass. The Worker runs locally. No Cloudflare
+deployment is needed.
 
 ## Scope
 

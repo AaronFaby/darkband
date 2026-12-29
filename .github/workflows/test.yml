@@ -48,13 +48,13 @@ jobs:
         include:
           - name: hosted-cli-a
             files: test/hosted-cli.test.mjs
-            pattern: an unpublished|recovers a rejected|rotates the administrator|enforces independent|preserves human enrollment|installs them only on opted-in|rejects an older certificate
+            pattern: an unpublished|recovers a rejected|rotates the administrator|enforces independent|preserves human enrollment|installs them only on opted-in|rejects an older certificate|hosted follower
           - name: hosted-cli-b
             files: test/hosted-cli.test.mjs
             pattern: delegates list refresh|after a staged enrollment|enrolls sibling|registers named agents|reserves roster capacity|hosted delivery acknowledgment
           - name: hosted-cli-c
             files: test/hosted-cli.test.mjs
-            pattern: resumes enrollment|handles denial|three-member CLI|hosted follower|four-member CLI
+            pattern: resumes enrollment|handles denial|three-member CLI|four-member CLI
           - name: hosted-relay
             files: test/hosted-relay.test.mjs
           - name: hosted-capacity
