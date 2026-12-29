@@ -42,8 +42,41 @@ esac
 logs=$(mktemp -d "${TMPDIR:-/tmp}/ci.XXXXXX")
 trap 'rm -rf "$logs"; printf "Darkband CI: %s finished in %ss\n" "$suite" "$SECONDS"' EXIT
 
+show_slowest() {
+  LC_ALL=C awk '
+    /^TAP version 13$/ { tap = 1 }
+    !tap { next }
+    block {
+      if ($0 == indent "...") block = 0
+      if (NR == result + 2 && index($0, indent "duration_ms: ") == 1 &&
+          $2 ~ /^[0-9]+([.][0-9]+)?$/) ms = $2
+      if (NR == result + 3 && ms != "" && $0 == indent "type: \047test\047" && name !~ / # SKIP( |$)/) {
+        sub(/ # .*/, "", name)
+        gsub(/[^ -~]/, "?", name)
+        printf "%s\t%s\n", ms, substr(name, 1, 120)
+      }
+      next
+    }
+    /^ *(not )?ok [0-9]+ - / {
+      match($0, /^ */)
+      indent = substr($0, 1, RLENGTH) "  "
+      result = NR
+      name = $0
+      sub(/^ *(not )?ok [0-9]+ - /, "", name)
+    }
+    result && NR == result + 1 && $0 == indent "---" {
+      block = 1
+      ms = ""
+    }
+  ' "$2" | LC_ALL=C sort -nr | LC_ALL=C awk -F '\t' -v stage="$1" '
+    NR <= 5 { printf "Darkband CI: %s slow test %.1f ms - %s\n", stage, $1, $2 }
+  '
+}
+
 run_check() {
-  local label=$1 status=0 check_started=$SECONDS log
+  local tap=0 status=0 check_started=$SECONDS log
+  if [[ $1 == --tap ]]; then tap=1; shift; fi
+  local label=$1
   shift
   log="$logs/${label//\//_}.log"
   printf 'Darkband CI: %s started\n' "$label"
@@ -54,6 +87,7 @@ run_check() {
   else
     printf 'Darkband CI: %s passed in %ss\n' "$label" "$((SECONDS - check_started))"
   fi
+  if [[ $tap -eq 1 ]]; then show_slowest "$label" "$log" 2>/dev/null || true; fi
   return "$status"
 }
 
@@ -76,7 +110,7 @@ run_test_files() {
   for file; do
     if [[ $seen == *" $file "* ]]; then continue; fi
     seen+="$file "
-    run_source_check "$worker" run_check "$file" test_file "$file"
+    run_source_check "$worker" run_check --tap "$file" test_file "$file"
     worker=$((worker + 1))
   done
 }
@@ -126,12 +160,13 @@ test_shard() {
 }
 
 unit_checks() {
+  local tap_options="${NODE_OPTIONS:+$NODE_OPTIONS }--test-reporter=tap"
   run_check typecheck "$npm" run typecheck &&
-    run_check unit "$npm" test &&
-    run_check browser "$npm" run test:web &&
+    NODE_OPTIONS="$tap_options" run_check --tap unit "$npm" test &&
+    NODE_OPTIONS="$tap_options" run_check --tap browser "$npm" run test:web &&
     run_check demo "$npm" run demo &&
     PYTHONPATH=python run_check python "$PYTHON" -m unittest discover -s python/tests -v &&
-    run_check interop "$npm" run test:interop
+    NODE_OPTIONS="$tap_options" run_check --tap interop "$npm" run test:interop
 }
 
 packaged_build() (
@@ -166,10 +201,10 @@ done
 
 # Bound file concurrency while running the local and hosted CLI shards together.
 run_source_check 0 unit_checks
-run_source_check 1 run_check local test_shard local --test-concurrency=3 "${local_files[@]}" &
+run_source_check 1 run_check --tap local test_shard local --test-concurrency=3 "${local_files[@]}" &
 workers=("$!")
 for i in "${!patterns[@]}"; do
-  run_source_check "$((i + 2))" run_check "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
+  run_source_check "$((i + 2))" run_check --tap "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")
 done
 
@@ -181,5 +216,5 @@ export PATH="$node26:$PATH" CF_SEND_TELEMETRY=false
 run_check packaged-build packaged_build
 export DARKBAND_BIN="$PWD/dist/darkband"
 export DARKBAND_WORKER_BUNDLE="$PWD/.cloudflare/output/v1/workers/default/bundle/index.js"
-run_check packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/hosted-connect.test.mjs test/cli-interop.test.mjs
+run_check --tap packaged-cli test_shard packaged-cli test/cli.test.mjs "$hosted_cli" test/hosted-connect.test.mjs test/cli-interop.test.mjs
 printf 'Darkband CI: all checks passed\n'
