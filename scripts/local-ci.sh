@@ -102,7 +102,19 @@ run_source_check() (
 
 test_file() {
   # Direct execution avoids Node counting a file with no tests as one passing test.
-  "$node24/node" --test-reporter=tap "$1" | require_tests "$1"
+  "$node24/node" --test-reporter=tap "${@:2}" "$1" | require_tests "$1"
+}
+
+browser_checks() {
+  # The strict passkey scenario alone takes about half of the browser run.
+  local pattern='^hosted browser resumes ' file=test/web-browser.test.mjs hosted rest status=0
+  run_source_check bh run_check --tap browser-hosted test_file "$file" "--test-name-pattern=$pattern" &
+  hosted=$!
+  run_source_check br run_check --tap browser-rest test_file "$file" "--test-skip-pattern=$pattern" &
+  rest=$!
+  wait "$hosted" || status=1
+  wait "$rest" || status=1
+  return "$status"
 }
 
 run_test_files() {
@@ -110,6 +122,10 @@ run_test_files() {
   for file; do
     if [[ $seen == *" $file "* ]]; then continue; fi
     seen+="$file "
+    if [[ $file == test/web-browser.test.mjs ]]; then
+      browser_checks
+      continue
+    fi
     run_source_check "$worker" run_check --tap "$file" test_file "$file"
     worker=$((worker + 1))
   done
@@ -163,7 +179,6 @@ unit_checks() {
   local tap_options="${NODE_OPTIONS:+$NODE_OPTIONS }--test-reporter=tap"
   run_check typecheck "$npm" run typecheck &&
     NODE_OPTIONS="$tap_options" run_check --tap unit "$npm" test &&
-    NODE_OPTIONS="$tap_options" run_check --tap browser "$npm" run test:web &&
     run_check demo "$npm" run demo &&
     PYTHONPATH=python run_check python "$PYTHON" -m unittest discover -s python/tests -v &&
     NODE_OPTIONS="$tap_options" run_check --tap interop "$npm" run test:interop
@@ -199,10 +214,15 @@ for file in test/hosted-*.test.mjs; do
   if [[ $file != "$hosted_cli" ]]; then local_files+=("$file"); fi
 done
 
-# Bound file concurrency while running the local and hosted CLI shards together.
+# Start the long capacity and relay checks while the browsers run. The hosted
+# CLI workers take the browsers' place, keeping at most six source files active.
 run_source_check 0 unit_checks
 run_source_check 1 run_check --tap local test_shard local --test-concurrency=3 "${local_files[@]}" &
 workers=("$!")
+if ! browser_checks; then
+  wait "${workers[0]}" || true
+  fail 'Browser checks failed'
+fi
 for i in "${!patterns[@]}"; do
   run_source_check "$((i + 2))" run_check --tap "hosted-cli-$i" test_shard "hosted-cli-$i" --test-name-pattern="${patterns[$i]}" "$hosted_cli" &
   workers+=("$!")

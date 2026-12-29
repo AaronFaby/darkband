@@ -217,6 +217,13 @@ test('CI local matrix covers every npm run test:local file', () => {
   assert.deepEqual([...listed].sort(), [...expected].sort());
 });
 
+test('local browser groups cover the npm browser entrypoint', () => {
+  assert.equal(pkg.scripts['test:web'], 'node --test test/web-browser.test.mjs');
+  const names = topLevelNames('test/web-browser.test.mjs');
+  assert.equal(names.filter(name => name.startsWith('hosted browser resumes ')).length, 1);
+  assert.ok(names.length > 1);
+});
+
 test('hosted-cli name-pattern shards partition every top-level case', () => {
   const patterns = [...localJob().matchAll(/^\s+pattern:\s*(.+)\s*$/gm)].map((match) => match[1].trim());
   assert.equal(patterns.length, 3);
